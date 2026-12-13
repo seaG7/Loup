@@ -30,7 +30,7 @@ func ContextSlice(repoRoot string, g *graph.Graph, files []*astcore.FileFacts, w
 // non-exported fallback, outgoing imports, direct dependents, paired tests, routes, SQL tables, env keys,
 // and matching doc sections — strictly bounded within BudgetTokens.
 func ContextSliceWithOptions(repoRoot string, g *graph.Graph, files []*astcore.FileFacts, workingFiles []string, target string, opts ContextOptions) string {
-	target = filepath.ToSlash(strings.TrimSpace(target))
+	target = strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(target)), `\`, "/")
 	target = strings.TrimPrefix(target, "./")
 	if target != "/" {
 		target = strings.TrimSuffix(target, "/")

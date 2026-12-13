@@ -153,7 +153,7 @@ type Parser interface {
 // CamelCase suffixes (Test.java, IT.java, Tests.cs, etc.) are matched CASE-SENSITIVELY
 // so production files like Audit.java, Credit.java, Permit.java, Contest.java NEVER false-positive!
 func IsTestFile(path string) bool {
-	slash := filepath.ToSlash(path)
+	slash := strings.ReplaceAll(filepath.ToSlash(path), `\`, "/")
 	baseOrig := slash
 	if idx := strings.LastIndexByte(slash, '/'); idx >= 0 {
 		baseOrig = slash[idx+1:]
@@ -199,7 +199,7 @@ func IsTestFile(path string) bool {
 
 // IsTestHelperFile identifies shared test helper files (testutil/, *helper*.go, conftest.py, helpers.ts).
 func IsTestHelperFile(path string) bool {
-	p := strings.ToLower(filepath.ToSlash(path))
+	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(path), `\`, "/"))
 	if strings.Contains(p, "/testutil/") || strings.HasPrefix(p, "testutil/") {
 		return true
 	}
