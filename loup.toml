@@ -1,0 +1,51 @@
+version = 1
+offline = false
+
+[git]
+default_branch = "auto"
+
+[docs]
+sources = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/**/*.md"]
+startup_token_budget = 1800
+sync_agent_rules = "none"
+tier2_docs_mode = "check-only"
+
+[verify]
+blockers = "default"
+phantom_package_check = false
+
+[view]
+output_dir = "docs/loup"
+max_nodes = 15
+max_edges = 28
+
+[analytics]
+enabled = true
+storage = "local"
+
+[domains."cmd/loup"]
+summary = "CLI entrypoint, command dispatch, repo indexing, and native agent hook runner"
+
+[domains."internal/astcore"]
+summary = "Unified 202-language pure-Go AST engine + custom .loup/languages/*.{toml,scm} parser"
+
+[domains."internal/graph"]
+summary = "Export-only CSR dependency graph, polyglot resolver, PageRank centrality, and CBOR cache"
+
+[domains."internal/verify"]
+summary = "Commit Integrity Gate, polyglot anti-cheat, silent-fallback, lockfile/supply-chain, and diff micro-mutator"
+
+[domains."internal/docs"]
+summary = "Zero-token living docs (REPO_MAP, OVERVIEW, ARCHITECTURE, DATA) and 1-shot loup ctx --budget"
+
+[domains."internal/digest"]
+summary = "Clustered LogDx-CI repair brief, source snippets, and SARIF/JUnit/Biome/Squawk/OASDiff/Trufflehog adapters"
+
+[domains."internal/hooks"]
+summary = "Universal sub-20ms agent native hook bridge (Claude Code, Codex CLI, Cursor, OpenCode)"
+
+[domains."internal/analytics"]
+summary = "Local brutal analytics (14-day code survival, hidden co-change, runs.jsonl, HTML dashboard, METRICS.md)"
+
+[domains."internal/tune"]
+summary = "Evidence-gated zero-rule self-tuning proposals and rule backtesting"

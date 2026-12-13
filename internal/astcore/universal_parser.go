@@ -1,0 +1,394 @@
+package astcore
+
+import (
+	"bytes"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+
+	"github.com/seaG7/Loup/internal/model"
+)
+
+// nonCodeGrammarNames excludes pure prose/data/config formats from code-graph indexing
+// while keeping ALL real programming, scripting, IaC, and schema languages (200+ languages!).
+var nonCodeGrammarNames = map[string]bool{
+	"markdown": true, "markdown_inline": true, "json": true, "json5": true, "jsonc": true,
+	"yaml": true, "toml": true, "ini": true, "xml": true, "csv": true, "tsv": true,
+	"diff": true, "gitcommit": true, "gitignore": true, "gitattributes": true, "git_rebase": true,
+	"text": true, "rst": true, "org": true, "bibtex": true, "latex": true,
+	"css": true, "scss": true, "html": true, "svg": true, "comment": true,
+	"requirements": true, "properties": true, "dotenv": true, "editorconfig": true,
+	"robots": true, "ssh_config": true, "hosts": true,
+}
+
+// isSupportedUniversalEntry reports whether a gotreesitter LangEntry represents a real code/schema language.
+func isSupportedUniversalEntry(entry *grammars.LangEntry) bool {
+	if entry == nil || entry.Language == nil {
+		return false
+	}
+	if nonCodeGrammarNames[strings.ToLower(entry.Name)] {
+		return false
+	}
+	return true
+}
+
+// parseUniversalTreeSitterFile parses ANY of the 202 languages in gotreesitter using ONE unified
+// AST + TagsQuery + semantic node-family extractor (Java, C#, C, C++, PHP, Ruby, Kotlin, Swift,
+// Dart, Elixir, Scala, Bash, HCL, GraphQL, Protobuf, Lua, Zig, OCaml, Haskell, Solidity, etc.)
+// plus optional per-repo `.loup/languages/<lang>.scm` overrides.
+func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []byte, scmOverlay string) (*FileFacts, error) {
+	tsLang := entry.Language()
+	if tsLang == nil {
+		return nil, nil
+	}
+
+	tree, err := parsePooled(entry.Name, tsLang, entry.TokenSourceFactory, src)
+	facts := &FileFacts{
+		SchemaVersion: model.CacheSchemaVersion,
+		Path:          filepath.ToSlash(path),
+		Lang:          Language(strings.ToLower(entry.Name)),
+		LineCount:     bytes.Count(src, []byte{'\n'}) + 1,
+		DeclaredConst: make(map[string]bool),
+	}
+	if err != nil || tree == nil || tree.RootNode() == nil {
+		facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{StartLine: 1, EndLine: facts.LineCount})
+		return facts, nil
+	}
+	defer tree.Release()
+
+	srcStr := string(src)
+	extractLineDirectives(srcStr, facts)
+	isTest := IsTestFile(path)
+	root := tree.RootNode()
+
+	// 1. Symbol extraction via gotreesitter's built-in ResolveTagsQuery (84+ languages out of the box!).
+	seenSym := make(map[string]bool)
+	tagsQ := grammars.ResolveTagsQuery(*entry)
+	for _, tag := range tagTreePooled(entry.Name, tsLang, tagsQ, tree) {
+		if !strings.HasPrefix(tag.Kind, "definition.") || tag.Name == "" {
+			continue
+		}
+		startLine := int(tag.Range.StartPoint.Row) + 1
+		endLine := int(tag.Range.EndPoint.Row) + 1
+		symKey := tag.Name + ":" + strconv.Itoa(startLine)
+		if seenSym[symKey] {
+			continue
+		}
+		seenSym[symKey] = true
+
+		spanText := ""
+		if int(tag.Range.StartByte) < len(src) && int(tag.Range.EndByte) <= len(src) && tag.Range.StartByte < tag.Range.EndByte {
+			spanText = string(src[tag.Range.StartByte:tag.Range.EndByte])
+		}
+		kind := strings.TrimPrefix(tag.Kind, "definition.")
+		sym := SymbolDecl{
+			Name:      tag.Name,
+			Kind:      kind,
+			Exported:  inferUniversalExported(entry.Name, tag.Name, spanText),
+			Signature: firstLineTrimmed(spanText),
+			StartLine: startLine,
+			EndLine:   endLine,
+			LineCount: max(1, endLine-startLine+1),
+		}
+		if sym.LineCount >= 5 && spanText != "" {
+			sym.BodySig, sym.HasBodySig = ComputeMinHash(spanText)
+		}
+		facts.Symbols = append(facts.Symbols, sym)
+	}
+
+	// 2. Optional user `.loup/languages/<lang>.scm` overlay (zero-recompile custom queries!).
+	if scmOverlay != "" {
+		applyUserSCMOverlay(scmOverlay, tsLang, root, src, facts, seenSym)
+	}
+
+	// 3. ONE unified semantic AST-family walker across ALL 202 languages:
+	//    - Node-level Error Containment (ErrorSpans)
+	//    - Imports / includes / using / use / require
+	//    - Fallback symbol extraction for languages without ResolveTagsQuery
+	//    - Universal Test Anti-Cheat (tests, skips, focus, tautologies, empty catch, early returns)
+	//    - Universal Production Security Signals (TLS/cert bypass)
+	seenTests := make(map[string]bool)
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		if node.IsError() || node.IsMissing() {
+			facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
+				StartLine: int(node.StartPoint().Row) + 1,
+				EndLine:   int(node.EndPoint().Row) + 1,
+			})
+			return gts.WalkSkipChildren
+		}
+		kind := node.Type(tsLang)
+		line := int(node.StartPoint().Row) + 1
+		endLine := int(node.EndPoint().Row) + 1
+
+		// 3a. Universal Imports (Java, C#, C/C++, PHP, Ruby, Kotlin, Swift, Dart, Elixir, Scala, Zig, Lua, Proto, etc.)
+		if isUniversalImportNode(kind) {
+			if target := extractUniversalImportTarget(kind, node, tsLang, src); target != "" {
+				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+			}
+			return gts.WalkSkipChildren
+		}
+		// Ruby/Lua/JS-like require("...") / require_relative("...") calls + universal TLS downgrade checks
+		if isUniversalCallNode(kind) {
+			if target, ok := extractRequireCallTarget(node, tsLang, src); ok {
+				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+			}
+			if !isTest {
+				checkUniversalProdSignal(node, line, src, facts)
+			}
+		}
+		if !isTest && (kind == "assignment_expression" || kind == "assignment" || kind == "init_declarator") {
+			checkUniversalProdSignal(node, line, src, facts)
+		}
+
+		// 3b. Fallback symbols when ResolveTagsQuery didn't emit a symbol for this declaration
+		if isUniversalSymbolNode(kind) {
+			if name := extractUniversalNodeName(node, tsLang, src); name != "" {
+				symKey := name + ":" + strconv.Itoa(line)
+				if !seenSym[symKey] {
+					seenSym[symKey] = true
+					txt := node.Text(src)
+					sym := SymbolDecl{
+						Name:      name,
+						Kind:      normalizeUniversalSymKind(kind),
+						Exported:  inferUniversalExported(entry.Name, name, txt),
+						Signature: firstLineTrimmed(txt),
+						StartLine: line,
+						EndLine:   endLine,
+						LineCount: max(1, endLine-line+1),
+					}
+					if sym.LineCount >= 5 {
+						sym.BodySig, sym.HasBodySig = ComputeMinHash(txt)
+					}
+					facts.Symbols = append(facts.Symbols, sym)
+				}
+			}
+		}
+
+		// 3c. Universal Test Function/Method Extraction (Java @Test, C# [Fact]/[Theory], C++ TEST(...),
+		//     PHP test*, Ruby it/def test_, Kotlin @Test, Swift func test*, Dart test(...), Elixir test "...")
+		if isTest || isAnnotatedUniversalTest(node, kind, tsLang, src) {
+			if tc, ok := tryExtractUniversalTest(node, kind, line, endLine, tsLang, src, isTest); ok {
+				testKey := tc.Name + ":" + strconv.Itoa(line)
+				if !seenTests[testKey] {
+					seenTests[testKey] = true
+					facts.Tests = append(facts.Tests, tc)
+				}
+			}
+		}
+
+		// 3d. Production if-condition literals (for cross-file TEST_LITERAL_LEAKED_TO_PROD)
+		if !isTest && (kind == "if_statement" || kind == "if_expression") {
+			if cond := node.ChildByFieldName("condition", tsLang); cond != nil {
+				for _, lit := range collectUniversalStringLiterals(cond, tsLang, src) {
+					facts.ProdBranches = append(facts.ProdBranches, ProdBranchLiteral{Value: lit, Line: line})
+				}
+			}
+		}
+
+		return gts.WalkContinue
+	})
+
+	if !isTest {
+		facts.EnvKeys = extractEnvKeys(src)
+	}
+
+	return facts, nil
+}
+
+func applyUserSCMOverlay(scm string, tsLang *gts.Language, root *gts.Node, src []byte, facts *FileFacts, seenSym map[string]bool) {
+	q, err := gts.NewQuery(scm, tsLang)
+	if err != nil {
+		return
+	}
+	for _, m := range q.ExecuteNode(root, tsLang, src) {
+		for _, cap := range m.Captures {
+			if cap.Node == nil {
+				continue
+			}
+			line := int(cap.Node.StartPoint().Row) + 1
+			endLine := int(cap.Node.EndPoint().Row) + 1
+			txt := strings.TrimSpace(cap.Text(src))
+			if txt == "" {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(cap.Name, "definition."):
+				key := txt + ":" + strconv.Itoa(line)
+				if !seenSym[key] {
+					seenSym[key] = true
+					facts.Symbols = append(facts.Symbols, SymbolDecl{
+						Name:      txt,
+						Kind:      strings.TrimPrefix(cap.Name, "definition."),
+						Exported:  true,
+						Signature: firstLineTrimmed(txt),
+						StartLine: line,
+						EndLine:   endLine,
+						LineCount: max(1, endLine-line+1),
+					})
+				}
+			case cap.Name == "import.source":
+				clean := strings.Trim(txt, `"'<>`)
+				if clean != "" {
+					facts.Imports = append(facts.Imports, ImportSpec{Target: clean, Line: line})
+				}
+			}
+		}
+	}
+}
+
+func isUniversalImportNode(kind string) bool {
+	switch kind {
+	case "import_declaration", "import_statement", "import_header", "import_directive",
+		"import_spec", "import_from_statement", "import_or_export",
+		"using_directive", "preproc_include", "namespace_use_declaration",
+		"use_declaration", "open_statement", "open_module":
+		return true
+	}
+	return false
+}
+
+func extractUniversalImportTarget(kind string, node *gts.Node, lang *gts.Language, src []byte) string {
+	txt := strings.TrimSpace(node.Text(src))
+	if kind == "preproc_include" {
+		// #include "foo/bar.h" or #include <foo/bar.h>
+		if idx := strings.IndexAny(txt, `"<`); idx >= 0 {
+			rest := txt[idx+1:]
+			if end := strings.IndexAny(rest, `">`); end > 0 {
+				return strings.TrimSpace(rest[:end])
+			}
+		}
+		return ""
+	}
+	// Strip leading keyword & trailing semicolon
+	txt = strings.TrimSuffix(txt, ";")
+	for _, kw := range []string{"import static ", "import ", "using static ", "using ", "use ", "open ", "include "} {
+		if after, ok := strings.CutPrefix(txt, kw); ok {
+			txt = strings.TrimSpace(after)
+			break
+		}
+	}
+	// Handle `import foo as bar` / `use Foo\Bar as Baz`
+	if before, _, ok := strings.Cut(txt, " as "); ok {
+		txt = strings.TrimSpace(before)
+	}
+	txt = strings.Trim(txt, `"'`)
+	if nl := strings.IndexByte(txt, '\n'); nl > 0 {
+		txt = strings.TrimSpace(txt[:nl])
+	}
+	return txt
+}
+
+func isUniversalCallNode(kind string) bool {
+	return kind == "call_expression" || kind == "call" || kind == "method_invocation" ||
+		kind == "invocation_expression" || kind == "function_call_expression"
+}
+
+func extractRequireCallTarget(node *gts.Node, lang *gts.Language, src []byte) (string, bool) {
+	txt := strings.TrimSpace(node.Text(src))
+	if !(strings.HasPrefix(txt, "require_relative") || strings.HasPrefix(txt, "require(") || strings.HasPrefix(txt, "require ") ||
+		strings.HasPrefix(txt, "require_once") || strings.HasPrefix(txt, "include_once")) {
+		return "", false
+	}
+	if s := extractFirstUniversalString(node, lang, src); s != "" {
+		return s, true
+	}
+	return "", false
+}
+
+func isUniversalSymbolNode(kind string) bool {
+	switch kind {
+	case "function_declaration", "function_definition", "function_item",
+		"method_declaration", "method_definition", "constructor_declaration",
+		"class_declaration", "class_definition", "class_specifier",
+		"struct_declaration", "struct_specifier", "struct_item",
+		"interface_declaration", "trait_declaration", "trait_item", "protocol_declaration",
+		"enum_declaration", "enum_specifier", "enum_item",
+		"type_declaration", "type_alias_declaration", "record_declaration",
+		"object_declaration", "module_declaration", "message":
+		return true
+	}
+	return false
+}
+
+func normalizeUniversalSymKind(kind string) string {
+	switch {
+	case strings.Contains(kind, "method"):
+		return "method"
+	case strings.Contains(kind, "class"):
+		return "class"
+	case strings.Contains(kind, "struct"):
+		return "struct"
+	case strings.Contains(kind, "interface") || strings.Contains(kind, "trait") || strings.Contains(kind, "protocol"):
+		return "interface"
+	case strings.Contains(kind, "enum"):
+		return "enum"
+	case strings.Contains(kind, "type") || strings.Contains(kind, "record") || strings.Contains(kind, "message"):
+		return "type"
+	default:
+		return "func"
+	}
+}
+
+func extractUniversalNodeName(node *gts.Node, lang *gts.Language, src []byte) string {
+	if n := node.ChildByFieldName("name", lang); n != nil {
+		return strings.TrimSpace(n.Text(src))
+	}
+	if d := node.ChildByFieldName("declarator", lang); d != nil {
+		if inner := d.ChildByFieldName("declarator", lang); inner != nil {
+			return strings.TrimSpace(inner.Text(src))
+		}
+		return strings.TrimSpace(d.Text(src))
+	}
+	for i := range node.NamedChildCount() {
+		ch := node.NamedChild(i)
+		k := ch.Type(lang)
+		if k == "identifier" || k == "simple_identifier" || k == "type_identifier" || k == "constant" {
+			return strings.TrimSpace(ch.Text(src))
+		}
+	}
+	return ""
+}
+
+// declHeaderUntilBody returns the full multi-line declaration header (including all multi-line
+// annotations like `@Service\npublic class Foo` or `@Test\n@Disabled\nvoid bar()`) up to `{`, `=>`, or `;`!
+func declHeaderUntilBody(text string) string {
+	for i := range len(text) {
+		if text[i] == '{' || text[i] == ';' {
+			return strings.TrimSpace(text[:i])
+		}
+		if text[i] == '=' && i+1 < len(text) && text[i+1] == '>' {
+			return strings.TrimSpace(text[:i])
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
+func inferUniversalExported(langName, name, text string) bool {
+	if name == "" || strings.HasPrefix(name, "_") {
+		return false
+	}
+	// Use full multi-line header so `@Service\npublic class BillingService` sees `public`!
+	header := declHeaderUntilBody(text)
+	lh := strings.ToLower(header)
+	switch strings.ToLower(langName) {
+	case "java", "c_sharp", "php", "kotlin", "swift", "scala":
+		if strings.Contains(lh, "private ") || strings.Contains(lh, "protected ") || strings.Contains(lh, "internal ") {
+			return false
+		}
+		if strings.Contains(lh, "public ") || strings.Contains(lh, "open ") || strings.Contains(lh, "export ") {
+			return true
+		}
+		return langName == "kotlin" || langName == "scala" || langName == "swift"
+	case "c", "cpp":
+		return !strings.HasPrefix(lh, "static ")
+	case "zig":
+		return strings.Contains(lh, "pub ")
+	case "elixir":
+		return !strings.HasPrefix(lh, "defp ")
+	default:
+		return !strings.Contains(lh, "private ")
+	}
+}

@@ -1,0 +1,113 @@
+package setup
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/seaG7/Loup/internal/config"
+)
+
+func TestInitDryRunApplyAndCleanUninstall(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, ".git", "loup")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "runs.jsonl"), []byte(`{"v":1}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry run writes nothing
+	plan, err := PlanAndApplyInit(dir, InitOptions{CI: "github", DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run init failed: %v", err)
+	}
+	if len(plan.DetectedStack) == 0 || plan.DetectedStack[0] != "go" {
+		t.Errorf("expected go detected, got %v", plan.DetectedStack)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "loup.toml")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not write loup.toml")
+	}
+
+	// Apply init
+	if _, err := PlanAndApplyInit(dir, InitOptions{CI: "github"}); err != nil {
+		t.Fatalf("apply init failed: %v", err)
+	}
+	agentsRaw, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("expected AGENTS.md pointer created: %v", err)
+	}
+	// Verify zero procedural rules added: compact 3-line marked pointer only!
+	if strings.Count(string(agentsRaw), "\n") > 4 {
+		t.Errorf("AGENTS.md pointer too verbose:\n%s", string(agentsRaw))
+	}
+
+	// Uninstall WITHOUT --purge must preserve runs.jsonl and loup.toml
+	if _, err := Uninstall(dir, cacheDir, false); err != nil {
+		t.Fatalf("uninstall failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "runs.jsonl")); err != nil {
+		t.Fatalf("uninstall without --purge must preserve runs.jsonl!")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".github", "workflows", "loup-check.yml")); !os.IsNotExist(err) {
+		t.Fatalf("expected workflow removed on uninstall")
+	}
+
+	// Uninstall WITH --purge cleans everything
+	if _, err := Uninstall(dir, cacheDir, true); err != nil {
+		t.Fatalf("purge uninstall failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "loup.toml")); !os.IsNotExist(err) {
+		t.Fatalf("expected loup.toml removed on --purge")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".gitattributes")); !os.IsNotExist(err) {
+		t.Fatalf("expected .gitattributes removed when only loup line existed")
+	}
+}
+
+func TestDoctorTSConfigStrictNoFPOnCommentOrFalse(t *testing.T) {
+	dir := t.TempDir()
+	tsCfg := `{
+  "compilerOptions": {
+    // "strict": true,
+    "strict": false,
+    "esModuleInterop": true
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "tsconfig.json"), []byte(tsCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items := RunDoctor(dir, defaultCfgForTest(), nil)
+	for _, it := range items {
+		if it.Check == "ts_strict" && it.Status != "GAP" {
+			t.Fatalf("expected ts_strict GAP on commented/false strict, got %+v", it)
+		}
+	}
+
+	// Next.js/Vite tsconfig with `"@/*"` and `"src/**/*"` MUST NOT eat `"strict": true`!
+	nextCfg := `{
+  "compilerOptions": {
+    "paths": { "@/*": ["./src/*"] },
+    "strict": true
+  },
+  "include": ["src/**/*"]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "tsconfig.json"), []byte(nextCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items2 := RunDoctor(dir, defaultCfgForTest(), nil)
+	for _, it := range items2 {
+		if it.Check == "ts_strict" && it.Status != "PASS" {
+			t.Fatalf("expected ts_strict PASS on tsconfig with @/* and src/**/*, got %+v", it)
+		}
+	}
+}
+
+func defaultCfgForTest() config.Config {
+	return config.Default()
+}

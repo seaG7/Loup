@@ -1,0 +1,587 @@
+package gitrepo
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrShallowNoMergeBase is returned when a shallow clone lacks merge-base history.
+var ErrShallowNoMergeBase = errors.New("shallow repository lacks merge-base history")
+
+// ChangeKind classifies a file change in a diff.
+type ChangeKind string
+
+const (
+	ChangeAdded    ChangeKind = "A"
+	ChangeModified ChangeKind = "M"
+	ChangeDeleted  ChangeKind = "D"
+	ChangeRenamed  ChangeKind = "R"
+	ChangeCopied   ChangeKind = "C"
+)
+
+// FileChange represents one changed file in a commit range or working tree.
+type FileChange struct {
+	Kind      ChangeKind
+	Path      string // POSIX slash path (new path for renames)
+	OldPath   string // populated for renames/copies
+	OldMode   string
+	NewMode   string
+	OldOID    string
+	NewOID    string
+	Untracked bool
+}
+
+// CommitInfo summarizes a commit from first-parent history.
+type CommitInfo struct {
+	SHA       string
+	ParentSHA string
+	Subject   string
+	Author    string
+	Timestamp time.Time
+}
+
+// WorktreeInfo describes an active git worktree.
+type WorktreeInfo struct {
+	Path   string
+	HEAD   string
+	Branch string
+}
+
+// Repo is a pure-Go, CGO-free handle to a Git repository / worktree.
+type Repo struct {
+	TopLevel  string
+	GitDir    string
+	CommonDir string
+	IsShallow bool
+}
+
+// Open locates the Git repository containing dir (supports worktrees).
+func Open(ctx context.Context, dir string) (*Repo, error) {
+	out, err := runGit(ctx, dir, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--is-shallow-repository")
+	if err != nil {
+		return nil, fmt.Errorf("open git repo at %s: %w", dir, err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 4 {
+		return nil, fmt.Errorf("unexpected git rev-parse output: %q", out)
+	}
+
+	top := filepath.Clean(strings.TrimSpace(lines[0]))
+	gitDir := resolvePath(dir, strings.TrimSpace(lines[1]))
+	commonDir := resolvePath(dir, strings.TrimSpace(lines[2]))
+	isShallow := strings.TrimSpace(lines[3]) == "true"
+
+	return &Repo{
+		TopLevel:  top,
+		GitDir:    gitDir,
+		CommonDir: commonDir,
+		IsShallow: isShallow,
+	}, nil
+}
+
+func resolvePath(base, p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Clean(filepath.Join(base, p))
+}
+
+// CacheDir returns the worktree-isolated Loup cache directory (<git-dir>/loup).
+func (r *Repo) CacheDir() string {
+	return filepath.Join(r.GitDir, "loup")
+}
+
+// CurrentBranch returns the checked-out branch name (or "HEAD" if detached).
+func (r *Repo) CurrentBranch(ctx context.Context) string {
+	out, err := r.git(ctx, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "HEAD"
+	}
+	return strings.TrimSpace(out)
+}
+
+// HeadSHA returns the full HEAD commit SHA (empty if repository has no commits).
+func (r *Repo) HeadSHA(ctx context.Context) (string, error) {
+	return r.ResolveCommitSHA(ctx, "HEAD")
+}
+
+// ResolveCommitSHA resolves any git ref (branch, tag, HEAD~1, SHA) to its full 40-char commit SHA.
+func (r *Repo) ResolveCommitSHA(ctx context.Context, ref string) (string, error) {
+	out, err := r.git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (r *Repo) resolveLocalOrOrigin(ctx context.Context, ref string) string {
+	if ref == "" {
+		return ""
+	}
+	if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+		return ref
+	}
+	if !strings.HasPrefix(ref, "origin/") && !strings.HasPrefix(ref, "refs/") {
+		if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "origin/"+ref+"^{commit}"); err == nil {
+			return "origin/" + ref
+		}
+	}
+	return ref
+}
+
+// ResolveDefaultBranch resolves the base branch dynamically without hardcoding "main".
+// Priority: explicitBase -> configDefault (if != "auto") -> CI env -> origin/HEAD -> HEAD.
+// Automatically falls back to origin/<ref> when only remote tracking refs exist (GitHub Actions / GitLab CI!).
+func (r *Repo) ResolveDefaultBranch(ctx context.Context, explicitBase, configDefault string) string {
+	if explicitBase != "" {
+		return r.resolveLocalOrOrigin(ctx, explicitBase)
+	}
+	if configDefault != "" && configDefault != "auto" {
+		return r.resolveLocalOrOrigin(ctx, configDefault)
+	}
+	if ci := cmp.Or(
+		os.Getenv("GITHUB_BASE_REF"),
+		os.Getenv("GITHUB_EVENT_REPOSITORY_DEFAULT_BRANCH"),
+		os.Getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
+		os.Getenv("CI_DEFAULT_BRANCH"),
+	); ci != "" {
+		return r.resolveLocalOrOrigin(ctx, ci)
+	}
+	if out, err := r.git(ctx, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		ref := strings.TrimSpace(out)
+		if ref != "" {
+			local := strings.TrimPrefix(ref, "origin/")
+			if _, verifyErr := r.git(ctx, "rev-parse", "--verify", "--quiet", local+"^{commit}"); verifyErr == nil {
+				return local
+			}
+			return ref
+		}
+	}
+	return cmp.Or(r.CurrentBranch(ctx), "HEAD")
+}
+
+// ListWorkingFiles returns all tracked + non-ignored untracked POSIX relative paths (respects .gitignore!).
+func (r *Repo) ListWorkingFiles(ctx context.Context) ([]string, error) {
+	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for entry := range bytes.SplitSeq(raw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		p := filepath.ToSlash(string(entry))
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// MergeBase finds the common ancestor between baseRef and headRef.
+func (r *Repo) MergeBase(ctx context.Context, baseRef, headRef string) (string, error) {
+	out, err := r.git(ctx, "merge-base", baseRef, headRef)
+	if err != nil {
+		if r.IsShallow {
+			return "", fmt.Errorf("%w (base=%s head=%s): %v", ErrShallowNoMergeBase, baseRef, headRef, err)
+		}
+		return "", fmt.Errorf("merge-base %s %s: %w", baseRef, headRef, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// DiffRange compares baseRef..headRef using null-terminated raw diff with rename detection (-M40%).
+// Submodules (mode 160000) are automatically skipped.
+func (r *Repo) DiffRange(ctx context.Context, baseRef, headRef string) ([]FileChange, error) {
+	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef, headRef)
+	if err != nil {
+		return nil, fmt.Errorf("git diff %s..%s: %w", baseRef, headRef, err)
+	}
+	return parseRawDiffZ(raw), nil
+}
+
+// DiffWorkingTree compares baseRef against the live working tree (staged + unstaged + untracked).
+func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChange, error) {
+	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef)
+	if err != nil {
+		return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, err)
+	}
+	changes := parseRawDiffZ(raw)
+
+	// Append untracked non-ignored files so AI-created new files are verified pre-commit.
+	untrackedRaw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
+	if err == nil && len(untrackedRaw) > 0 {
+		seen := make(map[string]struct{}, len(changes))
+		for _, c := range changes {
+			seen[c.Path] = struct{}{}
+		}
+		for entry := range bytes.SplitSeq(untrackedRaw, []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			p := filepath.ToSlash(string(entry))
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			changes = append(changes, FileChange{
+				Kind:      ChangeAdded,
+				Path:      p,
+				NewMode:   "100644",
+				Untracked: true,
+			})
+		}
+	}
+	return changes, nil
+}
+
+// ListTreeFiles lists tracked POSIX paths under prefix at a specific git ref.
+func (r *Repo) ListTreeFiles(ctx context.Context, ref, prefix string) ([]string, error) {
+	args := []string{"-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", ref}
+	if prefix != "" {
+		args = append(args, "--", filepath.ToSlash(prefix))
+	}
+	raw, err := r.gitBytes(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for tok := range bytes.SplitSeq(raw, []byte{0}) {
+		if len(tok) > 0 {
+			out = append(out, filepath.ToSlash(string(tok)))
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// DirtyPaths returns tracked POSIX relative paths that have unstaged or staged changes.
+// Used alongside ListBlobOIDs so clean tracked files hit cache with ZERO disk reads!
+func (r *Repo) DirtyPaths(ctx context.Context) (map[string]bool, error) {
+	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=no", "-z")
+	if err != nil {
+		return nil, err
+	}
+	dirty := make(map[string]bool)
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 {
+			continue
+		}
+		xy := string(tok[:2])
+		p := filepath.ToSlash(string(tok[3:]))
+		dirty[p] = true
+		if (xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C') && i+1 < len(tokens) {
+			i++
+			dirty[filepath.ToSlash(string(tokens[i]))] = true
+		}
+	}
+	return dirty, nil
+}
+
+// BatchShowFiles reads many `<ref>:<path>` object specs via a SINGLE `git cat-file --batch -Z`
+// subprocess (NUL-delimited, immune to newline-in-filename injection!). Returns (nil, err) on any failure
+// so callers cleanly fall back to per-file ShowFile instead of failing open.
+func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][]byte, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	for _, s := range specs {
+		if strings.IndexByte(s, 0) >= 0 {
+			return nil, fmt.Errorf("git cat-file spec contains NUL byte")
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch", "-Z")
+	cmd.Dir = r.TopLevel
+
+	var stdinBuf bytes.Buffer
+	for _, s := range specs {
+		stdinBuf.WriteString(s)
+		stdinBuf.WriteByte(0)
+	}
+	cmd.Stdin = &stdinBuf
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string][]byte, len(specs))
+	br := bufio.NewReaderSize(stdout, 64*1024)
+	var readErr error
+	for _, spec := range specs {
+		hdr, rErr := br.ReadString(0)
+		if rErr != nil {
+			readErr = rErr
+			break
+		}
+		hdr = strings.TrimSuffix(hdr, "\x00")
+		if strings.HasSuffix(hdr, " missing") || strings.HasSuffix(hdr, " ambiguous") {
+			continue
+		}
+		fields := strings.Fields(hdr)
+		if len(fields) < 3 {
+			readErr = fmt.Errorf("unexpected cat-file header: %q", hdr)
+			break
+		}
+		size, convErr := strconv.ParseInt(fields[2], 10, 64)
+		if convErr != nil || size < 0 {
+			readErr = fmt.Errorf("invalid cat-file size in %q", hdr)
+			break
+		}
+		buf := make([]byte, size)
+		if _, rErr := io.ReadFull(br, buf); rErr != nil {
+			readErr = rErr
+			break
+		}
+		// Consume trailing NUL terminator emitted by `-Z`.
+		if _, rErr := br.ReadByte(); rErr != nil {
+			readErr = rErr
+			break
+		}
+		if fields[1] == "blob" {
+			out[spec] = NormalizeLF(buf)
+		}
+	}
+	// Drain remaining stdout so child process never blocks on Wait() after an early error.
+	if readErr != nil {
+		_, _ = io.Copy(io.Discard, br)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, fmt.Errorf("git cat-file --batch -Z read: %w", readErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("git cat-file --batch -Z: %w (%s)", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
+}
+
+// ShowFile reads the file content at a specific git ref, normalized to LF.
+func (r *Repo) ShowFile(ctx context.Context, ref, relPath string) ([]byte, error) {
+	spec := ref + ":" + filepath.ToSlash(relPath)
+	raw, err := r.gitBytes(ctx, "show", spec)
+	if err != nil {
+		return nil, err
+	}
+	return NormalizeLF(raw), nil
+}
+
+// ReadWorkingFile reads a file from the working tree, normalized to LF.
+func (r *Repo) ReadWorkingFile(relPath string) ([]byte, error) {
+	full := filepath.Join(r.TopLevel, filepath.FromSlash(relPath))
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return nil, err
+	}
+	return NormalizeLF(raw), nil
+}
+
+// ListBlobOIDs returns a map of POSIX relative path -> Git Blob OID for tracked files.
+// Using blob OIDs eliminates racy-git mtime bugs and shares cache entries across branches.
+func (r *Repo) ListBlobOIDs(ctx context.Context) (map[string]string, error) {
+	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files -s: %w", err)
+	}
+	result := make(map[string]string)
+	for entry := range bytes.SplitSeq(raw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		meta, pathPart, ok := bytes.Cut(entry, []byte{'\t'})
+		if !ok {
+			continue
+		}
+		fields := bytes.Fields(meta)
+		if len(fields) < 2 {
+			continue
+		}
+		if string(fields[0]) == "160000" { // skip submodules
+			continue
+		}
+		result[filepath.ToSlash(string(pathPart))] = string(fields[1])
+	}
+	return result, nil
+}
+
+// RecentCommits returns up to n commits along first-parent history.
+func (r *Repo) RecentCommits(ctx context.Context, n int) ([]CommitInfo, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	format := "%H%x1f%P%x1f%aI%x1f%an%x1f%s%x1e"
+	out, err := r.git(ctx, "log", "--first-parent", fmt.Sprintf("-n%d", n), "--format="+format)
+	if err != nil {
+		return nil, fmt.Errorf("git log --first-parent: %w", err)
+	}
+	var commits []CommitInfo
+	for rec := range strings.SplitSeq(out, "\x1e") {
+		rec = strings.TrimSpace(rec)
+		if rec == "" {
+			continue
+		}
+		parts := strings.Split(rec, "\x1f")
+		if len(parts) < 5 {
+			continue
+		}
+		parent, _, _ := strings.Cut(parts[1], " ")
+		ts, _ := time.Parse(time.RFC3339, parts[2])
+		commits = append(commits, CommitInfo{
+			SHA:       parts[0],
+			ParentSHA: parent,
+			Timestamp: ts,
+			Author:    parts[3],
+			Subject:   parts[4],
+		})
+	}
+	return commits, nil
+}
+
+// ListWorktrees returns all active git worktrees for the repository.
+func (r *Repo) ListWorktrees(ctx context.Context) ([]WorktreeInfo, error) {
+	out, err := r.git(ctx, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list: %w", err)
+	}
+	var wts []WorktreeInfo
+	var cur *WorktreeInfo
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			if cur != nil {
+				wts = append(wts, *cur)
+				cur = nil
+			}
+			continue
+		}
+		if p, ok := strings.CutPrefix(line, "worktree "); ok {
+			cur = &WorktreeInfo{Path: filepath.Clean(p)}
+		} else if cur != nil {
+			if h, ok := strings.CutPrefix(line, "HEAD "); ok {
+				cur.HEAD = h
+			} else if b, ok := strings.CutPrefix(line, "branch "); ok {
+				cur.Branch = strings.TrimPrefix(b, "refs/heads/")
+			}
+		}
+	}
+	if cur != nil {
+		wts = append(wts, *cur)
+	}
+	return wts, nil
+}
+
+// NormalizeLF converts CRLF to LF so Windows and Linux compute identical AST/MinHash fingerprints.
+func NormalizeLF(b []byte) []byte {
+	if !bytes.Contains(b, []byte{'\r'}) {
+		return b
+	}
+	return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+}
+
+// parseRawDiffZ parses `git diff --raw -z` output, skipping submodules (160000).
+func parseRawDiffZ(raw []byte) []FileChange {
+	tokens := bytes.Split(raw, []byte{0})
+	var out []FileChange
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) == 0 || tok[0] != ':' {
+			continue
+		}
+		// Header format: :oldmode newmode oldoid newoid status
+		fields := strings.Fields(string(tok[1:]))
+		if len(fields) < 5 {
+			continue
+		}
+		oldMode, newMode := fields[0], fields[1]
+		oldOID, newOID := fields[2], fields[3]
+		statusRaw := fields[4]
+		if oldMode == "160000" || newMode == "160000" {
+			// Skip submodule gitlinks cleanly.
+			if strings.HasPrefix(statusRaw, "R") || strings.HasPrefix(statusRaw, "C") {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+
+		kind := ChangeKind(statusRaw[:1])
+		fc := FileChange{
+			Kind:    kind,
+			OldMode: oldMode,
+			NewMode: newMode,
+			OldOID:  oldOID,
+			NewOID:  newOID,
+		}
+		if kind == ChangeRenamed || kind == ChangeCopied {
+			if i+2 >= len(tokens) {
+				break
+			}
+			fc.OldPath = filepath.ToSlash(string(tokens[i+1]))
+			fc.Path = filepath.ToSlash(string(tokens[i+2]))
+			i += 2
+		} else {
+			if i+1 >= len(tokens) {
+				break
+			}
+			fc.Path = filepath.ToSlash(string(tokens[i+1]))
+			i++
+		}
+		out = append(out, fc)
+	}
+	slices.SortFunc(out, func(a, b FileChange) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
+func (r *Repo) git(ctx context.Context, args ...string) (string, error) {
+	return runGit(ctx, r.TopLevel, args...)
+}
+
+func (r *Repo) gitBytes(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = r.TopLevel
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}

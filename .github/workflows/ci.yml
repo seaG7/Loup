@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-dogfood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet -tags gotreesitter_no_copyleft ./...
+
+      - name: Test (with race detector)
+        run: go test -race -tags gotreesitter_no_copyleft -count=1 ./...
+
+      - name: Build static 202-language binary
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -tags gotreesitter_no_copyleft -ldflags="-s -w -X main.version=ci" -o loup ./cmd/loup
+          ls -lh loup
+
+      - name: Dogfood Loup (doctor, DAG rules, living docs, commit integrity)
+        env:
+          LOUP_OFFLINE: "1"
+        run: |
+          ./loup version
+          ./loup doctor
+          ./loup rule test
+          ./loup docs check
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./loup check --ci --base "origin/${{ github.base_ref }}" --format text
+          fi

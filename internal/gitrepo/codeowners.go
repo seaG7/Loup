@@ -1,0 +1,116 @@
+package gitrepo
+
+import (
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+// OwnerRule is one parsed entry from a CODEOWNERS file.
+type OwnerRule struct {
+	Pattern string
+	Owners  []string
+}
+
+// Codeowners holds ordered ownership rules (last matching rule wins, per GitHub/GitLab spec).
+type Codeowners struct {
+	SourceFile string
+	Rules      []OwnerRule
+}
+
+// LoadCodeowners searches standard CODEOWNERS locations (.github/, docs/, root).
+func LoadCodeowners(repoRoot string) *Codeowners {
+	candidates := []string{
+		filepath.Join(".github", "CODEOWNERS"),
+		"CODEOWNERS",
+		filepath.Join("docs", "CODEOWNERS"),
+	}
+	for _, rel := range candidates {
+		full := filepath.Join(repoRoot, rel)
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		return ParseCodeowners(filepath.ToSlash(rel), string(NormalizeLF(raw)))
+	}
+	return nil
+}
+
+// ParseCodeowners parses standard CODEOWNERS content.
+func ParseCodeowners(source, content string) *Codeowners {
+	co := &Codeowners{SourceFile: source}
+	for line := range strings.SplitSeq(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		co.Rules = append(co.Rules, OwnerRule{
+			Pattern: fields[0],
+			Owners:  fields[1:],
+		})
+	}
+	return co
+}
+
+// OwnersFor returns the owners for a POSIX relative file path (last match wins).
+func (c *Codeowners) OwnersFor(relPath string) []string {
+	if c == nil {
+		return nil
+	}
+	relPath = strings.TrimPrefix(filepath.ToSlash(relPath), "/")
+	var matched []string
+	for _, rule := range c.Rules {
+		if matchCodeownersPattern(rule.Pattern, relPath) {
+			matched = rule.Owners
+		}
+	}
+	return matched
+}
+
+func matchCodeownersPattern(pattern, relPath string) bool {
+	if pattern == "*" {
+		return true
+	}
+	anchored := strings.HasPrefix(pattern, "/")
+	pat := strings.TrimPrefix(pattern, "/")
+
+	// Directory suffix: "docs/" matches anything inside docs/
+	if dir, isDir := strings.CutSuffix(pat, "/"); isDir {
+		if anchored {
+			return strings.HasPrefix(relPath, dir+"/")
+		}
+		return strings.HasPrefix(relPath, dir+"/") || strings.Contains(relPath, "/"+dir+"/")
+	}
+
+	// Wildcard prefix/suffix matching with ** support.
+	if strings.Contains(pat, "**") {
+		prefix, suffix, _ := strings.Cut(pat, "**")
+		prefix = strings.TrimSuffix(prefix, "/")
+		suffix = strings.TrimPrefix(suffix, "/")
+		if prefix != "" && !strings.HasPrefix(relPath, prefix+"/") && relPath != prefix {
+			return false
+		}
+		if suffix == "" {
+			return true
+		}
+		if ok, _ := path.Match(suffix, path.Base(relPath)); ok {
+			return true
+		}
+		return strings.HasSuffix(relPath, suffix)
+	}
+
+	if ok, _ := path.Match(pat, relPath); ok {
+		return true
+	}
+	if !anchored && !strings.Contains(pat, "/") {
+		if ok, _ := path.Match(pat, path.Base(relPath)); ok {
+			return true
+		}
+	}
+	return false
+}

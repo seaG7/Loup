@@ -1,2 +1,222 @@
+<div align="center">
+
 # Loup
 
+**Commit-First AI Integrity Gate, Zero-Token Living Docs, Polyglot Architecture Graph & Universal Agent Hooks**
+
+[![CI](https://github.com/seaG7/Loup/actions/workflows/ci.yml/badge.svg)](https://github.com/seaG7/Loup/actions/workflows/ci.yml)
+[![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Languages](https://img.shields.io/badge/AST%20Grammars-202%2B%20Languages-6366f1)](#universal-202-language-engine)
+[![Zero LLM](https://img.shields.io/badge/LLM%20Cost-%240%20Deterministic-10b981)](#why-loup)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+Single pure-Go static binary (`CGO_ENABLED=0`). **0 MB idle RAM. 0 background daemons. $0 LLM tokens. 100% offline CI.**  
+Works with **any AI coding agent** — Claude Code, Codex CLI, Cursor, OpenCode, Aider, Windsurf, or plain `git`.
+
+</div>
+
+---
+
+## Why Loup?
+
+Modern AI coding agents are fast, but empirical 2025–2026 engineering benchmarks reveal four recurring failure modes when repositories scale:
+
+1. **Bloated `AGENTS.md` / `CLAUDE.md` hurts solve rates** — auto-generated prompt walls degrade accuracy and add +20% token overhead, while MCP servers with 20+ tools tax 15k–55k tokens per turn.
+2. **Reward hacking & silent erosion** — agents delete tests, weaken assertions (`Equal` → `NotNil`), add `t.Skip`/`@Disabled`/`#[ignore]`, swallow errors in empty `catch {}`, mock the SUT, or hand-edit `loup.toml` / lockfiles to force green CI.
+3. **Log & context bloat** — 200 failing tests from a single root bug dump 20,000+ raw lines into an agent's context window, causing context rot instead of 1-shot fixes.
+4. **Architecture & doc drift** — hand-written architecture docs go stale within weeks, and teams lack objective local metrics on 14-day code survival, copy-paste clone bloat, and hidden file coupling.
+
+**Loup solves all four deterministically in pure Go** — installed once in a repository, enforced locally via sub-20ms native agent hooks and in CI on any commit or branch.
+
+---
+
+## Core Capabilities
+
+| Module | What It Does | Key Output / Guarantee |
+| :--- | :--- | :--- |
+| **Commit Integrity Gate** (`loup check`) | Polyglot AST anti-cheat (`TEST_DELETED`, `ASSERTION_WEAKENED`, `TEST_SKIP_ADDED`, `SUT_MOCKED`, `AUTH_OR_TLS_DOWNGRADED`), silent-fallback detector, clone-reuse hints (`MinHash >= 0.80`), offline `LOCKFILE_HASH_TAMPERING`, opt-in `PHANTOM_PACKAGE_404`, and optional diff-scoped micro-mutator (`--mutate`). | `HardBlocker` rules cannot be silenced by `// loup:allow` or `disabled_rules`; policies are loaded strictly from `BaseRef`. |
+| **1-Shot AI Context & Living Docs** (`loup ctx`, `loup docs`) | PageRank-ranked `.loup/context/REPO_MAP.md` (≤ 1800 tokens), 1-shot `loup ctx --budget` (full Go `struct`/`interface` signatures, `L<start>-<end>`, paired tests, imports, routes, SQL columns, env keys), plus layered human docs in `docs/loup/`. | **$0 LLM tokens**, deterministic `loup docs check` in CI, zero prompt bloat in `AGENTS.md`. |
+| **Clustered CI Digest & Wrapper** (`loup digest`, `loup wrap`) | Compresses raw test/CI logs by **60–90%**: clusters duplicate failures (`x200 occurrences`), deduplicates Go parent/subtest noise, attaches kernel-confined 5-line source snippets (`os.OpenRoot`), classifies all 6 `FailureClass` types, and normalizes SARIF, JUnit, `go test -json`, Biome v1/v2, Squawk, OASDiff, `ast-grep`, and Trufflehog. | `loup wrap -- <cmd>` prints 1 line on PASS and a bounded Repair Brief on failure while preserving exact exit codes. |
+| **Universal Agent Native Hooks** (`loup hook`) | One-command setup (`loup hook install`) for **Claude Code, Codex CLI, Cursor, and OpenCode** (`PreToolUse`, `PostToolUse`, `Stop`). | Sub-20ms Go binary, `exit 2` + `stderr` feedback loop, loop-safe (`stop_hook_active` & Cursor `loop_count`), `HEAD`-trusted config. |
+| **Polyglot Architecture & Review** (`loup view`, `loup review`) | Export-only CSR dependency graph across 202+ languages (`go.work`/`go.mod`, `tsconfig.json` JSONC, `Cargo.toml`, workspaces, Python `src/`, suffix-trie), ASCII/Mermaid diagrams, and self-contained commit review packets with blockers, `BEFORE → AFTER` signature diffs, and `CODEOWNERS`. | Renders cleanly in terminal chats and GitHub Markdown with hub decluttering. |
+| **Local Brutal Analytics & Self-Tuning** (`loup stats`, `loup tune`) | 100% local `<git-dir>/loup/` telemetry: 14-day code survival (line-shift & rename aware), Type-2/3 AST clone ratio, hidden non-import co-change pairs, failure-to-green cycles, standalone offline SVG HTML dashboard, `METRICS.md` sparklines, and evidence-gated rule proposals. | Zero external telemetry, PII-scrubbed, zero bogus rules from bulk/bot commits. |
+
+---
+
+## Architecture
+
+Loup enforces its own strict **8-layer acyclic package DAG** via [`.loup/rules/loup-dag.toml`](.loup/rules/loup-dag.toml) and keeps every source file under 800 LOC (`loup doctor`).
+
+```mermaid
+flowchart TD
+    L7["cmd/loup (CLI & Hook Runner)"]
+    L6A["internal/hooks (Agent Bridge)"]
+    L6B["internal/setup (Init / Doctor)"]
+    L6C["internal/tune (Self-Tuning)"]
+    L6D["internal/analytics (Survival / Entropy / Runs)"]
+
+    L5A["internal/verify (Integrity Gate & Mutator)"]
+    L5B["internal/docs (Living Docs & loup ctx)"]
+    L5C["internal/digest (Clustered Brief & Adapters)"]
+    L5D["internal/review (Commit Triage Packet)"]
+    L5E["internal/view (ASCII / Mermaid)"]
+    L5F["internal/worktree (Semantic Conflicts)"]
+
+    L4["internal/rules (TOML & ast-grep) + internal/docindex"]
+    L3["internal/graph (Export-Only CSR, PageRank, CBOR+Zstd Cache)"]
+    L2["internal/astcore (202-Lang Pure-Go AST + .loup/languages/*.toml|.scm)"]
+    L1["internal/gitrepo + internal/config"]
+    L0["internal/model (Shared Types & Exit Codes)"]
+
+    L7 --> L6A & L6B & L6C & L6D & L5A & L5B & L5C & L5D & L5E & L5F
+    L6A --> L5A
+    L6C --> L6D
+    L5A & L5B & L5D & L5E & L5F --> L3
+    L5A & L5F --> L4
+    L4 --> L3 --> L2 --> L1 --> L0
+```
+
+Explore Loup's own auto-generated living documentation in this repository:
+- [`.loup/context/REPO_MAP.md`](.loup/context/REPO_MAP.md) — PageRank-ranked AI structural map
+- [`docs/loup/OVERVIEW.md`](docs/loup/OVERVIEW.md) — Human + auto-synced domain overview
+- [`docs/loup/ARCHITECTURE.md`](docs/loup/ARCHITECTURE.md) — Domain centrality summary & Mermaid diagrams
+- [`docs/loup/DATA.md`](docs/loup/DATA.md) — Indexed routes, SQL tables/columns, and environment keys
+- [`docs/loup/METRICS.md`](docs/loup/METRICS.md) — Engineering metrics & Unicode sparklines
+
+---
+
+## Quickstart
+
+### 1. Install
+
+```bash
+# Pure-Go static install with all 202 permissive AST grammars (Go 1.26+)
+go install -tags gotreesitter_no_copyleft github.com/seaG7/Loup/cmd/loup@latest
+```
+
+Or build from source:
+
+```bash
+git clone https://github.com/seaG7/Loup.git
+cd Loup
+CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -ldflags="-s -w" -o loup ./cmd/loup
+```
+
+### 2. Initialize once in any repository
+
+```bash
+# Auto-detects stack, creates loup.toml + CI workflow + 2-line AGENTS.md pointer
+loup init
+
+# Generate zero-token living docs & PageRank REPO_MAP.md
+loup docs update
+
+# Install native sub-20ms hooks for Claude Code, Codex CLI, Cursor, and/or OpenCode
+loup hook install --agent all
+```
+
+### 3. Daily AI & CI workflow
+
+```bash
+# 1-shot structural context for any file, domain, symbol, HTTP route, or SQL table
+loup ctx internal/graph --budget 1800
+
+# Wrap noisy test/build commands (1 line on PASS, clustered Repair Brief + snippets on FAIL)
+loup wrap -- go test ./...
+
+# Run Commit Integrity Gate locally (or --ci in pipelines, --mutate for diff micro-mutation)
+loup check
+loup check --mutate
+
+# Self-contained commit review packet (blockers, BEFORE->AFTER sig diffs, CODEOWNERS, blast radius)
+loup review
+
+# Visualize domain architecture in terminal ASCII or Mermaid
+loup view
+loup view --format mermaid
+
+# Local engineering analytics & evidence-gated self-tuning proposals
+loup stats --open
+loup tune --proposals
+```
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `loup check [range] [--base ref] [--ci] [--history N] [--worktrees] [--mutate] [--record] [--format text\|json\|sarif\|gitlab-codequality]` | Commit Integrity Gate (anti-cheat, security, silent fallbacks, clone reuse, lockfile integrity, custom rules, optional diff mutation). |
+| `loup review [commit\|range] [--base ref] [--ci] [--format text\|json]` | Self-contained commit triage packet with embedded blockers, `BEFORE → AFTER` signature diffs, `CODEOWNERS`, and PageRank blast radius. |
+| `loup ctx [--budget N] <file\|module\|symbol\|route\|table>` | 1-shot bounded structural context with line ranges, signatures, outgoing imports, dependents, paired tests, routes, SQL columns, and env keys. |
+| `loup docs <update\|check>` | Deterministically generates or verifies `.loup/context/REPO_MAP.md` and `docs/loup/{OVERVIEW,ARCHITECTURE,DATA,METRICS}.md`. |
+| `loup wrap [--budget N] [--record] -- <cmd> [args...]` | Runs any command with 60–90% token compression on logs while preserving exact exit codes. |
+| `loup digest [--sarif\|--junit\|--go-test-json\|--biome\|--squawk\|--oasdiff\|--ast-grep\|--trufflehog <file> \| --from-gh owner/repo:id \| stdin] [--budget N] [--record]` | Distills raw CI logs or tool outputs into a clustered Repair Brief with 5-line source snippets. |
+| `loup hook <install\|uninstall\|pre\|post\|stop> [--agent claude\|codex\|cursor\|opencode\|all]` | Installs and runs sub-20ms native agent hooks without polluting system prompts. |
+| `loup view [scope] [--format auto\|ascii\|mermaid]` | Renders hub-decluttered dependency graphs in ASCII or Mermaid. |
+| `loup stats [--days N] [--open] [--record] [--format text\|json\|markdown]` | Computes 14-day code survival, AST clone ratio, hidden co-change, and opens offline SVG dashboard. |
+| `loup tune [--proposals \| --apply id \| --dismiss id --reason why \| rule test \| rule backtest --last N]` | Generates and manages evidence-gated architectural rules without adding prompt rules. |
+| `loup doctor [--format text\|json]` | Read-only harness health audit (lockfiles, CI pipeline presence, >800 LOC context-toxic files). |
+| `loup rule test` | Validates declarative `.loup/rules/*.toml` and `.loup/sg-rules/*.yml` against embedded test fixtures. |
+| `loup init [--dry-run] [--ci github\|gitlab\|none] [--uninstall [--purge]]` | One-time zero-daemon repository setup and clean reversible uninstall. |
+
+### Stable Exit Codes
+
+| Exit Code | Meaning |
+| :---: | :--- |
+| `0` | Pass / Clean |
+| `1` | Blocker finding(s) detected (CI gate failure) |
+| `2` | Hook block (`loup hook pre\|post\|stop` — feeds `stderr` directly back to the agent) / Waiver required |
+| `3` | Runtime, configuration, or usage error |
+
+---
+
+## Universal 202+ Language Engine
+
+Loup ships **one unified pure-Go engine** — no language lock-in, no CGO, no runtime downloads:
+
+1. **Deep Native Analyzers:** Go (`go/parser` + `go/ast`), TypeScript / TSX / JavaScript, Python, Rust, and SQL DDL.
+2. **202 Permissive Tree-Sitter Grammars (`-tags gotreesitter_no_copyleft`):** Built-in AST symbol, import, route, test, and anti-cheat extraction across Java, C#, Kotlin, C/C++, PHP, Ruby, Swift, Dart, Elixir, Scala, Zig, HCL, Protobuf, GraphQL, Dockerfile, Bash, and 180+ more languages in a single ~37 MiB static binary.
+3. **Zero-Recompile Custom Languages (`.loup/languages/<lang>.toml` & `.scm`):** Drop a lightweight TOML pattern spec (for proprietary/enterprise DSLs such as 1C/BSL, ABAP, COBOL, or internal DSLs) or a Tree-sitter `.scm` query overlay directly into your repository — automatically loaded from `BaseRef` with zero recompilation.
+
+---
+
+## GitHub Actions Integration
+
+Use the zero-Node.js Composite Action directly in any workflow:
+
+```yaml
+name: Loup Commit Integrity
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  loup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: seaG7/Loup/action@v0.3.0
+        with:
+          args: "check --ci --format text"
+```
+
+---
+
+## Security & Zero-Bypass Model
+
+- **BaseRef Policy Isolation:** `loup.toml`, `.loup/rules/*.toml`, `.loup/sg-rules/*.yml`, and `.loup/languages/*.{toml,scm}` are loaded from `BaseRef` / `HEAD` so an AI commit cannot weaken or disable its own verification gate.
+- **Unbypassable `HardBlocker`s:** Test deletion, assertion weakening, unconditional skips, `RULE_TAMPERING_IN_CODE_COMMIT`, `RULES_FILE_BACKDOOR`, and `LOCKFILE_HASH_TAMPERING` reject inline `// loup:allow`, `disabled_rules`, and `exclude_paths`.
+- **Fail-Closed Offline Mode:** `LOUP_OFFLINE=1` or `offline = true` blocks all optional network calls (`--from-gh`, `phantom_package_check`).
+- **Kernel-Confined File Reads & Ephemeral Worktrees:** Source snippets use Go's `os.OpenRoot` (immune to symlink escape), and `--mutate` runs in a temporary detached `git worktree` (never modifying your working tree).
+
+See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for full details.
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

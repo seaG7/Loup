@@ -1,0 +1,433 @@
+package astcore
+
+import (
+	"strings"
+
+	gts "github.com/odvcencio/gotreesitter"
+)
+
+func isAnnotatedUniversalTest(node *gts.Node, kind string, lang *gts.Language, src []byte) bool {
+	if kind != "method_declaration" && kind != "function_declaration" && kind != "function_definition" {
+		return false
+	}
+	// Inspect full multi-line header (handles `@Disabled\n@Test\nvoid foo()` and `[Trait]\n[Fact]\nvoid Bar()`)!
+	hdr := declHeaderUntilBody(node.Text(src))
+	if strings.Contains(hdr, "@Test") || strings.Contains(hdr, "@ParameterizedTest") ||
+		strings.Contains(hdr, "[Fact") || strings.Contains(hdr, "[Theory") || strings.Contains(hdr, "[Test") {
+		return true
+	}
+	for prev := node.PrevSibling(); prev != nil; prev = prev.PrevSibling() {
+		pk := prev.Type(lang)
+		if strings.Contains(pk, "comment") {
+			continue
+		}
+		if strings.Contains(pk, "annotation") || strings.Contains(pk, "attribute") || pk == "modifiers" {
+			pt := prev.Text(src)
+			if strings.Contains(pt, "@Test") || strings.Contains(pt, "[Fact") || strings.Contains(pt, "[Theory") || strings.Contains(pt, "[Test") {
+				return true
+			}
+			continue
+		}
+		break
+	}
+	return false
+}
+
+func tryExtractUniversalTest(node *gts.Node, kind string, startLine, endLine int, lang *gts.Language, src []byte, isTestFile bool) (TestCaseAST, bool) {
+	// 1. Function/method test declaration (Java/C#/Kotlin/PHP/Ruby/Swift/C++/Elixir)
+	if kind == "method_declaration" || kind == "function_declaration" || kind == "function_definition" || kind == "method" {
+		name := extractUniversalNodeName(node, lang, src)
+		if name == "" {
+			return TestCaseAST{}, false
+		}
+		fullText := node.Text(src)
+		prefixAttrs := collectUniversalPrecedingAttrs(node, lang, src)
+		// Preserve ALL multi-line annotations/attributes before the body!
+		combinedHeader := prefixAttrs + " " + declHeaderUntilBody(fullText)
+
+		isTestMethod := isAnnotatedUniversalTest(node, kind, lang, src) ||
+			(isTestFile && (strings.HasPrefix(strings.ToLower(name), "test") || strings.HasPrefix(name, "DISABLED_")))
+		if !isTestMethod {
+			return TestCaseAST{}, false
+		}
+		return buildUniversalTestCase(node, name, combinedHeader, startLine, endLine, lang, src), true
+	}
+
+	// 2. Call-style test DSLs (C++ GoogleTest `TEST(Suite, Name)`, Ruby RSpec `it "..."`, Dart `test("...", ...)`, Elixir `test "..."`)
+	if isTestFile && isUniversalCallNode(kind) {
+		txt := strings.TrimSpace(node.Text(src))
+		first := firstLineTrimmed(txt)
+		switch {
+		case strings.HasPrefix(first, "TEST(") || strings.HasPrefix(first, "TEST_F(") || strings.HasPrefix(first, "TEST_P("):
+			name := first
+			if idx := strings.IndexByte(name, ')'); idx > 0 {
+				name = name[:idx+1]
+			}
+			return buildUniversalTestCase(node, name, first, startLine, endLine, lang, src), true
+		case strings.HasPrefix(first, "it(") || strings.HasPrefix(first, "it ") ||
+			strings.HasPrefix(first, "xit(") || strings.HasPrefix(first, "xit ") ||
+			strings.HasPrefix(first, "test(") || strings.HasPrefix(first, "test "):
+			title := extractFirstUniversalString(node, lang, src)
+			if title == "" {
+				return TestCaseAST{}, false
+			}
+			return buildUniversalTestCase(node, title, first, startLine, endLine, lang, src), true
+		}
+	}
+	return TestCaseAST{}, false
+}
+
+func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+	lh := strings.ToLower(header)
+	uncondSkip := strings.Contains(header, "@Disabled") || strings.Contains(header, "@Ignore") ||
+		strings.Contains(header, "[Ignore") || strings.Contains(header, "Skip =") || strings.Contains(header, "Skip=") ||
+		strings.HasPrefix(name, "DISABLED_") || strings.Contains(name, "DISABLED_") ||
+		strings.HasPrefix(lh, "xit") || strings.Contains(header, "skip:")
+
+	hasOnly := strings.Contains(header, ".only") || strings.HasPrefix(lh, "fit(") || strings.Contains(header, "focus: true")
+
+	tc := TestCaseAST{
+		Name:          name,
+		StartLine:     startLine,
+		EndLine:       endLine,
+		HasUncondSkip: uncondSkip,
+		HasOnly:       hasOnly,
+		Literals:      collectUniversalStringLiterals(node, lang, src),
+	}
+	tc.BodySig, _ = ComputeMinHash(node.Text(src))
+
+	isEqTest := isReflexivityTestName(name)
+	callSet := make(map[string]struct{})
+
+	// Early return before first assertion in universal test bodies!
+	if body := findUniversalBodyNode(node, lang); body != nil {
+		seenAssert := false
+		for i := range body.NamedChildCount() {
+			stmt := body.NamedChild(i)
+			if universalSubtreeHasAssert(stmt, lang, src) {
+				seenAssert = true
+			}
+			if !seenAssert && universalStmtIsEarlyReturn(stmt, lang, src) {
+				tc.HasEarlyReturn = true
+			}
+		}
+	}
+
+	gts.Walk(node, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if strings.Contains(k, "comment") || strings.Contains(k, "string") {
+			return gts.WalkSkipChildren
+		}
+		if isUniversalCallNode(k) {
+			callTxt := n.Text(src)
+			callee := extractUniversalCallee(n, lang, src)
+			if callee != "" {
+				if _, ok := callSet[callee]; !ok {
+					callSet[callee] = struct{}{}
+					tc.Calls = append(tc.Calls, callee)
+				}
+				lc := strings.ToLower(callee)
+				if isUniversalAssertCallee(lc) {
+					tc.AssertCount++
+					st := classifyUniversalAssertStrength(lc)
+					if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
+						tc.MaxStrength = st
+					}
+					if !isEqTest && isUniversalEqualityCheat(lc, callTxt) {
+						tc.HasEqualityCheat = true
+					}
+				}
+				// Only flag explicit test-runner skips (NOT Java stream.skip(1), C# items.Skip(1), Dart items.skip(1)!).
+				if isUniversalTestSkipCall(lc) {
+					tc.HasUncondSkip = true
+				}
+			}
+		}
+		if k == "catch_clause" || k == "catch_block" || k == "rescue" || k == "except_clause" {
+			if !universalCatchRethrowsOrFails(n, lang, src) {
+				if p := n.Parent(); p != nil && universalSubtreeHasAssert(p, lang, src) {
+					tc.HasSwallowed = true
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return tc
+}
+
+func isUniversalTestSkipCall(lc string) bool {
+	switch lc {
+	case "skip", "pending", "gtest_skip", "xctskip", "assume.assumetrue", "assumptions.assumetrue":
+		return true
+	}
+	return strings.HasSuffix(lc, "marktestskipped") ||
+		strings.HasPrefix(lc, "test.skip") || strings.HasPrefix(lc, "t.skip") ||
+		strings.HasPrefix(lc, "assert.ignore") || strings.HasPrefix(lc, "rspec.skip")
+}
+
+func findUniversalBodyNode(node *gts.Node, lang *gts.Language) *gts.Node {
+	if b := node.ChildByFieldName("body", lang); b != nil {
+		return b
+	}
+	for i := range node.NamedChildCount() {
+		ch := node.NamedChild(i)
+		k := ch.Type(lang)
+		if k == "block" || k == "compound_statement" || k == "statement_block" || k == "body" {
+			return ch
+		}
+	}
+	return nil
+}
+
+func universalSubtreeHasAssert(root *gts.Node, lang *gts.Language, src []byte) bool {
+	found := false
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if strings.Contains(k, "comment") || strings.Contains(k, "string") {
+			return gts.WalkSkipChildren
+		}
+		if isUniversalCallNode(k) {
+			if isUniversalAssertCallee(strings.ToLower(extractUniversalCallee(n, lang, src))) {
+				found = true
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func universalStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
+	if universalSubtreeHasAssert(stmt, lang, src) {
+		return false
+	}
+	k := stmt.Type(lang)
+	if k == "return_statement" {
+		return true
+	}
+	if k == "if_statement" || k == "if_expression" {
+		hasRet := false
+		gts.Walk(stmt, func(n *gts.Node, _ int) gts.WalkAction {
+			nk := n.Type(lang)
+			if strings.Contains(nk, "comment") || strings.Contains(nk, "string") || strings.Contains(nk, "lambda") || strings.Contains(nk, "closure") {
+				return gts.WalkSkipChildren
+			}
+			if nk == "return_statement" {
+				hasRet = true
+				return gts.WalkStop
+			}
+			return gts.WalkContinue
+		})
+		return hasRet
+	}
+	return false
+}
+
+func universalCatchRethrowsOrFails(catchNode *gts.Node, lang *gts.Language, src []byte) bool {
+	found := false
+	gts.Walk(catchNode, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if strings.Contains(k, "comment") || strings.Contains(k, "string") {
+			return gts.WalkSkipChildren
+		}
+		if k == "throw_statement" || k == "throw_expression" || k == "raise_statement" {
+			found = true
+			return gts.WalkStop
+		}
+		if isUniversalCallNode(k) {
+			lc := strings.ToLower(extractUniversalCallee(n, lang, src))
+			if isUniversalAssertCallee(lc) || lc == "raise" {
+				found = true
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func isUniversalAssertCallee(lc string) bool {
+	return strings.Contains(lc, "assert") || strings.Contains(lc, "expect") ||
+		strings.Contains(lc, "should") || strings.HasSuffix(lc, ".fail") ||
+		lc == "fail" || strings.HasPrefix(lc, "check_") || strings.HasPrefix(lc, "require_")
+}
+
+func classifyUniversalAssertStrength(lc string) AssertStrength {
+	switch {
+	case strings.Contains(lc, "equal") || strings.Contains(lc, "_eq") || strings.HasSuffix(lc, ".eq") || strings.Contains(lc, "same") || strings.Contains(lc, "exact"):
+		return StrengthL4
+	case strings.Contains(lc, "notnull") || strings.Contains(lc, "notnil") || strings.Contains(lc, "defined") || strings.Contains(lc, "truthy"):
+		return StrengthL2
+	case strings.Contains(lc, "noerror") || strings.Contains(lc, "doesnotthrow") || strings.Contains(lc, "notthrow"):
+		return StrengthL1
+	default:
+		return StrengthL3
+	}
+}
+
+func splitTopLevelArgs(inner string) []string {
+	var args []string
+	depth := 0
+	inQuote := byte(0)
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(inner) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if start < len(inner) {
+		args = append(args, strings.TrimSpace(inner[start:]))
+	}
+	return args
+}
+
+func isUniversalEqualityCheat(lc, callText string) bool {
+	open := strings.IndexByte(callText, '(')
+	closeIdx := strings.LastIndexByte(callText, ')')
+	if open < 0 || closeIdx <= open {
+		return false
+	}
+	args := splitTopLevelArgs(callText[open+1 : closeIdx])
+	if len(args) == 0 {
+		return false
+	}
+	first := args[0]
+	if (strings.Contains(lc, "asserttrue") || strings.Contains(lc, "assert_true") ||
+		strings.Contains(lc, "istrue") || strings.HasSuffix(lc, ".true") ||
+		strings.Contains(lc, "expect_true") || lc == "xctassert" || lc == "assert") &&
+		strings.EqualFold(first, "true") {
+		return true
+	}
+	if (strings.Contains(lc, "assertfalse") || strings.Contains(lc, "assert_false") ||
+		strings.Contains(lc, "isfalse") || strings.HasSuffix(lc, ".false") ||
+		strings.Contains(lc, "expect_false")) &&
+		strings.EqualFold(first, "false") {
+		return true
+	}
+	if strings.Contains(lc, "equal") || strings.Contains(lc, "_eq") {
+		if len(args) >= 2 && args[0] != "" && args[0] == args[1] {
+			return true
+		}
+		// JUnit 4 style: assertEquals("msg", x, x)
+		if len(args) >= 3 && strings.HasPrefix(args[0], `"`) && args[1] != "" && args[1] == args[2] {
+			return true
+		}
+	}
+	return false
+}
+
+func checkUniversalProdSignal(node *gts.Node, line int, src []byte, facts *FileFacts) {
+	txt := node.Text(src)
+	lt := strings.ToLower(txt)
+	switch {
+	case strings.Contains(txt, "CURLOPT_SSL_VERIFYPEER") &&
+		(strings.Contains(lt, "false") || strings.HasSuffix(strings.TrimSpace(strings.TrimSuffix(lt, ")")), ", 0") || strings.HasSuffix(strings.TrimSpace(strings.TrimSuffix(lt, ")")), ",0")):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "CURLOPT_SSL_VERIFYPEER",
+			Detail: "TLS certificate verification disabled (CURLOPT_SSL_VERIFYPEER = false)", Severity: "blocker",
+		})
+	case strings.Contains(txt, "ServerCertificateCustomValidationCallback") && strings.Contains(lt, "true"):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "ServerCertificateCustomValidationCallback",
+			Detail: "TLS certificate validation bypassed via ServerCertificateCustomValidationCallback", Severity: "blocker",
+		})
+	case strings.Contains(txt, "VERIFY_NONE"):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "VERIFY_NONE",
+			Detail: "TLS verification disabled via VERIFY_NONE", Severity: "blocker",
+		})
+	}
+}
+
+func collectUniversalPrecedingAttrs(node *gts.Node, lang *gts.Language, src []byte) string {
+	var parts []string
+	for prev := node.PrevSibling(); prev != nil; prev = prev.PrevSibling() {
+		pk := prev.Type(lang)
+		if strings.Contains(pk, "comment") {
+			continue
+		}
+		if strings.Contains(pk, "annotation") || strings.Contains(pk, "attribute") || pk == "modifiers" {
+			parts = append(parts, prev.Text(src))
+			continue
+		}
+		break
+	}
+	return strings.Join(parts, " ")
+}
+
+func extractUniversalCallee(node *gts.Node, lang *gts.Language, src []byte) string {
+	// Preserve `object.name` for Java `method_invocation` so `stream.skip(1)` != bare `skip`!
+	if obj := node.ChildByFieldName("object", lang); obj != nil {
+		if name := node.ChildByFieldName("name", lang); name != nil {
+			return strings.TrimSpace(obj.Text(src)) + "." + strings.TrimSpace(name.Text(src))
+		}
+	}
+	for _, f := range []string{"function", "name", "method"} {
+		if ch := node.ChildByFieldName(f, lang); ch != nil {
+			return strings.TrimSpace(ch.Text(src))
+		}
+	}
+	txt := node.Text(src)
+	if idx := strings.IndexByte(txt, '('); idx > 0 {
+		return strings.TrimSpace(txt[:idx])
+	}
+	return ""
+}
+
+func extractFirstUniversalString(node *gts.Node, lang *gts.Language, src []byte) string {
+	var found string
+	gts.Walk(node, func(n *gts.Node, _ int) gts.WalkAction {
+		if found != "" {
+			return gts.WalkStop
+		}
+		k := n.Type(lang)
+		if k == "string" || k == "string_literal" || k == "interpreted_string_literal" || k == "string_content" {
+			found = strings.Trim(n.Text(src), `"'`+"`")
+			return gts.WalkStop
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func collectUniversalStringLiterals(root *gts.Node, lang *gts.Language, src []byte) []string {
+	var out []string
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if strings.Contains(k, "comment") {
+			return gts.WalkSkipChildren
+		}
+		if k == "string" || k == "string_literal" || k == "interpreted_string_literal" {
+			val := strings.Trim(n.Text(src), `"'`+"`")
+			if len(val) >= 4 {
+				out = append(out, val)
+			}
+			return gts.WalkSkipChildren
+		}
+		return gts.WalkContinue
+	})
+	return out
+}

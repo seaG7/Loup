@@ -1,0 +1,94 @@
+name: "Loup Commit Integrity Action"
+description: "Zero-Node.js Composite Action downloading a verified static Loup binary directly into RUNNER_TOOL_CACHE"
+inputs:
+  version:
+    description: "Loup release version tag (e.g. v0.3.0)"
+    required: false
+    default: "v0.3.0"
+  args:
+    description: "Space-separated arguments passed to loup"
+    required: false
+    default: "check --ci"
+  sha256:
+    description: "Expected SHA-256 checksum of the release archive (optional pinned override; falls back to release checksums.txt)"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install verified Loup binary (Zero Node.js, Zero Template Injection)
+      shell: bash
+      env:
+        LOUP_VERSION: ${{ inputs.version }}
+        LOUP_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$LOUP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          echo "Invalid version tag: $LOUP_VERSION" >&2
+          exit 3
+        fi
+        OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
+        EXT="tar.gz"
+        BIN="loup"
+        case "$OS_RAW" in
+          linux*) OS="linux" ;;
+          darwin*) OS="darwin" ;;
+          mingw*|msys*|cygwin*) OS="windows"; EXT="zip"; BIN="loup.exe" ;;
+          *) echo "Unsupported OS: $OS_RAW" >&2; exit 3 ;;
+        esac
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+        esac
+
+        BIN_DIR="${RUNNER_TOOL_CACHE}/loup/${LOUP_VERSION}/${ARCH}"
+        mkdir -p "$BIN_DIR"
+        if [ ! -x "${BIN_DIR}/${BIN}" ]; then
+          TMP_DIR="${RUNNER_TEMP:-/tmp}/loup-dl-$$"
+          mkdir -p "$TMP_DIR"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          ARCHIVE="loup_${LOUP_VERSION}_${OS}_${ARCH}.${EXT}"
+          BASE_URL="https://github.com/seaG7/Loup/releases/download/${LOUP_VERSION}"
+          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+
+          VERIFY_CMD="sha256sum -c -"
+          if ! command -v sha256sum >/dev/null 2>&1; then
+            VERIFY_CMD="shasum -a 256 -c -"
+          fi
+          if [ -n "$LOUP_SHA256" ]; then
+            (cd "$TMP_DIR" && printf '%s  %s\n' "$LOUP_SHA256" "$ARCHIVE" | $VERIFY_CMD)
+          else
+            curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+            (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" checksums.txt | $VERIFY_CMD)
+          fi
+
+          if [ "$EXT" = "zip" ]; then
+            unzip -q "${TMP_DIR}/${ARCHIVE}" "$BIN" -d "$BIN_DIR"
+          else
+            tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BIN_DIR" "$BIN"
+          fi
+          chmod +x "${BIN_DIR}/${BIN}"
+        fi
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+    - name: Run Loup and publish Fork-Safe Step Summary
+      shell: bash
+      env:
+        LOUP_ARGS: ${{ inputs.args }}
+      run: |
+        set -o pipefail
+        OUT_FILE="${RUNNER_TEMP:-/tmp}/loup-summary-$$.txt"
+        trap 'rm -f "$OUT_FILE"' EXIT
+        read -ra ARGS <<< "$LOUP_ARGS"
+        loup "${ARGS[@]}" 2>&1 | tee "$OUT_FILE"
+        STATUS=${PIPESTATUS[0]}
+        {
+          echo "## Loup Commit Integrity Report"
+          echo '````text'
+          head -c 900000 "$OUT_FILE"
+          echo ""
+          echo '````'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$STATUS"

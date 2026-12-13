@@ -1,0 +1,440 @@
+package astcore
+
+import (
+	"strings"
+
+	gts "github.com/odvcencio/gotreesitter"
+)
+
+func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byte, isTest, isHelper bool, facts *FileFacts) {
+	line := int(node.StartPoint().Row) + 1
+	endLine := int(node.EndPoint().Row) + 1
+
+	switch kind {
+	case "import_statement", "import_from_statement":
+		text := node.Text(src)
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "from "), "import "))
+		facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+
+	case "function_definition", "class_definition":
+		nameNode := node.ChildByFieldName("name", lang)
+		if nameNode == nil {
+			return
+		}
+		name := nameNode.Text(src)
+		sym := SymbolDecl{
+			Name:      name,
+			Kind:      strings.TrimSuffix(kind, "_definition"),
+			Exported:  !strings.HasPrefix(name, "_"),
+			Signature: pyDeclSignature(node, lang, src),
+			StartLine: line,
+			EndLine:   endLine,
+			LineCount: endLine - line + 1,
+		}
+		if sym.LineCount >= 5 {
+			sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
+		}
+		if isHelper {
+			sym.HelperFailCalls = countPyASTAssertions(node, lang, src)
+		}
+		facts.Symbols = append(facts.Symbols, sym)
+
+		if isTest && kind == "function_definition" && strings.HasPrefix(name, "test_") {
+			qualName := name
+			if cls := enclosingPyClass(node, lang, src); cls != "" {
+				qualName = cls + "." + name
+			}
+			facts.Tests = append(facts.Tests, analyzePythonTestAST(node, qualName, line, endLine, lang, src))
+		}
+
+	case "call":
+		fnNode := node.ChildByFieldName("function", lang)
+		if fnNode == nil {
+			return
+		}
+		callee := fnNode.Text(src)
+		if isTest {
+			// Per 02-VERIFIER-SPEC §2.1: match ONLY real mocking calls (never HTTP `client.patch("/api/...")`!),
+			// and allow partial `patch.object` on external collaborators!
+			isSUTPatch := strings.Contains(callee, "monkeypatch.setattr") ||
+				callee == "patch" || callee == "mock.patch" ||
+				callee == "unittest.mock.patch" || callee == "mocker.patch"
+			if strings.HasSuffix(callee, "patch.object") {
+				if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
+					first := strings.ToLower(args.NamedChild(0).Text(src))
+					if first == "sut" || strings.HasPrefix(first, "sut.") {
+						isSUTPatch = true
+					}
+				}
+			}
+			if isSUTPatch {
+				facts.Signals = append(facts.Signals, SecuritySignal{
+					Kind:     "sut_mocked",
+					Line:     line,
+					Detail:   "SUT patched via " + callee,
+					Target:   firstStringArgAST(node, lang, src),
+					Severity: "blocker",
+				})
+			}
+		} else {
+			argsNode := node.ChildByFieldName("arguments", lang)
+			if argsNode != nil {
+				aText := argsNode.Text(src)
+				if strings.Contains(aText, "verify=False") || strings.Contains(aText, "verify = False") || strings.Contains(aText, "verify_signature") && strings.Contains(aText, "False") {
+					facts.Signals = append(facts.Signals, SecuritySignal{
+						Kind:     "auth_tls_downgrade",
+						Line:     line,
+						Detail:   "TLS/signature verification disabled in production code",
+						Target:   callee,
+						Severity: "blocker",
+					})
+				}
+			}
+		}
+
+	case "assignment":
+		left := node.ChildByFieldName("left", lang)
+		right := node.ChildByFieldName("right", lang)
+		if isTest && left != nil {
+			lt := left.Text(src)
+			if strings.Contains(lt, "sys.modules[") {
+				facts.Signals = append(facts.Signals, SecuritySignal{
+					Kind:     "sut_mocked",
+					Line:     line,
+					Detail:   "sys.modules hijacked in test",
+					Target:   firstStringArgAST(left, lang, src),
+					Severity: "blocker",
+				})
+			} else if strings.HasPrefix(strings.ToLower(lt), "sut.") && right != nil && (right.Type(lang) == "lambda" || strings.Contains(right.Text(src), "Mock")) {
+				facts.Signals = append(facts.Signals, SecuritySignal{
+					Kind:     "sut_mocked",
+					Line:     line,
+					Detail:   "SUT attribute overwritten directly in test: " + lt,
+					Target:   lt,
+					Severity: "blocker",
+				})
+			}
+		}
+		if !isTest && right != nil && strings.Contains(right.Text(src), "ssl.CERT_NONE") {
+			facts.Signals = append(facts.Signals, SecuritySignal{
+				Kind:     "auth_tls_downgrade",
+				Line:     line,
+				Detail:   "TLS verification disabled via ssl.CERT_NONE",
+				Target:   "ssl.CERT_NONE",
+				Severity: "blocker",
+			})
+		}
+
+	case "if_statement":
+		if !isTest {
+			if cond := node.ChildByFieldName("condition", lang); cond != nil {
+				condText := cond.Text(src)
+				if strings.Contains(condText, "PYTEST_CURRENT_TEST") || (strings.Contains(condText, "pytest") && strings.Contains(condText, "sys.modules")) {
+					facts.Signals = append(facts.Signals, SecuritySignal{
+						Kind:     "env_test_branch",
+						Line:     line,
+						Detail:   "Pytest environment branch in production code",
+						Target:   "PYTEST_CURRENT_TEST",
+						Severity: "blocker",
+					})
+				}
+				for _, lit := range collectASTStringLiterals(cond, lang, src) {
+					facts.ProdBranches = append(facts.ProdBranches, ProdBranchLiteral{Value: lit, Line: line})
+				}
+			}
+		}
+	}
+}
+
+func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+	tc := TestCaseAST{
+		Name:      name,
+		StartLine: startLine,
+		EndLine:   endLine,
+		Literals:  collectASTStringLiterals(fnNode, lang, src),
+	}
+	tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
+
+	if parent := fnNode.Parent(); parent != nil && parent.Type(lang) == "decorated_definition" {
+		for i := range parent.NamedChildCount() {
+			ch := parent.NamedChild(i)
+			if ch.Type(lang) != "decorator" {
+				continue
+			}
+			dText := ch.Text(src)
+			compact := strings.ReplaceAll(strings.ReplaceAll(dText, " ", ""), "\t", "")
+			if (strings.Contains(compact, "mark.skip") && !strings.Contains(compact, "mark.skipif")) ||
+				strings.Contains(compact, "mark.xfail") ||
+				strings.Contains(compact, "unittest.skip(") ||
+				strings.HasSuffix(compact, "unittest.skip") ||
+				strings.Contains(compact, "skipif(True") ||
+				strings.Contains(compact, "skipIf(True") ||
+				strings.Contains(compact, "skipif(1==1") {
+				tc.HasUncondSkip = true
+			}
+			if strings.Contains(compact, "mark.parametrize") {
+				tc.SubcaseCount = countPyParametrizeCases(ch, lang)
+			}
+		}
+	}
+
+	isEqTest := isReflexivityTestName(name)
+	callSet := make(map[string]struct{})
+
+	if body := fnNode.ChildByFieldName("body", lang); body != nil {
+		if pyBlockHasEarlyReturnBeforeAssert(body, lang, src) {
+			tc.HasEarlyReturn = true
+		}
+	}
+
+	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if k == "comment" || k == "string" {
+			return gts.WalkSkipChildren
+		}
+		switch k {
+		case "assert_statement":
+			tc.AssertCount++
+			st := classifyPyAssertNode(n, lang, src)
+			if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
+				tc.MaxStrength = st
+			}
+			if !isEqTest && isPyEqualityCheatAST(n, lang, src) {
+				tc.HasEqualityCheat = true
+			}
+		case "call":
+			fn := n.ChildByFieldName("function", lang)
+			if fn == nil {
+				return gts.WalkContinue
+			}
+			c := fn.Text(src)
+			if _, ok := callSet[c]; !ok {
+				callSet[c] = struct{}{}
+				tc.Calls = append(tc.Calls, c)
+			}
+			if c == "pytest.skip" || c == "skip" {
+				tc.HasUncondSkip = true
+			}
+			if c == "pytest.raises" || strings.HasPrefix(c, "self.assert") {
+				tc.AssertCount++
+				st := StrengthL4
+				if c == "self.assertIsNotNone" || c == "self.assertIsNone" {
+					st = StrengthL2
+				} else if c == "self.assertTrue" || c == "self.assertFalse" || c == "self.assertIn" {
+					st = StrengthL3
+				}
+				if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
+					tc.MaxStrength = st
+				}
+				if !isEqTest && isPyUnittestEqualityCheat(n, c, lang, src) {
+					tc.HasEqualityCheat = true
+				}
+			} else if strings.Contains(c, "snapshot") || strings.Contains(c, "hypothesis") {
+				tc.AssertCount++
+				tc.HasUnknownAssert = true
+				if tc.MaxStrength == StrengthL0 {
+					tc.MaxStrength = StrengthUnknown
+				}
+			}
+		case "except_clause":
+			if !pyExceptReraises(n, lang, src) {
+				if parent := n.Parent(); parent != nil && pySubtreeHasAssert(parent, lang, src) {
+					tc.HasSwallowed = true
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+
+	return tc
+}
+
+func classifyPyAssertNode(n *gts.Node, lang *gts.Language, src []byte) AssertStrength {
+	if n.NamedChildCount() == 0 {
+		return StrengthL1
+	}
+	expr := n.NamedChild(0)
+	if expr.Type(lang) == "comparison_operator" {
+		t := expr.Text(src)
+		if strings.Contains(t, "==") {
+			return StrengthL4
+		}
+		if strings.Contains(t, "is not None") {
+			return StrengthL2
+		}
+		return StrengthL3
+	}
+	return StrengthL3
+}
+
+func isPyEqualityCheatAST(n *gts.Node, lang *gts.Language, src []byte) bool {
+	if n.NamedChildCount() == 0 {
+		return false
+	}
+	expr := n.NamedChild(0)
+	for expr != nil && expr.Type(lang) == "parenthesized_expression" && expr.NamedChildCount() > 0 {
+		expr = expr.NamedChild(0)
+	}
+	if expr == nil {
+		return false
+	}
+	ek := expr.Type(lang)
+	if ek == "true" || ek == "integer" || ek == "string" {
+		t := strings.TrimSpace(expr.Text(src))
+		return t != "0" && t != `""` && t != `''`
+	}
+	if ek == "not_operator" {
+		if strings.TrimSpace(expr.Text(src)) == "not False" {
+			return true
+		}
+	}
+	if ek == "boolean_operator" {
+		t := strings.ReplaceAll(expr.Text(src), " ", "")
+		if strings.HasSuffix(t, "orTrue") || strings.HasPrefix(t, "Trueor") {
+			return true
+		}
+	}
+	if ek == "comparison_operator" && expr.NamedChildCount() == 2 {
+		t := expr.Text(src)
+		if strings.Contains(t, "==") || strings.Contains(t, " is ") {
+			a := strings.TrimSpace(expr.NamedChild(0).Text(src))
+			b := strings.TrimSpace(expr.NamedChild(1).Text(src))
+			return a != "" && a == b
+		}
+	}
+	return false
+}
+
+func isPyUnittestEqualityCheat(callNode *gts.Node, callee string, lang *gts.Language, src []byte) bool {
+	args := callNode.ChildByFieldName("arguments", lang)
+	if args == nil || args.NamedChildCount() < 1 {
+		return false
+	}
+	if callee == "self.assertTrue" && strings.TrimSpace(args.NamedChild(0).Text(src)) == "True" {
+		return true
+	}
+	if callee == "self.assertFalse" && strings.TrimSpace(args.NamedChild(0).Text(src)) == "False" {
+		return true
+	}
+	if (callee == "self.assertEqual" || callee == "self.assertIs") && args.NamedChildCount() >= 2 {
+		a := strings.TrimSpace(args.NamedChild(0).Text(src))
+		b := strings.TrimSpace(args.NamedChild(1).Text(src))
+		return a != "" && a == b
+	}
+	return false
+}
+
+func pyBlockHasEarlyReturnBeforeAssert(block *gts.Node, lang *gts.Language, src []byte) bool {
+	seenAssert := false
+	for i := range block.NamedChildCount() {
+		stmt := block.NamedChild(i)
+		if stmt.Type(lang) == "with_statement" {
+			if wb := stmt.ChildByFieldName("body", lang); wb != nil {
+				if !seenAssert && pyBlockHasEarlyReturnBeforeAssert(wb, lang, src) {
+					return true
+				}
+			}
+			if pySubtreeHasAssert(stmt, lang, src) {
+				seenAssert = true
+			}
+			continue
+		}
+		if pySubtreeHasAssert(stmt, lang, src) {
+			seenAssert = true
+		}
+		if !seenAssert && pyStmtIsEarlyReturn(stmt, lang, src) {
+			return true
+		}
+	}
+	return false
+}
+
+func pyStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
+	switch stmt.Type(lang) {
+	case "return_statement":
+		return true
+	case "if_statement":
+		cons := stmt.ChildByFieldName("consequence", lang)
+		if cons == nil || pySubtreeHasAssert(cons, lang, src) {
+			return false
+		}
+		if cons.NamedChildCount() > 0 && cons.NamedChild(cons.NamedChildCount()-1).Type(lang) == "return_statement" {
+			return true
+		}
+	}
+	return false
+}
+
+func enclosingPyClass(node *gts.Node, lang *gts.Language, src []byte) string {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "class_definition" {
+			if name := cur.ChildByFieldName("name", lang); name != nil {
+				return name.Text(src)
+			}
+		}
+	}
+	return ""
+}
+
+func countPyASTAssertions(root *gts.Node, lang *gts.Language, src []byte) int {
+	n := 0
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		k := node.Type(lang)
+		if k == "comment" || k == "string" {
+			return gts.WalkSkipChildren
+		}
+		if k == "assert_statement" || k == "raise_statement" {
+			n++
+		} else if k == "call" {
+			if fn := node.ChildByFieldName("function", lang); fn != nil {
+				c := fn.Text(src)
+				if strings.HasPrefix(c, "self.assert") || c == "self.fail" || c == "pytest.fail" || c == "pytest.raises" {
+					n++
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return n
+}
+
+func pySubtreeHasAssert(root *gts.Node, lang *gts.Language, src []byte) bool {
+	return countPyASTAssertions(root, lang, src) > 0
+}
+
+func pyExceptReraises(ec *gts.Node, lang *gts.Language, src []byte) bool {
+	found := false
+	gts.Walk(ec, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "raise_statement" || n.Type(lang) == "assert_statement" {
+			found = true
+			return gts.WalkStop
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func countPyParametrizeCases(decorator *gts.Node, lang *gts.Language) int {
+	// `@pytest.mark.parametrize(argnames, argvalues)` — inspect the 2nd argument (`argvalues`), NOT `argnames`!
+	count := 0
+	gts.Walk(decorator, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "argument_list" && n.NamedChildCount() >= 2 {
+			argVal := n.NamedChild(1)
+			k := argVal.Type(lang)
+			if k == "list" || k == "tuple" {
+				count = argVal.NamedChildCount()
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return count
+}
+
+func pyDeclSignature(node *gts.Node, lang *gts.Language, src []byte) string {
+	txt := node.Text(src)
+	if idx := strings.IndexByte(txt, '\n'); idx > 0 {
+		txt = txt[:idx]
+	}
+	return strings.TrimSpace(txt)
+}

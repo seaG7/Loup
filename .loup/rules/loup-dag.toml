@@ -1,0 +1,99 @@
+# Dogfooding Loup on Loup: enforces our strict 8-layer acyclic Package DAG across ALL packages!
+
+[[rules]]
+id = "dag-model-zero-internal-deps"
+description = "Layer 0 (internal/model) must not import any other internal package"
+kind = "boundary_deny"
+scope = ["internal/model/**"]
+deny_targets = [
+  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
+  "internal/graph/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 0 (internal/model) cannot depend on any internal layer"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_model_importing_analytics"
+from_file = "internal/model/model.go"
+imports = ["internal/analytics/survival.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_model_stdlib"
+from_file = "internal/model/model.go"
+imports = ["time"]
+should_match = false
+
+[[rules]]
+id = "dag-layer5-verify-isolation"
+description = "Layer 5 internal/verify must not import sibling Layer 5 or higher layers"
+kind = "boundary_deny"
+scope = ["internal/verify/**"]
+deny_targets = ["internal/view/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
+max_hops = 1
+severity = "blocker"
+message = "Layer 5 packages must stay mutually independent and never depend on Layers 6-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_verify_importing_view"
+from_file = "internal/verify/engine.go"
+imports = ["internal/view/view.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_verify_importing_graph"
+from_file = "internal/verify/engine.go"
+imports = ["internal/graph/graph.go"]
+should_match = false
+
+[[rules]]
+id = "dag-layer5-docs-review-digest-isolation"
+description = "Layer 5 docs/review/digest/view/worktree must stay mutually independent"
+kind = "boundary_deny"
+scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/worktree/**"]
+deny_targets = ["internal/verify/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
+max_hops = 1
+severity = "blocker"
+message = "Layer 5 packages cannot import verify or higher Layers 6-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_docs_importing_analytics"
+from_file = "internal/docs/docs.go"
+imports = ["internal/analytics/runs.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_docs_importing_graph"
+from_file = "internal/docs/docs.go"
+imports = ["internal/graph/graph.go"]
+should_match = false
+
+[[rules]]
+id = "dag-hooks-isolation"
+description = "Layer 6 internal/hooks must not import setup, tune, analytics, or cmd"
+kind = "boundary_deny"
+scope = ["internal/hooks/**"]
+deny_targets = ["internal/setup/**", "internal/tune/**", "internal/analytics/**", "cmd/**"]
+max_hops = 1
+severity = "blocker"
+message = "internal/hooks must stay fast and decoupled from setup/tune/analytics/cmd"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_hooks_importing_analytics"
+from_file = "internal/hooks/hooks.go"
+imports = ["internal/analytics/runs.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_hooks_importing_verify"
+from_file = "internal/hooks/hooks.go"
+imports = ["internal/verify/engine.go"]
+should_match = false

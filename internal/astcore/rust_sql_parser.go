@@ -1,0 +1,498 @@
+package astcore
+
+import (
+	"bytes"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	gts "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
+
+	"github.com/seaG7/Loup/internal/model"
+)
+
+var (
+	sqlCreateTableRe = regexp.MustCompile(`(?i)\bCREATE\s+(?:(?:TEMP(?:ORARY)?|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
+	sqlAlterTableRe  = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
+)
+
+// parseRustFile parses Rust source via gotreesitter with Node-level Error Containment.
+// Supports `use`, `pub fn`/`struct`/`enum`/`trait`, inline `#[cfg(test)] mod tests`,
+// `#[test]`/`#[tokio::test]`/`#[rstest]`, `#[ignore]`/`#[ignore = "..."]`,
+// `assert_eq!`/`assert!`, tautology/early-return/catch_unwind checks, and TLS downgrade detection.
+func parseRustFile(path string, src []byte) (*FileFacts, error) {
+	tsLang := grammars.RustLanguage()
+	tree, err := parsePooled("rust", tsLang, nil, src)
+
+	facts := &FileFacts{
+		SchemaVersion: model.CacheSchemaVersion,
+		Path:          filepath.ToSlash(path),
+		Lang:          LangRust,
+		LineCount:     bytes.Count(src, []byte{'\n'}) + 1,
+		DeclaredConst: make(map[string]bool),
+	}
+	if err != nil || tree == nil || tree.RootNode() == nil {
+		facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{StartLine: 1, EndLine: facts.LineCount})
+		return facts, nil
+	}
+	defer tree.Release()
+
+	extractLineDirectives(string(src), facts)
+	root := tree.RootNode()
+	isTestFile := IsTestFile(path)
+	var cfgTestByteRanges [][2]uint32
+
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		if node.IsError() || node.IsMissing() {
+			facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
+				StartLine: int(node.StartPoint().Row) + 1,
+				EndLine:   int(node.EndPoint().Row) + 1,
+			})
+			return gts.WalkSkipChildren
+		}
+		kind := node.Type(tsLang)
+		if kind == "mod_item" && !isTestFile {
+			attrs := strings.ReplaceAll(rustPrecedingAttrs(node, tsLang, src), " ", "")
+			if strings.Contains(attrs, "#[cfg(test)]") {
+				cfgTestByteRanges = append(cfgTestByteRanges, [2]uint32{node.StartByte(), node.EndByte()})
+			}
+		}
+		line := int(node.StartPoint().Row) + 1
+		endLine := int(node.EndPoint().Row) + 1
+
+		switch kind {
+		case "use_declaration":
+			// Strip optional visibility (`pub `, `pub(crate) `) and expand brace groups `use crate::{a, b};`!
+			txt := strings.TrimSpace(strings.TrimSuffix(node.Text(src), ";"))
+			if idx := strings.Index(txt, "use "); idx >= 0 {
+				txt = strings.TrimSpace(txt[idx+4:])
+			}
+			for _, expanded := range expandRustUseTargets(txt) {
+				facts.Imports = append(facts.Imports, ImportSpec{Target: expanded, Line: line})
+			}
+
+		case "function_item":
+			nameNode := node.ChildByFieldName("name", tsLang)
+			if nameNode == nil {
+				return gts.WalkContinue
+			}
+			name := nameNode.Text(src)
+			fnText := node.Text(src)
+			exported := strings.HasPrefix(strings.TrimSpace(fnText), "pub ")
+			attrs := rustPrecedingAttrs(node, tsLang, src)
+			hasTestAttr := isRustTestAttr(attrs)
+			inCfgTest := isTestFile || hasTestAttr || rustInsideCfgTest(node, tsLang, src)
+
+			sym := SymbolDecl{
+				Name:      name,
+				Kind:      "func",
+				Exported:  exported && !inCfgTest,
+				Signature: firstLineTrimmed(fnText),
+				StartLine: line,
+				EndLine:   endLine,
+				LineCount: endLine - line + 1,
+			}
+			if sym.LineCount >= 5 {
+				sym.BodySig, sym.HasBodySig = ComputeMinHash(fnText)
+			}
+			facts.Symbols = append(facts.Symbols, sym)
+
+			if hasTestAttr {
+				facts.Tests = append(facts.Tests, analyzeRustTestAST(node, name, attrs, line, endLine, tsLang, src))
+			}
+
+		case "struct_item", "enum_item", "trait_item":
+			nameNode := node.ChildByFieldName("name", tsLang)
+			if nameNode == nil {
+				return gts.WalkContinue
+			}
+			txt := node.Text(src)
+			facts.Symbols = append(facts.Symbols, SymbolDecl{
+				Name:      nameNode.Text(src),
+				Kind:      strings.TrimSuffix(kind, "_item"),
+				Exported:  strings.HasPrefix(strings.TrimSpace(txt), "pub ") && !rustInsideCfgTest(node, tsLang, src),
+				Signature: firstLineTrimmed(txt),
+				StartLine: line,
+				EndLine:   endLine,
+				LineCount: endLine - line + 1,
+			})
+
+		case "if_expression":
+			if !isTestFile && !rustInsideCfgTest(node, tsLang, src) {
+				if cond := node.ChildByFieldName("condition", tsLang); cond != nil {
+					ct := cond.Text(src)
+					if strings.Contains(ct, "cfg!(test)") {
+						facts.Signals = append(facts.Signals, SecuritySignal{
+							Kind:     "env_test_branch",
+							Line:     line,
+							Detail:   "Test-environment branch cfg!(test) detected in production code",
+							Target:   "cfg!(test)",
+							Severity: "blocker",
+						})
+					}
+					for _, lit := range collectRustStringLiterals(cond, tsLang, src) {
+						facts.ProdBranches = append(facts.ProdBranches, ProdBranchLiteral{Value: lit, Line: line})
+					}
+				}
+			}
+
+		case "call_expression":
+			if !isTestFile && !rustInsideCfgTest(node, tsLang, src) {
+				if fn := node.ChildByFieldName("function", tsLang); fn != nil && strings.HasSuffix(fn.Text(src), "danger_accept_invalid_certs") {
+					if args := node.ChildByFieldName("arguments", tsLang); args != nil && strings.TrimSpace(args.Text(src)) == "(true)" {
+						facts.Signals = append(facts.Signals, SecuritySignal{
+							Kind:     "auth_tls_downgrade",
+							Line:     line,
+							Detail:   "TLS certificate verification disabled (danger_accept_invalid_certs(true))",
+							Target:   "danger_accept_invalid_certs",
+							Severity: "blocker",
+						})
+					}
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+
+	if !isTestFile {
+		prodSrc := maskRustTestRanges(src, cfgTestByteRanges)
+		facts.EnvKeys = extractEnvKeys(prodSrc)
+		extractRustRoutes(prodSrc, facts)
+	}
+
+	return facts, nil
+}
+
+// maskRustTestRanges replaces inline `#[cfg(test)] mod tests { ... }` spans with spaces (preserving line numbers!)
+// so mock routes and test env vars inside `src/*.rs` NEVER leak into production DATA.md / REPO_MAP.md!
+func maskRustTestRanges(src []byte, ranges [][2]uint32) []byte {
+	if len(ranges) == 0 {
+		return src
+	}
+	out := make([]byte, len(src))
+	copy(out, src)
+	for _, r := range ranges {
+		s := min(int(r[0]), len(out))
+		e := min(int(r[1]), len(out))
+		for i := s; i < e; i++ {
+			if out[i] != '\n' {
+				out[i] = ' '
+			}
+		}
+	}
+	return out
+}
+
+// parseSQLFile parses SQL migrations via gotreesitter with Node-level Error Containment
+// (tolerates Postgres CREATE POLICY / PL/pgSQL $$ blocks while extracting CREATE/ALTER TABLE!).
+func parseSQLFile(path string, src []byte) (*FileFacts, error) {
+	tsLang := grammars.SqlLanguage()
+	tree, err := parsePooled("sql", tsLang, nil, src)
+
+	facts := &FileFacts{
+		SchemaVersion: model.CacheSchemaVersion,
+		Path:          filepath.ToSlash(path),
+		Lang:          LangSQL,
+		LineCount:     bytes.Count(src, []byte{'\n'}) + 1,
+		DeclaredConst: make(map[string]bool),
+	}
+	if tree != nil && tree.RootNode() != nil {
+		defer tree.Release()
+		gts.Walk(tree.RootNode(), func(node *gts.Node, _ int) gts.WalkAction {
+			if node.IsError() || node.IsMissing() {
+				facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
+					StartLine: int(node.StartPoint().Row) + 1,
+					EndLine:   int(node.EndPoint().Row) + 1,
+				})
+				return gts.WalkSkipChildren
+			}
+			return gts.WalkContinue
+		})
+	} else if err != nil {
+		facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{StartLine: 1, EndLine: facts.LineCount})
+	}
+
+	extractLineDirectives(string(src), facts)
+	facts.Tables = extractSQLTablesAndColumns(src)
+	return facts, nil
+}
+
+func isRustTestAttr(attrs string) bool {
+	compact := strings.ReplaceAll(attrs, " ", "")
+	return strings.Contains(compact, "#[test]") ||
+		strings.Contains(compact, "tokio::test") ||
+		strings.Contains(compact, "async_std::test") ||
+		strings.Contains(compact, "actix_rt::test") ||
+		strings.Contains(compact, "#[rstest")
+}
+
+func isRustUncondIgnore(attrs string) bool {
+	compact := strings.ReplaceAll(attrs, " ", "")
+	return strings.Contains(compact, "#[ignore]") ||
+		strings.Contains(compact, "#[ignore=") ||
+		strings.Contains(compact, "cfg_attr(all(),ignore)")
+}
+
+func analyzeRustTestAST(fnNode *gts.Node, name, attrs string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+	tc := TestCaseAST{
+		Name:          name,
+		StartLine:     startLine,
+		EndLine:       endLine,
+		HasUncondSkip: isRustUncondIgnore(attrs),
+		Literals:      collectRustStringLiterals(fnNode, lang, src),
+	}
+	tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
+	if strings.Contains(attrs, "should_panic") {
+		tc.AssertCount++
+		tc.MaxStrength = StrengthL3
+	}
+
+	isEqTest := isReflexivityTestName(name)
+	callSet := make(map[string]struct{})
+
+	// Early return before first assertion inside Rust test body
+	if body := fnNode.ChildByFieldName("body", lang); body != nil {
+		seenAssert := false
+		for i := range body.NamedChildCount() {
+			stmt := body.NamedChild(i)
+			if rustSubtreeHasAssert(stmt, lang, src) {
+				seenAssert = true
+			}
+			if !seenAssert && rustStmtIsEarlyReturn(stmt, lang, src) {
+				tc.HasEarlyReturn = true
+			}
+		}
+	}
+
+	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if k == "line_comment" || k == "block_comment" || k == "string_literal" || k == "raw_string_literal" {
+			return gts.WalkSkipChildren
+		}
+		switch k {
+		case "macro_invocation":
+			if mac := n.ChildByFieldName("macro", lang); mac != nil {
+				mName := mac.Text(src)
+				shortMac := mName
+				if idx := strings.LastIndex(mName, "::"); idx >= 0 {
+					shortMac = mName[idx+2:]
+				}
+				switch {
+				case shortMac == "assert_eq" || shortMac == "assert_ne" || shortMac == "assert" ||
+					shortMac == "debug_assert_eq" || shortMac == "debug_assert_ne" || shortMac == "debug_assert" ||
+					shortMac == "assert_matches":
+					tc.AssertCount++
+					st := StrengthL4
+					if shortMac == "assert" || shortMac == "debug_assert" || shortMac == "assert_matches" {
+						st = StrengthL3
+					}
+					if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
+						tc.MaxStrength = st
+					}
+					if !isEqTest && isRustEqualityCheat(n, shortMac, lang, src) {
+						tc.HasEqualityCheat = true
+					}
+				case strings.Contains(shortMac, "assert_snapshot") || shortMac == "proptest":
+					tc.AssertCount++
+					tc.HasUnknownAssert = true
+					if tc.MaxStrength == StrengthL0 {
+						tc.MaxStrength = StrengthUnknown
+					}
+				default:
+					if _, ok := callSet[mName+"!"]; !ok {
+						callSet[mName+"!"] = struct{}{}
+						tc.Calls = append(tc.Calls, mName+"!")
+					}
+				}
+			}
+		case "struct_expression":
+			if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+				c := nameNode.Text(src)
+				if _, ok := callSet[c]; !ok {
+					callSet[c] = struct{}{}
+					tc.Calls = append(tc.Calls, c)
+				}
+			}
+		case "call_expression":
+			if fn := n.ChildByFieldName("function", lang); fn != nil {
+				c := fn.Text(src)
+				if _, ok := callSet[c]; !ok {
+					callSet[c] = struct{}{}
+					tc.Calls = append(tc.Calls, c)
+				}
+				if strings.Contains(c, "catch_unwind") {
+					parentText := ""
+					if p := n.Parent(); p != nil {
+						parentText = p.Text(src)
+					}
+					if !strings.Contains(parentText, "assert") && !strings.Contains(parentText, "unwrap") && !strings.Contains(parentText, "expect") {
+						tc.HasSwallowed = true
+					}
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return tc
+}
+
+func expandRustUseTargets(raw string) []string {
+	open := strings.IndexByte(raw, '{')
+	closeIdx := strings.LastIndexByte(raw, '}')
+	if open < 0 || closeIdx <= open {
+		if raw == "" {
+			return nil
+		}
+		return []string{raw}
+	}
+	prefix := strings.TrimSpace(raw[:open])
+	inner := raw[open+1 : closeIdx]
+	var out []string
+	for part := range strings.SplitSeq(inner, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" || p == "self" {
+			if clean := strings.TrimSuffix(prefix, "::"); clean != "" {
+				out = append(out, clean)
+			}
+			continue
+		}
+		out = append(out, prefix+p)
+	}
+	return out
+}
+
+func isRustEqualityCheat(macNode *gts.Node, mName string, lang *gts.Language, src []byte) bool {
+	txt := macNode.Text(src)
+	// Support (), [], and {} macro delimiters (e.g. assert_eq![1, 1], assert![true], assert!(true, "msg"))!
+	open := strings.IndexAny(txt, "([{")
+	if open < 0 {
+		return false
+	}
+	var closeCh byte
+	switch txt[open] {
+	case '(':
+		closeCh = ')'
+	case '[':
+		closeCh = ']'
+	case '{':
+		closeCh = '}'
+	}
+	closeIdx := strings.LastIndexByte(txt, closeCh)
+	if closeIdx <= open {
+		return false
+	}
+	args := splitTopLevelArgs(txt[open+1 : closeIdx])
+	if len(args) == 0 {
+		return false
+	}
+	if mName == "assert" || mName == "debug_assert" {
+		first := strings.TrimSpace(args[0])
+		return first == "true" || first == "1 == 1"
+	}
+	if mName == "assert_eq" || mName == "debug_assert_eq" {
+		if len(args) >= 2 && args[0] != "" && args[0] == args[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func rustSubtreeHasAssert(root *gts.Node, lang *gts.Language, src []byte) bool {
+	found := false
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "macro_invocation" {
+			if mac := n.ChildByFieldName("macro", lang); mac != nil {
+				m := mac.Text(src)
+				if idx := strings.LastIndex(m, "::"); idx >= 0 {
+					m = m[idx+2:]
+				}
+				if m == "assert" || m == "assert_eq" || m == "assert_ne" ||
+					m == "debug_assert" || m == "debug_assert_eq" || m == "debug_assert_ne" ||
+					m == "assert_matches" || strings.Contains(m, "assert_snapshot") || m == "panic" {
+					found = true
+					return gts.WalkStop
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func rustStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
+	if rustSubtreeHasAssert(stmt, lang, src) {
+		return false
+	}
+	found := false
+	gts.Walk(stmt, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if k == "line_comment" || k == "block_comment" || k == "string_literal" || k == "raw_string_literal" || k == "closure_expression" {
+			return gts.WalkSkipChildren
+		}
+		if k == "return_expression" {
+			// Idiomatic `return Err(...)` in `fn test() -> Result<(), E>` FAILS the test, not a silent early return!
+			if !strings.Contains(n.Text(src), "Err(") {
+				found = true
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func collectRustStringLiterals(root *gts.Node, lang *gts.Language, src []byte) []string {
+	var out []string
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if k == "line_comment" || k == "block_comment" {
+			return gts.WalkSkipChildren
+		}
+		if k == "string_literal" || k == "raw_string_literal" {
+			val := strings.Trim(n.Text(src), `"#r`)
+			if len(val) >= 4 {
+				out = append(out, val)
+			}
+			return gts.WalkSkipChildren
+		}
+		return gts.WalkContinue
+	})
+	return out
+}
+
+func rustPrecedingAttrs(node *gts.Node, lang *gts.Language, src []byte) string {
+	var parts []string
+	for prev := node.PrevSibling(); prev != nil; prev = prev.PrevSibling() {
+		k := prev.Type(lang)
+		if k == "line_comment" || k == "block_comment" {
+			continue
+		}
+		if k != "attribute_item" {
+			break
+		}
+		parts = append(parts, prev.Text(src))
+	}
+	return strings.Join(parts, " ")
+}
+
+func rustInsideCfgTest(node *gts.Node, lang *gts.Language, src []byte) bool {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "mod_item" {
+			if strings.Contains(rustPrecedingAttrs(cur, lang, src), "cfg(test)") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstLineTrimmed(s string) string {
+	if idx := strings.IndexByte(s, '{'); idx > 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '\n'); idx > 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}

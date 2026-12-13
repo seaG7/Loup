@@ -1,0 +1,46 @@
+version: 2
+
+project_name: loup
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: loup
+    main: ./cmd/loup
+    binary: loup
+    env:
+      - CGO_ENABLED=0
+    tags:
+      # Embeds all 202 permissively licensed gotreesitter grammars (~35.9 MiB static binary, 0 MB idle RAM, 100% offline CI).
+      - gotreesitter_no_copyleft
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

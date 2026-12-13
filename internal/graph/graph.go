@@ -1,0 +1,552 @@
+package graph
+
+import (
+	"cmp"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"golang.org/x/mod/modfile"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+// Graph is an Export-Only Compressed Sparse Row (CSR) dependency graph preserving EdgeKind & Confidence.
+type Graph struct {
+	SchemaVersion int
+	ModulePath    string // Go module path from go.mod if present
+	Nodes         []model.Node
+	Edges         []model.Edge
+
+	// CSR edge-index slices (indices into g.Edges, preserving EdgeKind & Confidence!)
+	outOffsets []int
+	outEdgeIdx []uint32
+	inOffsets  []int
+	inEdgeIdx  []uint32
+
+	byCanonical map[string]uint32
+	byFile      map[string]uint32
+}
+
+type edgeKey struct {
+	from uint32
+	to   uint32
+	kind model.EdgeKind
+}
+
+// Build constructs an export-only CSR graph from parsed FileFacts.
+func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
+	g := &Graph{
+		SchemaVersion: model.CacheSchemaVersion,
+		ModulePath:    readGoModulePath(repoRoot),
+		byCanonical:   make(map[string]uint32, len(files)*2),
+		byFile:        make(map[string]uint32, len(files)),
+	}
+
+	sorted := make([]*astcore.FileFacts, 0, len(files))
+	for _, f := range files {
+		if f != nil {
+			sorted = append(sorted, f)
+		}
+	}
+	slices.SortFunc(sorted, func(a, b *astcore.FileFacts) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+
+	for _, f := range sorted {
+		if f == nil {
+			continue
+		}
+		domain := InferDomain(f.Path)
+		fileID := g.addNode(model.Node{
+			CanonicalID: "file:" + f.Path,
+			Kind:        model.NodeFile,
+			Name:        path.Base(f.Path),
+			File:        f.Path,
+			Domain:      domain,
+		})
+		g.byFile[f.Path] = fileID
+
+		for _, sym := range f.Symbols {
+			if !sym.Exported {
+				continue // Export-Only CSR
+			}
+			g.addNode(model.Node{
+				CanonicalID: "sym:" + f.Path + "#" + sym.Name,
+				Kind:        model.NodeExportedSymbol,
+				Name:        sym.Name,
+				File:        f.Path,
+				StartLine:   uint32(sym.StartLine),
+				EndLine:     uint32(sym.EndLine),
+				Domain:      domain,
+			})
+		}
+		for _, rt := range f.Routes {
+			rtID := g.addNode(model.Node{
+				CanonicalID: "route:" + rt.Method + ":" + rt.Path,
+				Kind:        model.NodeRoute,
+				Name:        rt.Method + " " + rt.Path,
+				File:        f.Path,
+				StartLine:   uint32(rt.Line),
+				Domain:      domain,
+			})
+			g.Edges = append(g.Edges, model.Edge{
+				From:       rtID,
+				To:         fileID,
+				Kind:       model.EdgeHandles,
+				Confidence: model.ConfExact,
+			})
+		}
+		for _, tbl := range f.Tables {
+			tblID := g.addNode(model.Node{
+				CanonicalID: "table:" + tbl.Name,
+				Kind:        model.NodeTable,
+				Name:        tbl.Name,
+				File:        f.Path,
+				StartLine:   uint32(tbl.Line),
+				Domain:      domain,
+			})
+			g.Edges = append(g.Edges, model.Edge{
+				From:       fileID,
+				To:         tblID,
+				Kind:       model.EdgeQueries,
+				Confidence: model.ConfExact,
+			})
+		}
+	}
+
+	// seenEdge includes EdgeKind so EdgeImports / EdgeCalls / EdgeQueries / EdgeDocuments never collide!
+	seenEdge := make(map[edgeKey]struct{}, len(files)*4)
+	addUniqueEdge := func(from, to uint32, kind model.EdgeKind, conf model.EdgeConfidence) {
+		if from == to {
+			return
+		}
+		k := edgeKey{from: from, to: to, kind: kind}
+		if _, ok := seenEdge[k]; ok {
+			return
+		}
+		seenEdge[k] = struct{}{}
+		g.Edges = append(g.Edges, model.Edge{From: from, To: to, Kind: kind, Confidence: conf})
+	}
+
+	resolver := newDepResolver(repoRoot, sorted, g.byFile)
+	for _, f := range sorted {
+		if f == nil {
+			continue
+		}
+		fromID, ok := g.byFile[f.Path]
+		if !ok {
+			continue
+		}
+		for _, imp := range f.Imports {
+			targets, conf := resolver.resolve(f.Path, f.Lang, imp.Target)
+			for _, toID := range targets {
+				addUniqueEdge(fromID, toID, model.EdgeImports, conf)
+			}
+		}
+	}
+
+	g.buildCSR()
+	return g
+}
+
+func (g *Graph) addNode(n model.Node) uint32 {
+	if existing, ok := g.byCanonical[n.CanonicalID]; ok {
+		return existing
+	}
+	n.ID = uint32(len(g.Nodes))
+	g.Nodes = append(g.Nodes, n)
+	g.byCanonical[n.CanonicalID] = n.ID
+	return n.ID
+}
+
+func (g *Graph) buildCSR() {
+	n := len(g.Nodes)
+	outDeg := make([]int, n)
+	inDeg := make([]int, n)
+	for _, e := range g.Edges {
+		if int(e.From) < n && int(e.To) < n {
+			outDeg[e.From]++
+			inDeg[e.To]++
+		}
+	}
+	g.outOffsets = make([]int, n+1)
+	g.inOffsets = make([]int, n+1)
+	for i := range n {
+		g.outOffsets[i+1] = g.outOffsets[i] + outDeg[i]
+		g.inOffsets[i+1] = g.inOffsets[i] + inDeg[i]
+	}
+
+	g.outEdgeIdx = make([]uint32, len(g.Edges))
+	g.inEdgeIdx = make([]uint32, len(g.Edges))
+	outCur := slices.Clone(g.outOffsets)
+	inCur := slices.Clone(g.inOffsets)
+	for idx, e := range g.Edges {
+		if int(e.From) < n && int(e.To) < n {
+			g.outEdgeIdx[outCur[e.From]] = uint32(idx)
+			outCur[e.From]++
+			g.inEdgeIdx[inCur[e.To]] = uint32(idx)
+			inCur[e.To]++
+		}
+	}
+}
+
+// FileNodeID returns the node ID for a POSIX relative file path.
+func (g *Graph) FileNodeID(relPath string) (uint32, bool) {
+	id, ok := g.byFile[filepath.ToSlash(relPath)]
+	return id, ok
+}
+
+// OutEdges returns outgoing edges from u filtered by kind (kind == 0 returns all).
+func (g *Graph) OutEdges(u uint32, kind model.EdgeKind) []model.Edge {
+	if int(u) >= len(g.Nodes) {
+		return nil
+	}
+	idxs := g.outEdgeIdx[g.outOffsets[u]:g.outOffsets[u+1]]
+	out := make([]model.Edge, 0, len(idxs))
+	for _, ei := range idxs {
+		e := g.Edges[ei]
+		if kind == 0 || e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// InEdges returns incoming edges into u filtered by kind (kind == 0 returns all).
+func (g *Graph) InEdges(u uint32, kind model.EdgeKind) []model.Edge {
+	if int(u) >= len(g.Nodes) {
+		return nil
+	}
+	idxs := g.inEdgeIdx[g.inOffsets[u]:g.inOffsets[u+1]]
+	out := make([]model.Edge, 0, len(idxs))
+	for _, ei := range idxs {
+		e := g.Edges[ei]
+		if kind == 0 || e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// BlastRadius runs Reverse-BFS strictly along EdgeImports/EdgeCalls up to maxHops (ignoring Route/Doc edges!).
+func (g *Graph) BlastRadius(changedFiles []string, maxHops int) []string {
+	if maxHops <= 0 {
+		maxHops = 1
+	}
+	type item struct {
+		id   uint32
+		hops int
+	}
+	visited := make(map[uint32]bool)
+	var q []item
+	for _, f := range changedFiles {
+		if id, ok := g.FileNodeID(f); ok {
+			visited[id] = true
+			q = append(q, item{id: id, hops: 0})
+		}
+	}
+
+	var impacted []string
+	for len(q) > 0 {
+		cur := q[0]
+		q = q[1:]
+		if cur.hops >= maxHops {
+			continue
+		}
+		for _, e := range g.InEdges(cur.id, model.EdgeImports) {
+			prev := e.From
+			if visited[prev] {
+				continue
+			}
+			visited[prev] = true
+			if g.Nodes[prev].Kind == model.NodeFile {
+				impacted = append(impacted, g.Nodes[prev].File)
+			}
+			q = append(q, item{id: prev, hops: cur.hops + 1})
+		}
+	}
+	slices.Sort(impacted)
+	return impacted
+}
+
+// ReachesTarget checks whether fromFile reaches any file matching matchFn via EdgeImports within maxHops.
+func (g *Graph) ReachesTarget(fromFile string, maxHops int, matchFn func(targetFile string) bool) (string, bool) {
+	if maxHops <= 0 {
+		maxHops = 1
+	}
+	startID, ok := g.FileNodeID(fromFile)
+	if !ok {
+		return "", false
+	}
+	type item struct {
+		id   uint32
+		hops int
+	}
+	visited := map[uint32]bool{startID: true}
+	q := []item{{id: startID, hops: 0}}
+	for len(q) > 0 {
+		cur := q[0]
+		q = q[1:]
+		if cur.hops >= maxHops {
+			continue
+		}
+		for _, e := range g.OutEdges(cur.id, model.EdgeImports) {
+			nxt := e.To
+			if visited[nxt] {
+				continue
+			}
+			visited[nxt] = true
+			if g.Nodes[nxt].Kind == model.NodeFile && matchFn(g.Nodes[nxt].File) {
+				return g.Nodes[nxt].File, true
+			}
+			q = append(q, item{id: nxt, hops: cur.hops + 1})
+		}
+	}
+	return "", false
+}
+
+// DomainEdges aggregates file-level EdgeImports into domain -> domain counts (excluding test files).
+func (g *Graph) DomainEdges() (domains []string, edges map[[2]string]int) {
+	domSet := make(map[string]struct{})
+	edges = make(map[[2]string]int)
+	for _, n := range g.Nodes {
+		if n.Kind == model.NodeFile && n.Domain != "" && !astcore.IsTestFile(n.File) {
+			domSet[n.Domain] = struct{}{}
+		}
+	}
+	// Count unique (fromFile, toDomain) pairs so importing a 50-file Go package counts as 1 edge per importer!
+	type fileToDom struct {
+		fromFile uint32
+		toDom    string
+	}
+	seenFileToDom := make(map[fileToDom]struct{})
+	for _, e := range g.Edges {
+		if e.Kind != model.EdgeImports {
+			continue
+		}
+		if astcore.IsTestFile(g.Nodes[e.From].File) || astcore.IsTestFile(g.Nodes[e.To].File) {
+			continue
+		}
+		fromD := g.Nodes[e.From].Domain
+		toD := g.Nodes[e.To].Domain
+		if fromD == "" || toD == "" || fromD == toD {
+			continue
+		}
+		fk := fileToDom{fromFile: e.From, toDom: toD}
+		if _, dup := seenFileToDom[fk]; dup {
+			continue
+		}
+		seenFileToDom[fk] = struct{}{}
+		edges[[2]string{fromD, toD}]++
+	}
+	for d := range domSet {
+		domains = append(domains, d)
+	}
+	slices.Sort(domains)
+	return domains, edges
+}
+
+// DirectDependencies returns sorted internal file paths directly imported by relPath.
+func (g *Graph) DirectDependencies(relPath string) []string {
+	if g == nil {
+		return nil
+	}
+	id, ok := g.FileNodeID(relPath)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, e := range g.OutEdges(id, model.EdgeImports) {
+		if int(e.To) < len(g.Nodes) && g.Nodes[e.To].Kind == model.NodeFile {
+			f := g.Nodes[e.To].File
+			if _, dup := seen[f]; !dup {
+				seen[f] = struct{}{}
+				out = append(out, f)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// DirectDependents returns sorted internal file paths that directly import relPath.
+func (g *Graph) DirectDependents(relPath string) []string {
+	if g == nil {
+		return nil
+	}
+	id, ok := g.FileNodeID(relPath)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, e := range g.InEdges(id, model.EdgeImports) {
+		if int(e.From) < len(g.Nodes) && g.Nodes[e.From].Kind == model.NodeFile {
+			f := g.Nodes[e.From].File
+			if _, dup := seen[f]; !dup {
+				seen[f] = struct{}{}
+				out = append(out, f)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// FileCentrality computes deterministic PageRank + fan-in centrality over production file imports.
+// Higher score = more central/depended-upon file in the repository architecture.
+func (g *Graph) FileCentrality() map[string]float64 {
+	scores := make(map[string]float64)
+	if g == nil || len(g.Nodes) == 0 {
+		return scores
+	}
+	var prodIDs []uint32
+	idxByNode := make(map[uint32]int)
+	for _, n := range g.Nodes {
+		if n.Kind == model.NodeFile && !astcore.IsTestFile(n.File) {
+			idxByNode[n.ID] = len(prodIDs)
+			prodIDs = append(prodIDs, n.ID)
+		}
+	}
+	n := len(prodIDs)
+	if n == 0 {
+		return scores
+	}
+
+	outAdj := make([][]int, n)
+	fanIn := make([]int, n)
+	maxFanIn := 1
+	for i, nid := range prodIDs {
+		for _, e := range g.OutEdges(nid, model.EdgeImports) {
+			if toIdx, ok := idxByNode[e.To]; ok && toIdx != i {
+				outAdj[i] = append(outAdj[i], toIdx)
+				fanIn[toIdx]++
+				if fanIn[toIdx] > maxFanIn {
+					maxFanIn = fanIn[toIdx]
+				}
+			}
+		}
+	}
+
+	const damping = 0.85
+	pr := make([]float64, n)
+	next := make([]float64, n)
+	initVal := 1.0 / float64(n)
+	for i := range n {
+		pr[i] = initVal
+	}
+	for range 20 {
+		dangling := 0.0
+		for i := range n {
+			next[i] = (1.0 - damping) / float64(n)
+			if len(outAdj[i]) == 0 {
+				dangling += pr[i]
+			}
+		}
+		danglingShare := damping * dangling / float64(n)
+		for i := range n {
+			next[i] += danglingShare
+			if deg := len(outAdj[i]); deg > 0 {
+				share := damping * pr[i] / float64(deg)
+				for _, toIdx := range outAdj[i] {
+					next[toIdx] += share
+				}
+			}
+		}
+		pr, next = next, pr
+	}
+
+	maxPR := 1e-12
+	for _, v := range pr {
+		if v > maxPR {
+			maxPR = v
+		}
+	}
+	for i, nid := range prodIDs {
+		normPR := pr[i] / maxPR
+		normIn := float64(fanIn[i]) / float64(maxFanIn)
+		scores[g.Nodes[nid].File] = 0.7*normPR + 0.3*normIn
+	}
+	return scores
+}
+
+// DomainCentrality computes scale-fair centrality (max + 0.25*mean file centrality + 0.5*incoming cross-domain weight)
+// so a bloated 200-file leaf domain never outranks a compact core library!
+func (g *Graph) DomainCentrality() map[string]float64 {
+	out := make(map[string]float64)
+	if g == nil {
+		return out
+	}
+	fileScores := g.FileCentrality()
+	maxByDom := make(map[string]float64)
+	sumByDom := make(map[string]float64)
+	cntByDom := make(map[string]int)
+	for file, sc := range fileScores {
+		dom := InferDomain(file)
+		if sc > maxByDom[dom] {
+			maxByDom[dom] = sc
+		}
+		sumByDom[dom] += sc
+		cntByDom[dom]++
+	}
+	for dom, cnt := range cntByDom {
+		out[dom] = maxByDom[dom] + 0.25*(sumByDom[dom]/float64(cnt))
+	}
+	_, domEdges := g.DomainEdges()
+	for pair, w := range domEdges {
+		out[pair[1]] += 0.5 * float64(w)
+	}
+	return out
+}
+
+// RankedBlastRadius returns BlastRadius sorted by FileCentrality descending (tie-break by path).
+func (g *Graph) RankedBlastRadius(changedFiles []string, maxHops int) []string {
+	br := g.BlastRadius(changedFiles, maxHops)
+	if len(br) <= 1 {
+		return br
+	}
+	cent := g.FileCentrality()
+	slices.SortFunc(br, func(a, b string) int {
+		if c := cmp.Compare(cent[b], cent[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return br
+}
+
+// InferDomain maps a POSIX relative file path to its logical domain name across all repo layouts.
+func InferDomain(relPath string) string {
+	relPath = filepath.ToSlash(relPath)
+	parts := strings.Split(relPath, "/")
+	if len(parts) <= 1 {
+		return "root"
+	}
+	// Java/Kotlin Maven/Gradle standard layout: src/main/java/<org>/<domain>/...
+	if len(parts) >= 5 && parts[0] == "src" && (parts[1] == "main" || parts[1] == "test") {
+		return parts[2] + "/" + parts[3]
+	}
+	switch parts[0] {
+	case "internal", "pkg", "cmd", "src", "packages", "services", "apps", "eval",
+		"crates", "libs", "lib", "backend", "frontend", "modules", "components":
+		if len(parts) >= 3 {
+			return parts[0] + "/" + parts[1]
+		}
+		return parts[0]
+	default:
+		return parts[0]
+	}
+}
+
+func readGoModulePath(repoRoot string) string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	return modfile.ModulePath(data)
+}
