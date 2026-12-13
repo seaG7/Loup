@@ -64,3 +64,18 @@ sync_agent_rules = "invalid-vendor"
 		t.Fatalf("expected validation error for invalid sync_agent_rules")
 	}
 }
+
+func TestValidateRejectsPathTraversalInKBDirsAndViewOutput(t *testing.T) {
+	for _, bad := range []string{"../outside", "docs/../../etc", "/etc/kb", `C:\Windows\Temp`} {
+		cfg := Default()
+		cfg.Docs.KBDirs = []string{bad}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("expected Validate() to reject unsafe kb_dirs %q", bad)
+		}
+		cfg2 := Default()
+		cfg2.View.OutputDir = bad
+		if err := cfg2.Validate(); err == nil {
+			t.Errorf("expected Validate() to reject unsafe view.output_dir %q", bad)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -37,9 +38,9 @@ var symbolStopList = map[string]bool{
 	"golang": true, "action": true, "branch": true, "commit": true, "origin": true,
 }
 
-// IsExcludedDocPath returns true for archival/historical/generated docs exempt from drift/dup checks.
+// IsExcludedDocPath returns true for archival/historical/generated docs exempt from code-drift/dup checks.
 func IsExcludedDocPath(relPath string) bool {
-	p := strings.ToLower(filepath.ToSlash(relPath))
+	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
 	base := filepath.Base(p)
 	if base == "changelog.md" || strings.HasPrefix(base, "migration") || strings.HasPrefix(base, "loup-") {
 		return true
@@ -52,17 +53,35 @@ func IsExcludedDocPath(relPath string) bool {
 	return false
 }
 
-// ParseMarkdown splits a Markdown document into heading-delimited DocSections using goldmark AST.
+// IsRetrievableDoc returns true for human/KB/ADR markdown files searchable in `loup ctx`
+// (deliberately includes docs/kb/ and docs/adr/, excludes auto-generated docs/loup/ and .loup/).
+func IsRetrievableDoc(relPath string) bool {
+	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	if !strings.HasSuffix(p, ".md") {
+		return false
+	}
+	for _, seg := range []string{"docs/loup/", ".loup/", "node_modules/", "vendor/"} {
+		if strings.HasPrefix(p, seg) || strings.Contains(p, "/"+seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseMarkdown splits a Markdown document into heading-delimited DocSections using goldmark AST (H1-H4).
+// Strips optional YAML frontmatter before parsing while keeping accurate 1-based source line numbers.
 func ParseMarkdown(relPath string, src []byte) []model.DocSection {
-	relPath = filepath.ToSlash(relPath)
+	relPath = strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
+	_, bodyBytes, lineOffset := splitFrontmatter(src)
+
 	md := goldmark.New()
-	reader := text.NewReader(src)
+	reader := text.NewReader(bodyBytes)
 	doc := md.Parser().Parse(reader)
 
-	lines := strings.Split(string(src), "\n")
+	lines := strings.Split(string(bodyBytes), "\n")
 	type headingPos struct {
 		title string
-		line  int
+		line  int // 1-based inside bodyBytes
 	}
 	var headings []headingPos
 
@@ -70,20 +89,20 @@ func ParseMarkdown(relPath string, src []byte) []model.DocSection {
 		if !entering {
 			return ast.WalkContinue, nil
 		}
-		if h, ok := n.(*ast.Heading); ok && h.Level >= 1 && h.Level <= 3 {
+		if h, ok := n.(*ast.Heading); ok && h.Level >= 1 && h.Level <= 4 {
 			startLine := 1
 			if h.Lines().Len() > 0 {
 				seg := h.Lines().At(0)
-				startLine = 1 + strings.Count(string(src[:seg.Start]), "\n")
+				startLine = 1 + strings.Count(string(bodyBytes[:seg.Start]), "\n")
 			}
 			var title strings.Builder
 			for c := h.FirstChild(); c != nil; c = c.NextSibling() {
 				if t, ok := c.(*ast.Text); ok {
-					title.Write(t.Segment.Value(src))
+					title.Write(t.Segment.Value(bodyBytes))
 				} else if cs, ok := c.(*ast.CodeSpan); ok {
 					for cc := cs.FirstChild(); cc != nil; cc = cc.NextSibling() {
 						if tt, ok := cc.(*ast.Text); ok {
-							title.Write(tt.Segment.Value(src))
+							title.Write(tt.Segment.Value(bodyBytes))
 						}
 					}
 				}
@@ -104,7 +123,7 @@ func ParseMarkdown(relPath string, src []byte) []model.DocSection {
 			endLine = max(h.line, headings[i+1].line-1)
 		}
 		body := strings.Join(lines[h.line-1:endLine], "\n")
-		sec := buildSection(relPath, h.title, h.line, endLine, body)
+		sec := buildSection(relPath, h.title, h.line+lineOffset, endLine+lineOffset, body)
 		sections = append(sections, sec)
 	}
 	return sections
@@ -133,19 +152,29 @@ func buildSection(relPath, heading string, startLine, endLine int, body string) 
 		}
 	}
 
-	// Extract referenced paths, symbols, and CLI flags from inline backticks (skipping negative-assertion lines).
+	// Extract referenced paths, symbols, CLI flags, and [[wikilinks]] (skipping fenced code & negative-assertion lines).
 	pathSeen := make(map[string]struct{})
 	symSeen := make(map[string]struct{})
 	cliSeen := make(map[string]struct{})
+	linkSeen := make(map[string]struct{})
 
 	inFence := false
 	for line := range strings.SplitSeq(body, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			inFence = !inFence
 			continue
 		}
-		if inFence || HasNegativeAssertion(line) {
+		if inFence {
+			continue
+		}
+		for _, wl := range extractWikilinksFromLine(line) {
+			if _, ok := linkSeen[wl]; !ok {
+				linkSeen[wl] = struct{}{}
+				sec.Links = append(sec.Links, wl)
+			}
+		}
+		if HasNegativeAssertion(line) {
 			continue
 		}
 		for _, m := range backtickRe.FindAllStringSubmatch(line, -1) {
@@ -176,6 +205,7 @@ func buildSection(relPath, heading string, startLine, endLine int, body string) 
 	slices.Sort(sec.ReferencedPath)
 	slices.Sort(sec.ReferencedSyms)
 	slices.Sort(sec.ReferencedCLIs)
+	slices.Sort(sec.Links)
 	return sec
 }
 
@@ -261,12 +291,15 @@ func estimateTokens(s string) int {
 func slugify(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	var b strings.Builder
+	prevDash := false
 	for _, r := range s {
 		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			b.WriteRune(r)
-		case r == ' ' || r == '-' || r == '_':
+			prevDash = false
+		case (r == ' ' || r == '-' || r == '_' || r == '/') && !prevDash && b.Len() > 0:
 			b.WriteByte('-')
+			prevDash = true
 		}
 	}
 	return strings.Trim(b.String(), "-")

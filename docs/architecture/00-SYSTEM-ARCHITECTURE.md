@@ -1,6 +1,8 @@
 # `Loup` — Системная архитектура v7 (00-SYSTEM-ARCHITECTURE)
 
 > Центральный архитектурный документ `Loup` v7. Задаёт строгий **8-слойный ациклический Package DAG**, каноническую модель данных (`internal/model`), контракты стабильности (Exit-коды, `SchemaVersion`, Zero-Egress, CRLF) и 3 стенда измеримости `eval/`.
+>
+> Расширение платформы до v1.0 (Волны 5–8: Zero-Rule Auto-Wrap Hooks, Obsidian-native Knowledge Base, Pure-Go Sugiyama `loup map`/`loup view` v2, Symbol Call-Graph и Algorithmic Review v2) зафиксировано в [05-V1-PLATFORM-DESIGN.md](./05-V1-PLATFORM-DESIGN.md).
 
 ---
 

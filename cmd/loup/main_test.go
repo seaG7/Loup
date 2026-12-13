@@ -163,7 +163,53 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Errorf("expected failing loup wrap to preserve non-zero exit code, got 0")
 	}
 
-	// 5. Clean uninstall (--purge) removes everything Loup created
+	// 7. Wave 5: loup changed --tests (text, json, github-outputs) + check --no-record
+	if code := run(ctx, []string{"changed", "--tests", "--format", "text"}); code != model.ExitOK {
+		t.Errorf("changed --tests text exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"changed", "--tests", "--format", "json"}); code != model.ExitOK {
+		t.Errorf("changed --tests json exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"changed", "--tests", "--format", "github-outputs"}); code != model.ExitOK {
+		t.Errorf("changed --tests github-outputs exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"check", "--no-record", "--format", "json", "HEAD~1..HEAD"}); code != model.ExitOK {
+		t.Errorf("check --no-record exited %d, want 0", code)
+	}
+
+	// 8. Wave 6: loup kb new|list|check + loup ctx --diff + concept query!
+	if code := run(ctx, []string{"kb", "new", "core-calc", "--for", "internal/core/calc.go#Add"}); code != model.ExitOK {
+		t.Errorf("kb new exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"kb", "list", "--format", "json"}); code != model.ExitOK {
+		t.Errorf("kb list exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"kb", "check"}); code != model.ExitOK {
+		t.Errorf("kb check on valid note exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"ctx", "--diff"}); code != model.ExitOK {
+		t.Errorf("ctx --diff exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"ctx", "core calc"}); code != model.ExitOK {
+		t.Errorf("ctx concept query exited %d, want 0", code)
+	}
+
+	// 9. Wave 7: loup view --flow, loup view --diff, and loup map!
+	if code := run(ctx, []string{"view", "--flow", "internal/app/main.go"}); code != model.ExitOK {
+		t.Errorf("view --flow exited %d, want 0", code)
+	}
+	if code := run(ctx, []string{"view", "--diff", "--format", "mermaid"}); code != model.ExitOK {
+		t.Errorf("view --diff mermaid exited %d, want 0", code)
+	}
+	mapOut := filepath.Join(dir, ".git", "loup", "map.html")
+	if code := run(ctx, []string{"map", "--out", mapOut}); code != model.ExitOK {
+		t.Errorf("loup map exited %d, want 0", code)
+	}
+	if _, err := os.Stat(mapOut); err != nil {
+		t.Errorf("expected map.html to be generated at %s: %v", mapOut, err)
+	}
+
+	// 10. Clean uninstall (--purge) removes everything Loup created
 	if code := run(ctx, []string{"init", "--uninstall", "--purge"}); code != model.ExitOK {
 		t.Fatalf("init --uninstall --purge exit=%d, want 0", code)
 	}

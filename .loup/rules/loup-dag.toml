@@ -7,8 +7,8 @@ kind = "boundary_deny"
 scope = ["internal/model/**"]
 deny_targets = [
   "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
-  "internal/graph/**", "internal/docindex/**", "internal/rules/**",
-  "internal/docs/**", "internal/view/**", "internal/review/**",
+  "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
   "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"
 ]
@@ -34,7 +34,7 @@ id = "dag-layer5-verify-isolation"
 description = "Layer 5 internal/verify must not import sibling Layer 5 or higher layers"
 kind = "boundary_deny"
 scope = ["internal/verify/**"]
-deny_targets = ["internal/view/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
+deny_targets = ["internal/view/**", "internal/mapgen/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
 max_hops = 1
 severity = "blocker"
 message = "Layer 5 packages must stay mutually independent and never depend on Layers 6-7"
@@ -56,7 +56,7 @@ should_match = false
 id = "dag-layer5-docs-review-digest-isolation"
 description = "Layer 5 docs/review/digest/view/worktree must stay mutually independent"
 kind = "boundary_deny"
-scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/worktree/**"]
+scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/mapgen/**", "internal/worktree/**"]
 deny_targets = ["internal/verify/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
 max_hops = 1
 severity = "blocker"
@@ -96,4 +96,90 @@ should_match = true
 name = "allows_hooks_importing_verify"
 from_file = "internal/hooks/hooks.go"
 imports = ["internal/verify/engine.go"]
+should_match = false
+
+[[rules]]
+id = "dag-graph-layer3-isolation"
+description = "Layer 3 internal/graph must not import Layer 4+ packages"
+kind = "boundary_deny"
+scope = ["internal/graph/**"]
+deny_targets = [
+  "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/tune/**", "internal/setup/**",
+  "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 3 (internal/graph) cannot import Layer 4+ packages"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_graph_importing_docindex"
+from_file = "internal/graph/graph.go"
+imports = ["internal/docindex/docindex.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_graph_importing_astcore"
+from_file = "internal/graph/graph.go"
+imports = ["internal/astcore/types.go"]
+should_match = false
+
+[[rules]]
+id = "dag-layout-zero-internal-deps"
+description = "Layer 3 internal/layout must have zero internal package dependencies"
+kind = "boundary_deny"
+scope = ["internal/layout/**"]
+deny_targets = [
+  "internal/model/**", "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
+  "internal/graph/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 3 (internal/layout) is a pure-Go algorithm package and must not import any other internal/*"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_layout_importing_graph"
+from_file = "internal/layout/layout.go"
+imports = ["internal/graph/graph.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_layout_stdlib"
+from_file = "internal/layout/layout.go"
+imports = ["math"]
+should_match = false
+
+[[rules]]
+id = "dag-mapgen-layer5-isolation"
+description = "Layer 5 internal/mapgen must stay isolated from sibling Layer 5 and Layers 6-8"
+kind = "boundary_deny"
+scope = ["internal/mapgen/**"]
+deny_targets = [
+  "internal/view/**", "internal/docs/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/tune/**", "internal/setup/**",
+  "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 5 (internal/mapgen) must not import sibling Layer 5 packages or Layers 6-8"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_mapgen_importing_analytics"
+from_file = "internal/mapgen/mapgen.go"
+imports = ["internal/analytics/runs.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_mapgen_importing_layout"
+from_file = "internal/mapgen/mapgen.go"
+imports = ["internal/layout/layout.go"]
 should_match = false

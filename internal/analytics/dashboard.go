@@ -79,11 +79,18 @@ func (r *FullReport) FormatCLI() string {
 		}
 	}
 
-	if r.Runs != nil && r.Runs.TotalRuns > 0 {
+	if r.Runs != nil && (r.Runs.TotalRuns > 0 || r.Runs.TotalTokensSaved > 0 || r.Runs.PreCICatches > 0 || r.Runs.DigestRuns > 0 || r.Runs.TotalIntegrityBlocks > 0) {
 		fmt.Fprintf(&b, "\n[3. CI Failure-to-Green & Self-Audit] Runs=%d | First-Green=%.1f%% | Avg Fail Cycles=%.2f | Infra-Flaky=%.1f%%\n",
 			r.Runs.TotalRuns, r.Runs.FirstGreenRate*100, r.Runs.AvgFailToGreenCycles, r.Runs.InfraFlakyRatio*100)
-		fmt.Fprintf(&b, "  Integrity Blocks Caught: %d | Digest 1-Shot Fix Rate: %.1f%% (%d/%d)\n",
-			r.Runs.TotalIntegrityBlocks, r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
+		fmt.Fprintf(&b, "  Integrity Blocks Caught: %d | Pre-CI Catches: %d | Tokens Saved (wrap/digest): ~%d | Digest 1-Shot Fix Rate: %.1f%% (%d/%d)\n",
+			r.Runs.TotalIntegrityBlocks, r.Runs.PreCICatches, r.Runs.TotalTokensSaved, r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
+		if len(r.Runs.WeeklyBuckets) >= 2 {
+			vals := make([]float64, len(r.Runs.WeeklyBuckets))
+			for i, wb := range r.Runs.WeeklyBuckets {
+				vals[i] = float64(wb.TokensSaved)
+			}
+			fmt.Fprintf(&b, "  8-Week Tokens Saved Trend (%d wks): %s\n", len(r.Runs.WeeklyBuckets), Sparkline(vals))
+		}
 		if len(r.Runs.SuppressionPressure) > 0 {
 			var parts []string
 			for k, v := range r.Runs.SuppressionPressure {
@@ -141,6 +148,10 @@ func (r *FullReport) RenderMarkdown() string {
 			r.Runs.FirstGreenRate*100, runSpark, r.Runs.TotalRuns, r.Runs.AvgFailToGreenCycles)
 		fmt.Fprintf(&b, "| Digest 1-Shot Fix Rate | **%.1f%%** | — | %d/%d post-digest commits fixed |\n",
 			r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
+		fmt.Fprintf(&b, "| Estimated Tokens Saved | **~%d** | — | Compressed via `loup wrap` / `loup digest` |\n",
+			r.Runs.TotalTokensSaved)
+		fmt.Fprintf(&b, "| Pre-CI Blocker Catches | **%d** | — | Blocked locally by `loup hook` / `loup check` before push |\n",
+			r.Runs.PreCICatches)
 	}
 
 	if r.Survival != nil && len(r.Survival.Modules) > 0 {
@@ -175,11 +186,13 @@ func (r *FullReport) WriteHTMLDashboard(cacheDir string) (string, error) {
 		clonePct = r.Entropy.ASTCloneRatio * 100
 	}
 	firstGreenPct, digestRate := 0.0, 0.0
-	blocks := 0
+	blocks, tokensSaved, preCICatches := 0, 0, 0
 	if r.Runs != nil {
 		firstGreenPct = r.Runs.FirstGreenRate * 100
 		digestRate = r.Runs.Digest1ShotFixRate * 100
 		blocks = r.Runs.TotalIntegrityBlocks
+		tokensSaved = r.Runs.TotalTokensSaved
+		preCICatches = r.Runs.PreCICatches
 	}
 
 	var barsSVG strings.Builder
@@ -212,11 +225,15 @@ func (r *FullReport) WriteHTMLDashboard(cacheDir string) (string, error) {
 
 	var propHTML strings.Builder
 	for _, p := range r.Proposals {
-		cmd := fmt.Sprintf("loup tune --apply %s", p.ID)
-		escapedCmd := html.EscapeString(cmd)
-		fmt.Fprintf(&propHTML, `<div class="card"><strong>%s</strong> <span class="tag">%s</span><p>%s</p><p class="muted">%s</p><button data-cmd="%s" onclick="copyCmd(this.dataset.cmd)">Copy: %s</button></div>`,
+		btnHTML := ""
+		if p.Applicable || p.RulePatch != nil {
+			cmd := fmt.Sprintf("loup tune --apply %s", p.ID)
+			escapedCmd := html.EscapeString(cmd)
+			btnHTML = fmt.Sprintf(`<button data-cmd="%s" onclick="copyCmd(this.dataset.cmd)">Copy: %s</button>`, escapedCmd, escapedCmd)
+		}
+		fmt.Fprintf(&propHTML, `<div class="card"><strong>%s</strong> <span class="tag">%s</span><p>%s</p><p class="muted">%s</p>%s</div>`,
 			html.EscapeString(p.Title), html.EscapeString(p.Kind), html.EscapeString(p.HumanAction),
-			html.EscapeString(p.Evidence.MetricsSummary), escapedCmd, escapedCmd)
+			html.EscapeString(p.Evidence.MetricsSummary), btnHTML)
 	}
 	if propHTML.Len() == 0 {
 		propHTML.WriteString(`<p class="muted">No active tuning proposals — codebase and Loup rules look clean.</p>`)
@@ -242,6 +259,8 @@ button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:.3
   <div class="card"><div class="muted">CI First-Green</div><div class="kpi">%.1f%%</div></div>
   <div class="card"><div class="muted">Digest 1-Shot Fix</div><div class="kpi">%.1f%%</div></div>
   <div class="card"><div class="muted">Integrity Catches</div><div class="kpi">%d</div></div>
+  <div class="card"><div class="muted">Pre-CI Catches</div><div class="kpi">%d</div></div>
+  <div class="card"><div class="muted">Tokens Saved</div><div class="kpi">~%d</div></div>
 </div>
 <div class="card"><h2>14-Day Code Rework Hotspots</h2>%s</div>
 <div class="card"><h2>Actionable Tuning Proposals (Zero-Rule Self-Tuning)</h2>%s</div>
@@ -253,7 +272,7 @@ function copyCmd(text){
 }
 </script></body></html>`,
 		html.EscapeString(r.RepoName), html.EscapeString(r.RepoName),
-		reworkPct, clonePct, firstGreenPct, digestRate, blocks,
+		reworkPct, clonePct, firstGreenPct, digestRate, blocks, preCICatches, tokensSaved,
 		barsSVG.String(), propHTML.String())
 
 	if err := os.WriteFile(outPath, []byte(page), 0o644); err != nil {

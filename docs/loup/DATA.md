@@ -17,11 +17,12 @@ _No static HTTP routes detected._
 | `GITHUB_TOKEN` | `cmd/loup/cmd_docs.go` |
 | `GONOPROXY` | `internal/verify/supply_chain.go` |
 | `GOPRIVATE` | `internal/verify/supply_chain.go` |
+| `LOUP_IN_WRAP` | `internal/hooks/autowrap_jit.go` |
 | `LOUP_OFFLINE` | `internal/config/config.go`, `internal/verify/supply_chain.go` |
 
 ## Summary
 
-- Exported symbols indexed: **301**
+- Exported symbols indexed: **377**
 - Static routes indexed: **0**
 - SQL tables indexed: **0**
-- Environment keys indexed: **9**
+- Environment keys indexed: **10**

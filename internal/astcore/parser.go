@@ -122,26 +122,42 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 }
 
 func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
+	var (
+		ff  *FileFacts
+		err error
+	)
 	ext := strings.ToLower(filepath.Ext(path))
 	if lang, ok := coreBuiltinLang(ext); ok {
 		switch lang {
 		case LangGo:
-			return parseGoFile(path, src)
+			ff, err = parseGoFile(path, src)
 		case LangTypeScript, LangTSX, LangJavaScript, LangPython:
-			return parseTreeSitterFile(path, lang, src)
+			ff, err = parseTreeSitterFile(path, lang, src)
 		case LangRust:
-			return parseRustFile(path, src)
+			ff, err = parseRustFile(path, src)
 		case LangSQL:
-			return parseSQLFile(path, src)
+			ff, err = parseSQLFile(path, src)
 		}
+		if ff != nil {
+			enrichSymbolMetrics(ff, src)
+		}
+		return ff, err
 	}
 	if cl, ok := p.customByExt[ext]; ok {
-		return parseCustomLanguageFile(path, cl, src)
+		ff, err = parseCustomLanguageFile(path, cl, src)
+		if ff != nil {
+			enrichSymbolMetrics(ff, src)
+		}
+		return ff, err
 	}
 	entry := grammars.DetectLanguage(filepath.Base(path))
 	if !isSupportedUniversalEntry(entry) {
 		return nil, nil
 	}
 	scm := p.scmByLang[strings.ToLower(entry.Name)]
-	return parseUniversalTreeSitterFile(path, entry, src, scm)
+	ff, err = parseUniversalTreeSitterFile(path, entry, src, scm)
+	if ff != nil {
+		enrichSymbolMetrics(ff, src)
+	}
+	return ff, err
 }

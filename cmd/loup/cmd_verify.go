@@ -15,6 +15,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/review"
 	"github.com/seaG7/Loup/internal/rules"
@@ -29,7 +30,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 	historyN := fs.Int("history", 0, "Audit last N first-parent commits")
 	checkWT := fs.Bool("worktrees", false, "Also detect semantic conflicts across parallel git worktrees")
 	mutateFlag := fs.Bool("mutate", false, "Run optional diff-scoped micro-mutation check in an isolated temp worktree")
-	record := fs.Bool("record", false, "Append CommitRunEvent to local <git-dir>/loup/runs.jsonl")
+	mutateCmd := fs.String("mutate-cmd", "", "Optional custom test runner command for --mutate")
+	record := fs.Bool("record", false, "Explicitly record telemetry (enabled by default when analytics.enabled = true)")
+	noRecord := fs.Bool("no-record", false, "Disable local runs.jsonl telemetry for this invocation")
 	format := fs.String("format", "text", "Output format: text | json | sarif | gitlab-codequality")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -68,13 +71,19 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return code
 	}
 	if len(changes) == 0 {
-		if *record && cfg.Analytics.Enabled {
+		// Record 0-change runs ONLY on explicit --record (never auto-inflate FirstGreenRate or break fail streaks on clean trees!).
+		if *record && !*noRecord && cfg.Analytics.Enabled {
+			src := "check"
+			if *ciFlag {
+				src = "ci"
+			}
 			if wErr := analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
 				SchemaVersion: 1,
 				Timestamp:     time.Now().UTC(),
 				Branch:        repo.CurrentBranch(ctx),
 				CommitSHA:     headSHA,
 				Passed:        true,
+				Source:        src,
 			}); wErr != nil {
 				fmt.Fprintf(os.Stderr, "loup check --record: %v\n", wErr)
 			}
@@ -88,7 +97,15 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	files, g, _ := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	kbCfg := cfg
+	kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, diffBase, cfg.Docs.KBDirs)
+	var kbNotes []model.KBNote
+	if headRef == "" {
+		kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+	} else {
+		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
+	}
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:     diffBase,
 		HeadRef:     headRef,
@@ -98,7 +115,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 		CustomRules: customRules,
 		Graph:       g,
 		RepoFiles:   files,
+		KBNotes:     kbNotes,
 		Mutate:      *mutateFlag,
+		MutateCmd:   *mutateCmd,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
@@ -136,7 +155,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
-	if *record && cfg.Analytics.Enabled {
+	if !*noRecord && cfg.Analytics.Enabled {
 		byRule := make(map[string]int)
 		overrides := make(map[string]int)
 		failClasses := make(map[model.FailureClass]int)
@@ -156,19 +175,25 @@ func cmdCheck(ctx context.Context, args []string) int {
 		if g != nil {
 			blastNodes = len(g.BlastRadius(changedPaths, 1))
 		}
+		src := "check"
+		if *ciFlag {
+			src = "ci"
+		}
+		locChanged := repo.DiffNumStat(ctx, diffBase, headRef)
 		if wErr := analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
 			SchemaVersion:       1,
 			Timestamp:           time.Now().UTC(),
 			Branch:              repo.CurrentBranch(ctx),
 			CommitSHA:           headSHA,
 			Passed:              rep.ExitCode == model.ExitOK,
+			Source:              src,
 			FailureClasses:      failClasses,
 			FindingsByRule:      byRule,
 			OverridesByRule:     overrides,
 			SuppressionPressure: rep.SuppressionPressure,
-			LinesChanged:        len(changes),
+			LinesChanged:        locChanged,
 			BlastRadiusNodes:    blastNodes,
-		}); wErr != nil {
+		}); wErr != nil && *record {
 			fmt.Fprintf(os.Stderr, "loup check --record: %v\n", wErr)
 		}
 	}
@@ -222,7 +247,15 @@ func cmdReview(ctx context.Context, args []string) int {
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, _ := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	kbCfg := cfg
+	kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, diffBase, cfg.Docs.KBDirs)
+	var kbNotes []model.KBNote
+	if headRef == "" {
+		kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+	} else {
+		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
+	}
 	indexedByPath := make(map[string]*astcore.FileFacts, len(files))
 	for _, f := range files {
 		if f != nil {
@@ -240,6 +273,7 @@ func cmdReview(ctx context.Context, args []string) int {
 		CustomRules: customRules,
 		Graph:       g,
 		RepoFiles:   files,
+		KBNotes:     kbNotes,
 	})
 	if vErr != nil {
 		fmt.Fprintf(os.Stderr, "loup review: warning: verify: %v\n", vErr)
@@ -368,11 +402,13 @@ func runHistoryAudit(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 func cmdChanged(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("changed", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref")
-	format := fs.String("format", "text", "Output format: text | github-outputs")
+	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree (default true when --tests is off)")
+	testsFlag := fs.Bool("tests", false, "Select minimal graph-impacted affected test files and runnable test commands")
+	format := fs.String("format", "text", "Output format: text | json | github-outputs")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
-	if err := validateFormat(*format, "text", "github-outputs"); err != nil {
+	if err := validateFormat(*format, "text", "json", "github-outputs"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -382,13 +418,61 @@ func cmdChanged(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	changes, _, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, true)
+	useCI := *ciFlag || !*testsFlag
+	changes, _, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, useCI)
 	if code != -1 {
-		if *format == "github-outputs" {
+		if *format == "github-outputs" && !*testsFlag {
 			fmt.Println("workflows=true\nsql=true\nopenapi=true\ncode=true")
 			return model.ExitOK
 		}
 		return code
+	}
+
+	if *testsFlag {
+		changedPaths := make([]string, 0, len(changes))
+		for _, ch := range changes {
+			changedPaths = append(changedPaths, ch.Path)
+		}
+		files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+		impacted := append([]string{}, changedPaths...)
+		if g != nil && len(changedPaths) > 0 {
+			impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
+		}
+		testFiles := graph.FindPairedTests(g, files, workingFiles, impacted)
+		testCmds := graph.InferTestCommands(repo.TopLevel, testFiles)
+
+		switch *format {
+		case "json":
+			out := struct {
+				ChangedFiles  []string `json:"changed_files"`
+				AffectedTests []string `json:"affected_tests"`
+				Commands      []string `json:"commands"`
+			}{ChangedFiles: changedPaths, AffectedTests: testFiles, Commands: testCmds}
+			if err := writeJSON(out); err != nil {
+				fmt.Fprintf(os.Stderr, "loup changed --tests: %v\n", err)
+				return model.ExitRuntimeError
+			}
+		case "github-outputs":
+			safeTests := sanitizeGitHubOutputValue(strings.Join(testFiles, " "))
+			safeCmds := sanitizeGitHubOutputValue(strings.Join(testCmds, " ; "))
+			fmt.Printf("affected_tests=%s\ntest_commands=%s\n", safeTests, safeCmds)
+		default:
+			if len(testFiles) == 0 {
+				fmt.Println("loup changed --tests: 0 affected test files")
+				return model.ExitOK
+			}
+			fmt.Printf("=== LOUP AFFECTED TESTS (%d file(s)) ===\n", len(testFiles))
+			for _, tf := range testFiles {
+				fmt.Printf("  - %s\n", tf)
+			}
+			if len(testCmds) > 0 {
+				fmt.Println("\n[Run Commands]")
+				for _, c := range testCmds {
+					fmt.Printf("  %s\n", c)
+				}
+			}
+		}
+		return model.ExitOK
 	}
 
 	var workflows, sqlFiles, openapi, codeChanged bool
@@ -408,6 +492,12 @@ func cmdChanged(ctx context.Context, args []string) int {
 	}
 	if *format == "github-outputs" {
 		fmt.Printf("workflows=%v\nsql=%v\nopenapi=%v\ncode=%v\n", workflows, sqlFiles, openapi, codeChanged)
+		return model.ExitOK
+	}
+	if *format == "json" {
+		if err := writeJSON(changes); err != nil {
+			return model.ExitRuntimeError
+		}
 		return model.ExitOK
 	}
 	for _, ch := range changes {
@@ -484,4 +574,14 @@ func resolveExplicitRange(ctx context.Context, repo *gitrepo.Repo, arg string) (
 		return nil, "", "", "", model.ExitRuntimeError
 	}
 	return changes, diffBase, headRef, headSHA, -1
+}
+
+// sanitizeGitHubOutputValue strips CR/LF/NUL bytes so untrusted filenames can never inject new lines into $GITHUB_OUTPUT.
+func sanitizeGitHubOutputValue(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return ' '
+		}
+		return r
+	}, s)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/verify"
@@ -30,15 +31,20 @@ type Event struct {
 	ToolInput      map[string]any `json:"tool_input"`
 	FilePath       string         `json:"file_path"`
 	Command        string         `json:"command"`
+	SessionID      string         `json:"session_id"`
+	ConversationID string         `json:"conversation_id"`
 	StopHookActive bool           `json:"stop_hook_active"`
 	LoopCount      int            `json:"loop_count"` // Cursor stop hook loop counter!
+	Agent          string         `json:"-"`          // Populated from CLI `--agent` flag
 }
 
 // Decision is the sub-20ms deterministic outcome of a hook invocation.
+// Returns RuleIDs cleanly so Layer 8 cmd/loup can record telemetry without hooks importing analytics!
 type Decision struct {
 	Blocked    bool
-	Message    string // Emitted to stderr when Blocked == true
-	StdoutJSON string // Optional structured advisory JSON for stdout on exit 0 (Claude/Codex additionalContext)
+	Message    string   // Emitted to stderr when Blocked == true
+	StdoutJSON string   // Optional structured JSON for stdout on exit 0 (updatedInput / additionalContext)
+	RuleIDs    []string // Triggered blocker rule IDs for telemetry
 }
 
 var (
@@ -153,23 +159,29 @@ func isDestructiveRM(cmdStr string) bool {
 }
 
 // HandlePre enforces sub-20ms PreToolUse guardrails:
-// 1. Blocks destructive shell commands (flag-order agnostic `rm`, git global flags, `--no-verify`, snapshot flags) while ALLOWING `--force-with-lease`.
-// 2. Blocks editing/shell-writing protected Loup policy/rule files when uncommitted (including untracked!) code edits exist.
-// 3. Optionally checks ALL newly installed packages across chained commands when `phantom_package_check = true` & not offline.
+// 1. Blocks destructive shell commands, policy tampering, and opt-in slopsquatting 404s.
+// 2. Transparently rewrites noisy test/build commands into `loup wrap -- ...` (for compatible agents, WITHOUT permissionDecision!).
+// 3. Injects session-deduplicated JIT invariants (additionalContext) on Edit/Write with 0 AGENTS.md rules!
 func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, httpClient *http.Client, endpoints verify.RegistryEndpoints) Decision {
+	return HandlePreWithLookPath(ctx, repo, cfg, ev, httpClient, endpoints, nil)
+}
+
+// HandlePreWithLookPath is the testable entry point allowing lookPath injection for AutoWrapCommand.
+func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, httpClient *http.Client, endpoints verify.RegistryEndpoints, lookPath func(string) (string, error)) Decision {
 	if cmdStr := strings.TrimSpace(ev.ExtractCommand()); cmdStr != "" {
 		if isDestructiveRM(cmdStr) {
-			return Decision{Blocked: true, Message: "loup hook pre [BLOCK]: Refusing destructive recursive delete (`rm -rf`) targeting root/home/parent path"}
+			return Decision{Blocked: true, Message: "loup hook pre [BLOCK]: Refusing destructive recursive delete (`rm -rf`) targeting root/home/parent path", RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}}
 		}
 		for _, p := range dangerousCmdPatterns {
 			if p.re.MatchString(cmdStr) {
-				return Decision{Blocked: true, Message: "loup hook pre [BLOCK]: " + p.reason}
+				return Decision{Blocked: true, Message: "loup hook pre [BLOCK]: " + p.reason, RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}}
 			}
 		}
 		if shellPolicyWriteRe.MatchString(cmdStr) && hasDirtyCodeFiles(ctx, repo) {
 			return Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.",
+				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 			}
 		}
 		if cfg.Verify.PhantomPackageCheck && !cfg.IsOffline() {
@@ -180,9 +192,20 @@ func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Ev
 							return Decision{
 								Blocked: true,
 								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).", pi.ecosystem, pkg),
+								RuleIDs: []string{"PHANTOM_PACKAGE_404"},
 							}
 						}
 					}
+				}
+			}
+		}
+		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks!
+		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
+		if cfg.Hooks.AutoWrap && !runInBg {
+			if wrapped, ok := AutoWrapCommand(cmdStr, ev.Agent, lookPath); ok {
+				return Decision{
+					Blocked:    false,
+					StdoutJSON: buildPreAutoWrapJSON(wrapped),
 				}
 			}
 		}
@@ -195,6 +218,16 @@ func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Ev
 				return Decision{
 					Blocked: true,
 					Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.", rel, dirtyCode),
+					RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
+				}
+			}
+		}
+		// Just-in-Time invariant injection (session-deduped, <= 250 tokens, 0 AGENTS.md rules!)
+		if rel != "" && cfg.Hooks.JITContext {
+			if jit := buildPreEditJITContext(ctx, repo, ev, rel); jit != "" {
+				return Decision{
+					Blocked:    false,
+					StdoutJSON: buildHookAdditionalContextJSON("PreToolUse", jit),
 				}
 			}
 		}
@@ -279,6 +312,47 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 				hf, _ = parser.ParseFile(rel, headBytes)
 				pairs = []verify.FilePair{{Path: rel, Base: bf, Head: hf}}
 				findings = append(findings, verify.CheckASTIntegrity(pairs)...)
+
+				// Fast bounded-cache check (<= 512 KiB compressed, <= 500 files, excluding stale `rel`):
+				// LSH clone hints + signature-change caller/test JIT notice!
+				cachedFiles := loadBoundedPostFacts(repo, parser, rel)
+				if len(cachedFiles) > 0 {
+					findings = append(findings, verify.CheckCloneReuseHints(pairs, cachedFiles)...)
+					if cfg.Hooks.JITContext {
+						if changedSyms := detectExportedSignatureDelta(bf, hf); len(changedSyms) > 0 {
+							graphFiles := cachedFiles
+							if hf != nil {
+								graphFiles = append(append([]*astcore.FileFacts(nil), cachedFiles...), hf)
+							}
+							g := graph.Build(repo.TopLevel, graphFiles)
+							deps := g.DirectDependents(rel)
+							paired := graph.FindPairedTests(g, graphFiles, nil, []string{rel})
+							if len(deps) > 0 || len(paired) > 0 {
+								var parts []string
+								if len(deps) > 0 {
+									if len(deps) > 5 {
+										deps = append(deps[:5:5], fmt.Sprintf("+%d", len(deps)-5))
+									}
+									parts = append(parts, "direct dependents: ["+strings.Join(deps, ", ")+"]")
+								}
+								if len(paired) > 0 {
+									if len(paired) > 4 {
+										paired = append(paired[:4:4], fmt.Sprintf("+%d", len(paired)-4))
+									}
+									parts = append(parts, "paired tests: ["+strings.Join(paired, ", ")+"]")
+								}
+								findings = append(findings, model.Finding{
+									RuleID:   "SIGNATURE_CHANGED_IMPACT",
+									Category: "code-health",
+									Severity: model.SevAdvisory,
+									File:     rel,
+									Line:     1,
+									Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
+								})
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -292,6 +366,7 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 	})
 
 	var blockers []string
+	var blockerIDs []string
 	var advisories []string
 	for _, f := range final {
 		if f.OverriddenBy != "" {
@@ -303,6 +378,7 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		}
 		if f.Severity == model.SevBlocker {
 			blockers = append(blockers, line)
+			blockerIDs = append(blockerIDs, f.RuleID)
 		} else {
 			advisories = append(advisories, line)
 		}
@@ -314,29 +390,35 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		return Decision{
 			Blocked: true,
 			Message: "loup hook post [BLOCK]:\n" + strings.Join(blockers, "\n"),
+			RuleIDs: blockerIDs,
 		}
 	}
 	if len(supp) > 0 && len(advisories) == 0 {
 		advisories = append(advisories, fmt.Sprintf("[ADVISORY] SUPPRESSION_ADDED in %s — avoid adding linter/type suppressions unless justified", rel))
 	}
 	if len(advisories) > 0 {
-		note := "loup hook post [NOTE]: " + advisories[0]
-		payload, _ := json.Marshal(map[string]any{
-			"hookSpecificOutput": map[string]any{
-				"additionalContext": note,
-			},
-		})
+		shown := advisories
+		if len(shown) > 3 {
+			shown = shown[:3]
+		}
+		note := "loup hook post [NOTE]:\n" + strings.Join(shown, "\n")
 		return Decision{
 			Blocked:    false,
-			StdoutJSON: string(payload),
+			StdoutJSON: buildHookAdditionalContextJSON("PostToolUse", note),
 		}
 	}
 	return Decision{}
 }
 
-// HandleStop runs `verify.Run` on the dirty working tree before the agent finishes.
+// HandleStop runs full `verify.Run` (with cached Graph & RepoFiles so boundary_deny, clones & cross-file cheats all run!)
+// on the dirty working tree before the agent finishes.
 // Strictly honors BOTH Claude/Codex `stop_hook_active` AND Cursor `loop_count > 0` to prevent infinite agent stop loops!
 func HandleStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
+	return HandleStopWithGraph(ctx, repo, cfg, parser, nil, nil, ev)
+}
+
+// HandleStopWithGraph passes the pre-indexed Graph and RepoFiles (parsed with HEAD-trusted parser) into verify.Run.
+func HandleStopWithGraph(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, ev Event) Decision {
 	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil {
 		return Decision{}
 	}
@@ -344,30 +426,42 @@ func HandleStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 	if err != nil || len(changes) == 0 {
 		return Decision{}
 	}
-	customRules, _ := rules.LoadDir(repo.TopLevel)
+	return HandleStopWithChanges(ctx, repo, cfg, parser, g, repoFiles, changes, ev)
+}
+
+// HandleStopWithChanges avoids duplicate DiffWorkingTree calls and loads custom rules strictly from committed HEAD!
+func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, changes []gitrepo.FileChange, ev Event) Decision {
+	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
+		return Decision{}
+	}
+	customRules := loadHeadRules(ctx, repo)
 	headSHA, _ := repo.HeadSHA(ctx)
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:     "HEAD",
 		CurrentSHA:  headSHA,
 		Config:      cfg,
 		CustomRules: customRules,
+		Graph:       g,
+		RepoFiles:   repoFiles,
 	})
 	if err != nil || rep == nil || rep.BlockerCount == 0 {
 		return Decision{}
 	}
 	var lines []string
+	var ruleIDs []string
 	for _, f := range rep.Findings {
 		if f.OverriddenBy != "" || f.Severity != model.SevBlocker {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("  [BLOCKER] %s %s:%d — %s", f.RuleID, f.File, f.Line, f.Message))
-		if len(lines) >= 6 {
-			break
+		ruleIDs = append(ruleIDs, f.RuleID)
+		if len(lines) < 6 {
+			lines = append(lines, fmt.Sprintf("  [BLOCKER] %s %s:%d — %s", f.RuleID, f.File, f.Line, f.Message))
 		}
 	}
 	return Decision{
 		Blocked: true,
 		Message: fmt.Sprintf("loup hook stop [BLOCK]: %d blocker(s) remain in working tree — fix before completing:\n%s", rep.BlockerCount, strings.Join(lines, "\n")),
+		RuleIDs: ruleIDs,
 	}
 }
 

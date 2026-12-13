@@ -10,9 +10,12 @@ const (
 	ExitRuntimeError   = 3
 )
 
-// CacheSchemaVersion bumps whenever the on-disk CBOR cache format changes.
+// CacheSchemaVersion bumps whenever the on-disk CBOR facts cache format changes.
 // Older caches are silently rebuilt rather than failing.
-const CacheSchemaVersion = 2
+const CacheSchemaVersion = 3
+
+// DocsCacheSchemaVersion bumps whenever the on-disk CBOR docs/KB cache format changes.
+const DocsCacheSchemaVersion = 1
 
 // NodeKind classifies nodes in the export-only CSR graph.
 type NodeKind uint8
@@ -77,20 +80,48 @@ const (
 
 // DocSection represents a single heading section inside a Markdown document.
 type DocSection struct {
-	ID             string         `json:"id"`
-	SourceFile     string         `json:"source_file"`
-	Heading        string         `json:"heading"`
-	StartLine      int            `json:"start_line"`
-	EndLine        int            `json:"end_line"`
-	Kind           DocSectionKind `json:"kind"`
-	InferredScopes []string       `json:"inferred_scopes,omitzero"`
-	ExplicitScopes []string       `json:"explicit_scopes,omitzero"`
-	ReferencedSyms []string       `json:"referenced_syms,omitzero"`
-	ReferencedPath []string       `json:"referenced_paths,omitzero"`
-	ReferencedCLIs []string       `json:"referenced_clis,omitzero"`
-	TokenCount     int            `json:"token_count"`
-	ContentHash    string         `json:"content_hash"`
-	Body           string         `json:"-"`
+	ID             string         `cbor:"1,keyasint" json:"id"`
+	SourceFile     string         `cbor:"2,keyasint" json:"source_file"`
+	Heading        string         `cbor:"3,keyasint" json:"heading"`
+	StartLine      int            `cbor:"4,keyasint" json:"start_line"`
+	EndLine        int            `cbor:"5,keyasint" json:"end_line"`
+	Kind           DocSectionKind `cbor:"6,keyasint" json:"kind"`
+	InferredScopes []string       `cbor:"7,keyasint,omitempty" json:"inferred_scopes,omitzero"`
+	ExplicitScopes []string       `cbor:"8,keyasint,omitempty" json:"explicit_scopes,omitzero"`
+	ReferencedSyms []string       `cbor:"9,keyasint,omitempty" json:"referenced_syms,omitzero"`
+	ReferencedPath []string       `cbor:"10,keyasint,omitempty" json:"referenced_paths,omitzero"`
+	ReferencedCLIs []string       `cbor:"11,keyasint,omitempty" json:"referenced_clis,omitzero"`
+	Links          []string       `cbor:"12,keyasint,omitempty" json:"links,omitzero"`
+	Tags           []string       `cbor:"13,keyasint,omitempty" json:"tags,omitzero"`
+	Status         string         `cbor:"14,keyasint,omitempty" json:"status,omitzero"`
+	NoteID         string         `cbor:"15,keyasint,omitempty" json:"note_id,omitzero"`
+	TokenCount     int            `cbor:"16,keyasint" json:"token_count"`
+	ContentHash    string         `cbor:"17,keyasint" json:"content_hash"`
+	Body           string         `cbor:"18,keyasint,omitempty" json:"-"`
+}
+
+// KBNote represents a zero-config or frontmatter-annotated Obsidian-style knowledge note
+// (e.g. docs/kb/*.md or docs/adr/*.md). Lives in Layer 0 so Layer 3 graph can attach notes
+// cleanly without importing Layer 4 docindex.
+type KBNote struct {
+	ID            string   `cbor:"1,keyasint" json:"id"`
+	File          string   `cbor:"2,keyasint" json:"file"`
+	Title         string   `cbor:"3,keyasint" json:"title"`
+	Summary       string   `cbor:"4,keyasint,omitempty" json:"summary,omitzero"`
+	Status        string   `cbor:"5,keyasint" json:"status"` // active | deprecated | superseded | archival
+	AppliesPaths  []string `cbor:"6,keyasint,omitempty" json:"applies_paths,omitzero"`
+	AppliesSyms   []string `cbor:"7,keyasint,omitempty" json:"applies_symbols,omitzero"`
+	AppliesRoutes []string `cbor:"8,keyasint,omitempty" json:"applies_routes,omitzero"`
+	AppliesTables []string `cbor:"9,keyasint,omitempty" json:"applies_tables,omitzero"`
+	AppliesEnv    []string `cbor:"10,keyasint,omitempty" json:"applies_env,omitzero"`
+	Tags          []string `cbor:"11,keyasint,omitempty" json:"tags,omitzero"`
+	Links         []string `cbor:"12,keyasint,omitempty" json:"links,omitzero"`
+	Backlinks     []string `cbor:"-" json:"backlinks,omitzero"` // computed O(N) in memory on load (never stale!)
+	TokenCount      int      `cbor:"13,keyasint" json:"token_count"`
+	ContentHash     string   `cbor:"14,keyasint" json:"content_hash"`
+	Body            string   `cbor:"15,keyasint,omitempty" json:"-"`
+	ExplicitApplies bool     `cbor:"16,keyasint,omitempty" json:"-"` // true when applies_to came from explicit YAML frontmatter (not backtick inference)
+	ParseError      string   `cbor:"17,keyasint,omitempty" json:"parse_error,omitzero"`
 }
 
 // Severity levels for verification findings.
@@ -106,7 +137,8 @@ type Finding struct {
 	RuleID       string   `json:"rule_id"`
 	Category     string   `json:"category"` // test-integrity | prod-integrity | doc-integrity | agent-sec | custom-rule | parse-degradation
 	Severity     Severity `json:"severity"`
-	HardBlocker  bool     `json:"hard_blocker,omitzero"` // true => inline // loup:allow is rejected
+	HardBlocker  bool     `json:"hard_blocker,omitzero"`  // true => inline // loup:allow is rejected
+	AdvisoryOnly bool     `json:"advisory_only,omitzero"` // true => verify.blockers="strict" never promotes to blocker
 	File         string   `json:"file"`
 	Line         int      `json:"line"`
 	EndLine      int      `json:"end_line,omitzero"`
@@ -181,6 +213,9 @@ type CommitRunEvent struct {
 	BlastRadiusNodes    int                  `json:"blast_radius,omitzero"`
 	DigestRawLines      int                  `json:"digest_raw,omitzero"`
 	DigestOutLines      int                  `json:"digest_out,omitzero"`
+	Source              string               `json:"src,omitzero"`          // check | ci | wrap | digest | hook
+	TokensSavedEst      int                  `json:"tokens_saved,omitzero"` // Estimated tokens saved via wrap/digest/ctx
+	HookBlocked         int                  `json:"hook_blocked,omitzero"` // Count of pre-CI hook blocks
 }
 
 // Evidence provides transparent statistical grounding for tuning proposals.
@@ -200,4 +235,7 @@ type TuningProposal struct {
 	HumanAction string    `json:"human_action"`
 	RulePatch   *RuleSpec `json:"rule_patch,omitzero"`
 	TargetFiles []string  `json:"target_files,omitzero"`
+	Applicable  bool      `json:"applicable,omitzero"` // true ONLY when `loup tune --apply <id>` can safely auto-apply
+	DiffPatch   string    `json:"diff_patch,omitzero"` // optional unified diff preview for safe manual edits
+	RuleTarget  string    `json:"rule_target,omitzero"` // rule ID targeted by prune_dead_rule / downgrade_noisy_rule
 }

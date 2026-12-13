@@ -47,6 +47,15 @@ type ImportSpec struct {
 	Line   int    `cbor:"3,keyasint"`
 }
 
+// CallSite records a single function or qualified package call with argument count and spread info.
+type CallSite struct {
+	Qualifier string `cbor:"1,keyasint,omitempty"` // e.g. "auth" in auth.Verify(x)
+	Callee    string `cbor:"2,keyasint"`           // e.g. "Verify"
+	ArgCount  int    `cbor:"3,keyasint"`
+	HasSpread bool   `cbor:"4,keyasint,omitempty"` // true for ..., *args, **kwargs, or nested call forwarding f(g())
+	Line      int    `cbor:"5,keyasint"`
+}
+
 // SymbolDecl represents a declared function, method, class, or exported type/const.
 type SymbolDecl struct {
 	Name       string     `cbor:"1,keyasint"`
@@ -60,7 +69,13 @@ type SymbolDecl struct {
 	HasBodySig bool       `cbor:"9,keyasint"`
 	Calls      []string   `cbor:"10,keyasint,omitempty"`
 	// For test helpers (testutil/conftest): counts of hard-fail calls (t.Fatal/t.Error/assert/raise).
-	HelperFailCalls int `cbor:"11,keyasint,omitempty"`
+	HelperFailCalls     int        `cbor:"11,keyasint,omitempty"`
+	MinArgs             int        `cbor:"12,keyasint,omitempty"`
+	MaxArgs             int        `cbor:"13,keyasint,omitempty"` // -1 means variadic / unbounded
+	HasArity            bool       `cbor:"14,keyasint,omitempty"`
+	CallSites           []CallSite `cbor:"15,keyasint,omitempty"`
+	CognitiveComplexity int        `cbor:"16,keyasint,omitempty"`
+	MaxNesting          int        `cbor:"17,keyasint,omitempty"`
 }
 
 // TestCaseAST captures a single test function or table-driven/parametrized subcase.

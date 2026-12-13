@@ -1,0 +1,373 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/docindex"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/verify"
+)
+
+// trustedKBDirsFromRef reads docs.kb_dirs strictly from baseRef loup.toml when present,
+// preventing a PR from redefining kb_dirs to drop active KB checks in CI!
+func trustedKBDirsFromRef(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallback []string) []string {
+	if repo != nil && baseRef != "" {
+		if raw, err := repo.ShowFile(ctx, baseRef, config.DefaultFileName); err == nil && len(raw) > 0 {
+			baseCfg := config.Default()
+			if toml.Unmarshal(raw, &baseCfg) == nil {
+				config.NormalizeAndApplyEnv(&baseCfg)
+				if baseCfg.Validate() == nil && len(baseCfg.Docs.KBDirs) > 0 {
+					return baseCfg.Docs.KBDirs
+				}
+			}
+		}
+	}
+	if len(fallback) == 0 {
+		return docindex.DefaultKBDirs
+	}
+	return fallback
+}
+
+// indexDocs parses & caches all retrievable Markdown docs + KB notes into <git-dir>/loup/docs.cbor.zst,
+// keyed by Git Blob OID for clean files and SHA-256 for dirty files (0 mtime heuristics!).
+// Recomputes KBNote.Backlinks in memory in O(N) on every load.
+func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, workingFiles []string) ([]model.KBNote, []model.DocSection) {
+	if repo == nil {
+		return nil, nil
+	}
+	if len(workingFiles) == 0 {
+		var err error
+		workingFiles, err = repo.ListWorkingFiles(ctx)
+		if err != nil {
+			return nil, nil
+		}
+	}
+	kbDirs := cfg.Docs.KBDirs
+	cache := docindex.LoadDocsCache(repo.CacheDir(), kbDirs)
+	blobOIDs, _ := repo.ListBlobOIDs(ctx)
+	dirtyMap, dirtyErr := repo.DirtyPaths(ctx)
+	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
+
+	activeKeys := make(map[string]bool)
+	cacheDirty := false
+	var notes []model.KBNote
+	var sections []model.DocSection
+
+	for _, rel := range workingFiles {
+		if !docindex.IsRetrievableDoc(rel) {
+			continue
+		}
+		var key string
+		var entry *docindex.CachedDocFile
+		if canUseBlobOID && !dirtyMap[rel] {
+			if oid, ok := blobOIDs[rel]; ok && oid != "" {
+				key = docindex.BlobCacheKey(rel, oid)
+				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
+					entry = cached
+				}
+			}
+		}
+		if entry == nil {
+			raw, err := repo.ReadWorkingFile(rel)
+			if err != nil || len(raw) == 0 || len(raw) > 2*1024*1024 {
+				continue
+			}
+			if key == "" {
+				key = docindex.ContentCacheKey(rel, raw)
+			}
+			if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
+				entry = cached
+			} else {
+				secs := docindex.ParseMarkdown(rel, raw)
+				var notePtr *model.KBNote
+				if n, ok := docindex.ParseKBNote(rel, raw, kbDirs); ok {
+					nCopy := n
+					notePtr = &nCopy
+				}
+				entry = &docindex.CachedDocFile{
+					Sections: secs,
+					Note:     notePtr,
+				}
+				cache.ByContentKey[key] = entry
+				cacheDirty = true
+			}
+		}
+		activeKeys[key] = true
+		sections = append(sections, entry.Sections...)
+		if entry.Note != nil {
+			notes = append(notes, *entry.Note)
+		}
+	}
+
+	if cacheDirty || len(cache.ByContentKey) > len(activeKeys) {
+		cache.Prune(activeKeys)
+		_ = cache.Save(repo.CacheDir())
+	}
+
+	docindex.ComputeBacklinks(notes)
+	return notes, sections
+}
+
+// indexDocsAtRef parses retrievable Markdown docs + KB notes strictly from a committed git ref (CI snapshot).
+func indexDocsAtRef(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ref string) ([]model.KBNote, []model.DocSection) {
+	if repo == nil || ref == "" {
+		return nil, nil
+	}
+	treeFiles, err := repo.ListTreeFiles(ctx, ref, "")
+	if err != nil {
+		return nil, nil
+	}
+	var mdPaths, specs []string
+	for _, rel := range treeFiles {
+		if !docindex.IsRetrievableDoc(rel) {
+			continue
+		}
+		mdPaths = append(mdPaths, rel)
+		specs = append(specs, ref+":"+rel)
+	}
+	if len(mdPaths) == 0 {
+		return nil, nil
+	}
+	blobs, bErr := repo.BatchShowFiles(ctx, specs)
+	var notes []model.KBNote
+	var sections []model.DocSection
+	for _, rel := range mdPaths {
+		var raw []byte
+		if bErr == nil && blobs != nil {
+			raw = blobs[ref+":"+rel]
+		} else {
+			raw, _ = repo.ShowFile(ctx, ref, rel)
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		sections = append(sections, docindex.ParseMarkdown(rel, raw)...)
+		if n, ok := docindex.ParseKBNote(rel, raw, cfg.Docs.KBDirs); ok {
+			notes = append(notes, n)
+		}
+	}
+	docindex.ComputeBacklinks(notes)
+	return notes, sections
+}
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+func cmdKB(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: loup kb <new <slug> [--for <path|symbol|route>] | list [--tag <t>] [--format text|json] | check [--format text|json]>")
+		return model.ExitRuntimeError
+	}
+
+	switch args[0] {
+	case "new":
+		fs := flag.NewFlagSet("kb new", flag.ContinueOnError)
+		titleFlag := fs.String("title", "", "Optional note title (defaults to title-cased slug)")
+		var forTargets multiStringFlag
+		fs.Var(&forTargets, "for", "Anchor path, file#Symbol, or route (repeatable)")
+		var flagArgs, posArgs []string
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				posArgs = append(posArgs, args[i+1:]...)
+				break
+			}
+			if strings.HasPrefix(a, "-") && a != "-" {
+				flagArgs = append(flagArgs, a)
+				if (a == "--for" || a == "-for" || a == "--title" || a == "-title") && i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
+			} else {
+				posArgs = append(posArgs, a)
+			}
+		}
+		if err := fs.Parse(flagArgs); err != nil {
+			return model.ExitRuntimeError
+		}
+		posArgs = append(posArgs, fs.Args()...)
+		if len(posArgs) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: loup kb new <slug> [--for <path|symbol|route>]")
+			return model.ExitRuntimeError
+		}
+		slug := sanitizeKBSlug(posArgs[0])
+		if slug == "" {
+			fmt.Fprintf(os.Stderr, "loup kb new: invalid slug %q\n", posArgs[0])
+			return model.ExitRuntimeError
+		}
+		repo, cfg, err := openRepoAndConfig(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb new: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		kbDir := "docs/kb"
+		if len(cfg.Docs.KBDirs) > 0 && strings.TrimSpace(cfg.Docs.KBDirs[0]) != "" {
+			kbDir = strings.Trim(strings.ReplaceAll(filepath.ToSlash(cfg.Docs.KBDirs[0]), `\`, "/"), "/")
+		}
+		outPath := filepath.Clean(filepath.Join(repo.TopLevel, filepath.FromSlash(kbDir), slug+".md"))
+		if relCheck, rErr := filepath.Rel(repo.TopLevel, outPath); rErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+			fmt.Fprintf(os.Stderr, "loup kb new: refusing to write outside repository: %q\n", outPath)
+			return model.ExitRuntimeError
+		}
+		if _, err := os.Stat(outPath); err == nil {
+			fmt.Fprintf(os.Stderr, "loup kb new: note already exists at %s/%s.md\n", kbDir, slug)
+			return model.ExitRuntimeError
+		}
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb new: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		title := cmp.Or(strings.TrimSpace(*titleFlag), titleFromSlug(slug))
+		content := docindex.RenderKBTemplate(slug, title, forTargets)
+		if err := os.WriteFile(outPath, []byte(content), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb new: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup kb new: created %s/%s.md\n", kbDir, slug)
+		return model.ExitOK
+
+	case "list":
+		fs := flag.NewFlagSet("kb list", flag.ContinueOnError)
+		tagFilter := fs.String("tag", "", "Filter notes by tag")
+		format := fs.String("format", "text", "Output format: text | json")
+		if err := fs.Parse(args[1:]); err != nil {
+			return model.ExitRuntimeError
+		}
+		if err := validateFormat(*format, "text", "json"); err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		repo, cfg, err := openRepoAndConfig(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		notes, _ := indexDocs(ctx, repo, cfg, nil)
+		if *tagFilter != "" {
+			want := strings.ToLower(strings.TrimSpace(*tagFilter))
+			var filtered []model.KBNote
+			for _, n := range notes {
+				if slices.Contains(n.Tags, want) {
+					filtered = append(filtered, n)
+				}
+			}
+			notes = filtered
+		}
+		slices.SortFunc(notes, func(a, b model.KBNote) int { return cmp.Compare(a.File, b.File) })
+		if *format == "json" {
+			if err := writeJSON(notes); err != nil {
+				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			return model.ExitOK
+		}
+		if len(notes) == 0 {
+			fmt.Println("loup kb list: 0 knowledge notes found (create one with `loup kb new <slug>`).")
+			return model.ExitOK
+		}
+		fmt.Printf("=== LOUP KNOWLEDGE BASE (%d note(s)) ===\n", len(notes))
+		for _, n := range notes {
+			tagStr := ""
+			if len(n.Tags) > 0 {
+				tagStr = " [" + strings.Join(n.Tags, ", ") + "]"
+			}
+			blStr := ""
+			if len(n.Backlinks) > 0 {
+				blStr = fmt.Sprintf(" <- %d backlink(s)", len(n.Backlinks))
+			}
+			fmt.Printf("  %-10s %-28s %s (%s, ~%d tok)%s%s\n", "["+n.Status+"]", n.ID, n.Title, n.File, n.TokenCount, tagStr, blStr)
+		}
+		return model.ExitOK
+
+	case "check":
+		fs := flag.NewFlagSet("kb check", flag.ContinueOnError)
+		format := fs.String("format", "text", "Output format: text | json")
+		if err := fs.Parse(args[1:]); err != nil {
+			return model.ExitRuntimeError
+		}
+		if err := validateFormat(*format, "text", "json"); err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb check: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		repo, cfg, err := openRepoAndConfig(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb check: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		files, _, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+		notes, _ := indexDocs(ctx, repo, cfg, workingFiles)
+		rawFindings := verify.CheckKBIntegrity(notes, files, workingFiles, nil)
+		headSHA, _ := repo.HeadSHA(ctx)
+		findings := verify.FinalizeFindings(rawFindings, nil, verify.Options{
+			BaseRef:    "HEAD",
+			CurrentSHA: headSHA,
+			Config:     cfg,
+		})
+
+		if *format == "json" {
+			if err := writeJSON(findings); err != nil {
+				fmt.Fprintf(os.Stderr, "loup kb check: %v\n", err)
+				return model.ExitRuntimeError
+			}
+		} else if len(findings) == 0 {
+			fmt.Printf("loup kb check: PASS (%d note(s) verified, 0 broken links)\n", len(notes))
+		} else {
+			fmt.Printf("loup kb check: %d issue(s) across %d note(s):\n", len(findings), len(notes))
+			for _, f := range findings {
+				fmt.Printf("  [%s] %s %s:%d — %s\n", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, f.Message)
+			}
+		}
+		for _, f := range findings {
+			if f.Severity == model.SevBlocker {
+				return model.ExitBlocker
+			}
+		}
+		return model.ExitOK
+
+	default:
+		fmt.Fprintf(os.Stderr, "loup kb: unknown subcommand %q (expected new | list | check)\n", args[0])
+		return model.ExitRuntimeError
+	}
+}
+
+func sanitizeKBSlug(s string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if (r == '-' || r == '_' || r == ' ') && !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func titleFromSlug(slug string) string {
+	parts := strings.Split(slug, "-")
+	for i, p := range parts {
+		if len(p) > 0 {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return strings.Join(parts, " ")
+}

@@ -15,6 +15,8 @@
 | `internal/gitrepo` | — | Auto-discovered module domain |
 | `internal/graph` | — | Export-only CSR dependency graph, polyglot resolver, PageRank centrality, and CBOR cache |
 | `internal/hooks` | — | Universal sub-20ms agent native hook bridge (Claude Code, Codex CLI, Cursor, OpenCode) |
+| `internal/layout` | — | Auto-discovered module domain |
+| `internal/mapgen` | — | Auto-discovered module domain |
 | `internal/model` | — | Auto-discovered module domain |
 | `internal/review` | — | Auto-discovered module domain |
 | `internal/rules` | — | Auto-discovered module domain |

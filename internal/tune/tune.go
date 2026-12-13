@@ -89,12 +89,18 @@ func Dismiss(repoRoot, id, reason string, ttlDays int) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(p, raw, 0o644)
+	return writeFileAtomic(p, raw)
 }
 
 // GenerateProposals produces strictly deterministic, non-flaky Zero-Rule Self-Tuning proposals
 // improving BOTH the repository and Loup itself (NEVER adds prose rules to AGENTS.md!).
 func GenerateProposals(repoRoot string, rep *analytics.FullReport, activeRules []model.RuleSpec, now time.Time) []model.TuningProposal {
+	return GenerateProposalsWithGraph(repoRoot, rep, activeRules, nil, nil, now)
+}
+
+// GenerateProposalsWithGraph extends GenerateProposals with Shared-Foundation `add_boundary`,
+// zero-match-scope `prune_dead_rule`, and `downgrade_noisy_rule` proposals.
+func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, activeRules []model.RuleSpec, g *graph.Graph, workingFiles []string, now time.Time) []model.TuningProposal {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -131,15 +137,36 @@ func GenerateProposals(repoRoot string, rep *analytics.FullReport, activeRules [
 		})
 	}
 
-	// 2. Dead rule pruning (prevents rule graveyard!)
+	// 2. Dead rule pruning (ONLY auto-generated `analytics:*` rules OR rules whose scope matches 0 repo files —
+	//    NEVER suggests deleting healthy hand-written `boundary_deny` invariants!)
+	ruleByID := make(map[string]model.RuleSpec, len(activeRules))
+	for _, r := range activeRules {
+		ruleByID[r.ID] = r
+	}
 	if rep.Runs != nil && rep.Runs.TotalRuns >= 20 {
 		for _, rh := range rep.Runs.RuleHealth {
 			if strings.HasPrefix(rh.RuleID, "CUSTOM:") && rh.DeadFor90Days {
 				ruleName := strings.TrimPrefix(rh.RuleID, "CUSTOM:")
+				spec, hasSpec := ruleByID[ruleName]
+				if !hasSpec {
+					continue // Already deleted from .loup/rules/ -> never emit ghost prune proposals!
+				}
+				isAuto := strings.HasPrefix(spec.Origin, "analytics:")
+				matchesZero := false
+				if len(workingFiles) > 0 {
+					matchesZero = ruleMatchesZeroFiles(spec, workingFiles)
+				} else if repoRoot != "" {
+					matchesZero = ruleMatchesZeroFilesInRoot(spec, repoRoot)
+				}
+				if !isAuto && !matchesZero {
+					continue // Healthy hand-authored invariant with 0 violations = WORKING AS INTENDED!
+				}
 				add(model.TuningProposal{
-					ID:    "prune-dead-" + slug(ruleName),
-					Kind:  "prune_dead_rule",
-					Title: fmt.Sprintf("Remove dead custom rule %q (0 triggers in 90 days)", ruleName),
+					ID:         "prune-dead-" + slug(ruleName),
+					Kind:       "prune_dead_rule",
+					Title:      fmt.Sprintf("Remove dead custom rule %q (0 triggers in 90 days)", ruleName),
+					RuleTarget: ruleName,
+					Applicable: isAuto,
 					Evidence: model.Evidence{
 						SampleSize:      rep.Runs.TotalRuns,
 						RecurrenceCount: 0,
@@ -149,6 +176,35 @@ func GenerateProposals(repoRoot string, rep *analytics.FullReport, activeRules [
 					HumanAction: "Delete unused rule from .loup/rules/ to keep verification lean.",
 				})
 			}
+		}
+	}
+
+	// 2b. Downgrade noisy non-HardBlocker custom rules (>=5 fires & >=50% override rate!)
+	if rep.Runs != nil {
+		for _, rh := range rep.Runs.RuleHealth {
+			if !strings.HasPrefix(rh.RuleID, "CUSTOM:") || rh.FiredCount < 5 || rh.OverriddenCount*2 < rh.FiredCount {
+				continue
+			}
+			ruleName := strings.TrimPrefix(rh.RuleID, "CUSTOM:")
+			spec, ok := ruleByID[ruleName]
+			if !ok || spec.Severity != model.SevBlocker {
+				continue
+			}
+			isAuto := strings.HasPrefix(spec.Origin, "analytics:")
+			add(model.TuningProposal{
+				ID:         "downgrade-noisy-" + slug(ruleName),
+				Kind:       "downgrade_noisy_rule",
+				Title:      fmt.Sprintf("Downgrade noisy rule %q to advisory (%d/%d overridden)", ruleName, rh.OverriddenCount, rh.FiredCount),
+				RuleTarget: ruleName,
+				Applicable: isAuto,
+				Evidence: model.Evidence{
+					SampleSize:      rh.FiredCount,
+					RecurrenceCount: rh.OverriddenCount,
+					WindowDays:      90,
+					MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, rh.FiredCount),
+				},
+				HumanAction: fmt.Sprintf("Change severity = \"advisory\" for rule %q in .loup/rules/.", ruleName),
+			})
 		}
 	}
 
@@ -206,9 +262,15 @@ func GenerateProposals(repoRoot string, rep *analytics.FullReport, activeRules [
 						},
 					},
 				},
+				Applicable:  true,
 				TargetFiles: []string{cc.FileA, cc.FileB},
 			})
 		}
+	}
+
+	// 3b. Shared Foundations `add_boundary` protection (max 2 advisory proposals, fan-in >= 3 & 0 outgoing edges!)
+	for _, p := range inferSharedFoundationBoundaries(g, activeRules) {
+		add(p)
 	}
 
 	// 4. Rework Hotspots (14-Day Code Survival >= 30% with meaningful sample)
@@ -279,6 +341,7 @@ func DetectRedundantProse(repoRoot string, activeRules []model.RuleSpec) []model
 						},
 						HumanAction: fmt.Sprintf("Delete redundant instruction in %s#L%d-L%d — already enforced deterministically by .loup/rules/.", docName, sec.StartLine, sec.EndLine),
 						TargetFiles: []string{docName},
+						DiffPatch:   buildSectionDeleteDiff(docName, string(raw), sec.StartLine, sec.EndLine),
 					})
 				}
 			}
@@ -302,6 +365,7 @@ func DetectRedundantProse(repoRoot string, activeRules []model.RuleSpec) []model
 							},
 							HumanAction: fmt.Sprintf("Remove prose duplicating %s in %s#L%d-L%d — linter enforces it deterministically.", lt.rule, docName, sec.StartLine, sec.EndLine),
 							TargetFiles: []string{docName},
+							DiffPatch:   buildSectionDeleteDiff(docName, string(raw), sec.StartLine, sec.EndLine),
 						})
 					}
 				}
@@ -321,10 +385,11 @@ func detectConfiguredLinterTokens(repoRoot string) []linterRuleToken {
 		file   string
 		tokens []string
 	}
+	// Only unambiguous, tool-qualified linter rule IDs (NO generic English words like `unused`, `UP`, `SIM`!)
 	probes := []probe{
-		{file: ".golangci.yml", tokens: []string{"errcheck", "gosec", "staticcheck", "revive", "gocritic", "govet", "ineffassign", "unused"}},
-		{file: ".golangci.yaml", tokens: []string{"errcheck", "gosec", "staticcheck", "revive", "gocritic", "govet", "ineffassign", "unused"}},
-		{file: "ruff.toml", tokens: []string{"E501", "F401", "B006", "S101", "SIM", "UP", "I001"}},
+		{file: ".golangci.yml", tokens: []string{"errcheck", "gosec", "staticcheck", "gocritic", "govet", "ineffassign"}},
+		{file: ".golangci.yaml", tokens: []string{"errcheck", "gosec", "staticcheck", "gocritic", "govet", "ineffassign"}},
+		{file: "ruff.toml", tokens: []string{"E501", "F401", "B006", "S101", "I001"}},
 		{file: "biome.json", tokens: []string{"noExplicitAny", "noUnusedVariables", "noConsoleLog", "useConst"}},
 	}
 	var out []linterRuleToken
@@ -462,7 +527,7 @@ func ApplyRuleProposal(repoRoot string, prop model.TuningProposal) (string, erro
 	if err != nil {
 		return "", err
 	}
-	return target, os.WriteFile(target, out, 0o644)
+	return target, writeFileAtomic(target, out)
 }
 
 func hasAnyExport(hf *astcore.FileFacts) bool {

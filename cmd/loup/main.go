@@ -48,10 +48,14 @@ func run(ctx context.Context, args []string) int {
 		return cmdReview(ctx, args[1:])
 	case "docs":
 		return cmdDocs(ctx, args[1:])
+	case "kb":
+		return cmdKB(ctx, args[1:])
 	case "ctx":
 		return cmdCtx(ctx, args[1:])
 	case "view":
 		return cmdView(ctx, args[1:])
+	case "map":
+		return cmdMap(ctx, args[1:])
 	case "digest":
 		return cmdDigest(ctx, args[1:])
 	case "wrap":
@@ -81,18 +85,20 @@ func printUsage() {
 	fmt.Print(`loup — Commit-First AI Integrity Gate, Zero-Token Living Docs, Brutal Analytics & Zero-Rule Self-Tuning
 
 Usage:
-  loup check   [range] [--base <ref>] [--ci] [--history N] [--worktrees] [--mutate] [--record] [--format text|json|sarif|gitlab-codequality]
+  loup check   [range] [--base <ref>] [--ci] [--history N] [--worktrees] [--mutate [--mutate-cmd <cmd>]] [--no-record] [--format text|json|sarif|gitlab-codequality]
   loup review  [commit|range] [--base <ref>] [--ci] [--format text|json]
   loup docs    <update|check|sync|audit>
-  loup ctx     [--budget N] <file|module|symbol|route|table>
-  loup view    [scope] [--format auto|ascii|mermaid]
-  loup digest  [--sarif|--junit|--go-test-json|--squawk|--oasdiff|--ast-grep|--trufflehog|--biome <file> | --from-gh <owner/repo:run_id> | stdin] [--budget N] [--record]
-  loup wrap    [--budget N] [--record] -- <cmd> [args...]
-  loup stats   [--days N] [--open] [--record] [--format text|json|markdown]
+  loup kb      <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
+  loup ctx     [--budget N] [--diff] [--no-inline-kb] [target1 target2 ...]
+  loup view    [scope] [--flow <route|file|domain>] [--diff [range]] [--format auto|ascii|mermaid]
+  loup map     [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
+  loup digest  [--sarif|--junit|--go-test-json|--squawk|--oasdiff|--ast-grep|--trufflehog|--biome <file> | --from-gh <owner/repo:run_id> | stdin] [--budget N] [--no-record]
+  loup wrap    [--budget N] [--no-record] -- <cmd> [args...]
+  loup stats   [merge <runs.jsonl...> | --days N --open --record --format text|json|markdown]
   loup tune    [--proposals | --apply <id> | --dismiss <id> --reason <why> | rule test | rule backtest --last N]
   loup doctor  [--format text|json]
   loup init    [--dry-run] [--ci github|gitlab|none] [--uninstall [--purge]]
-  loup changed [--base <ref>] [--format text|github-outputs]
+  loup changed [--base <ref>] [--ci] [--tests] [--format text|json|github-outputs]
   loup rule    test
   loup hook    <install|uninstall|pre|post|stop> [--agent claude|codex|cursor|opencode|all]
   loup version

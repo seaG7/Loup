@@ -22,6 +22,7 @@ type Config struct {
 	Verify    VerifyConfig           `toml:"verify"`
 	View      ViewConfig             `toml:"view"`
 	Analytics AnalyticsConfig        `toml:"analytics"`
+	Hooks     HooksConfig            `toml:"hooks"`
 	Scopes    map[string]ScopeConfig `toml:"scopes,omitempty"`
 	Domains   map[string]DomainMeta  `toml:"domains,omitempty"`
 }
@@ -34,6 +35,7 @@ type GitConfig struct {
 
 type DocsConfig struct {
 	Sources            []string `toml:"sources"`
+	KBDirs             []string `toml:"kb_dirs"`
 	StartupTokenBudget int      `toml:"startup_token_budget"`
 	SyncAgentRules     string   `toml:"sync_agent_rules"` // none | claude | cursor | copilot | all
 	Tier2DocsMode      string   `toml:"tier2_docs_mode"`  // check-only | pr
@@ -43,6 +45,8 @@ type VerifyConfig struct {
 	Blockers            string   `toml:"blockers"` // default | strict
 	PhantomPackageCheck bool     `toml:"phantom_package_check"`
 	DisabledRules       []string `toml:"disabled_rules"`
+	SQLDialect          string   `toml:"sql_dialect,omitempty"` // "" | "postgres" | "mysql" | "sqlite"
+	MutateCmd           string   `toml:"mutate_cmd,omitempty"`  // Optional custom test runner command for --mutate
 }
 
 type ViewConfig struct {
@@ -54,6 +58,11 @@ type ViewConfig struct {
 type AnalyticsConfig struct {
 	Enabled bool   `toml:"enabled"`
 	Storage string `toml:"storage"` // local | artifact | orphan-branch
+}
+
+type HooksConfig struct {
+	AutoWrap   bool `toml:"auto_wrap"`   // Transparent PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
+	JITContext bool `toml:"jit_context"` // Just-in-time PreToolUse/PostToolUse additionalContext injection
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.
@@ -78,6 +87,7 @@ func Default() Config {
 		},
 		Docs: DocsConfig{
 			Sources:            []string{"AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"},
+			KBDirs:             []string{"docs/kb", "docs/adr"},
 			StartupTokenBudget: 1800,
 			SyncAgentRules:     "none",
 			Tier2DocsMode:      "check-only",
@@ -94,6 +104,10 @@ func Default() Config {
 		Analytics: AnalyticsConfig{
 			Enabled: true,
 			Storage: "local",
+		},
+		Hooks: HooksConfig{
+			AutoWrap:   true,
+			JITContext: true,
 		},
 	}
 }
@@ -137,6 +151,9 @@ func normalizeDefaults(cfg *Config) {
 	cfg.Git.DefaultBranch = cmp.Or(cfg.Git.DefaultBranch, def.Git.DefaultBranch)
 	if len(cfg.Docs.Sources) == 0 {
 		cfg.Docs.Sources = def.Docs.Sources
+	}
+	if len(cfg.Docs.KBDirs) == 0 {
+		cfg.Docs.KBDirs = def.Docs.KBDirs
 	}
 	cfg.Docs.StartupTokenBudget = cmp.Or(cfg.Docs.StartupTokenBudget, def.Docs.StartupTokenBudget)
 	cfg.Docs.SyncAgentRules = cmp.Or(cfg.Docs.SyncAgentRules, def.Docs.SyncAgentRules)
@@ -194,6 +211,35 @@ func (c Config) Validate() error {
 	}
 	if c.View.MaxEdges < 3 || c.View.MaxEdges > 150 {
 		return fmt.Errorf("view.max_edges must be in [3, 150], got %d", c.View.MaxEdges)
+	}
+	if err := validateRepoRelDir("view.output_dir", c.View.OutputDir); err != nil {
+		return err
+	}
+	for _, kd := range c.Docs.KBDirs {
+		if err := validateRepoRelDir("docs.kb_dirs", kd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateRepoRelDir rejects absolute paths, Windows volume prefixes, NUL bytes, and `..` traversal segments.
+func validateRepoRelDir(field, raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.ContainsRune(s, 0) {
+		return fmt.Errorf("%s contains NUL byte", field)
+	}
+	norm := strings.ReplaceAll(s, `\`, "/")
+	if strings.HasPrefix(norm, "/") || filepath.IsAbs(s) || (len(norm) >= 2 && norm[1] == ':') {
+		return fmt.Errorf("%s path %q must be repository-relative (not absolute)", field, raw)
+	}
+	for seg := range strings.SplitSeq(norm, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s path %q must not contain parent traversal '..'", field, raw)
+		}
 	}
 	return nil
 }

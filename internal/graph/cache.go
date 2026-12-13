@@ -16,6 +16,9 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
+// FactsCacheFileName is the local on-disk filename of the CBOR+Zstd parsed facts cache.
+const FactsCacheFileName = "facts.cbor.zst"
+
 // FactsCache stores parsed FileFacts keyed by Blob OID or content SHA-256 + relPath,
 // scoped by SchemaVersion and LangSpecHash (auto-invalidates when `.loup/languages/*` changes!).
 type FactsCache struct {

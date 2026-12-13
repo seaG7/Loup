@@ -7,17 +7,20 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/layout"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 // Options controls architecture diagram rendering.
 type Options struct {
-	Scope    string // optional domain prefix zoom
+	Scope    string // optional domain prefix zoom (with file-level drill-down in ASCII!)
 	Format   string // ascii | mermaid
 	MaxNodes int
 	MaxEdges int
 }
 
-// Render builds either a compact terminal-native ASCII tree or a Hub-decluttered Mermaid v10 graph.
+// Render builds either a stratified Unicode box-and-flow ASCII diagram (<=80 cols, <=28 lines)
+// or a Dual-Hub + Transitive-Reduction Mermaid v10 flowchart with theme-safe classDefs.
 func Render(g *graph.Graph, opts Options) string {
 	maxNodes := cmp.Or(opts.MaxNodes, 15)
 	maxEdges := cmp.Or(opts.MaxEdges, 28)
@@ -30,111 +33,282 @@ func Render(g *graph.Graph, opts Options) string {
 		return "(no modules indexed)\n"
 	}
 
-	// Hub-decluttering: extract shared foundation nodes imported by >60% of other domains.
-	inDeg := make(map[string]int, len(domains))
-	for pair := range edges {
-		inDeg[pair[1]]++
-	}
-	var hubs []string
-	var active []string
-	hubThreshold := max(3, int(float64(len(domains)-1)*0.60))
+	// Build layout inputs weighted by DomainCentrality
+	domCent := g.DomainCentrality()
+	inNodes := make([]layout.InputNode, 0, len(domains))
 	for _, d := range domains {
-		if len(domains) >= 5 && inDeg[d] >= hubThreshold {
-			hubs = append(hubs, d)
-		} else {
-			active = append(active, d)
-		}
-	}
-	hubSet := make(map[string]bool, len(hubs))
-	for _, h := range hubs {
-		hubSet[h] = true
-	}
-
-	// Sort active domains by total degree (importance) before enforcing maxNodes, then alphabetically for readability!
-	if len(active) > maxNodes {
-		deg := make(map[string]int, len(active))
-		for pair, w := range edges {
-			if !hubSet[pair[0]] && !hubSet[pair[1]] {
-				deg[pair[0]] += w
-				deg[pair[1]] += w
-			}
-		}
-		slices.SortFunc(active, func(a, b string) int {
-			if c := cmp.Compare(deg[b], deg[a]); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
+		inNodes = append(inNodes, layout.InputNode{
+			ID:     d,
+			Label:  d,
+			Weight: domCent[d],
 		})
-		active = active[:maxNodes]
-		slices.Sort(active)
 	}
-	activeSet := make(map[string]bool, len(active))
-	for _, d := range active {
-		activeSet[d] = true
+	inEdges := make([]layout.InputEdge, 0, len(edges))
+	for pair, w := range edges {
+		inEdges = append(inEdges, layout.InputEdge{From: pair[0], To: pair[1], Weight: w})
 	}
 
-	type edgeRow struct {
-		from, to string
-		weight   int
-	}
-	var filteredEdges []edgeRow
-	for pair, w := range edges {
-		if hubSet[pair[0]] || hubSet[pair[1]] {
-			continue
-		}
-		if activeSet[pair[0]] && activeSet[pair[1]] {
-			filteredEdges = append(filteredEdges, edgeRow{from: pair[0], to: pair[1], weight: w})
-		}
-	}
-	slices.SortFunc(filteredEdges, func(a, b edgeRow) int {
-		if c := cmp.Compare(b.weight, a.weight); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.from, b.from); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.to, b.to)
+	res := layout.Compute(inNodes, inEdges, layout.Options{
+		MaxDomains: maxNodes,
+		MaxPerRow:  5,
 	})
-	if len(filteredEdges) > maxEdges {
-		filteredEdges = filteredEdges[:maxEdges]
+
+	// Sort primary edges deterministically by weight desc, cap at maxEdges
+	primaryEdges := slices.Clone(res.Edges)
+	slices.SortFunc(primaryEdges, func(a, b layout.LayoutEdge) int {
+		if a.IsCycle != b.IsCycle {
+			if a.IsCycle {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.From, b.From); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.To, b.To)
+	})
+	if len(primaryEdges) > maxEdges {
+		primaryEdges = primaryEdges[:maxEdges]
 	}
 
 	if opts.Format == "mermaid" {
-		var b strings.Builder
-		b.WriteString("```mermaid\nflowchart TD\n")
-		idMap := make(map[string]string, len(active))
-		for i, d := range active {
-			id := fmt.Sprintf("n%d", i+1) // Synthetic IDs prevent collisions with `end`/`class`/`subgraph`!
-			idMap[d] = id
-			fmt.Fprintf(&b, "    %s[\"%s\"]\n", id, sanitizeMermaidLabel(d))
+		return renderMermaid(res, primaryEdges)
+	}
+	return renderStratifiedASCII(g, res, primaryEdges, opts.Scope)
+}
+
+func renderMermaid(res layout.Result, edges []layout.LayoutEdge) string {
+	var b strings.Builder
+	b.WriteString("```mermaid\nflowchart TD\n")
+
+	idMap := make(map[string]string, len(res.Nodes)+len(res.CompositionRoots))
+	nextID := 1
+	reg := func(domain string) string {
+		if id, ok := idMap[domain]; ok {
+			return id
 		}
-		for _, e := range filteredEdges {
-			fmt.Fprintf(&b, "    %s --> %s\n", idMap[e.from], idMap[e.to])
-		}
-		b.WriteString("```\n")
-		if len(hubs) > 0 {
-			fmt.Fprintf(&b, "_Shared foundation (fan-in > 60%%): `%s`_\n", strings.Join(hubs, "`, `"))
-		}
-		return b.String()
+		id := fmt.Sprintf("n%d", nextID)
+		nextID++
+		idMap[domain] = id
+		return id
 	}
 
-	// Default TTY/CLI format: crisp ASCII map (2x fewer tokens, renders cleanly in every terminal agent).
-	var b strings.Builder
-	b.WriteString("=== LOUP ARCHITECTURE MAP ===\n")
-	outMap := make(map[string][]string)
-	for _, e := range filteredEdges {
-		outMap[e.from] = append(outMap[e.from], e.to)
-	}
-	for _, d := range active {
-		deps := outMap[d]
-		if len(deps) == 0 {
-			fmt.Fprintf(&b, "  • %s\n", d)
-		} else {
-			fmt.Fprintf(&b, "  • %s -> %s\n", d, strings.Join(deps, ", "))
+	// Group active nodes by Sugiyama layer
+	maxLayer := 0
+	for _, n := range res.Nodes {
+		if n.Layer > maxLayer {
+			maxLayer = n.Layer
 		}
 	}
-	if len(hubs) > 0 {
-		fmt.Fprintf(&b, "  [shared foundation]: %s\n", strings.Join(hubs, ", "))
+	byLayer := make([][]layout.LayoutNode, maxLayer+1)
+	for _, n := range res.Nodes {
+		byLayer[n.Layer] = append(byLayer[n.Layer], n)
+	}
+
+	// Emit composition roots band if present
+	if len(res.CompositionRoots) > 0 {
+		b.WriteString("    subgraph L_roots[\"Composition Roots\"]\n")
+		for _, n := range res.CompositionRoots {
+			id := reg(n.ID)
+			fmt.Fprintf(&b, "        %s[\"%s\"]:::root\n", id, sanitizeMermaidLabel(n.Label))
+		}
+		b.WriteString("    end\n")
+	}
+
+	useSubgraphs := len(res.Nodes) >= 6 && maxLayer >= 1
+	for li, row := range byLayer {
+		if len(row) == 0 {
+			continue
+		}
+		if useSubgraphs {
+			fmt.Fprintf(&b, "    subgraph L%d[\"Layer %d\"]\n", li, li+1)
+		}
+		for _, n := range row {
+			id := reg(n.ID)
+			cls := ""
+			if n.InCycle {
+				cls = ":::cycle"
+			}
+			indent := "    "
+			if useSubgraphs {
+				indent = "        "
+			}
+			fmt.Fprintf(&b, "%s%s[\"%s\"]%s\n", indent, id, sanitizeMermaidLabel(n.Label), cls)
+		}
+		if useSubgraphs {
+			b.WriteString("    end\n")
+		}
+	}
+
+	for _, e := range edges {
+		u, okU := idMap[e.From]
+		v, okV := idMap[e.To]
+		if !okU || !okV {
+			continue
+		}
+		if e.IsCycle {
+			fmt.Fprintf(&b, "    %s -.->|cycle| %s\n", u, v)
+		} else {
+			fmt.Fprintf(&b, "    %s --> %s\n", u, v)
+		}
+	}
+
+	// Theme-safe classDefs that stay legible in BOTH GitHub Dark & Light themes!
+	if len(res.CompositionRoots) > 0 {
+		b.WriteString("    classDef root stroke:#0284c7,stroke-width:2px\n")
+	}
+	if len(res.Cycles) > 0 {
+		b.WriteString("    classDef cycle stroke:#ef4444,stroke-width:2px,stroke-dasharray:4 2\n")
+	}
+	b.WriteString("```\n")
+
+	if len(res.SharedFoundations) > 0 {
+		names := make([]string, len(res.SharedFoundations))
+		for i, n := range res.SharedFoundations {
+			names[i] = n.ID
+		}
+		fmt.Fprintf(&b, "_Shared foundation (fan-in > 60%%): `%s`_\n", strings.Join(names, "`, `"))
+	}
+	if len(res.Cycles) > 0 {
+		var cycStrs []string
+		for _, c := range res.Cycles {
+			cycStrs = append(cycStrs, strings.Join(c, " <-> "))
+		}
+		fmt.Fprintf(&b, "_Cycles detected (%d): `%s`_\n", len(res.Cycles), strings.Join(cycStrs, "`, `"))
+	}
+	return b.String()
+}
+
+// renderStratifiedASCII renders a compact, <=80-col, <=28-line Unicode box-and-flow diagram
+// optimized for chat windows and terminal agents, plus real file-level drill-down when Scope matches a domain.
+func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.LayoutEdge, scope string) string {
+	var b strings.Builder
+	title := "=== LOUP ARCHITECTURE MAP ==="
+	if scope != "" {
+		title = fmt.Sprintf("=== LOUP ARCHITECTURE MAP (%s) ===", strings.Trim(scope, "/"))
+	}
+	linesUsed := 0
+	const maxLines = 28
+
+	writeLine := func(s string) bool {
+		if linesUsed >= maxLines-1 {
+			return false
+		}
+		if runes := []rune(s); len(runes) > 80 {
+			s = string(runes[:77]) + "..."
+		}
+		b.WriteString(s + "\n")
+		linesUsed++
+		return true
+	}
+	writeLine(title)
+
+	if len(res.CompositionRoots) > 0 {
+		names := make([]string, len(res.CompositionRoots))
+		for i, n := range res.CompositionRoots {
+			names[i] = "[" + n.Label + "]"
+		}
+		writeLine("┌─ Roots: " + strings.Join(names, "  "))
+	}
+
+	// Group core nodes by layer and show crisp layer boxes + outgoing flow arrows
+	outMap := make(map[string][]string)
+	for _, e := range edges {
+		lbl := e.To
+		if e.IsCycle {
+			lbl += " (cycle!)"
+		}
+		outMap[e.From] = append(outMap[e.From], lbl)
+	}
+
+	maxLayer := 0
+	for _, n := range res.Nodes {
+		if n.Layer > maxLayer {
+			maxLayer = n.Layer
+		}
+	}
+	byLayer := make([][]layout.LayoutNode, maxLayer+1)
+	for _, n := range res.Nodes {
+		byLayer[n.Layer] = append(byLayer[n.Layer], n)
+	}
+
+	truncated := false
+	for li, row := range byLayer {
+		if len(row) == 0 {
+			continue
+		}
+		if len(byLayer) > 1 {
+			if !writeLine(fmt.Sprintf("├─ L%d ─────────────────────────────────────────────", li+1)) {
+				truncated = true
+				break
+			}
+		}
+		for _, n := range row {
+			mark := "│  • "
+			if n.InCycle {
+				mark = "│  ⟳ "
+			}
+			deps := outMap[n.ID]
+			var line string
+			if len(deps) == 0 {
+				line = mark + n.Label
+			} else {
+				line = mark + n.Label + " ──▶ " + strings.Join(deps, ", ")
+			}
+			if !writeLine(line) {
+				truncated = true
+				break
+			}
+		}
+		if truncated {
+			break
+		}
+	}
+
+	if len(res.SharedFoundations) > 0 && !truncated {
+		names := make([]string, len(res.SharedFoundations))
+		for i, n := range res.SharedFoundations {
+			names[i] = n.Label
+		}
+		if !writeLine("└─ [shared foundation]: " + strings.Join(names, ", ")) {
+			truncated = true
+		}
+	}
+
+	if len(res.Cycles) > 0 && !truncated {
+		if !writeLine(fmt.Sprintf("  ! %d cycle(s) detected", len(res.Cycles))) {
+			truncated = true
+		}
+	}
+
+	// Real file-level drill-down when Scope targets a specific domain!
+	if scope != "" && g != nil && !truncated {
+		normScope := strings.Trim(strings.TrimSpace(scope), "/")
+		var domainFiles []string
+		for _, n := range g.Nodes {
+			if n.Kind == model.NodeFile && (n.Domain == normScope || strings.HasPrefix(n.File, normScope+"/")) {
+				domainFiles = append(domainFiles, n.File)
+			}
+		}
+		slices.Sort(domainFiles)
+		if len(domainFiles) > 0 && linesUsed < maxLines-3 {
+			writeLine(fmt.Sprintf("  [files in %s (%d)]:", normScope, len(domainFiles)))
+			for i, fp := range domainFiles {
+				if i >= 6 || !writeLine("    - "+fp) {
+					if i < len(domainFiles) {
+						writeLine(fmt.Sprintf("    ... (+%d more files)", len(domainFiles)-i))
+					}
+					break
+				}
+			}
+		}
+	}
+
+	if truncated {
+		b.WriteString("... (narrow with `loup view <scope>` or open `loup map`)\n")
 	}
 	return b.String()
 }
@@ -175,6 +349,8 @@ func filterScope(domains []string, edges map[[2]string]int, scope string) ([]str
 
 func sanitizeMermaidLabel(s string) string {
 	r := strings.NewReplacer(
+		"\r", " ",
+		"\n", " ",
 		`"`, "#quot;",
 		`[`, "&#91;",
 		`]`, "&#93;",

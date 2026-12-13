@@ -95,7 +95,7 @@ func GenerateDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) []M
 		if isNonMutableLine(trimmed) {
 			continue
 		}
-		if mutLine, desc, ok := mutateSingleOperator(origLine); ok {
+		if mutLine, desc, ok := mutateSingleOperator(origLine, relPath); ok {
 			copyLines := slices.Clone(lines)
 			copyLines[ln-1] = mutLine
 			mutants = append(mutants, Mutant{
@@ -131,7 +131,7 @@ func computeMultiLineStringLines(lines []string) map[int]bool {
 			}
 			continue
 		}
-		if strings.Count(line, "`")%2 == 1 {
+		if countBackticksOutsideDoubleQuotes(line)%2 == 1 {
 			out[ln] = true
 			inBacktick = true
 		} else if strings.Count(line, `"""`)%2 == 1 {
@@ -156,9 +156,12 @@ func isNonMutableLine(trimmed string) bool {
 	return false
 }
 
-// mutateSingleOperator swaps the first matching operator outside string literals and trailing comments.
-func mutateSingleOperator(line string) (mutated, desc string, ok bool) {
+// mutateSingleOperator swaps the first matching operator outside string literals and trailing comments (`//` and Python `#`).
+func mutateSingleOperator(line, relPath string) (mutated, desc string, ok bool) {
 	code := stripSimpleTrailingComment(line)
+	if strings.HasSuffix(strings.ToLower(relPath), ".py") {
+		code = stripPythonHashComment(code)
+	}
 	for _, sw := range mutationSwaps {
 		if idx := findOutsideQuotes(code, sw.from, sw.wordOnly); idx >= 0 {
 			mut := line[:idx] + sw.to + line[idx+len(sw.from):]
@@ -166,6 +169,57 @@ func mutateSingleOperator(line string) (mutated, desc string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+func stripPythonHashComment(line string) string {
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			continue
+		}
+		if c == '#' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func countBackticksOutsideDoubleQuotes(line string) int {
+	inDQ := false
+	cnt := 0
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inDQ {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDQ = false
+			}
+			continue
+		}
+		if c == '"' {
+			inDQ = true
+			continue
+		}
+		if c == '`' {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func findOutsideQuotes(s, needle string, wordOnly bool) int {
@@ -301,16 +355,16 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 	var findings []model.Finding
 
 	for _, m := range allMutants {
-		testCmd := resolveMutateTestCmd(tmpDir, m.File, opts.TestCmd)
+		runDir, testCmd, extraEnv := resolveMutateTestExec(repo.TopLevel, repo.CacheDir(), tmpDir, m.File, opts.TestCmd)
 		if len(testCmd) == 0 {
 			continue
 		}
-		cmdKey := strings.Join(testCmd, "\x00")
+		cmdKey := runDir + "\x00" + strings.Join(testCmd, "\x00")
 		if !baselineChecked[cmdKey] {
 			baselineChecked[cmdKey] = true
-			ok, out := runTimedTest(ctx, tmpDir, testCmd, timeout)
-			// Skip packages with `[no test files]` — never emit false MUTATION_SURVIVED when 0 tests ran!
-			baselineOK[cmdKey] = ok && !strings.Contains(out, "[no test files]")
+			ok, out := runTimedTest(ctx, runDir, testCmd, extraEnv, timeout)
+			// Skip 0-test runs across Go, Pytest, Rust, Vitest, Jest — never emit false MUTATION_SURVIVED!
+			baselineOK[cmdKey] = ok && !isZeroTestOutput(out)
 		}
 		if !baselineOK[cmdKey] {
 			continue
@@ -320,7 +374,7 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 		if err := os.WriteFile(dst, m.MutatedSrc, 0o644); err != nil {
 			continue
 		}
-		survived, _ := runTimedTest(ctx, tmpDir, testCmd, timeout)
+		survived, _ := runTimedTest(ctx, runDir, testCmd, extraEnv, timeout)
 		if orig, ok := origByFile[m.File]; ok {
 			_ = os.WriteFile(dst, orig, 0o644)
 		}
@@ -341,44 +395,185 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 	return findings, nil
 }
 
-func resolveMutateTestCmd(workDir, relFile string, override []string) []string {
+// resolveMutateTestExec resolves polyglot test runner, working dir, and zero-write dependency env
+// (Go nested modules, local node_modules/.bin vitest/jest with zero network egress, Python .venv pytest,
+// and Rust CARGO_TARGET_DIR inside repo cache dir so user's repoRoot/target is never locked/written!).
+func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override []string) (runDir string, cmdArgs []string, extraEnv []string) {
+	runDir = workDir
 	if len(override) > 0 {
-		return override
+		return runDir, override, nil
 	}
+	relFile = strings.ReplaceAll(filepath.ToSlash(relFile), `\`, "/")
 	ext := strings.ToLower(path.Ext(relFile))
-	if ext == ".go" {
-		// Find nearest go.mod walking upward (supports monorepo sub-modules!)
-		dir := path.Dir(filepath.ToSlash(relFile))
+	dir := path.Dir(relFile)
+
+	switch ext {
+	case ".go":
 		cur := dir
 		for {
-			modPath := filepath.Join(workDir, filepath.FromSlash(cur), "go.mod")
-			if cur == "." || cur == "" {
-				modPath = filepath.Join(workDir, "go.mod")
+			modDir := workDir
+			if cur != "." && cur != "" {
+				modDir = filepath.Join(workDir, filepath.FromSlash(cur))
 			}
-			if _, err := os.Stat(modPath); err == nil {
+			if _, err := os.Stat(filepath.Join(modDir, "go.mod")); err == nil {
+				relPkg := "."
 				if cur == "." || cur == "" {
-					if dir == "." || dir == "" {
-						return []string{"go", "test", "-count=1", "."}
+					if dir != "." && dir != "" {
+						relPkg = "./" + dir
 					}
-					return []string{"go", "test", "-count=1", "./" + dir}
+				} else if dir != cur && strings.HasPrefix(dir, cur+"/") {
+					relPkg = "./" + strings.TrimPrefix(dir, cur+"/")
 				}
-				break
+				return modDir, []string{"go", "test", "-count=1", relPkg}, nil
 			}
 			if cur == "." || cur == "" {
 				break
 			}
 			cur = path.Dir(cur)
 		}
+
+	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs":
+		nodeMods := filepath.Join(repoRoot, "node_modules")
+		binDir := filepath.Join(nodeMods, ".bin")
+		if _, err := os.Stat(nodeMods); err == nil {
+			extraEnv = append(extraEnv, "NODE_PATH="+nodeMods)
+			extraEnv = append(extraEnv, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		}
+		if pkgRaw, err := os.ReadFile(filepath.Join(workDir, "package.json")); err == nil {
+			lower := strings.ToLower(string(pkgRaw))
+			if strings.Contains(lower, `"vitest"`) {
+				if localBin := findLocalBin(binDir, "vitest"); localBin != "" {
+					return workDir, []string{localBin, "run"}, extraEnv
+				}
+				return workDir, []string{"npx", "--no-install", "vitest", "run"}, extraEnv
+			}
+			if strings.Contains(lower, `"jest"`) {
+				if localBin := findLocalBin(binDir, "jest"); localBin != "" {
+					return workDir, []string{localBin}, extraEnv
+				}
+				return workDir, []string{"npx", "--no-install", "jest"}, extraEnv
+			}
+		}
+
+	case ".py":
+		pytestBin := "pytest"
+		for _, cand := range []string{
+			filepath.Join(repoRoot, ".venv", "bin", "pytest"),
+			filepath.Join(repoRoot, ".venv", "Scripts", "pytest.exe"),
+			filepath.Join(repoRoot, "venv", "bin", "pytest"),
+			filepath.Join(repoRoot, "venv", "Scripts", "pytest.exe"),
+		} {
+			if _, err := os.Stat(cand); err == nil {
+				pytestBin = cand
+				break
+			}
+		}
+		return workDir, []string{pytestBin, "-q"}, nil
+
+	case ".rs":
+		// Keep Rust mutation build artifacts inside Loup's cache dir (NEVER lock/write user's repoRoot/target!)
+		targetDir := filepath.Join(workDir, "target")
+		if cacheDir != "" {
+			targetDir = filepath.Join(cacheDir, "cargo-target")
+		}
+		extraEnv = append(extraEnv, "CARGO_TARGET_DIR="+targetDir)
+		return workDir, []string{"cargo", "test", "--quiet"}, extraEnv
 	}
-	return nil
+	return "", nil, nil
 }
 
-func runTimedTest(ctx context.Context, dir string, args []string, timeout time.Duration) (bool, string) {
+func findLocalBin(binDir, name string) string {
+	for _, cand := range []string{filepath.Join(binDir, name+".cmd"), filepath.Join(binDir, name+".exe"), filepath.Join(binDir, name)} {
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isZeroTestOutput(out string) bool {
+	l := strings.ToLower(out)
+	return strings.Contains(l, "[no test files]") ||
+		strings.Contains(l, "collected 0 items") ||
+		strings.Contains(l, "running 0 tests") ||
+		strings.Contains(l, "no test files found") ||
+		strings.Contains(l, "no tests found")
+}
+
+func runTimedTest(ctx context.Context, dir string, args []string, extraEnv []string, timeout time.Duration) (bool, string) {
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, args[0], args[1:]...)
 	cmd.Dir = dir
+	if len(extraEnv) > 0 {
+		cmd.Env = mergeEnvCaseInsensitive(os.Environ(), extraEnv)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	return err == nil, string(out)
+}
+
+func mergeEnvCaseInsensitive(base, overrides []string) []string {
+	out := slices.Clone(base)
+	for _, ov := range overrides {
+		k, _, ok := strings.Cut(ov, "=")
+		if !ok {
+			continue
+		}
+		replaced := false
+		for i, cur := range out {
+			if ck, _, ok2 := strings.Cut(cur, "="); ok2 && strings.EqualFold(ck, k) {
+				out[i] = ov
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, ov)
+		}
+	}
+	return out
+}
+
+// splitShellArgs parses a command string respecting single/double quotes (so `--mutate-cmd 'go test -run "TestA|TestB" ./...'` works!).
+func splitShellArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := byte(0)
+	inTok := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote != 0 {
+			if c == '\\' && inQuote == '"' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '\'' || c == '"' {
+			inQuote = c
+			inTok = true
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inTok = true
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
 }

@@ -29,6 +29,15 @@ type RuleHealth struct {
 	DeadFor90Days       bool      `json:"dead_for_90_days,omitzero"`
 }
 
+// WeeklyBucket aggregates real weekly ROI metrics (last 8 ISO weeks) for trend sparklines.
+type WeeklyBucket struct {
+	WeekStart      string  `json:"week_start"` // YYYY-MM-DD (Monday UTC)
+	Runs           int     `json:"runs"`
+	FirstGreenRate float64 `json:"first_green_rate"`
+	TokensSaved    int     `json:"tokens_saved"`
+	PreCICatches   int     `json:"pre_ci_catches"`
+}
+
 // RunMetrics aggregates Metrics #2 (Failure-to-Green), #4 (Integrity & Suppression Pressure),
 // and #5 (Brutal Loup Self-Audit: Digest 1-Shot Fix Rate & Rule Health) from runs.jsonl.
 type RunMetrics struct {
@@ -42,7 +51,10 @@ type RunMetrics struct {
 	DigestRuns           int                        `json:"digest_runs"`
 	Digest1ShotFixed     int                        `json:"digest_1shot_fixed"`
 	Digest1ShotFixRate   float64                    `json:"digest_1shot_fix_rate"`
+	TotalTokensSaved     int                        `json:"total_tokens_saved,omitzero"`
+	PreCICatches         int                        `json:"pre_ci_catches,omitzero"`
 	RecentPassSeries     []float64                  `json:"recent_pass_series,omitzero"`
+	WeeklyBuckets        []WeeklyBucket             `json:"weekly_buckets,omitzero"`
 	RuleHealth           []RuleHealth               `json:"rule_health,omitzero"`
 }
 
@@ -61,13 +73,68 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(cacheDir, RunsFileName), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	runsPath := filepath.Join(cacheDir, RunsFileName)
+	f, err := os.OpenFile(runsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(append(raw, '\n'))
-	return err
+	_, wErr := f.Write(append(raw, '\n'))
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	if cErr != nil {
+		return cErr
+	}
+	// Keep local runs.jsonl bounded (<4 MiB -> trim to newest 2000 lines atomically).
+	if info, sErr := os.Stat(runsPath); sErr == nil && info.Size() > 4*1024*1024 {
+		compactRunsJSONL(cacheDir, runsPath, 2000)
+	}
+	return nil
+}
+
+func compactRunsJSONL(cacheDir, runsPath string, keepLines int) {
+	raw, err := os.ReadFile(runsPath)
+	if err != nil {
+		return
+	}
+	lines := make([][]byte, 0, keepLines)
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\n' {
+			if i > start {
+				lines = append(lines, raw[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(raw) {
+		lines = append(lines, raw[start:])
+	}
+	if len(lines) <= keepLines {
+		return
+	}
+	lines = lines[len(lines)-keepLines:]
+	tmp, err := os.CreateTemp(cacheDir, "runs-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	for _, ln := range lines {
+		_, _ = tmp.Write(ln)
+		_, _ = tmp.Write([]byte{'\n'})
+	}
+	if tmp.Close() != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	for range 5 {
+		if os.Rename(tmpName, runsPath) == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = os.Remove(tmpName)
 }
 
 // LoadRunEvents reads all valid JSONL CommitRunEvents (forward-compatible: ignores unknown fields & corrupt lines).
@@ -101,7 +168,6 @@ func LoadRunEvents(cacheDir string) ([]model.CommitRunEvent, error) {
 // Digest 1-Shot Fix Rate, and Rule Health from chronological CommitRunEvents.
 func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, now time.Time) *RunMetrics {
 	m := &RunMetrics{
-		TotalRuns:           len(events),
 		FailureTaxonomy:     make(map[model.FailureClass]int),
 		SuppressionPressure: make(map[string]int),
 	}
@@ -133,44 +199,73 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		ensureRule("CUSTOM:" + cid)
 	}
 
-	lastByBranch := make(map[string]model.CommitRunEvent)
+	lastCheckByBranch := make(map[string]model.CommitRunEvent)
+	lastDigestByBranch := make(map[string]model.CommitRunEvent)
 
 	for _, ev := range sorted {
 		branch := cmp.Or(ev.Branch, "default")
+		src := ev.Source
+		isCheckEvent := src == "" || src == "check" || src == "ci"
+		isDigestEvent := src == "" || src == "digest" || src == "wrap"
 
-		// Check if this commit C+1 fixed the previous commit C's failures & digest!
-		// Exclude same-SHA re-runs and pure infra_flaky failures so Digest1ShotFixRate cannot be gamed by flakiness.
-		if prev, hasPrev := lastByBranch[branch]; hasPrev && !prev.Passed {
-			sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
-			if !sameSHA {
-				if prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
+		// Aggregate ROI proof: tokens saved & pre-CI catches!
+		if ev.TokensSavedEst > 0 {
+			m.TotalTokensSaved += ev.TokensSavedEst
+		} else if ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
+			m.TotalTokensSaved += (ev.DigestRawLines - ev.DigestOutLines) * 12
+		}
+		if ev.HookBlocked > 0 {
+			m.PreCICatches += ev.HookBlocked
+		} else if src == "check" && !ev.Passed {
+			m.PreCICatches++
+		}
+
+		// Strictly partition per-stream prev tracking so `wrap` NEVER inflates RuleHealth.FixedInNextCommit
+		// and `check` NEVER inflates Digest1ShotFixed!
+		if isDigestEvent {
+			if prev, hasPrev := lastDigestByBranch[branch]; hasPrev && !prev.Passed {
+				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
+				if !sameSHA && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
 					m.DigestRuns++
 					if ev.Passed || failureClassesReduced(prev.FailureClasses, ev.FailureClasses) {
 						m.Digest1ShotFixed++
 					}
 				}
-				for ruleID := range prev.FindingsByRule {
-					if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
-						ensureRule(ruleID).FixedInNextCommit++
+			}
+			lastDigestByBranch[branch] = ev
+		}
+		if isCheckEvent {
+			if prev, hasPrev := lastCheckByBranch[branch]; hasPrev && !prev.Passed {
+				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
+				if !sameSHA {
+					for ruleID := range prev.FindingsByRule {
+						if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
+							ensureRule(ruleID).FixedInNextCommit++
+						}
 					}
 				}
 			}
+			lastCheckByBranch[branch] = ev
 		}
 
-		if ev.Passed {
-			m.RecentPassSeries = append(m.RecentPassSeries, 100)
-			streak := failStreakByBranch[branch]
-			completedCycles = append(completedCycles, streak)
-			if streak == 0 {
-				firstGreenCount++
+		// Strictly partition TotalRuns, FirstGreenRate & AvgFailToGreenCycles to check/ci events (NEVER passing hooks or snapshots!).
+		if isCheckEvent {
+			m.TotalRuns++
+			if ev.Passed {
+				m.RecentPassSeries = append(m.RecentPassSeries, 100)
+				streak := failStreakByBranch[branch]
+				completedCycles = append(completedCycles, streak)
+				if streak == 0 {
+					firstGreenCount++
+				}
+				failStreakByBranch[branch] = 0
+			} else {
+				m.RecentPassSeries = append(m.RecentPassSeries, 0)
+				failStreakByBranch[branch]++
 			}
-			failStreakByBranch[branch] = 0
-		} else {
-			m.RecentPassSeries = append(m.RecentPassSeries, 0)
-			failStreakByBranch[branch]++
-		}
-		if len(m.RecentPassSeries) > 16 {
-			m.RecentPassSeries = m.RecentPassSeries[len(m.RecentPassSeries)-16:]
+			if len(m.RecentPassSeries) > 16 {
+				m.RecentPassSeries = m.RecentPassSeries[len(m.RecentPassSeries)-16:]
+			}
 		}
 
 		for fc, cnt := range ev.FailureClasses {
@@ -191,8 +286,6 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		for k, cnt := range ev.SuppressionPressure {
 			m.SuppressionPressure[k] += cnt
 		}
-
-		lastByBranch[branch] = ev
 	}
 
 	if len(completedCycles) > 0 {
@@ -209,6 +302,7 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 	if m.DigestRuns > 0 {
 		m.Digest1ShotFixRate = float64(m.Digest1ShotFixed) / float64(m.DigestRuns)
 	}
+	m.WeeklyBuckets = buildWeeklyBuckets(sorted, now, 8)
 
 	cutoff90 := now.Add(-90 * 24 * time.Hour)
 	// Never flag brand-new rules as "dead for 90 days" unless runs.jsonl spans at least 90 days!
@@ -257,4 +351,183 @@ func failureClassesReduced(prev, cur map[model.FailureClass]int) bool {
 
 func scrubPII(s string) string {
 	return piiPathRe.ReplaceAllString(s, "<home>/")
+}
+
+// buildWeeklyBuckets groups chronological events into the last N Monday-UTC weekly buckets
+// using true per-branch FirstGreenRate (matching RunMetrics.FirstGreenRate semantics!).
+func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int) []WeeklyBucket {
+	if len(sorted) == 0 || weeks <= 0 {
+		return nil
+	}
+	type acc struct {
+		runs, firstGreens, completed, tokens, catches int
+	}
+	byWeek := make(map[string]*acc)
+	failStreak := make(map[string]int)
+	mondayOf := func(t time.Time) string {
+		u := t.UTC()
+		wd := int(u.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		mon := u.AddDate(0, 0, -(wd - 1))
+		return mon.Format("2006-01-02")
+	}
+	cutoff := now.UTC().AddDate(0, 0, -(weeks * 7))
+	for _, ev := range sorted {
+		if ev.Timestamp.IsZero() {
+			continue
+		}
+		branch := cmp.Or(ev.Branch, "default")
+		src := ev.Source
+		isCheck := src == "" || src == "check" || src == "ci"
+		inWindow := !ev.Timestamp.Before(cutoff)
+
+		var a *acc
+		if inWindow {
+			wk := mondayOf(ev.Timestamp)
+			a = byWeek[wk]
+			if a == nil {
+				a = &acc{}
+				byWeek[wk] = a
+			}
+		}
+
+		if isCheck {
+			if ev.Passed {
+				if inWindow {
+					a.runs++
+					a.completed++
+					if failStreak[branch] == 0 {
+						a.firstGreens++
+					}
+				}
+				failStreak[branch] = 0
+			} else {
+				if inWindow {
+					a.runs++
+				}
+				failStreak[branch]++
+			}
+		}
+		if !inWindow {
+			continue
+		}
+		if ev.TokensSavedEst > 0 {
+			a.tokens += ev.TokensSavedEst
+		} else if ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
+			a.tokens += (ev.DigestRawLines - ev.DigestOutLines) * 12
+		}
+		if ev.HookBlocked > 0 {
+			a.catches += ev.HookBlocked
+		} else if src == "check" && !ev.Passed {
+			a.catches++
+		}
+	}
+	keys := make([]string, 0, len(byWeek))
+	for k := range byWeek {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	if len(keys) > weeks {
+		keys = keys[len(keys)-weeks:]
+	}
+	out := make([]WeeklyBucket, 0, len(keys))
+	for _, k := range keys {
+		a := byWeek[k]
+		fgr := 0.0
+		if a.completed > 0 {
+			fgr = float64(a.firstGreens) / float64(a.completed)
+		}
+		out = append(out, WeeklyBucket{
+			WeekStart:      k,
+			Runs:           a.runs,
+			FirstGreenRate: fgr,
+			TokensSaved:    a.tokens,
+			PreCICatches:   a.catches,
+		})
+	}
+	return out
+}
+
+// MergeRunFiles deduplicates and batch-merges multiple CI artifact `runs.jsonl` files into <destCacheDir>/runs.jsonl.
+// Scrubs PII before deduplication, skips self-merge, checks scanner errors, and compacts once at the end!
+func MergeRunFiles(destCacheDir string, srcPaths []string) (int, error) {
+	if err := os.MkdirAll(destCacheDir, 0o755); err != nil {
+		return 0, fmt.Errorf("mkdir analytics dir: %w", err)
+	}
+	destPath := filepath.Join(destCacheDir, RunsFileName)
+	destInfo, _ := os.Stat(destPath)
+
+	existing, err := LoadRunEvents(destCacheDir)
+	if err != nil {
+		return 0, err
+	}
+	eventKey := func(ev model.CommitRunEvent) string {
+		return fmt.Sprintf("%d|%s|%s|%s|%t|%d|%d", ev.Timestamp.UTC().UnixNano(), ev.Branch, ev.CommitSHA, ev.Source, ev.Passed, ev.TokensSavedEst, ev.HookBlocked)
+	}
+	seen := make(map[string]bool, len(existing))
+	for _, ev := range existing {
+		ev.Branch = scrubPII(ev.Branch)
+		seen[eventKey(ev)] = true
+	}
+
+	var toAppend [][]byte
+	for _, p := range srcPaths {
+		if srcInfo, sErr := os.Stat(p); sErr == nil && destInfo != nil && os.SameFile(srcInfo, destInfo) {
+			continue // Never self-merge runs.jsonl into itself!
+		}
+		f, oErr := os.Open(p)
+		if oErr != nil {
+			return 0, fmt.Errorf("open %s: %w", p, oErr)
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := sc.Bytes()
+			if len(line) == 0 {
+				continue
+			}
+			var ev model.CommitRunEvent
+			if json.Unmarshal(line, &ev) != nil || ev.SchemaVersion < 1 {
+				continue
+			}
+			ev.SchemaVersion = cmp.Or(ev.SchemaVersion, 1)
+			ev.Branch = scrubPII(ev.Branch)
+			k := eventKey(ev)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			if raw, mErr := json.Marshal(ev); mErr == nil {
+				toAppend = append(toAppend, append(raw, '\n'))
+			}
+		}
+		scErr := sc.Err()
+		_ = f.Close()
+		if scErr != nil {
+			return 0, fmt.Errorf("scan %s: %w", p, scErr)
+		}
+	}
+
+	if len(toAppend) == 0 {
+		return 0, nil
+	}
+	outF, err := os.OpenFile(destPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	for _, raw := range toAppend {
+		if _, wErr := outF.Write(raw); wErr != nil {
+			_ = outF.Close()
+			return 0, wErr
+		}
+	}
+	if err := outF.Close(); err != nil {
+		return 0, err
+	}
+	if info, sErr := os.Stat(destPath); sErr == nil && info.Size() > 4*1024*1024 {
+		compactRunsJSONL(destCacheDir, destPath, 2000)
+	}
+	return len(toAppend), nil
 }

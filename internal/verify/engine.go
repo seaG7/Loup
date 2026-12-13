@@ -3,7 +3,6 @@ package verify
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
-	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -31,7 +29,9 @@ type Options struct {
 	CustomRules []model.RuleSpec
 	Graph       *graph.Graph
 	RepoFiles   []*astcore.FileFacts // enables cross-file TEST_LITERAL_LEAKED_TO_PROD & helper lookup!
+	KBNotes     []model.KBNote       // active/archival KB notes for KB_BROKEN_* & KB_SIGNATURE_CHANGED checks
 	Mutate      bool                 // optional diff-scoped micro-mutation check (routed through finalizeFindings!)
+	MutateCmd   string               // optional CLI override for --mutate test command
 }
 
 // Report is the structured output of `loup check`.
@@ -88,10 +88,11 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 					if f, ok := detectUnicodeBackdoor(ch.Path, string(hb)); ok {
 						rep.Findings = append(rep.Findings, f)
 					}
+					if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" && repo != nil {
+						bb, _ = repo.ShowFile(ctx, opts.BaseRef, cmp.Or(ch.OldPath, ch.Path))
+					}
+					rep.Findings = append(rep.Findings, CheckSecretsOnly(ch.Path, bb, hb)...)
 					if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
-						if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" && repo != nil {
-							bb, _ = repo.ShowFile(ctx, opts.BaseRef, cmp.Or(ch.OldPath, ch.Path))
-						}
 						rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, bb, hb)...)
 					}
 				}
@@ -132,10 +133,19 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		headFileBytes = make(map[string][]byte, len(filtered))
 	}
 	deletedFiles := make(map[string]bool)
+	liveFiles := make(map[string]bool)
 	deletedExportedSyms := make(map[string]bool)
+	addedExportedSyms := make(map[string]bool)
+	deletedRoutes := make(map[string]bool)
+	addedRoutes := make(map[string]bool)
+	deletedTables := make(map[string]bool)
+	addedTables := make(map[string]bool)
+	deletedCLIFlags := make(map[string]bool)
+	addedCLIFlags := make(map[string]bool)
 	changedExports := make(map[string]bool)
 	schemaChanged := make(map[string]bool)
 
+	repoHasPostgres := detectRepoPostgres(opts.RepoFiles)
 	for _, ch := range filtered {
 		var baseBytes, headBytes []byte
 		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
@@ -153,6 +163,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			deletedFiles[ch.OldPath] = true
 		}
 		if ch.Kind != gitrepo.ChangeDeleted {
+			liveFiles[ch.Path] = true
 			if opts.HeadRef == "" {
 				if b, err := repo.ReadWorkingFile(ch.Path); err == nil {
 					headBytes = b
@@ -187,6 +198,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			rep.Findings = append(rep.Findings, CheckSilentFallbacks(ch.Path, baseBytes, headBytes)...)
 			// Wave 4: 100% offline lockfile hash/URL integrity guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
+			// Wave 8: Raw secrets (HardBlocker), suppression spike, and SQL migration safety
+			rep.Findings = append(rep.Findings, CheckSecretsAndSuppressionSpike(ch.Path, baseBytes, headBytes)...)
+			rep.Findings = append(rep.Findings, CheckSQLMigrationSafety(ch.Path, baseBytes, headBytes, policyCfg.Verify.SQLDialect, repoHasPostgres)...)
 			// Wave 4: opt-in slopsquatting registry 404 check (strictly disabled when offline / LOUP_OFFLINE=1!)
 			if policyCfg.Verify.PhantomPackageCheck && !policyCfg.IsOffline() {
 				rep.Findings = append(rep.Findings, CheckPhantomPackages(ctx, ch.Path, baseBytes, headBytes, policyCfg.IsOffline(), nil, DefaultRegistryEndpoints())...)
@@ -220,6 +234,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 				for _, s := range headFacts.Symbols {
 					if s.Exported {
 						headExp[s.Name] = s.Signature
+						addedExportedSyms[s.Name] = true
 						if prevSig, existed := baseExp[s.Name]; !existed || prevSig != s.Signature {
 							changedExports[ch.Path] = true
 						}
@@ -234,17 +249,95 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 					changedExports[ch.Path] = true
 				}
 			}
+			// Diff-delta deleted routes, SQL tables, and CLI flags for zero-FP doc drift checks!
+			headRouteSet := make(map[string]bool)
+			headTableSet := make(map[string]bool)
+			if headFacts != nil {
+				for _, rt := range headFacts.Routes {
+					rl := strings.ToLower(rt.Path)
+					headRouteSet[rl] = true
+					addedRoutes[rl] = true
+				}
+				for _, tb := range headFacts.Tables {
+					tl := strings.ToLower(tb.Name)
+					headTableSet[tl] = true
+					addedTables[tl] = true
+				}
+			}
+			if baseFacts != nil {
+				for _, rt := range baseFacts.Routes {
+					rl := strings.ToLower(rt.Path)
+					if !headRouteSet[rl] && len(rt.Path) >= 4 {
+						deletedRoutes[rl] = true
+					}
+				}
+				for _, tb := range baseFacts.Tables {
+					tl := strings.ToLower(tb.Name)
+					if !headTableSet[tl] && len(tb.Name) >= 3 {
+						deletedTables[tl] = true
+					}
+				}
+			}
+			if !astcore.IsTestFile(ch.Path) {
+				for fl := range collectCLIFlagsInCode(headBytes) {
+					addedCLIFlags[fl] = true
+				}
+				for _, fl := range extractRemovedCLIFlags(baseBytes, headBytes) {
+					deletedCLIFlags[fl] = true
+				}
+			}
 		}
+	}
+
+	// Cross-file refactor subtraction: moving a file/symbol/route/table/CLI flag from file A to file B
+	// in the same commit MUST NOT trigger false DOC_SYMBOL_OR_PATH_DRIFT!
+	for p := range liveFiles {
+		delete(deletedFiles, p)
+	}
+	for s := range addedExportedSyms {
+		delete(deletedExportedSyms, s)
+	}
+	for r := range addedRoutes {
+		delete(deletedRoutes, r)
+	}
+	for tb := range addedTables {
+		delete(deletedTables, tb)
+	}
+	for fl := range addedCLIFlags {
+		delete(deletedCLIFlags, fl)
 	}
 
 	// Commit-wide AST Integrity, New-Test Quality Gate & Prod Reward-Hacking
 	rep.Findings = append(rep.Findings, CheckASTIntegrity(astPairs, opts.RepoFiles...)...)
 	// Wave 4: Clone reuse hints (prints exact existing helper path:line when MinHash >= 0.80!)
 	rep.Findings = append(rep.Findings, CheckCloneReuseHints(astPairs, opts.RepoFiles)...)
+	// Wave 8: Algorithmic review v2 (CIRCULAR_DEP_INTRODUCED, PARTIAL_REFACTOR_BROKEN_CALLER, ORPHANED_NEW_SYMBOL, complexity/nesting, env & OpenAPI drift)
+	repoRoot := ""
+	if repo != nil {
+		repoRoot = repo.TopLevel
+	}
+	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2(repoRoot, astPairs, opts.RepoFiles, opts.Graph)...)
+	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, opts.HeadRef, astPairs, opts.RepoFiles)...)
+	// Wave 6: Active KB note link/symbol/wikilink integrity & signature-change advisories (snapshot-accurate!)
+	if len(opts.KBNotes) > 0 {
+		var snapshotFiles []string
+		if repo != nil && opts.HeadRef == "" {
+			snapshotFiles, _ = repo.ListWorkingFiles(ctx)
+		} else if repo != nil && opts.HeadRef != "" {
+			snapshotFiles, _ = repo.ListTreeFiles(ctx, opts.HeadRef, "")
+		}
+		rep.Findings = append(rep.Findings, checkKBIntegritySnapshot(ctx, repo, opts.HeadRef, parser, opts.KBNotes, opts.RepoFiles, snapshotFiles, astPairs)...)
+	}
 
-	// Docs Integrity: DOC_SYMBOL_OR_PATH_DRIFT
-	if len(deletedFiles) > 0 || len(deletedExportedSyms) > 0 {
-		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, opts.HeadRef, policyCfg.Docs.Sources, opts.Graph, deletedFiles, deletedExportedSyms)...)
+	// Docs Integrity: DOC_SYMBOL_OR_PATH_DRIFT (files, exported symbols, diff-delta CLI flags, routes, SQL tables)
+	if len(deletedFiles) > 0 || len(deletedExportedSyms) > 0 || len(deletedCLIFlags) > 0 || len(deletedRoutes) > 0 || len(deletedTables) > 0 {
+		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, opts.HeadRef, policyCfg.Docs.Sources, opts.Graph, docDriftDelta{
+			deletedFiles:  deletedFiles,
+			deletedSyms:   deletedExportedSyms,
+			deletedCLIs:   deletedCLIFlags,
+			deletedRoutes: deletedRoutes,
+			deletedTables: deletedTables,
+		})...)
 	}
 
 	// Declarative custom rules (.loup/rules/*.toml) — loaded from BaseRef when present so an AI
@@ -274,10 +367,20 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	// Optional diff-scoped micro-mutation check — runs BEFORE finalizeFindings so trusted BaseRef config,
 	// `strict` mode, `scopes`, `disabled_rules`, `// loup:allow`, and `LOUP_ALLOW_ONCE` all apply uniformly!
 	if opts.Mutate && repo != nil && len(filtered) > 0 {
-		if mutFindings, mErr := RunDiffMutations(ctx, repo, filtered, MutateOptions{
+		var overrideCmd []string
+		rawCmd := cmp.Or(strings.TrimSpace(opts.MutateCmd), strings.TrimSpace(policyCfg.Verify.MutateCmd))
+		if rawCmd != "" {
+			overrideCmd = splitShellArgs(rawCmd)
+		}
+		mutFindings, mErr := RunDiffMutations(ctx, repo, filtered, MutateOptions{
 			BaseRef: opts.BaseRef,
 			HeadRef: opts.HeadRef,
-		}); mErr == nil && len(mutFindings) > 0 {
+			TestCmd: overrideCmd,
+		})
+		if mErr != nil {
+			return nil, mErr
+		}
+		if len(mutFindings) > 0 {
 			rep.Findings = append(rep.Findings, mutFindings...)
 		}
 	}
@@ -490,8 +593,9 @@ func finalizeFindings(in []model.Finding, pairs []FilePair, opts Options) []mode
 
 	out := make([]model.Finding, 0, len(in))
 	for _, f := range in {
-		// Apply verify.blockers = "strict": promote non-overridden advisory findings to blocker.
-		if opts.Config.Verify.Blockers == "strict" && f.Severity == model.SevAdvisory {
+		// Apply verify.blockers = "strict": promote non-overridden advisory findings to blocker
+		// UNLESS marked AdvisoryOnly (e.g. KB_SIGNATURE_CHANGED, cognitive complexity).
+		if opts.Config.Verify.Blockers == "strict" && f.Severity == model.SevAdvisory && !f.AdvisoryOnly {
 			f.Severity = model.SevBlocker
 		}
 		// Apply monorepo [[scopes]] per-path enforcement mode ("advisory" downgrades non-HardBlocker rules).
@@ -548,109 +652,6 @@ func matchScopeEnforcement(scopes map[string]config.ScopeConfig, relPath string)
 		}
 	}
 	return matched
-}
-
-func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docSources []string, g *graph.Graph, deletedFiles, deletedSyms map[string]bool) []model.Finding {
-	survivingSyms := make(map[string]bool)
-	// Only consult working-tree graph when checking working tree (headRef == ""); avoids historical contamination!
-	if g != nil && headRef == "" {
-		for _, n := range g.Nodes {
-			if n.Kind == model.NodeExportedSymbol {
-				survivingSyms[n.Name] = true
-			}
-		}
-	}
-
-	inspectDoc := func(rel string, raw []byte) []model.Finding {
-		var out []model.Finding
-		raw = gitrepo.NormalizeLF(raw)
-		for _, sec := range docindex.ParseMarkdown(rel, raw) {
-			for _, refPath := range sec.ReferencedPath {
-				if deletedFiles[refPath] {
-					out = append(out, model.Finding{
-						RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-						Category:    "doc-integrity",
-						Severity:    model.SevBlocker,
-						HardBlocker: true,
-						File:        rel,
-						Line:        sec.StartLine,
-						Message:     fmt.Sprintf("Documentation references deleted/renamed file %q (section %q)", refPath, sec.Heading),
-						FixHint:     "Update or remove the stale path reference in the documentation.",
-					})
-				}
-			}
-			for _, sym := range sec.ReferencedSyms {
-				clean := strings.TrimSuffix(sym, "()")
-				if deletedSyms[clean] && !survivingSyms[clean] {
-					out = append(out, model.Finding{
-						RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-						Category:    "doc-integrity",
-						Severity:    model.SevBlocker,
-						HardBlocker: true,
-						File:        rel,
-						Line:        sec.StartLine,
-						Message:     fmt.Sprintf("Documentation references deleted symbol %q (section %q)", clean, sec.Heading),
-						FixHint:     "Update or remove the stale symbol reference in the documentation.",
-					})
-				}
-			}
-		}
-		return out
-	}
-
-	var findings []model.Finding
-	// When auditing a committed snapshot (HeadRef != ""), read Markdown strictly from HeadRef via BatchShowFiles!
-	if repo != nil && headRef != "" {
-		treeFiles, err := repo.ListTreeFiles(ctx, headRef, "")
-		if err != nil {
-			return nil // Never silently fall through to working tree!
-		}
-		var mdPaths, specs []string
-		for _, rel := range treeFiles {
-			if !strings.HasSuffix(strings.ToLower(rel), ".md") || docindex.IsExcludedDocPath(rel) {
-				continue
-			}
-			if len(docSources) > 0 && !rules.MatchAnyGlob(docSources, rel) {
-				continue
-			}
-			mdPaths = append(mdPaths, rel)
-			specs = append(specs, headRef+":"+rel)
-		}
-		blobs, bErr := repo.BatchShowFiles(ctx, specs)
-		for _, rel := range mdPaths {
-			var raw []byte
-			if bErr == nil && blobs != nil {
-				raw = blobs[headRef+":"+rel]
-			} else {
-				raw, _ = repo.ShowFile(ctx, headRef, rel)
-			}
-			if len(raw) > 0 {
-				findings = append(findings, inspectDoc(rel, raw)...)
-			}
-		}
-		return findings
-	}
-
-	if repo == nil {
-		return nil
-	}
-	// Use git ls-files (respects .gitignore!) so we NEVER walk Rust target/, .next/, dist/, bazel-*!
-	workingFiles, err := repo.ListWorkingFiles(ctx)
-	if err == nil {
-		for _, rel := range workingFiles {
-			if !strings.HasSuffix(strings.ToLower(rel), ".md") || docindex.IsExcludedDocPath(rel) {
-				continue
-			}
-			if len(docSources) > 0 && !rules.MatchAnyGlob(docSources, rel) {
-				continue
-			}
-			if raw, rErr := repo.ReadWorkingFile(rel); rErr == nil {
-				findings = append(findings, inspectDoc(rel, raw)...)
-			}
-		}
-		return findings
-	}
-	return findings
 }
 
 func parseAllowOnce(v string) (ruleID, sha string) {

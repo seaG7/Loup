@@ -166,7 +166,9 @@ func discoverRepoCommands(repoRoot string) []string {
 func cmdCtx(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("ctx", flag.ContinueOnError)
 	budget := fs.Int("budget", 2000, "Max output token budget (~4 chars/token)")
-	// Allow target either before or after flags while strictly honoring `--` and boolean `-h`/`--help`!
+	diffMode := fs.Bool("diff", false, "Build surgical context for current dirty diff (falls back to HEAD~1..HEAD if clean)")
+	noInlineKB := fs.Bool("no-inline-kb", false, "Show KB note pointers only instead of inlining top 1-2 active KB notes")
+	// Allow targets either before or after flags while strictly honoring `--` and boolean flags!
 	var flagArgs, posArgs []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -189,55 +191,108 @@ func cmdCtx(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	posArgs = append(posArgs, fs.Args()...)
-	if len(posArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] <file|module|symbol|route|table>")
+	if len(posArgs) == 0 && !*diffMode {
+		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--no-inline-kb] [target1 target2 ...]")
 		return model.ExitRuntimeError
 	}
-	repo, _, err := openRepoAndConfig(ctx)
+	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup ctx: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-	fmt.Print(docs.ContextSliceWithOptions(repo.TopLevel, g, files, workingFiles, posArgs[0], docs.ContextOptions{
-		BudgetTokens: *budget,
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
+	if g != nil {
+		g.AttachDocs(sections, notes)
+	}
+
+	var diffNote string
+	var extraSeeds []string
+	if *diffMode {
+		changes, cErr := repo.DiffWorkingTree(ctx, "HEAD")
+		if cErr != nil || len(changes) == 0 {
+			if histChanges, hErr := repo.DiffRange(ctx, "HEAD~1", "HEAD"); hErr == nil && len(histChanges) > 0 {
+				changes = histChanges
+				diffNote = "working tree clean — showing context for last commit (HEAD~1..HEAD)"
+			}
+		} else {
+			diffNote = fmt.Sprintf("working tree diff (%d changed file(s))", len(changes))
+		}
+		if len(changes) == 0 {
+			fmt.Println("loup ctx --diff: no changed files in working tree or HEAD~1..HEAD.")
+			return model.ExitOK
+		}
+		bulk := len(changes) > 20
+		var diffTargets []string
+		for _, ch := range changes {
+			if bulk && isBulkSkippedPath(ch.Path) {
+				continue
+			}
+			if ch.Kind == gitrepo.ChangeDeleted {
+				// Deleted files are absent from live working-tree graph `g`: match remaining files' imports
+				// against the deleted file's directory/stem so PPR still surfaces affected callers!
+				extraSeeds = append(extraSeeds, findDeletedFileDependents(files, ch.Path)...)
+				continue
+			}
+			diffTargets = append(diffTargets, ch.Path)
+		}
+		if len(diffTargets) == 0 && len(extraSeeds) > 0 {
+			diffTargets = extraSeeds
+		}
+		posArgs = append(diffTargets, posArgs...)
+	}
+
+	fmt.Print(docs.ContextSliceMulti(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
+		BudgetTokens:  *budget,
+		Targets:       posArgs,
+		Seeds:         extraSeeds,
+		DiffNote:      diffNote,
+		NoInlineKB:    *noInlineKB,
+		KBDirs:        cfg.Docs.KBDirs,
+		Notes:         notes,
+		Sections:      sections,
+		DocsPreloaded: true,
 	}))
 	return model.ExitOK
 }
 
-func cmdView(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("view", flag.ContinueOnError)
-	format := fs.String("format", "auto", "Output format: auto | ascii | mermaid")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+// findDeletedFileDependents scans remaining files' imports for references to a deleted file's directory or stem.
+func findDeletedFileDependents(files []*astcore.FileFacts, deletedPath string) []string {
+	del := strings.ReplaceAll(filepath.ToSlash(deletedPath), `\`, "/")
+	dir := filepath.ToSlash(filepath.Dir(del))
+	if dir == "." {
+		dir = ""
 	}
-	if err := validateFormat(*format, "auto", "ascii", "mermaid"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup view: %v\n", err)
-		return model.ExitRuntimeError
+	base := filepath.Base(del)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	var out []string
+	seen := make(map[string]bool)
+	for _, f := range files {
+		if f == nil || seen[f.Path] {
+			continue
+		}
+		for _, imp := range f.Imports {
+			t := strings.ReplaceAll(imp.Target, `\`, "/")
+			if (dir != "" && (strings.HasSuffix(t, "/"+dir) || t == dir)) ||
+				(stem != "" && (strings.HasSuffix(t, "/"+stem) || t == "./"+stem || t == "../"+stem)) {
+				seen[f.Path] = true
+				out = append(out, f.Path)
+				break
+			}
+		}
 	}
-	scope := ""
-	if fs.NArg() > 0 {
-		scope = fs.Arg(0)
-	}
+	slices.Sort(out)
+	return out
+}
 
-	repo, cfg, err := openRepoAndConfig(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup view: %v\n", err)
-		return model.ExitRuntimeError
+func isBulkSkippedPath(rel string) bool {
+	l := strings.ToLower(filepath.Base(rel))
+	switch l {
+	case "go.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "uv.lock":
+		return true
 	}
-	_, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-
-	fmtMode := *format
-	if fmtMode == "auto" {
-		fmtMode = "ascii"
-	}
-	fmt.Print(view.Render(g, view.Options{
-		Scope:    scope,
-		Format:   fmtMode,
-		MaxNodes: cfg.View.MaxNodes,
-		MaxEdges: cfg.View.MaxEdges,
-	}))
-	return model.ExitOK
+	return strings.HasSuffix(l, ".pb.go") || strings.HasSuffix(l, ".gen.go") || strings.HasSuffix(l, ".min.js")
 }
 
 func cmdDigest(ctx context.Context, args []string) int {
@@ -252,7 +307,8 @@ func cmdDigest(ctx context.Context, args []string) int {
 	biomePath := fs.String("biome", "", "Path to biome check --reporter=json output")
 	fromGH := fs.String("from-gh", "", "Fetch failed GitHub Actions run logs: owner/repo:run_id (opt-in network)")
 	budget := fs.Int("budget", 3000, "Max output token budget (~4 chars/token)")
-	record := fs.Bool("record", false, "Append digest telemetry to local <git-dir>/loup/runs.jsonl")
+	record := fs.Bool("record", true, "Append digest telemetry to local <git-dir>/loup/runs.jsonl (default true)")
+	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
 	format := fs.String("format", "text", "Output format: text | json")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -263,6 +319,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 	}
 
 	var brief *digest.Brief
+	var rawBytes int
 	switch {
 	case *fromGH != "":
 		ownerRepo, runID, ok := strings.Cut(*fromGH, ":")
@@ -300,6 +357,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup digest --from-gh: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		rawBytes += len(raw)
 		brief = digest.ParseRawLog(raw)
 	case *junitPath != "":
 		raw, err := os.ReadFile(*junitPath)
@@ -307,6 +365,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		rawBytes += len(raw)
 		brief, err = digest.ParseJUnitXML(raw)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
@@ -318,6 +377,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		rawBytes += len(raw)
 		brief = digest.ParseGoTestJSON(raw)
 	default:
 		brief = &digest.Brief{FailureClasses: make(map[model.FailureClass]int)}
@@ -327,6 +387,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 				fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
 				return model.ExitRuntimeError
 			}
+			rawBytes += len(raw)
 			brief = digest.ParseRawLog(raw)
 		}
 	}
@@ -351,6 +412,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		rawBytes += len(raw)
 		fs, err := pair.fn(raw)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
@@ -374,17 +436,27 @@ func cmdDigest(ctx context.Context, args []string) int {
 		}
 	}
 
-	rendered := brief.FormatTextWithBudget(*budget)
-	if *record {
-		recordDigestEvent(ctx, brief, rendered)
-	}
-
+	explicitRecord := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "record" {
+			explicitRecord = true
+		}
+	})
 	if *format == "json" {
-		if err := writeJSON(brief); err != nil {
+		jsonBytes, err := json.MarshalIndent(brief, "", "  ")
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		if *record && !*noRecord {
+			recordDigestEvent(ctx, "digest", brief, rawBytes, string(jsonBytes), explicitRecord)
+		}
+		fmt.Println(string(jsonBytes))
 		return model.ExitOK
+	}
+	rendered := brief.FormatTextWithBudget(*budget)
+	if *record && !*noRecord {
+		recordDigestEvent(ctx, "digest", brief, rawBytes, rendered, explicitRecord)
 	}
 	fmt.Print(rendered)
 	return model.ExitOK
@@ -397,18 +469,26 @@ func cmdWrap(ctx context.Context, args []string) int {
 	// Parse wrap flags first (flag.FlagSet stops cleanly at the first non-flag or `--`, handling `--budget 800 go test` AND `--bogus`!).
 	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
 	budget := fs.Int("budget", 3000, "Max failure output token budget (~4 chars/token)")
-	record := fs.Bool("record", false, "Record run outcome to local <git-dir>/loup/runs.jsonl")
+	record := fs.Bool("record", true, "Record run outcome to local <git-dir>/loup/runs.jsonl (default true)")
+	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
+	explicitRecord := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "record" {
+			explicitRecord = true
+		}
+	})
 	childArgs := fs.Args()
 	if len(childArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup wrap [--budget N] [--record] -- <command> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: loup wrap [--budget N] [--no-record] -- <command> [args...]")
 		return model.ExitRuntimeError
 	}
 
 	start := time.Now()
 	cmd := exec.CommandContext(ctx, childArgs[0], childArgs[1:]...)
+	cmd.Env = append(os.Environ(), "LOUP_IN_WRAP=1")
 	cmd.WaitDelay = 3 * time.Second
 	capBuf := newHeadTailBuffer(16*1024*1024, 16*1024*1024)
 	cmd.Stdout = capBuf
@@ -420,14 +500,15 @@ func cmdWrap(ctx context.Context, args []string) int {
 
 	cmdStr := strings.Join(childArgs, " ")
 	if err == nil {
-		if *record {
-			recordDigestEvent(ctx, &digest.Brief{
+		summary := fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s)\n", cmdStr, rawLines, elapsed)
+		if *record && !*noRecord {
+			recordDigestEvent(ctx, "wrap", &digest.Brief{
 				RawLines:       max(rawLines, 1),
 				OutLines:       1,
 				FailureClasses: map[model.FailureClass]int{},
-			}, "PASS\n")
+			}, len(raw), summary, explicitRecord)
 		}
-		fmt.Printf("loup wrap: PASS (%s | %d lines suppressed | %s)\n", cmdStr, rawLines, elapsed)
+		fmt.Print(summary)
 		return model.ExitOK
 	}
 
@@ -475,32 +556,41 @@ func cmdWrap(ctx context.Context, args []string) int {
 	}
 
 	rendered := brief.FormatTextWithBudget(*budget)
-	if *record {
-		recordDigestEvent(ctx, brief, rendered)
+	if brief.RawLines < rawLines {
+		brief.RawLines = rawLines
+	}
+	if *record && !*noRecord {
+		recordDigestEvent(ctx, "wrap", brief, len(raw), rendered, explicitRecord)
 	}
 	fmt.Print(rendered)
 	return exitCode
 }
 
-func recordDigestEvent(ctx context.Context, brief *digest.Brief, rendered string) {
-	if repo, cfg, err := openRepoAndConfig(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "loup digest --record: %v\n", err)
-	} else if cfg.Analytics.Enabled {
-		headSHA, _ := repo.HeadSHA(ctx)
-		passed := len(brief.Failures) == 0 && len(brief.ToolFindings) == 0
-		outLines := strings.Count(rendered, "\n")
-		if wErr := analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
-			SchemaVersion:  1,
-			Timestamp:      time.Now().UTC(),
-			Branch:         repo.CurrentBranch(ctx),
-			CommitSHA:      headSHA,
-			Passed:         passed,
-			FailureClasses: brief.FailureClasses,
-			DigestRawLines: max(brief.RawLines, 1),
-			DigestOutLines: outLines,
-		}); wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup digest --record: %v\n", wErr)
-		}
+func recordDigestEvent(ctx context.Context, source string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool) {
+	repo, cfg, err := openRepoAndConfig(ctx)
+	if err != nil || !cfg.Analytics.Enabled {
+		return
+	}
+	headSHA, _ := repo.HeadSHA(ctx)
+	passed := len(brief.Failures) == 0 && len(brief.ToolFindings) == 0
+	outLines := strings.Count(rendered, "\n")
+	tokensSaved := 0
+	if rawBytes > len(rendered) {
+		tokensSaved = (rawBytes - len(rendered)) / 4
+	}
+	if wErr := analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
+		SchemaVersion:  1,
+		Timestamp:      time.Now().UTC(),
+		Branch:         repo.CurrentBranch(ctx),
+		CommitSHA:      headSHA,
+		Source:         source,
+		Passed:         passed,
+		FailureClasses: brief.FailureClasses,
+		DigestRawLines: max(brief.RawLines, 1),
+		DigestOutLines: outLines,
+		TokensSavedEst: tokensSaved,
+	}); wErr != nil && logErrors {
+		fmt.Fprintf(os.Stderr, "loup %s: record telemetry: %v\n", source, wErr)
 	}
 }
 

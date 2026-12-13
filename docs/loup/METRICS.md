@@ -3,14 +3,18 @@
 
 | Metric | Value | Trend / Sparkline | Notes |
 | :--- | :---: | :---: | :--- |
-| 14-Day Rework Rate | **0.0%** | — | insufficient_history (1 commits; need >=50) |
-| AST Clone Ratio (Type-2/3) | **12.1%** | — | 49/405 functions >=10 LOC |
+| 14-Day Rework Rate | **0.0%** | `▁▁▁` | insufficient_history (2 commits; need >=50) |
+| AST Clone Ratio (Type-2/3) | **15.4%** | — | 83/538 functions >=10 LOC |
 | Hidden Co-Change Pairs | **0** | — | Non-import CodeScene pairs (lift > 2.0) |
 | CI First-Green Rate | **0.0%** | — | 0 recorded runs (avg 0.00 fail cycles) |
 | Digest 1-Shot Fix Rate | **0.0%** | — | 0/0 post-digest commits fixed |
+| Estimated Tokens Saved | **~0** | — | Compressed via `loup wrap` / `loup digest` |
+| Pre-CI Blocker Catches | **0** | — | Blocked locally by `loup hook` / `loup check` before push |
 
 ## 14-Day Rework by Domain
 
 | Domain | Rework % | Rewritten / Added Lines |
 | :--- | :---: | :---: |
+| `internal/astcore` | **0.0%** | 0 / 2 |
+| `internal/docs` | **0.0%** | 0 / 1 |
 | `root` | **0.0%** | 0 / 4 |

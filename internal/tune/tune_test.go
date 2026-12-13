@@ -7,8 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/seaG7/Loup/internal/analytics"
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -173,5 +177,57 @@ func TestBacktestRuleHandlesAddedExportsAndContextCancel(t *testing.T) {
 	cancel()
 	if _, err := BacktestRule(cctx, repo, nil, rule, 10); err == nil {
 		t.Errorf("expected error on cancelled context")
+	}
+}
+
+func TestWave8SafeTuneV2BoundariesDeadRuleGuardAndTunedOnlyMutate(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/tv2\n\ngo 1.24\n"), 0o644)
+	imp := func(s string) []astcore.ImportSpec { return []astcore.ImportSpec{{Target: "example.com/tv2/" + s}} }
+	files := []*astcore.FileFacts{
+		{Path: "internal/core/m.go", Lang: astcore.LangGo},
+		{Path: "internal/a/a.go", Lang: astcore.LangGo, Imports: imp("internal/core")},
+		{Path: "internal/b/b.go", Lang: astcore.LangGo, Imports: imp("internal/core")},
+		{Path: "internal/c/c.go", Lang: astcore.LangGo, Imports: imp("internal/core")},
+	}
+	g := graph.Build(dir, files)
+
+	// Hand-authored healthy boundary rule with 0 triggers MUST NOT get prune_dead_rule!
+	handRule := model.RuleSpec{ID: "hand-dag", Kind: model.RuleBoundaryDeny, Scope: []string{"internal/a/**"}, Origin: "manual", Severity: model.SevBlocker}
+	autoRule := model.RuleSpec{ID: "auto-co", Kind: model.RuleCoChangeGuard, Scope: []string{"internal/a/**"}, Target: []string{"internal/b/**"}, Origin: "analytics:co-change", Severity: model.SevBlocker}
+	rep := &analytics.FullReport{
+		Runs: &analytics.RunMetrics{
+			TotalRuns: 30,
+			RuleHealth: []analytics.RuleHealth{
+				{RuleID: "CUSTOM:hand-dag", DeadFor90Days: true},
+				{RuleID: "CUSTOM:auto-co", DeadFor90Days: true, FiredCount: 6, OverriddenCount: 4},
+			},
+		},
+	}
+
+	props := GenerateProposalsWithGraph(dir, rep, []model.RuleSpec{handRule, autoRule}, g, []string{"internal/a/a.go", "internal/core/m.go"}, time.Now().UTC())
+	byKind := make(map[string]model.TuningProposal)
+	for _, p := range props {
+		if p.ID == "prune-dead-hand-dag" {
+			t.Fatalf("healthy hand-authored rule must NEVER be proposed for pruning: %+v", p)
+		}
+		byKind[p.Kind] = p
+	}
+	if bProp, ok := byKind["add_boundary"]; !ok || !bProp.Applicable || bProp.RulePatch == nil || bProp.RulePatch.Severity != model.SevAdvisory {
+		t.Fatalf("expected applicable advisory add_boundary for shared foundation internal/core, got %+v", props)
+	}
+	if _, ok := byKind["prune_dead_rule"]; !ok {
+		t.Fatalf("expected prune_dead_rule for auto-generated analytics rule, got %+v", props)
+	}
+	if _, ok := byKind["downgrade_noisy_rule"]; !ok {
+		t.Fatalf("expected downgrade_noisy_rule for noisy rule (>=50%% override), got %+v", props)
+	}
+
+	// ApplyProposal on add_boundary writes to tuned.toml, and refuses auto-deleting human prose!
+	if _, err := ApplyProposal(dir, byKind["add_boundary"]); err != nil {
+		t.Fatalf("ApplyProposal add_boundary failed: %v", err)
+	}
+	if _, err := ApplyProposal(dir, model.TuningProposal{Kind: "prune_redundant_prose", DiffPatch: "--- a/AGENTS.md\n"}); err == nil {
+		t.Fatalf("ApplyProposal MUST refuse to auto-delete human prose from AGENTS.md!")
 	}
 }

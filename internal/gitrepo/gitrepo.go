@@ -172,11 +172,20 @@ func (r *Repo) ResolveDefaultBranch(ctx context.Context, explicitBase, configDef
 	return cmp.Or(r.CurrentBranch(ctx), "HEAD")
 }
 
-// ListWorkingFiles returns all tracked + non-ignored untracked POSIX relative paths (respects .gitignore!).
+// ListWorkingFiles returns all existing tracked + non-ignored untracked POSIX relative paths
+// (respects .gitignore and excludes unstaged deleted tracked files!).
 func (r *Repo) ListWorkingFiles(ctx context.Context) ([]string, error) {
 	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
+	deleted := make(map[string]bool)
+	if rawDel, dErr := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--deleted", "-z"); dErr == nil && len(rawDel) > 0 {
+		for entry := range bytes.SplitSeq(rawDel, []byte{0}) {
+			if len(entry) > 0 {
+				deleted[strings.ReplaceAll(filepath.ToSlash(string(entry)), `\`, "/")] = true
+			}
+		}
 	}
 	seen := make(map[string]struct{})
 	var out []string
@@ -184,7 +193,10 @@ func (r *Repo) ListWorkingFiles(ctx context.Context) ([]string, error) {
 		if len(entry) == 0 {
 			continue
 		}
-		p := filepath.ToSlash(string(entry))
+		p := strings.ReplaceAll(filepath.ToSlash(string(entry)), `\`, "/")
+		if deleted[p] {
+			continue
+		}
 		if _, ok := seen[p]; !ok {
 			seen[p] = struct{}{}
 			out = append(out, p)
@@ -248,6 +260,58 @@ func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChang
 		}
 	}
 	return changes, nil
+}
+
+// DiffNumStat returns total added + deleted text lines across a commit range or working tree
+// (including newly created untracked text files when headRef == "").
+func (r *Repo) DiffNumStat(ctx context.Context, baseRef, headRef string) int {
+	args := []string{"-c", "core.quotepath=false", "diff", "--numstat"}
+	if headRef != "" {
+		args = append(args, baseRef+".."+headRef)
+	} else if baseRef != "" {
+		args = append(args, baseRef)
+	}
+	total := 0
+	if raw, err := r.gitBytes(ctx, args...); err == nil && len(raw) > 0 {
+		for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
+			fields := bytes.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			// Binary files report "-" "-"
+			if a, err := strconv.Atoi(string(fields[0])); err == nil && a > 0 {
+				total += a
+			}
+			if d, err := strconv.Atoi(string(fields[1])); err == nil && d > 0 {
+				total += d
+			}
+		}
+	}
+	if headRef == "" {
+		if rawUntracked, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); err == nil && len(rawUntracked) > 0 {
+			count := 0
+			for tok := range bytes.SplitSeq(rawUntracked, []byte{0}) {
+				if len(tok) == 0 {
+					continue
+				}
+				count++
+				if count > 256 {
+					break
+				}
+				p := filepath.Join(r.TopLevel, filepath.FromSlash(string(tok)))
+				if info, sErr := os.Stat(p); sErr != nil || info.IsDir() || info.Size() > 512*1024 {
+					continue
+				}
+				if data, rErr := os.ReadFile(p); rErr == nil && len(data) > 0 && !bytes.ContainsRune(data[:min(len(data), 512)], 0) {
+					total += bytes.Count(data, []byte{'\n'})
+					if data[len(data)-1] != '\n' {
+						total++
+					}
+				}
+			}
+		}
+	}
+	return total
 }
 
 // ListTreeFiles lists tracked POSIX paths under prefix at a specific git ref.
@@ -389,9 +453,20 @@ func (r *Repo) ShowFile(ctx context.Context, ref, relPath string) ([]byte, error
 	return NormalizeLF(raw), nil
 }
 
-// ReadWorkingFile reads a file from the working tree, normalized to LF.
+// ReadWorkingFile reads a regular file from the working tree (rejecting symlinks and repo-escape paths), normalized to LF.
 func (r *Repo) ReadWorkingFile(relPath string) ([]byte, error) {
-	full := filepath.Join(r.TopLevel, filepath.FromSlash(relPath))
+	cleanRel := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(relPath, `\`, "/")))
+	if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("refusing path outside repository: %q", relPath)
+	}
+	full := filepath.Join(r.TopLevel, cleanRel)
+	info, err := os.Lstat(full)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink read: %q", relPath)
+	}
 	raw, err := os.ReadFile(full)
 	if err != nil {
 		return nil, err
@@ -399,7 +474,7 @@ func (r *Repo) ReadWorkingFile(relPath string) ([]byte, error) {
 	return NormalizeLF(raw), nil
 }
 
-// ListBlobOIDs returns a map of POSIX relative path -> Git Blob OID for tracked files.
+// ListBlobOIDs returns a map of POSIX relative path -> Git Blob OID for tracked regular files.
 // Using blob OIDs eliminates racy-git mtime bugs and shares cache entries across branches.
 func (r *Repo) ListBlobOIDs(ctx context.Context) (map[string]string, error) {
 	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-s", "-z")
@@ -419,10 +494,11 @@ func (r *Repo) ListBlobOIDs(ctx context.Context) (map[string]string, error) {
 		if len(fields) < 2 {
 			continue
 		}
-		if string(fields[0]) == "160000" { // skip submodules
+		mode := string(fields[0])
+		if mode == "160000" || mode == "120000" { // skip submodules and symlinks
 			continue
 		}
-		result[filepath.ToSlash(string(pathPart))] = string(fields[1])
+		result[strings.ReplaceAll(filepath.ToSlash(string(pathPart)), `\`, "/")] = string(fields[1])
 	}
 	return result, nil
 }

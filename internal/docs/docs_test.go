@@ -9,6 +9,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestGenerateAIContextNilSafeExcludesTestsAndCheckFreshness(t *testing.T) {
@@ -158,6 +159,41 @@ func TestWave3PageRankContextBudgetAndEnrichedDocs(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(res.FilesWritten, ","), "METRICS.md") {
 		t.Fatalf("expected METRICS.md written, got %v", res.FilesWritten)
+	}
+
+	// 4. Wave 6: loup ctx v2 concept search (BM25) + inline active KB note + [[backlinks]] + [ADR] tag + --no-inline-kb!
+	notes := []model.KBNote{
+		{
+			ID:           "engine-invariant",
+			File:         "docs/kb/engine-invariant.md",
+			Title:        "Engine Execution Invariant",
+			Summary:      "Engine.Run must remain idempotent across retries.",
+			Status:       "active",
+			AppliesPaths: []string{"pkg/core/**"},
+			Tags:         []string{"core", "idempotency"},
+			Backlinks:    []string{"adr-001"},
+			Body:         "Never mutate global state inside Engine.Run.",
+			TokenCount:   25,
+		},
+	}
+	ctxWithKB := ContextSliceMulti(dir, g, files, []string{"pkg/core/engine_test.go"}, ContextOptions{
+		BudgetTokens: 2000,
+		Targets:      []string{"idempotency retries"},
+		Notes:        notes,
+	})
+	if !strings.Contains(ctxWithKB, "[KB Note] Engine Execution Invariant") ||
+		!strings.Contains(ctxWithKB, "Backlinks: [[adr-001]]") ||
+		!strings.Contains(ctxWithKB, "pkg/core/engine.go") {
+		t.Fatalf("Wave 6 BM25 + inline KB + anchored code lookup failed:\n%s", ctxWithKB)
+	}
+	ctxNoInline := ContextSliceMulti(dir, g, files, nil, ContextOptions{
+		BudgetTokens: 2000,
+		Targets:      []string{"pkg/core/engine.go"},
+		Notes:        notes,
+		NoInlineKB:   true,
+	})
+	if strings.Contains(ctxNoInline, "Never mutate global state") || !strings.Contains(ctxNoInline, "[Related KB Notes]") {
+		t.Fatalf("--no-inline-kb should show pointers only, got:\n%s", ctxNoInline)
 	}
 	dataRaw, _ := os.ReadFile(filepath.Join(dir, "docs", "loup", "DATA.md"))
 	if !strings.Contains(string(dataRaw), "id UUID") || !strings.Contains(string(dataRaw), "CORE_TOKEN") {

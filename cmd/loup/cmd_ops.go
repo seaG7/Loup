@@ -20,6 +20,25 @@ import (
 )
 
 func cmdStats(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "merge" {
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: loup stats merge <runs1.jsonl> [runs2.jsonl ...]")
+			return model.ExitRuntimeError
+		}
+		repo, _, err := openRepoAndConfig(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup stats merge: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		added, err := analytics.MergeRunFiles(repo.CacheDir(), args[1:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup stats merge: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup stats merge: imported %d new event(s) into %s\n", added, filepath.Join(repo.CacheDir(), analytics.RunsFileName))
+		return model.ExitOK
+	}
+
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	days := fs.Int("days", 104, "Git history lookback window in days")
 	openHTML := fs.Bool("open", false, "Generate and open standalone SVG HTML dashboard")
@@ -52,6 +71,7 @@ func cmdStats(ctx context.Context, args []string) int {
 			Branch:        repo.CurrentBranch(ctx),
 			CommitSHA:     headSHA,
 			Passed:        true,
+			Source:        "snapshot", // Never inflates FirstGreenRate or resets fail streaks!
 			ASTCloneRatio: cloneRatio,
 		}); wErr != nil {
 			fmt.Fprintf(os.Stderr, "loup stats --record: %v\n", wErr)
@@ -124,7 +144,7 @@ func cmdTune(ctx context.Context, args []string) int {
 	if *applyID != "" {
 		for _, p := range fullRep.Proposals {
 			if p.ID == *applyID {
-				target, err := tune.ApplyRuleProposal(repo.TopLevel, p)
+				target, err := tune.ApplyProposal(repo.TopLevel, p)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "loup tune --apply: %v\n", err)
 					return model.ExitRuntimeError
@@ -195,7 +215,7 @@ func cmdTuneRule(ctx context.Context, args []string) int {
 }
 
 func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) *analytics.FullReport {
-	files, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	activeRules, rErr := rules.LoadDir(repo.TopLevel)
 	if rErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: load rules: %v\n", rErr)
@@ -225,7 +245,7 @@ func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int)
 		Entropy:  ent,
 		Runs:     runM,
 	}
-	rep.Proposals = tune.GenerateProposals(repo.TopLevel, rep, activeRules, time.Now().UTC())
+	rep.Proposals = tune.GenerateProposalsWithGraph(repo.TopLevel, rep, activeRules, g, workingFiles, time.Now().UTC())
 	return rep
 }
 

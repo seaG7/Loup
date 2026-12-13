@@ -141,9 +141,10 @@ func TestRunsSelfAuditPIIScrubbingAnd90DayRuleHealth(t *testing.T) {
 	rep := &FullReport{
 		RepoName: "demo",
 		Proposals: []model.TuningProposal{{
-			ID:    "bad'id\"alert(1)",
-			Kind:  "test",
-			Title: "Test <script>",
+			ID:         "bad'id\"alert(1)",
+			Kind:       "test",
+			Title:      "Test <script>",
+			Applicable: true,
 		}},
 	}
 	p, err := rep.WriteHTMLDashboard(dir)
@@ -156,5 +157,105 @@ func TestRunsSelfAuditPIIScrubbingAnd90DayRuleHealth(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `onclick="copyCmd(this.dataset.cmd)"`) {
 		t.Errorf("expected data-cmd safe handler in dashboard.html")
+	}
+}
+
+func TestWave5SourcePartitionedMetricsAndROI(t *testing.T) {
+	t0 := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	events := []model.CommitRunEvent{
+		// Fail on commit 1
+		{Timestamp: t0, Branch: "main", CommitSHA: "c1", Source: "check", Passed: false, FailureClasses: map[model.FailureClass]int{model.FailTestAssertion: 1}},
+		// Snapshot & hook & wrap events in between MUST NOT break the fail streak or inflate FirstGreenRate!
+		{Timestamp: t0.Add(time.Minute), Branch: "main", CommitSHA: "c1", Source: "snapshot", Passed: true},
+		{Timestamp: t0.Add(2 * time.Minute), Branch: "main", CommitSHA: "c1", Source: "hook", Passed: false, HookBlocked: 2, FindingsByRule: map[string]int{"TEST_SKIP_ADDED": 1}},
+		{Timestamp: t0.Add(3 * time.Minute), Branch: "main", CommitSHA: "c1", Source: "wrap", Passed: true, DigestRawLines: 500, DigestOutLines: 1, TokensSavedEst: 4200},
+		{Timestamp: t0.Add(4 * time.Minute), Branch: "main", CommitSHA: "c1", Source: "digest", Passed: false, DigestRawLines: 300, DigestOutLines: 20, TokensSavedEst: 1800},
+		// Green on commit 2 (after 1 fail cycle)
+		{Timestamp: t0.Add(5 * time.Minute), Branch: "main", CommitSHA: "c2", Source: "ci", Passed: true},
+		// First-try green on commit 3
+		{Timestamp: t0.Add(10 * time.Minute), Branch: "main", CommitSHA: "c3", Source: "check", Passed: true},
+	}
+
+	m := AggregateRuns(events, nil, t0.Add(time.Hour))
+	if m.TotalRuns != 3 {
+		t.Fatalf("expected 3 check/ci runs (excluding snapshot/hook/wrap/digest), got total=%d", m.TotalRuns)
+	}
+	// FirstGreenRate: 1 first-try green (c3) out of 2 green resolutions (c2 after fail, c3 clean) = 0.5
+	if m.FirstGreenRate != 0.5 {
+		t.Fatalf("expected FirstGreenRate=0.5 (snapshot/wrap must not inflate!), got %.2f", m.FirstGreenRate)
+	}
+	if m.AvgFailToGreenCycles != 0.5 {
+		t.Fatalf("expected AvgFailToGreenCycles=0.5 ((1+0)/2), got %.2f", m.AvgFailToGreenCycles)
+	}
+	if m.PreCICatches != 3 {
+		t.Fatalf("expected PreCICatches=3 (2 hook blocks + 1 local check fail), got %d", m.PreCICatches)
+	}
+	if m.TotalTokensSaved != 6000 {
+		t.Fatalf("expected TotalTokensSaved=6000, got %d", m.TotalTokensSaved)
+	}
+
+	rep := &FullReport{RepoName: "demo", Runs: m}
+	cli := rep.FormatCLI()
+	if !strings.Contains(cli, "~6000") || !strings.Contains(cli, "Pre-CI Catches: 3") {
+		t.Fatalf("FormatCLI missing ROI metrics:\n%s", cli)
+	}
+	md := rep.RenderMarkdown()
+	if !strings.Contains(md, "~6000") || !strings.Contains(md, "Pre-CI blocker catches") && !strings.Contains(md, "Pre-CI Blocker Catches") {
+		t.Fatalf("RenderMarkdown missing ROI metrics:\n%s", md)
+	}
+
+	// Red-Team regression: passing `wrap` on commit C2 after failing `check` on C1 MUST NOT credit RuleHealth.FixedInNextCommit!
+	crossEvents := []model.CommitRunEvent{
+		{Timestamp: t0, Branch: "feat", CommitSHA: "c1", Source: "check", Passed: false, FindingsByRule: map[string]int{"BOUNDARY_DENY": 1}},
+		{Timestamp: t0.Add(time.Minute), Branch: "feat", CommitSHA: "c2", Source: "wrap", Passed: true, TokensSavedEst: 900},
+	}
+	cm := AggregateRuns(crossEvents, nil, t0.Add(time.Hour))
+	for _, rh := range cm.RuleHealth {
+		if rh.RuleID == "BOUNDARY_DENY" && rh.FixedInNextCommit != 0 {
+			t.Fatalf("wrap event falsely incremented RuleHealth.FixedInNextCommit: %+v", rh)
+		}
+	}
+
+	// Red-Team regression: CLI shows ROI even when TotalRuns == 0 (wrap/hook-only usage)!
+	wrapOnly := &FullReport{RepoName: "demo", Runs: AggregateRuns([]model.CommitRunEvent{
+		{Timestamp: t0, Branch: "main", Source: "wrap", Passed: true, TokensSavedEst: 1500},
+	}, nil, t0.Add(time.Hour))}
+	if !strings.Contains(wrapOnly.FormatCLI(), "~1500") {
+		t.Fatalf("FormatCLI hid ROI tokens saved when TotalRuns==0:\n%s", wrapOnly.FormatCLI())
+	}
+
+	// Wave 8: 8-week WeeklyBuckets + MergeRunFiles dedup + HTML dashboard hides Apply button on non-applicable proposals!
+	d1, d2 := t.TempDir(), t.TempDir()
+	evW1 := model.CommitRunEvent{Timestamp: t0.AddDate(0, 0, -14), Branch: "main", CommitSHA: "w1", Source: "wrap", Passed: true, TokensSavedEst: 500}
+	evW2 := model.CommitRunEvent{Timestamp: t0.AddDate(0, 0, -7), Branch: "main", CommitSHA: "w2", Source: "check", Passed: true}
+	_ = AppendRunEvent(d1, evW1)
+	_ = AppendRunEvent(d2, evW1) // duplicate!
+	_ = AppendRunEvent(d2, evW2)
+	added, err := MergeRunFiles(d1, []string{filepath.Join(d2, RunsFileName)})
+	if err != nil || added != 1 {
+		t.Fatalf("MergeRunFiles expected 1 deduplicated import, got added=%d err=%v", added, err)
+	}
+	merged, _ := LoadRunEvents(d1)
+	wm := AggregateRuns(merged, nil, t0)
+	if len(wm.WeeklyBuckets) != 2 {
+		t.Fatalf("expected 2 weekly buckets, got %+v", wm.WeeklyBuckets)
+	}
+	nonAppRep := &FullReport{
+		RepoName: "demo",
+		Proposals: []model.TuningProposal{
+			{ID: "manual-only", Kind: "rework_hotspot", Title: "Manual", Applicable: false},
+			{ID: "auto-ok", Kind: "add_boundary", Title: "Auto", Applicable: true},
+		},
+	}
+	htmlPath, err := nonAppRep.WriteHTMLDashboard(d1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawHTML, _ := os.ReadFile(htmlPath)
+	if strings.Contains(string(rawHTML), "loup tune --apply manual-only") {
+		t.Fatalf("HTML dashboard rendered Apply button for non-applicable proposal!")
+	}
+	if !strings.Contains(string(rawHTML), "loup tune --apply auto-ok") {
+		t.Fatalf("HTML dashboard missing Apply button for applicable proposal!")
 	}
 }

@@ -10,70 +10,73 @@
 - `internal/astcore` -> internal/model
 - `internal/graph` -> internal/astcore, internal/model
 - `internal/gitrepo`
-- `internal/config`
 - `internal/rules` -> internal/graph, internal/model
-- `internal/verify` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/model, internal/rules
+- `internal/config`
 - `internal/analytics` -> internal/astcore, internal/graph, internal/model
+- `internal/verify` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/layout, internal/model, internal/rules
 - `internal/docindex` -> internal/model
+- `internal/layout`
+- `internal/view` -> internal/graph, internal/layout, internal/model
 - `internal/setup` -> internal/astcore, internal/config
 - `internal/tune` -> internal/analytics, internal/astcore, internal/docindex, internal/gitrepo, internal/graph, internal/model, internal/rules
-- `internal/hooks` -> internal/astcore, internal/config, internal/gitrepo, internal/model, internal/rules, internal/verify
-- `internal/review` -> internal/astcore, internal/gitrepo, internal/graph, internal/model
-- `internal/worktree` -> internal/gitrepo, internal/graph, internal/model, internal/rules
+- `internal/mapgen` -> internal/astcore, internal/config, internal/gitrepo, internal/graph, internal/layout, internal/model
 - `internal/digest` -> internal/model
 - `internal/docs` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/model
-- `internal/view` -> internal/graph
-- `cmd/loup` -> internal/analytics, internal/astcore, internal/config, internal/digest, internal/docs, internal/gitrepo, internal/graph, internal/hooks, internal/model, internal/review, internal/rules, internal/setup, internal/tune, internal/verify, internal/view, internal/worktree
+- `internal/hooks` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/model, internal/rules, internal/verify
+- `internal/review` -> internal/astcore, internal/gitrepo, internal/graph, internal/model
+- `internal/worktree` -> internal/gitrepo, internal/graph, internal/model, internal/rules
+- `cmd/loup` -> internal/analytics, internal/astcore, internal/config, internal/digest, internal/docindex, internal/docs, internal/gitrepo, internal/graph, internal/hooks, internal/mapgen, internal/model, internal/review, internal/rules, internal/setup, internal/tune, internal/verify, internal/view, internal/worktree
 - `root`
 
 ## Active Guardrails (.loup/rules)
+- `dag-graph-layer3-isolation` (boundary_deny, blocker)
 - `dag-hooks-isolation` (boundary_deny, blocker)
 - `dag-layer5-docs-review-digest-isolation` (boundary_deny, blocker)
 - `dag-layer5-verify-isolation` (boundary_deny, blocker)
-- `dag-model-zero-internal-deps` (boundary_deny, blocker)
+- `dag-layout-zero-internal-deps` (boundary_deny, blocker)
+- `dag-mapgen-layer5-isolation` (boundary_deny, blocker)
 
 ## Exported Contracts by Domain
 - **internal/model**
-  - `internal/model/model.go`: const:ExitOK(L7), const:ExitBlocker(L8), const:ExitWaiverRequired(L9), const:ExitRuntimeError(L10), const:CacheSchemaVersion(L15), type:NodeKind(L18), +43
+  - `internal/model/model.go`: const:ExitOK(L7), const:ExitBlocker(L8), const:ExitWaiverRequired(L9), const:ExitRuntimeError(L10), const:CacheSchemaVersion(L15), const:DocsCacheSchemaVersion(L18), +45
 - **internal/astcore**
+  - `internal/astcore/complexity.go`: fn:IsFuncKind(L16), fn:IsFuncOrMethodKind(L25), fn:ParseSignatureArity(L87)
   - `internal/astcore/custom_lang.go`: const:CustomLangsDir(L15), struct:CustomLanguageSpec(L19), struct:CustomSymbolRule(L31), struct:CustomImportRule(L37), struct:CustomTestRule(L41)
   - `internal/astcore/minhash.go`: fn:ComputeMinHash(L12), fn:Jaccard(L52)
-  - `internal/astcore/parser.go`: struct:DefaultParser(L20), fn:NewParser(L27), fn:NewParserWithRepo(L33), fn:NewParserFromBlobs(L44), method:DefaultParser.SpecFingerprint(L54), fn:ParserSpecHash(L59), +2
-  - `internal/astcore/types.go`: type:Language(L9), const:LangGo(L12), const:LangTypeScript(L13), const:LangTSX(L14), const:LangJavaScript(L15), const:LangPython(L16), +24
+  - `internal/astcore/parser.go`: struct:DefaultParser(L20), fn:NewParser(L27), fn:NewParserWithRepo(L33), fn:NewParserFromBlobs(L44), m:DefaultParser.SpecFingerprint(L54), fn:ParserSpecHash(L59), +2
+  - `internal/astcore/types.go`: T:Language(L9), const:LangGo(L12), const:LangTypeScript(L13), const:LangTSX(L14), const:LangJavaScript(L15), const:LangPython(L16), +25
 - **internal/graph**
-  - `internal/graph/cache.go`: struct:FactsCache(L21), fn:CacheKey(L28), fn:BlobCacheKey(L34), fn:LoadFactsCache(L39), fn:LoadFactsCacheWithSpec(L44), method:FactsCache.Prune(L75), +1
-  - `internal/graph/graph.go`: struct:Graph(L18), fn:Build(L41), method:Graph.FileNodeID(L198), method:Graph.OutEdges(L204), method:Graph.InEdges(L220), method:Graph.BlastRadius(L236), +8
+  - `internal/graph/cache.go`: const:FactsCacheFileName(L20), struct:FactsCache(L24), fn:CacheKey(L31), fn:BlobCacheKey(L37), fn:LoadFactsCache(L42), fn:LoadFactsCacheWithSpec(L47), +2
+  - `internal/graph/docs_attach.go`: m:Graph.AttachDocs(L17), m:Graph.DocsForFile(L156), m:Graph.PersonalizedCentrality(L181), fn:MatchGlobPath(L308)
+  - `internal/graph/graph.go`: struct:Graph(L18), fn:Build(L41), m:Graph.FileNodeID(L198), m:Graph.OutEdges(L204), m:Graph.InEdges(L220), m:Graph.BlastRadius(L236), +8
+  - `internal/graph/tests_pair.go`: fn:FindPairedTests(L16), fn:InferTestCommands(L94)
 - **internal/gitrepo**
-  - `internal/gitrepo/codeowners.go`: struct:OwnerRule(L11), struct:Codeowners(L17), fn:LoadCodeowners(L23), fn:ParseCodeowners(L41), method:Codeowners.OwnersFor(L61)
-  - `internal/gitrepo/gitrepo.go`: var:ErrShallowNoMergeBase(L21), type:ChangeKind(L24), const:ChangeAdded(L27), const:ChangeModified(L28), const:ChangeDeleted(L29), const:ChangeRenamed(L30), +24
-- **internal/config**
-  - `internal/config/config.go`: const:DefaultFileName(L14), struct:Config(L17), struct:GitConfig(L29), struct:DocsConfig(L35), struct:VerifyConfig(L42), struct:ViewConfig(L48), +8
+  - `internal/gitrepo/codeowners.go`: struct:OwnerRule(L11), struct:Codeowners(L17), fn:LoadCodeowners(L23), fn:ParseCodeowners(L41), m:Codeowners.OwnersFor(L61)
+  - `internal/gitrepo/gitrepo.go`: var:ErrShallowNoMergeBase(L21), T:ChangeKind(L24), const:ChangeAdded(L27), const:ChangeModified(L28), const:ChangeDeleted(L29), const:ChangeRenamed(L30), +25
 - **internal/rules**
   - `internal/rules/astgrep.go`: const:AstGrepDir(L17), fn:HasAstGrepRules(L20), fn:RunAstGrepTrusted(L41), fn:RunAstGrepTests(L150)
   - `internal/rules/rules.go`: const:RulesDir(L19), struct:EvalContext(L26), fn:ParseBytes(L34), fn:LoadDir(L48), fn:Validate(L80), fn:Evaluate(L108), +2
-- **internal/verify**
-  - `internal/verify/anticheat.go`: struct:FilePair(L13), fn:CheckASTIntegrity(L23)
-  - `internal/verify/engine.go`: struct:Options(L24), struct:Report(L38), fn:Run(L50), fn:FinalizeFindings(L459), fn:IsBinary(L687)
-  - `internal/verify/mutate.go`: struct:Mutant(L21), struct:MutateOptions(L31), fn:GenerateDiffMutants(L61), fn:RunDiffMutations(L226)
-  - `internal/verify/security_text.go`: fn:CheckTextFile(L33), fn:CheckRuleTampering(L150), fn:CheckGeneratedHandEdit(L194), fn:IsPolicyFile(L353)
-  - `internal/verify/slop_guard.go`: fn:CheckCloneReuseHints(L31), fn:CheckSilentFallbacks(L162)
-  - `internal/verify/supply_chain.go`: struct:RegistryEndpoints(L35), fn:DefaultRegistryEndpoints(L43), fn:CheckLockfileIntegrity(L78), fn:CheckPhantomPackages(L426), fn:ProbeSinglePackage404(L479)
+- **internal/config**
+  - `internal/config/config.go`: const:DefaultFileName(L14), struct:Config(L17), struct:GitConfig(L30), struct:DocsConfig(L36), struct:VerifyConfig(L44), struct:ViewConfig(L52), +9
 - **internal/analytics**
   - `internal/analytics/cochange.go`: struct:CoChangePair(L20), struct:EntropyReport(L30), struct:CoChangeOptions(L41), fn:DefaultCoChangeOptions(L52), fn:ComputeStructuralEntropy(L66), struct:Changeset(L215), +1
-  - `internal/analytics/dashboard.go`: struct:FullReport(L15), fn:Sparkline(L24), method:FullReport.FormatCLI(L48), method:FullReport.RenderMarkdown(L103), method:FullReport.WriteHTMLDashboard(L163)
-  - `internal/analytics/runs.go`: const:RunsFileName(L18), struct:RuleHealth(L23), struct:RunMetrics(L34), fn:AppendRunEvent(L50), fn:LoadRunEvents(L74), fn:AggregateRuns(L102)
+  - `internal/analytics/dashboard.go`: struct:FullReport(L15), fn:Sparkline(L24), m:FullReport.FormatCLI(L48), m:FullReport.RenderMarkdown(L110), m:FullReport.WriteHTMLDashboard(L174)
+  - `internal/analytics/runs.go`: const:RunsFileName(L18), struct:RuleHealth(L23), struct:WeeklyBucket(L33), struct:RunMetrics(L43), fn:AppendRunEvent(L62), fn:LoadRunEvents(L141), +2
   - `internal/analytics/survival.go`: const:DefaultMaxChangesetFiles(L23), const:SurvivalWindowDays(L25), struct:ModuleRework(L29), struct:SurvivalReport(L38), fn:ComputeCodeSurvival(L67), fn:EvaluateSurvivalFromCommits(L106)
+- **internal/verify**
+  - `internal/verify/anticheat.go`: struct:FilePair(L13), fn:CheckASTIntegrity(L23)
+  - `internal/verify/callgraph_check.go`: fn:CheckAlgorithmicReviewV2(L24)
+  - `internal/verify/engine.go`: struct:Options(L22), struct:Report(L38), fn:Run(L50), fn:FinalizeFindings(L562), fn:IsBinary(L688)
+  - `internal/verify/env_openapi.go`: fn:CheckEnvAndOpenAPIDrift(L27)
+  - `internal/verify/kb_check.go`: fn:CheckKBIntegrity(L30)
+  - `internal/verify/mutate.go`: struct:Mutant(L21), struct:MutateOptions(L31), fn:GenerateDiffMutants(L61), fn:RunDiffMutations(L280)
+  - `internal/verify/secrets.go`: fn:CheckSecretsOnly(L33), fn:CheckSecretsAndSuppressionSpike(L40)
+  - `internal/verify/security_text.go`: fn:CheckTextFile(L33), fn:CheckRuleTampering(L150), fn:CheckGeneratedHandEdit(L194), fn:IsPolicyFile(L353)
+  - `internal/verify/slop_guard.go`: fn:CheckCloneReuseHints(L31), fn:CheckSilentFallbacks(L162)
+  - `internal/verify/sql_lint.go`: fn:CheckSQLMigrationSafety(L38)
+  - `internal/verify/supply_chain.go`: struct:RegistryEndpoints(L35), fn:DefaultRegistryEndpoints(L43), fn:CheckLockfileIntegrity(L78), fn:CheckPhantomPackages(L426), fn:ProbeSinglePackage404(L479)
 - **internal/docindex**
-  - `internal/docindex/docindex.go`: fn:IsExcludedDocPath(L41), fn:ParseMarkdown(L56), fn:HasNegativeAssertion(L183), fn:NormalizeConfigValue(L188)
-- **internal/setup**
-  - `internal/setup/init.go`: struct:DoctorItem(L28), fn:RunDoctor(L35), struct:InitOptions(L126), struct:InitPlan(L132), fn:PlanAndApplyInit(L148), fn:Uninstall(L230)
-- **internal/tune**
-  - `internal/tune/tune.go`: const:TuningStateFile(L26), struct:DismissedEntry(L29), struct:State(L36), struct:BacktestResult(L41), fn:LoadState(L49), fn:Dismiss(L65), +4
-- **internal/hooks**
-  - `internal/hooks/hooks.go`: const:ExitHookBlock(L23), struct:Event(L27), struct:Decision(L38), fn:ParseEvent(L76), method:Event.ExtractCommand(L86), method:Event.ExtractFilePath(L99), +3
-  - `internal/hooks/install.go`: struct:InstallResult(L12), fn:Install(L18), fn:Uninstall(L62)
-- **internal/review**
-  - `internal/review/review.go`: type:Bucket(L16), const:BucketContract(L19), const:BucketCoreLogic(L20), const:BucketTestsDocs(L21), const:BucketMechanical(L22), struct:SurfaceDeltaItem(L26), +5
-- **internal/worktree**
-  - `internal/worktree/worktree.go`: struct:Conflict(L18), fn:CheckConflicts(L32)
-- ...(+5 more domains — run `loup ctx <domain>`)
+  - `internal/docindex/bm25.go`: struct:BM25Hit(L14), fn:SearchBM25(L31)
+  - `internal/docindex/cache.go`: const:DocsCacheFileName(L21), struct:CachedDocFile(L24), struct:DocsCache(L31), fn:KBDirsHash(L38), fn:ContentCacheKey(L52), fn:BlobCacheKey(L58), +3
+  - ...(truncated to stay within startup token budget)
+- ...(+12 more domains — run `loup ctx <domain>`)

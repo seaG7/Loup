@@ -58,4 +58,26 @@ func TestViewMermaidSanitizationHubDeclutteringAndScope(t *testing.T) {
 	if strings.ContainsAny(san, `"[]()<>`) {
 		t.Errorf("unsanitized mermaid chars remain: %q", san)
 	}
+
+	// Wave 7: Stratified ASCII file drill-down, RenderFlow (--flow), and RenderDiff (--diff)!
+	if !strings.Contains(asciiOut, "[files in internal/auth") || !strings.Contains(asciiOut, "internal/auth/a.go") {
+		t.Errorf("expected real file-level drill-down in scoped ASCII view:\n%s", asciiOut)
+	}
+	flowOut := RenderFlow(g, "internal/api/api.go", "ascii")
+	if !strings.Contains(flowOut, "internal/api/api.go") || !strings.Contains(flowOut, "internal/billing") {
+		t.Errorf("expected RenderFlow to trace handler -> downstream domains:\n%s", flowOut)
+	}
+	flowMermaid := RenderFlow(g, "internal/api/api.go", "mermaid")
+	if !strings.Contains(flowMermaid, "flowchart LR") {
+		t.Errorf("expected RenderFlow mermaid LR:\n%s", flowMermaid)
+	}
+	diffOut := RenderDiff(g, DiffSummaryInput{
+		BaseRef:      "HEAD~1",
+		HeadRef:      "HEAD",
+		ChangedFiles: []string{"internal/auth/a.go"},
+		Format:       "ascii",
+	})
+	if !strings.Contains(diffOut, "[Changed Domains]") || !strings.Contains(diffOut, "internal/billing") {
+		t.Errorf("expected RenderDiff to list changed domains and 1-hop blast:\n%s", diffOut)
+	}
 }

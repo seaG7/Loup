@@ -7,9 +7,11 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -68,8 +70,13 @@ func cmdHook(ctx context.Context, args []string) int {
 		return model.ExitOK
 
 	case "pre", "post", "stop":
+		fs := flag.NewFlagSet("hook "+args[0], flag.ContinueOnError)
+		agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode")
+		_ = fs.Parse(args[1:])
+
 		raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
 		ev := hooks.ParseEvent(raw)
+		ev.Agent = *agent
 		repo, cfg := openRepoTrustedFromHead(ctx)
 
 		var dec hooks.Decision
@@ -81,8 +88,36 @@ func cmdHook(ctx context.Context, args []string) int {
 			dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
 		case "stop":
 			parser := loadTrustedHookParser(ctx, repo)
-			dec = hooks.HandleStop(ctx, repo, cfg, parser, ev)
+			// Build/load warm CSR graph + RepoFiles using HEAD-trusted parser so boundary_deny,
+			// DUPLICATE_HELPER_REUSE, and cross-file cheats ALL enforce cleanly on Stop!
+			if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 {
+				if changes, cErr := repo.DiffWorkingTree(ctx, "HEAD"); cErr == nil && len(changes) > 0 {
+					files, g, _ := indexRepo(ctx, repo, parser)
+					dec = hooks.HandleStopWithChanges(ctx, repo, cfg, parser, g, files, changes, ev)
+				}
+			}
 		}
+
+		// Record ONLY blocked hooks (never passing pre/post — preserves sub-20ms hot path & honest FirstGreenRate!).
+		if dec.Blocked && repo != nil && cfg.Analytics.Enabled {
+			byRule := make(map[string]int, len(dec.RuleIDs))
+			for _, id := range dec.RuleIDs {
+				byRule[id]++
+			}
+			headSHA, _ := repo.HeadSHA(ctx)
+			_ = analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
+				SchemaVersion:  1,
+				Timestamp:      time.Now().UTC(),
+				Branch:         repo.CurrentBranch(ctx),
+				CommitSHA:      headSHA,
+				Passed:         false,
+				Source:         "hook",
+				HookBlocked:    1,
+				FindingsByRule: byRule,
+				FailureClasses: map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))},
+			})
+		}
+
 		if dec.Blocked {
 			if dec.Message != "" {
 				fmt.Fprintln(os.Stderr, dec.Message)
