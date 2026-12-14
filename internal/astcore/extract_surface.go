@@ -49,6 +49,10 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 
 // extractEnvKeys scans production source (skipping line & block comments) for referenced environment variable keys.
 func extractEnvKeys(src []byte) []string {
+	return extractEnvKeysForLang("", src)
+}
+
+func extractEnvKeysForLang(lang Language, src []byte) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	addKey := func(k string) {
@@ -78,8 +82,8 @@ func extractEnvKeys(src []byte) []string {
 				inBlockComment = true
 			}
 		}
-		// Strip trailing inline comments string-safely (preserves `"https://..."` and `os.Getenv("KEY") // comment`)!
-		if tail := findLineCommentTail(line); tail != "" {
+		// Strip trailing inline comments string-safely with language-aware comment syntax (`#`, `--`, `//`)!
+		if tail := findLineCommentTail(lang, line); tail != "" {
 			line = line[:len(line)-len(tail)]
 		}
 		trimmed := strings.TrimSpace(line)
@@ -311,7 +315,7 @@ func extractPythonRoutes(src []byte, facts *FileFacts) {
 		lineStart := 0
 		for line := range strings.SplitSeq(text, "\n") {
 			code := line
-			if tail := findLineCommentTail(code); tail != "" {
+			if tail := findLineCommentTail(LangPython, code); tail != "" {
 				code = code[:len(code)-len(tail)]
 			}
 			for _, m := range pyDjangoPathRe.FindAllStringSubmatchIndex(code, -1) {
@@ -517,7 +521,7 @@ func parseSQLColumnList(body string) []string {
 	// Strip line comments string-safely (preserves `'a--b'`)!
 	var clean strings.Builder
 	for line := range strings.SplitSeq(body, "\n") {
-		if tail := findLineCommentTail(line); tail != "" && strings.HasPrefix(tail, "--") {
+		if tail := findLineCommentTail(LangSQL, line); tail != "" && strings.HasPrefix(tail, "--") {
 			line = line[:len(line)-len(tail)]
 		}
 		clean.WriteString(line)

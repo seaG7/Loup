@@ -223,3 +223,142 @@ func TestWave3RedTeamDigestSecurityClusteringAndBiomeV2(t *testing.T) {
 		t.Fatalf("FormatTextWithBudget bypassed budget: len=%d > %d", len(out), 300*4)
 	}
 }
+
+func TestWave9RealWorldRunnersTSCRustcLintersPytestGoSnippets(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "src"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, "internal", "calc"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "src", "app.ts"), []byte("const a = 1;\nconst b: number = \"bad\";\nconst c: number = \"bad\";\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "internal", "calc", "calc_test.go"), []byte("package calc\nfunc TestCalc() {\n\tfail()\n}\n"), 0o644)
+
+	// 1. tsc: multiple TS2322 errors split, cluster into 1 (x3 occurrences), AND extract 5-line snippet from `file.ts(line,col)`!
+	tscLog := []byte(`src/app.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.
+src/app.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.
+src/app.ts(4,7): error TS2322: Type 'string' is not assignable to type 'number'.
+`)
+	tb := ParseRawLog(tscLog)
+	tb.EnrichWithSourceSnippets(dir)
+	if len(tb.Failures) != 1 || tb.Failures[0].Occurrences != 3 || tb.Failures[0].FailureClass != model.FailCompileType {
+		t.Fatalf("expected 3 tsc errors clustered into 1 compile_type cluster (x3), got: %+v", tb.Failures)
+	}
+	if !strings.Contains(tb.Failures[0].Snippet, `>    2 | const b: number = "bad";`) {
+		t.Fatalf("expected tsc snippet from src/app.ts(2,7), got: %q", tb.Failures[0].Snippet)
+	}
+
+	// 2. rustc / clippy: distinct error[E0308] and error[E0425] split cleanly on single blank lines!
+	rustLog := []byte(`error[E0308]: mismatched types
+ --> src/lib.rs:10:5
+  |
+10 |     "hi"
+  |     ^^^^ expected i32, found &str
+
+error[E0425]: cannot find value ` + "`foo`" + ` in this scope
+ --> src/lib.rs:20:5
+  |
+20 |     foo
+  |     ^^^ not found in this scope
+`)
+	rb := ParseRawLog(rustLog)
+	if len(rb.Failures) != 2 {
+		t.Fatalf("expected 2 distinct rustc error blocks, got %d: %+v", len(rb.Failures), rb.Failures)
+	}
+
+	// 3. Pytest: short test summary does NOT duplicate detailed `____ test_foo ____`, and Windows `\site-packages\` collapses!
+	pyLog := []byte(`tests/test_ok.py::test_pass PASSED [ 50%]
+__________________________________ test_foo ___________________________________
+    def test_foo():
+C:\venv\Lib\site-packages\pluggy\_callers.py:103: in _multicall
+>       assert 1 == 2
+E       AssertionError: assert 1 == 2
+
+=========================== short test summary info ===========================
+FAILED tests/test_foo.py::test_foo - AssertionError: assert 1 == 2
+`)
+	pb := ParseRawLog(pyLog)
+	if len(pb.Failures) != 1 {
+		t.Fatalf("pytest duplicated failure from short test summary: got %d: %+v", len(pb.Failures), pb.Failures)
+	}
+	if strings.Contains(pb.Failures[0].Details, "pluggy") || strings.Contains(pb.Failures[0].Details, "test_pass") {
+		t.Fatalf("pytest Windows site-packages or PASSED noise leaked:\n%s", pb.Failures[0].Details)
+	}
+
+	// 4. Raw `go test` log resolves Go basename snippet via `FAIL\t<pkg>` trailer!
+	rawGo := []byte(`--- FAIL: TestCalc (0.01s)
+    calc_test.go:3: expected 4 got 5
+FAIL	github.com/acme/app/internal/calc	0.02s
+`)
+	gb := ParseRawLog(rawGo)
+	gb.EnrichWithSourceSnippets(dir)
+	if len(gb.Failures) != 1 || !strings.Contains(gb.Failures[0].Snippet, ">    3 | \tfail()") {
+		t.Fatalf("expected raw go test to resolve calc_test.go:3 snippet via FAIL pkg trailer, got: %+v", gb.Failures)
+	}
+
+	// 5. Stylish ESLint + Ruff + Go build errors are extracted, classified, and enriched!
+	eslintLog := []byte(`src/app.ts
+  2:7  error  'b' is assigned a value but never used  no-unused-vars
+`)
+	eb := ParseRawLog(eslintLog)
+	eb.EnrichWithSourceSnippets(dir)
+	if len(eb.Failures) != 1 || eb.Failures[0].FailureClass != model.FailLintStyle || !strings.Contains(eb.Failures[0].Snippet, `>    2 | const b: number`) {
+		t.Fatalf("expected eslint stylish failure with lint_style + snippet, got: %+v", eb.Failures)
+	}
+
+	goBuildLog := []byte(`internal/calc/calc.go:5:2: "fmt" imported and not used
+internal/calc/calc.go:12:9: *Svc does not implement Runner
+`)
+	gbb := ParseRawLog(goBuildLog)
+	if len(gbb.Failures) != 2 || gbb.Failures[0].FailureClass != model.FailCompileType {
+		t.Fatalf("expected 2 go build compile_type errors, got: %+v", gbb.Failures)
+	}
+
+	// 6. Vitest multi-failure splits cleanly & strips ✓ pass lines!
+	vitestLog := []byte(` ✓ src/ok.test.ts (3 tests) 4ms
+ FAIL  src/a.test.ts > Suite > first failure
+AssertionError: expected 1 to be 2
+
+ FAIL  src/b.test.ts > Suite > second failure
+AssertionError: expected 'a' to be 'b'
+`)
+	vb := ParseRawLog(vitestLog)
+	if len(vb.Failures) != 2 {
+		t.Fatalf("expected 2 distinct vitest failures, got %d: %+v", len(vb.Failures), vb.Failures)
+	}
+
+	// 7. Wave 9 Red-Team regressions:
+	//    - Multi-file ESLint stylish attributes file 2 correctly (NOT stuck on file 1)!
+	eslintMulti := []byte(`src/app.ts
+  2:7  error  Unused b  no-unused-vars
+
+src/other.ts
+  5:1  error  Unexpected var  no-var
+`)
+	emb := ParseRawLog(eslintMulti)
+	if len(emb.Failures) != 2 || !strings.HasPrefix(emb.Failures[1].Title, "src/other.ts:5:1:") {
+		t.Fatalf("ESLint multi-file misattributed file #2: %+v", emb.Failures)
+	}
+	//    - Jest `FAIL  src/a.test.ts` followed by `● Suite > test` MUST NOT create an orphan 1-line failure!
+	jestBanner := []byte(`FAIL  src/a.test.ts
+  ● Suite › works
+    expect(1).toBe(2)
+`)
+	jbb := ParseRawLog(jestBanner)
+	if len(jbb.Failures) != 1 {
+		t.Fatalf("Jest FAIL banner produced orphan failure: got %d: %+v", len(jbb.Failures), jbb.Failures)
+	}
+	//    - Mid-test `error: invalid flag` inside `--- FAIL: TestCLI` MUST NOT split the failure!
+	goMidErr := []byte(`--- FAIL: TestCLI (0.01s)
+error: invalid flag --bad
+    cli_test.go:10: expected exit 0
+FAIL	example.com/cli	0.02s
+`)
+	gmb := ParseRawLog(goMidErr)
+	if len(gmb.Failures) != 1 || gmb.Failures[0].Title != "example.com/cli::TestCLI" {
+		t.Fatalf("mid-test error: line split Go test failure: %+v", gmb.Failures)
+	}
+	//    - Go `FAIL\tpkg [build failed]` with no `--- FAIL:` is preserved (NOT swallowed)!
+	goBuildFail := []byte("FAIL\texample.com/broken [build failed]\n")
+	gbf := ParseRawLog(goBuildFail)
+	if len(gbf.Failures) != 1 {
+		t.Fatalf("Go FAIL [build failed] was swallowed: %+v", gbf.Failures)
+	}
+}

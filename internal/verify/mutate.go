@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -25,15 +26,21 @@ type Mutant struct {
 	Mutated     string
 	MutatedSrc  []byte
 	Description string
+	schemata    *schemataSpan
 }
 
-// MutateOptions configures optional `loup check --mutate` execution.
+// MutateOptions configures optional `loup check --mutate` or budgeted high-risk auto-mutation execution.
 type MutateOptions struct {
-	BaseRef    string
-	HeadRef    string
-	MaxMutants int           // Default 8
-	Timeout    time.Duration // Default 15s per test execution
-	TestCmd    []string      // Optional override command (e.g. ["pytest", "-q"])
+	BaseRef      string
+	HeadRef      string
+	MaxMutants   int           // Default 8 (5 in AutoMode)
+	Jobs         int           // Parallel schemata workers (0 = auto min(4, GOMAXPROCS); 1 = serial)
+	Timeout      time.Duration // Default 15s per test execution
+	TotalTimeout time.Duration // Default 35s shared wall-clock budget across all mutants
+	AutoMode     bool          // When true: probe toolchain upfront and skip gracefully with 1-line stderr notice instead of failing
+	TestCmd      []string      // Optional override command (e.g. ["pytest", "-q"])
+	Graph        *graph.Graph
+	RepoFiles    []*astcore.FileFacts
 }
 
 type opSwap struct {
@@ -52,6 +59,8 @@ var mutationSwaps = []opSwap{
 	{from: "!=", to: "=="},
 	{from: "&&", to: "||"},
 	{from: "||", to: "&&"},
+	{from: "<", to: "<="},
+	{from: ">", to: ">="},
 	{from: "true", to: "false", wordOnly: true},
 	{from: "false", to: "true", wordOnly: true},
 }
@@ -258,6 +267,11 @@ func findOutsideQuotes(s, needle string, wordOnly bool) int {
 		if (needle == "<=" && prev == '<') || (needle == ">=" && prev == '>') {
 			continue
 		}
+		// Safe bare `<` / `>`: ONLY swap whitespace-delimited binary comparisons (`a < b`, `n > 0`)
+		// so generics (`List<T>`), JSX (`<div>`), channels (`ch <- x`), shifts (`<<`/`>>`), and arrows (`=>`/`->`) are NEVER mutated!
+		if (needle == "<" || needle == ">") && (prev != ' ' && prev != '\t' || next != ' ' && next != '\t') {
+			continue
+		}
 		if wordOnly {
 			if i > 0 && isIdentByte(prev) {
 				continue
@@ -278,16 +292,27 @@ func isIdentByte(b byte) bool {
 // RunDiffMutations executes diff-scoped micro-mutation testing inside an isolated temporary git worktree
 // (ZERO writes to the user's working tree — crash & Ctrl+C safe!).
 func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo.FileChange, opts MutateOptions) ([]model.Finding, error) {
+	findings, _, err := RunDiffMutationsWithSummary(ctx, repo, changes, opts)
+	return findings, err
+}
+
+// RunDiffMutationsWithSummary runs diff-scoped AST Mutation Schemata + polyglot fallback and returns findings + MutationSummary.
+func RunDiffMutationsWithSummary(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo.FileChange, opts MutateOptions) ([]model.Finding, *MutationSummary, error) {
 	if repo == nil || len(changes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	maxMutants := cmp.Or(opts.MaxMutants, 8)
+	if opts.AutoMode && opts.MaxMutants == 0 {
+		maxMutants = 5
+	}
 	timeout := cmp.Or(opts.Timeout, 15*time.Second)
+	totalTimeout := cmp.Or(opts.TotalTimeout, 35*time.Second)
 
-	var allMutants []Mutant
+	// Collect per-file mutants and select round-robin across changed files so one large file cannot starve others.
+	var perFileMutants [][]Mutant
 	origByFile := make(map[string][]byte)
 	for _, ch := range changes {
-		if ch.Kind == gitrepo.ChangeDeleted || len(allMutants) >= maxMutants {
+		if ch.Kind == gitrepo.ChangeDeleted {
 			continue
 		}
 		var baseBytes, headBytes []byte
@@ -304,23 +329,37 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 		}
 		normPath := filepath.ToSlash(ch.Path)
 		origByFile[normPath] = headBytes
-		rem := maxMutants - len(allMutants)
-		allMutants = append(allMutants, GenerateDiffMutants(normPath, baseBytes, headBytes, rem)...)
+		if cands := GenerateASTDiffMutants(normPath, baseBytes, headBytes, maxMutants); len(cands) > 0 {
+			perFileMutants = append(perFileMutants, cands)
+		}
 	}
+	allMutants := selectMutantsRoundRobin(perFileMutants, maxMutants)
 	if len(allMutants) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
+
+	// Probe test runner binary availability BEFORE creating any git worktree!
+	if !hasAvailableMutateToolchain(repo.TopLevel, repo.CacheDir(), allMutants, opts.TestCmd) {
+		if opts.AutoMode {
+			fmt.Fprintln(os.Stderr, "loup mutate (auto): skipping — no available test runner binary found in PATH")
+			return nil, nil, nil
+		}
+		return nil, nil, nil
+	}
+
+	runCtx, cancelRun := context.WithTimeout(ctx, totalTimeout)
+	defer cancelRun()
 
 	tmpDir, err := os.MkdirTemp("", "loup-mutate-*")
 	if err != nil {
-		return nil, fmt.Errorf("mutate tempdir: %w", err)
+		return nil, nil, fmt.Errorf("mutate tempdir: %w", err)
 	}
 	ref := cmp.Or(opts.HeadRef, "HEAD")
-	addCmd := exec.CommandContext(ctx, "git", "worktree", "add", "--detach", "--quiet", tmpDir, ref)
+	addCmd := exec.CommandContext(runCtx, "git", "worktree", "add", "--detach", "--quiet", tmpDir, ref)
 	addCmd.Dir = repo.TopLevel
 	if out, err := addCmd.CombinedOutput(); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("mutate git worktree add: %w (%s)", err, strings.TrimSpace(string(out)))
+		return nil, nil, fmt.Errorf("mutate git worktree add: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	defer func() {
 		rmCmd := exec.Command("git", "worktree", "remove", "--force", tmpDir)
@@ -354,15 +393,31 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 	baselineChecked := make(map[string]bool)
 	var findings []model.Finding
 
-	for _, m := range allMutants {
-		runDir, testCmd, extraEnv := resolveMutateTestExec(repo.TopLevel, repo.CacheDir(), tmpDir, m.File, opts.TestCmd)
-		if len(testCmd) == 0 {
+	// Fast path: Single-Compile Go Mutation Schemata (1 compile per package, parallel execution with isolated TMPDIR!)
+	var handled map[int]bool
+	var summary MutationSummary
+	if len(opts.TestCmd) == 0 {
+		var schFindings []model.Finding
+		schFindings, handled, summary = runGoSchemataBatch(runCtx, tmpDir, allMutants, origByFile, timeout, opts.Jobs)
+		findings = append(findings, schFindings...)
+	}
+
+	for idx, m := range allMutants {
+		if handled[idx] {
+			continue
+		}
+		if runCtx.Err() != nil {
+			break // Shared wall-clock budget exhausted cleanly
+		}
+		paired := pairedMutateTests(opts.Graph, opts.RepoFiles, tmpDir, m.File)
+		runDir, testCmd, extraEnv := resolveMutateTestExec(repo.TopLevel, repo.CacheDir(), tmpDir, m.File, opts.TestCmd, paired)
+		if len(testCmd) == 0 || !isExecutableAvailable(testCmd[0], extraEnv) {
 			continue
 		}
 		cmdKey := runDir + "\x00" + strings.Join(testCmd, "\x00")
 		if !baselineChecked[cmdKey] {
 			baselineChecked[cmdKey] = true
-			ok, out := runTimedTest(ctx, runDir, testCmd, extraEnv, timeout)
+			ok, out := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
 			// Skip 0-test runs across Go, Pytest, Rust, Vitest, Jest — never emit false MUTATION_SURVIVED!
 			baselineOK[cmdKey] = ok && !isZeroTestOutput(out)
 		}
@@ -374,12 +429,13 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 		if err := os.WriteFile(dst, m.MutatedSrc, 0o644); err != nil {
 			continue
 		}
-		survived, _ := runTimedTest(ctx, runDir, testCmd, extraEnv, timeout)
+		survived, mutOut := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
 		if orig, ok := origByFile[m.File]; ok {
 			_ = os.WriteFile(dst, orig, 0o644)
 		}
 
 		if survived {
+			summary.Survived++
 			findings = append(findings, model.Finding{
 				RuleID:   "MUTATION_SURVIVED",
 				Category: "test-integrity",
@@ -389,16 +445,24 @@ func RunDiffMutations(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo
 				Message:  fmt.Sprintf("Diff mutant survived tests (%s): `%s` -> `%s`", m.Description, m.Original, m.Mutated),
 				FixHint:  "Add a targeted assertion that fails when this boundary/boolean condition is flipped.",
 			})
+		} else if looksLikeCompileError(mutOut) {
+			// Compile failures are NEVER counted as KILLED!
+			summary.NotViable++
+		} else {
+			summary.Killed++
 		}
 	}
 
-	return findings, nil
+	if denom := summary.Killed + summary.Survived; denom > 0 {
+		summary.Score = float64(summary.Killed) / float64(denom)
+	}
+	return findings, &summary, nil
 }
 
 // resolveMutateTestExec resolves polyglot test runner, working dir, and zero-write dependency env
 // (Go nested modules, local node_modules/.bin vitest/jest with zero network egress, Python .venv pytest,
 // and Rust CARGO_TARGET_DIR inside repo cache dir so user's repoRoot/target is never locked/written!).
-func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override []string) (runDir string, cmdArgs []string, extraEnv []string) {
+func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override []string, pairedTests []string) (runDir string, cmdArgs []string, extraEnv []string) {
 	runDir = workDir
 	if len(override) > 0 {
 		return runDir, override, nil
@@ -433,26 +497,65 @@ func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override
 		}
 
 	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs":
-		nodeMods := filepath.Join(repoRoot, "node_modules")
-		binDir := filepath.Join(nodeMods, ".bin")
-		if _, err := os.Stat(nodeMods); err == nil {
-			extraEnv = append(extraEnv, "NODE_PATH="+nodeMods)
-			extraEnv = append(extraEnv, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		}
-		if pkgRaw, err := os.ReadFile(filepath.Join(workDir, "package.json")); err == nil {
-			lower := strings.ToLower(string(pkgRaw))
-			if strings.Contains(lower, `"vitest"`) {
-				if localBin := findLocalBin(binDir, "vitest"); localBin != "" {
-					return workDir, []string{localBin, "run"}, extraEnv
-				}
-				return workDir, []string{"npx", "--no-install", "vitest", "run"}, extraEnv
+		// Walk nearest ancestor package.json for JS/TS monorepos (apps/web/package.json -> root package.json).
+		cur := dir
+		for {
+			pkgWorkDir := workDir
+			pkgRepoDir := repoRoot
+			if cur != "." && cur != "" {
+				pkgWorkDir = filepath.Join(workDir, filepath.FromSlash(cur))
+				pkgRepoDir = filepath.Join(repoRoot, filepath.FromSlash(cur))
 			}
-			if strings.Contains(lower, `"jest"`) {
-				if localBin := findLocalBin(binDir, "jest"); localBin != "" {
-					return workDir, []string{localBin}, extraEnv
+			if pkgRaw, err := os.ReadFile(filepath.Join(pkgWorkDir, "package.json")); err == nil {
+				lower := strings.ToLower(string(pkgRaw))
+				// Prefer local package node_modules, fallback to workspace root node_modules.
+				var binDirs, nodePaths []string
+				for _, nm := range []string{filepath.Join(pkgRepoDir, "node_modules"), filepath.Join(repoRoot, "node_modules")} {
+					if _, err := os.Stat(nm); err == nil {
+						nodePaths = append(nodePaths, nm)
+						binDirs = append(binDirs, filepath.Join(nm, ".bin"))
+					}
 				}
-				return workDir, []string{"npx", "--no-install", "jest"}, extraEnv
+				var env []string
+				if len(nodePaths) > 0 {
+					env = append(env, "NODE_PATH="+strings.Join(nodePaths, string(os.PathListSeparator)))
+					env = append(env, "PATH="+strings.Join(binDirs, string(os.PathListSeparator))+string(os.PathListSeparator)+os.Getenv("PATH"))
+				}
+				relPaired := make([]string, 0, len(pairedTests))
+				for _, pt := range pairedTests {
+					if cur != "." && cur != "" && strings.HasPrefix(pt, cur+"/") {
+						relPaired = append(relPaired, strings.TrimPrefix(pt, cur+"/"))
+					} else if cur == "." || cur == "" {
+						relPaired = append(relPaired, pt)
+					}
+				}
+				if strings.Contains(lower, `"vitest"`) {
+					var base []string
+					if localBin := findLocalBinMulti(binDirs, "vitest"); localBin != "" {
+						base = []string{localBin, "run"}
+					} else {
+						base = []string{"npx", "--no-install", "vitest", "run"}
+					}
+					return pkgWorkDir, append(base, relPaired...), env
+				}
+				if strings.Contains(lower, `"jest"`) {
+					var base []string
+					if localBin := findLocalBinMulti(binDirs, "jest"); localBin != "" {
+						base = []string{localBin}
+					} else {
+						base = []string{"npx", "--no-install", "jest"}
+					}
+					escaped := make([]string, len(relPaired))
+					for i, pt := range relPaired {
+						escaped[i] = escapeJestRegexPath(pt)
+					}
+					return pkgWorkDir, append(base, escaped...), env
+				}
 			}
+			if cur == "." || cur == "" {
+				break
+			}
+			cur = path.Dir(cur)
 		}
 
 	case ".py":
@@ -468,7 +571,7 @@ func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override
 				break
 			}
 		}
-		return workDir, []string{pytestBin, "-q"}, nil
+		return workDir, append([]string{pytestBin, "-q"}, pairedTests...), nil
 
 	case ".rs":
 		// Keep Rust mutation build artifacts inside Loup's cache dir (NEVER lock/write user's repoRoot/target!)
@@ -482,6 +585,59 @@ func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override
 	return "", nil, nil
 }
 
+// pairedMutateTests scopes JS/TS/Pytest mutation runs to directly paired same-ecosystem test files (<=6)
+// instead of executing the entire repository suite on every mutant.
+func pairedMutateTests(g *graph.Graph, repoFiles []*astcore.FileFacts, workDir, relFile string) []string {
+	ext := strings.ToLower(path.Ext(relFile))
+	switch ext {
+	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py":
+	default:
+		return nil
+	}
+	if g == nil && len(repoFiles) == 0 {
+		return nil
+	}
+	paired := graph.FindPairedTests(g, repoFiles, nil, []string{relFile})
+	var filtered []string
+	for _, tf := range paired {
+		if len(filtered) >= 6 {
+			break
+		}
+		tl := strings.ToLower(tf)
+		if astcore.IsTestHelperFile(tf) || strings.HasSuffix(tl, "__init__.py") {
+			continue
+		}
+		if ext == ".py" {
+			if !strings.HasSuffix(tl, ".py") {
+				continue
+			}
+		} else {
+			switch strings.ToLower(path.Ext(tl)) {
+			case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+			default:
+				continue // Never pass Go/Java/Rust tests into Vitest/Jest!
+			}
+		}
+		if _, err := os.Stat(filepath.Join(workDir, filepath.FromSlash(tf))); err == nil {
+			filtered = append(filtered, tf)
+		}
+	}
+	return filtered
+}
+
+func escapeJestRegexPath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p) + 8)
+	for i := range len(p) {
+		switch p[i] {
+		case '(', ')', '[', ']', '{', '}', '+', '*', '?', '^', '$', '.', '|', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
+}
+
 func findLocalBin(binDir, name string) string {
 	for _, cand := range []string{filepath.Join(binDir, name+".cmd"), filepath.Join(binDir, name+".exe"), filepath.Join(binDir, name)} {
 		if _, err := os.Stat(cand); err == nil {
@@ -491,89 +647,53 @@ func findLocalBin(binDir, name string) string {
 	return ""
 }
 
-func isZeroTestOutput(out string) bool {
-	l := strings.ToLower(out)
-	return strings.Contains(l, "[no test files]") ||
-		strings.Contains(l, "collected 0 items") ||
-		strings.Contains(l, "running 0 tests") ||
-		strings.Contains(l, "no test files found") ||
-		strings.Contains(l, "no tests found")
-}
-
-func runTimedTest(ctx context.Context, dir string, args []string, extraEnv []string, timeout time.Duration) (bool, string) {
-	tctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(tctx, args[0], args[1:]...)
-	cmd.Dir = dir
-	if len(extraEnv) > 0 {
-		cmd.Env = mergeEnvCaseInsensitive(os.Environ(), extraEnv)
-	}
-	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.CombinedOutput()
-	return err == nil, string(out)
-}
-
-func mergeEnvCaseInsensitive(base, overrides []string) []string {
-	out := slices.Clone(base)
-	for _, ov := range overrides {
-		k, _, ok := strings.Cut(ov, "=")
-		if !ok {
-			continue
+func findLocalBinMulti(binDirs []string, name string) string {
+	for _, d := range binDirs {
+		if b := findLocalBin(d, name); b != "" {
+			return b
 		}
-		replaced := false
-		for i, cur := range out {
-			if ck, _, ok2 := strings.Cut(cur, "="); ok2 && strings.EqualFold(ck, k) {
-				out[i] = ov
-				replaced = true
-				break
+	}
+	return ""
+}
+
+func selectMutantsRoundRobin(perFile [][]Mutant, limit int) []Mutant {
+	if limit <= 0 || len(perFile) == 0 {
+		return nil
+	}
+	var out []Mutant
+	for round := 0; len(out) < limit; round++ {
+		progressed := false
+		for _, bucket := range perFile {
+			if round < len(bucket) {
+				out = append(out, bucket[round])
+				progressed = true
+				if len(out) >= limit {
+					return out
+				}
 			}
 		}
-		if !replaced {
-			out = append(out, ov)
+		if !progressed {
+			break
 		}
 	}
 	return out
 }
 
-// splitShellArgs parses a command string respecting single/double quotes (so `--mutate-cmd 'go test -run "TestA|TestB" ./...'` works!).
-func splitShellArgs(s string) []string {
-	var out []string
-	var cur strings.Builder
-	inQuote := byte(0)
-	inTok := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inQuote != 0 {
-			if c == '\\' && inQuote == '"' && i+1 < len(s) {
-				i++
-				cur.WriteByte(s[i])
-				continue
-			}
-			if c == inQuote {
-				inQuote = 0
-				continue
-			}
-			cur.WriteByte(c)
-			continue
-		}
-		if c == '\'' || c == '"' {
-			inQuote = c
-			inTok = true
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			if inTok {
-				out = append(out, cur.String())
-				cur.Reset()
-				inTok = false
-			}
-			continue
-		}
-		cur.WriteByte(c)
-		inTok = true
+func hasAvailableMutateToolchain(repoRoot, cacheDir string, mutants []Mutant, override []string) bool {
+	if len(override) > 0 {
+		return isExecutableAvailable(override[0], nil)
 	}
-	if inTok {
-		out = append(out, cur.String())
+	seenExt := make(map[string]bool)
+	for _, m := range mutants {
+		ext := strings.ToLower(path.Ext(m.File))
+		if seenExt[ext] {
+			continue
+		}
+		seenExt[ext] = true
+		_, cmdArgs, extraEnv := resolveMutateTestExec(repoRoot, cacheDir, repoRoot, m.File, nil, nil)
+		if len(cmdArgs) > 0 && isExecutableAvailable(cmdArgs[0], extraEnv) {
+			return true
+		}
 	}
-	return out
+	return false
 }

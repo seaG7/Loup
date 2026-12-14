@@ -42,11 +42,14 @@ type WeeklyBucket struct {
 // and #5 (Brutal Loup Self-Audit: Digest 1-Shot Fix Rate & Rule Health) from runs.jsonl.
 type RunMetrics struct {
 	TotalRuns            int                        `json:"total_runs"`
+	TotalSessions        int                        `json:"total_sessions,omitzero"`
 	FirstGreenRate       float64                    `json:"first_green_rate"`
 	AvgFailToGreenCycles float64                    `json:"avg_fail_to_green_cycles"`
+	MeanTriesToGreen     float64                    `json:"mean_tries_to_green,omitzero"`
 	FailureTaxonomy      map[model.FailureClass]int `json:"failure_taxonomy"`
 	InfraFlakyRatio      float64                    `json:"infra_flaky_ratio"`
 	TotalIntegrityBlocks int                        `json:"total_integrity_blocks"`
+	LoopBreaks           int                        `json:"loop_breaks,omitzero"`
 	SuppressionPressure  map[string]int             `json:"suppression_pressure"`
 	DigestRuns           int                        `json:"digest_runs"`
 	Digest1ShotFixed     int                        `json:"digest_1shot_fixed"`
@@ -94,11 +97,18 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 }
 
 func compactRunsJSONL(cacheDir, runsPath string, keepLines int) {
+	compactRunsJSONLAt(cacheDir, runsPath, keepLines, time.Now().UTC())
+}
+
+// compactRunsJSONLAt bounds runs.jsonl while preserving ALL events within the last 90 days
+// (up to max90dLines, plus latest per-rule markers if 90d itself overflows) so 8-week ROI charts
+// and 90-day DeadFor90Days detection never lose active history.
+func compactRunsJSONLAt(cacheDir, runsPath string, keepLines int, now time.Time) {
 	raw, err := os.ReadFile(runsPath)
 	if err != nil {
 		return
 	}
-	lines := make([][]byte, 0, keepLines)
+	var lines [][]byte
 	start := 0
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\n' {
@@ -114,16 +124,83 @@ func compactRunsJSONL(cacheDir, runsPath string, keepLines int) {
 	if len(lines) <= keepLines {
 		return
 	}
-	lines = lines[len(lines)-keepLines:]
+
+	cutoff := now.Add(-90 * 24 * time.Hour)
+	const max90dLines = 10000
+	keepIdx := make([]bool, len(lines))
+	keptCount := 0
+	recentCount := 0
+
+	// Always keep the newest `keepLines` lines first.
+	tailStart := max(0, len(lines)-keepLines)
+	for i := tailStart; i < len(lines); i++ {
+		keepIdx[i] = true
+		keptCount++
+	}
+
+	// Also retain lines within the 90-day window (scanning newest-to-oldest up to max90dLines),
+	// plus at least one newest 90-day occurrence of any ruleID dropped above max90dLines!
+	seenRuleInKept := make(map[string]bool)
+	type hdr struct {
+		Timestamp      time.Time      `json:"ts"`
+		FindingsByRule map[string]int `json:"findings"`
+	}
+	for i := tailStart; i < len(lines); i++ {
+		var h hdr
+		if json.Unmarshal(lines[i], &h) == nil {
+			for rid := range h.FindingsByRule {
+				seenRuleInKept[rid] = true
+			}
+		}
+	}
+	for i := tailStart - 1; i >= 0; i-- {
+		var h hdr
+		if json.Unmarshal(lines[i], &h) != nil || h.Timestamp.IsZero() {
+			continue
+		}
+		if h.Timestamp.Before(cutoff) {
+			continue
+		}
+		recentCount++
+		if keptCount < max90dLines {
+			keepIdx[i] = true
+			keptCount++
+			for rid := range h.FindingsByRule {
+				seenRuleInKept[rid] = true
+			}
+			continue
+		}
+		// Over max90dLines: still preserve one newest 90d marker per unseen ruleID!
+		needMarker := false
+		for rid := range h.FindingsByRule {
+			if !seenRuleInKept[rid] {
+				needMarker = true
+				seenRuleInKept[rid] = true
+			}
+		}
+		if needMarker {
+			keepIdx[i] = true
+			keptCount++
+		}
+	}
+	_ = recentCount
+	if keptCount >= len(lines) {
+		return
+	}
+
 	tmp, err := os.CreateTemp(cacheDir, "runs-*.tmp")
 	if err != nil {
 		return
 	}
 	tmpName := tmp.Name()
-	for _, ln := range lines {
+	for i, ln := range lines {
+		if !keepIdx[i] {
+			continue
+		}
 		_, _ = tmp.Write(ln)
 		_, _ = tmp.Write([]byte{'\n'})
 	}
+	_ = tmp.Sync()
 	if tmp.Close() != nil {
 		_ = os.Remove(tmpName)
 		return
@@ -201,6 +278,7 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 
 	lastCheckByBranch := make(map[string]model.CommitRunEvent)
 	lastDigestByBranch := make(map[string]model.CommitRunEvent)
+	creditedLocalFixes := make(map[string]bool)
 
 	for _, ev := range sorted {
 		branch := cmp.Or(ev.Branch, "default")
@@ -222,12 +300,15 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 
 		// Strictly partition per-stream prev tracking so `wrap` NEVER inflates RuleHealth.FixedInNextCommit
 		// and `check` NEVER inflates Digest1ShotFixed!
+		// Allow local working-tree fix loops (`wrap`/`check` on same HEAD SHA with advancing timestamp),
+		// while still deduplicating same-SHA CI re-runs (`src == ""` or `src == "ci"`).
 		if isDigestEvent {
 			if prev, hasPrev := lastDigestByBranch[branch]; hasPrev && !prev.Passed {
 				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
-				if !sameSHA && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
+				localWrapLoop := src == "wrap" && prev.Source == "wrap" && ev.Timestamp.After(prev.Timestamp)
+				if (!sameSHA || localWrapLoop) && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
 					m.DigestRuns++
-					if ev.Passed || failureClassesReduced(prev.FailureClasses, ev.FailureClasses) {
+					if ev.Passed || totalNonInfraFailures(ev.FailureClasses) < totalNonInfraFailures(prev.FailureClasses) {
 						m.Digest1ShotFixed++
 					}
 				}
@@ -237,9 +318,17 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		if isCheckEvent {
 			if prev, hasPrev := lastCheckByBranch[branch]; hasPrev && !prev.Passed {
 				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
-				if !sameSHA {
+				localCheckLoop := src == "check" && prev.Source == "check" && ev.Timestamp.After(prev.Timestamp)
+				if !sameSHA || localCheckLoop {
 					for ruleID := range prev.FindingsByRule {
 						if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
+							if sameSHA {
+								key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
+								if creditedLocalFixes[key] {
+									continue // Cap local working-tree fix credit to once per (branch, HEAD SHA, ruleID)
+								}
+								creditedLocalFixes[key] = true
+							}
 							ensureRule(ruleID).FixedInNextCommit++
 						}
 					}
@@ -286,15 +375,18 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		for k, cnt := range ev.SuppressionPressure {
 			m.SuppressionPressure[k] += cnt
 		}
+		m.LoopBreaks += ev.LoopBreaks
 	}
 
 	if len(completedCycles) > 0 {
+		m.TotalSessions = len(completedCycles)
 		m.FirstGreenRate = float64(firstGreenCount) / float64(len(completedCycles))
 		sum := 0
 		for _, c := range completedCycles {
 			sum += c
 		}
 		m.AvgFailToGreenCycles = float64(sum) / float64(len(completedCycles))
+		m.MeanTriesToGreen = m.AvgFailToGreenCycles + 1.0
 	}
 	if totalFailures > 0 {
 		m.InfraFlakyRatio = float64(m.FailureTaxonomy[model.FailInfraFlaky]) / float64(totalFailures)
@@ -347,6 +439,17 @@ func failureClassesReduced(prev, cur map[model.FailureClass]int) bool {
 		}
 	}
 	return false
+}
+
+func totalNonInfraFailures(classes map[model.FailureClass]int) int {
+	total := 0
+	for fc, cnt := range classes {
+		if fc == model.FailInfraFlaky {
+			continue
+		}
+		total += cnt
+	}
+	return total
 }
 
 func scrubPII(s string) string {

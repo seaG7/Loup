@@ -21,6 +21,8 @@ import (
 const (
 	// DefaultMaxChangesetFiles excludes bulk auto-formatter / mass-rename commits (CodeScene filter).
 	DefaultMaxChangesetFiles = 30
+	// DefaultMaxSurvivalCommits caps git log streaming on huge 5k+ commit repos to bound latency & memory.
+	DefaultMaxSurvivalCommits = 1500
 	// SurvivalWindowDays is the canonical 14-day code survival horizon (GitClear methodology).
 	SurvivalWindowDays = 14
 )
@@ -34,6 +36,14 @@ type ModuleRework struct {
 	CommitsAnalyzed int     `json:"commits_analyzed"`
 }
 
+// FileRework holds 14-day code survival stats for one individual file.
+type FileRework struct {
+	Path           string  `json:"path"`
+	AddedLines     int     `json:"added_lines"`
+	RewrittenIn14d int     `json:"rewritten_in_14d"`
+	ReworkRate     float64 `json:"rework_rate"`
+}
+
 // SurvivalReport summarizes single-pass 14-day code survival across the repository.
 type SurvivalReport struct {
 	WindowDays          int            `json:"window_days"`
@@ -43,6 +53,7 @@ type SurvivalReport struct {
 	InsufficientHistory bool           `json:"insufficient_history,omitzero"`
 	OverallReworkRate   float64        `json:"overall_rework_rate"`
 	Modules             []ModuleRework `json:"modules"`
+	TopReworkFiles      []FileRework   `json:"top_rework_files,omitzero"`
 }
 
 type hunkCommit struct {
@@ -71,6 +82,7 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 		"-c", "core.quotepath=false",
 		"log",
 		fmt.Sprintf("--since=%d.days", lookbackDays),
+		fmt.Sprintf("--max-count=%d", DefaultMaxSurvivalCommits),
 		"--first-parent",
 		"--reverse", // chronological order: track line births -> subsequent 14d rewrites in O(N)!
 		"-p", "-U0", "-w", "--ignore-all-space", "-M40%",
@@ -120,6 +132,8 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 	modAdded := make(map[string]int)
 	modRewritten := make(map[string]int)
 	modCommits := make(map[string]int)
+	fileAdded := make(map[string]int)
+	fileRewritten := make(map[string]int)
 
 	for _, c := range commits {
 		if isBotAuthor(c.author) {
@@ -188,6 +202,7 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 								credit := min(ov, b.count-b.rewritten)
 								b.rewritten += credit
 								modRewritten[b.domain] += credit
+								fileRewritten[file] += credit
 							}
 						}
 						delta := h.newCnt - h.oldCnt
@@ -223,6 +238,7 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 				if h.newCnt > 0 {
 					start := max(1, h.newStart)
 					modAdded[dom] += h.newCnt
+					fileAdded[file] += h.newCnt
 					kept = append(kept, &lineBirth{
 						ts:        c.ts,
 						domain:    dom,
@@ -266,6 +282,33 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 		}
 		return cmp.Compare(a.Domain, b.Domain)
 	})
+	for fp, added := range fileAdded {
+		if added < 10 {
+			continue
+		}
+		rew := min(fileRewritten[fp], added)
+		if rew == 0 {
+			continue
+		}
+		rep.TopReworkFiles = append(rep.TopReworkFiles, FileRework{
+			Path:           fp,
+			AddedLines:     added,
+			RewrittenIn14d: rew,
+			ReworkRate:     float64(rew) / float64(added),
+		})
+	}
+	slices.SortFunc(rep.TopReworkFiles, func(a, b FileRework) int {
+		if c := cmp.Compare(b.ReworkRate, a.ReworkRate); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.RewrittenIn14d, a.RewrittenIn14d); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	if len(rep.TopReworkFiles) > 12 {
+		rep.TopReworkFiles = rep.TopReworkFiles[:12]
+	}
 	if totalAdded > 0 {
 		rep.OverallReworkRate = float64(totalRewritten) / float64(totalAdded)
 	}

@@ -6,8 +6,12 @@ import (
 )
 
 var (
-	callSiteLineRe = regexp.MustCompile(`(?:^|[^.\w])(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	controlWordRe  = regexp.MustCompile(`\b(if|else\s+if|elif|for|while|switch|match|catch|except|rescue)\b`)
+	callSiteLineRe = regexp.MustCompile(`(?:^|[^.:\w])(?:([A-Za-z_][A-Za-z0-9_]*)(?:\.|::))?([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	controlWordRe  = regexp.MustCompile(`\b(if|else\s+if|elif|elsif|for|while|switch|match|catch|except|rescue)\b`)
+	goControlRe    = regexp.MustCompile(`\b(if|else\s+if|for|switch|select)\b`)
+	jsControlRe    = regexp.MustCompile(`\b(if|else\s+if|for|while|switch|catch)\b`)
+	pyControlRe    = regexp.MustCompile(`\b(if|elif|for|while|match|except)\b`)
+	rsControlRe    = regexp.MustCompile(`\b(if|else\s+if|for|while|loop|match)\b`)
 	cStyleBoolOpRe = regexp.MustCompile(`(&&|\|\|)`)
 	pyBoolOpRe     = regexp.MustCompile(`\b(and|or)\b`)
 )
@@ -39,9 +43,13 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 	}
 	norm := strings.ReplaceAll(string(src), "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
-	isIndentLang := ff.Lang == LangPython
-	isHashComment := ff.Lang == LangPython || ff.Lang == "ruby" || ff.Lang == "bash" || ff.Lang == "sh" || ff.Lang == "yaml"
+	langLow := strings.ToLower(string(ff.Lang))
+	isIndentLang := ff.Lang == LangPython || langLow == "nim" || langLow == "coffeescript" || langLow == "haskell"
+	isDoEndLang := langLow == "ruby" || langLow == "elixir" || langLow == "lua"
+	isHashComment := ff.Lang == LangPython || langLow == "ruby" || langLow == "elixir" || langLow == "bash" || langLow == "sh" || langLow == "yaml" || langLow == "nim" || langLow == "coffeescript"
 	isRust := ff.Lang == LangRust
+	isGo := ff.Lang == LangGo
+	isJS := ff.Lang == LangTypeScript || ff.Lang == LangTSX || ff.Lang == LangJavaScript
 
 	for i := range ff.Symbols {
 		s := &ff.Symbols[i]
@@ -49,7 +57,7 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 			continue
 		}
 		isMethod := strings.Contains(strings.ToLower(s.Kind), "method")
-		if s.Signature != "" && !s.HasArity {
+		if !s.HasArity {
 			isStatic := false
 			if ff.Lang == LangPython && s.StartLine >= 2 && s.StartLine-2 < len(lines) {
 				prev := strings.TrimSpace(lines[s.StartLine-2])
@@ -57,11 +65,17 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 					isStatic = true
 				}
 			}
-			minA, maxA, ok := ParseSignatureArity(ff.Lang, s.Signature, isMethod, isStatic)
-			if ok {
-				s.MinArgs = minA
-				s.MaxArgs = maxA
-				s.HasArity = true
+			// Compute arity on raw pre-truncated header from source lines first (avoids 240-char truncation loss!).
+			rawHdr := extractRawDeclHeader(lines, s.StartLine, s.EndLine, isRust)
+			if rawHdr == "" {
+				rawHdr = s.Signature
+			}
+			if rawHdr != "" {
+				if minA, maxA, ok := ParseSignatureArity(ff.Lang, rawHdr, isMethod, isStatic); ok {
+					s.MinArgs = minA
+					s.MaxArgs = maxA
+					s.HasArity = true
+				}
 			}
 		}
 
@@ -71,14 +85,49 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 		end := min(s.EndLine, len(lines))
 		bodyLines := lines[s.StartLine-1 : end]
 
-		cc, maxNest := computeCognitiveComplexity(bodyLines, isIndentLang, isHashComment, isRust)
+		cc, maxNest := computeCognitiveComplexity(bodyLines, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
 		s.CognitiveComplexity = cc
 		s.MaxNesting = maxNest
 
-		if len(s.CallSites) == 0 && len(bodyLines) <= 400 {
-			s.CallSites = extractCallSites(bodyLines, s.StartLine, isIndentLang, isHashComment, isRust)
+		if len(s.CallSites) == 0 && len(bodyLines) <= 2000 {
+			s.CallSites = extractCallSites(bodyLines, s.StartLine, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
 		}
 	}
+}
+
+func extractRawDeclHeader(lines []string, startLine, endLine int, isRust bool) string {
+	if startLine < 1 || startLine > len(lines) {
+		return ""
+	}
+	limit := min(len(lines), min(endLine, startLine+12))
+	var b strings.Builder
+	for i := startLine - 1; i < limit; i++ {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(strings.TrimSpace(lines[i]))
+		cur := b.String()
+		if open := strings.IndexByte(cur, '('); open >= 0 {
+			if closePos := findMatchingParen(cur, open, isRust); closePos > open {
+				// For Go methods `func (r *Recv) Foo(a, b int)`, continue until the second `(...)`!
+				if strings.HasPrefix(cur, "func (") {
+					rest := cur[closePos+1:]
+					if open2 := strings.IndexByte(rest, '('); open2 >= 0 {
+						if findMatchingParen(rest, open2, isRust) > open2 {
+							return cur
+						}
+						continue
+					}
+					continue
+				}
+				return cur
+			}
+		}
+		if strings.ContainsRune(cur, '{') {
+			break
+		}
+	}
+	return b.String()
 }
 
 // ParseSignatureArity extracts (minArgs, maxArgs, ok) from a function/method signature string.
@@ -179,34 +228,35 @@ func findMatchingParen(s string, openPos int, isRust bool) int {
 	return -1
 }
 
-// computeCognitiveComplexity implements Sonar-standard cognitive complexity with masked string literals
-// and control-structure-only nesting tracking (so struct/map composite literals NEVER trigger DEEP_NESTING_ADDED!).
-func computeCognitiveComplexity(bodyLines []string, isIndentLang, isHashComment, isRust bool) (complexity, maxNesting int) {
+// computeCognitiveComplexity implements Sonar-standard cognitive complexity with multi-line raw/template string masking
+// and control-structure-only nesting tracking across brace, indent (Python/Nim/Haskell), and do...end (Ruby/Elixir/Lua) languages.
+func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS bool) (complexity, maxNesting int) {
 	baseIndent := -1
 	braceDepth := 0
 	var controlBraceStack []int // stores braceDepth at entry of each active control structure
 	var indentStack []int
-	inBlockComment := false
+	doEndDepth := 0
+	var state maskState
 
 	for idx, raw := range bodyLines {
 		if idx == 0 {
 			if isIndentLang {
 				baseIndent = leadingSpaces(raw)
-			} else {
-				// Single-line function body after first `{`
-				if bi := strings.IndexByte(raw, '{'); bi >= 0 {
-					raw = raw[bi+1:]
-				} else {
-					continue
-				}
+				continue
 			}
-			if isIndentLang {
+			if isDoEndLang {
+				continue
+			}
+			// Single-line function body after first `{`
+			if bi := strings.IndexByte(raw, '{'); bi >= 0 {
+				raw = raw[bi+1:]
+			} else {
 				continue
 			}
 		}
 
-		masked, stillInBlock := maskStringsAndComments(raw, isHashComment, isRust, inBlockComment)
-		inBlockComment = stillInBlock
+		masked, nextState := maskStringsAndCommentsState(raw, isHashComment, isRust, isGo, isJS, state)
+		state = nextState
 		trimmed := strings.TrimSpace(masked)
 		if trimmed == "" {
 			continue
@@ -222,6 +272,13 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isHashComment,
 				indentStack = indentStack[:len(indentStack)-1]
 			}
 			curControlNest = len(indentStack)
+		} else if isDoEndLang {
+			if trimmed == "end" || strings.HasPrefix(trimmed, "end ") || strings.HasPrefix(trimmed, "end)") || strings.HasPrefix(trimmed, "end,") {
+				if doEndDepth > 0 {
+					doEndDepth--
+				}
+			}
+			curControlNest = doEndDepth
 		} else {
 			// Pop closed control blocks for leading `}` on this line before evaluating control structures
 			leadingClose := 0
@@ -239,12 +296,33 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isHashComment,
 			curControlNest = len(controlBraceStack)
 		}
 
-		// Control structures (switch/match = +1 total, NOT per case!)
-		if matches := controlWordRe.FindAllString(trimmed, -1); len(matches) > 0 {
-			for _, m := range matches {
-				ml := strings.ToLower(m)
-				if strings.HasPrefix(ml, "else") || ml == "elif" {
+		// Language-gated control structures (prevents Go variable `match` from double-pushing nesting!).
+		ctrlRe := controlWordRe
+		switch {
+		case isGo:
+			ctrlRe = goControlRe
+		case isJS:
+			ctrlRe = jsControlRe
+		case isIndentLang:
+			ctrlRe = pyControlRe
+		case isRust:
+			ctrlRe = rsControlRe
+		}
+		pushedBraceThisLine := false
+		if locs := ctrlRe.FindAllStringIndex(trimmed, -1); len(locs) > 0 {
+			for _, loc := range locs {
+				if loc[0] > 0 && (trimmed[loc[0]-1] == '.' || trimmed[loc[0]-1] == ':') {
+					continue // Method call like `re.match(...)` or `promise.catch(...)`, NOT a control keyword!
+				}
+				ml := strings.ToLower(trimmed[loc[0]:loc[1]])
+				if strings.HasPrefix(ml, "else") || ml == "elif" || ml == "elsif" {
 					complexity += 1
+					if isIndentLang {
+						indentStack = append(indentStack, leadingSpaces(raw))
+					} else if !isDoEndLang && !pushedBraceThisLine && strings.ContainsRune(masked, '{') {
+						controlBraceStack = append(controlBraceStack, max(0, braceDepth-leadingCloseCount(trimmed)))
+						pushedBraceThisLine = true
+					}
 				} else {
 					complexity += 1 + curControlNest
 					if curControlNest+1 > maxNesting {
@@ -252,18 +330,30 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isHashComment,
 					}
 					if isIndentLang {
 						indentStack = append(indentStack, leadingSpaces(raw))
-					} else {
-						controlBraceStack = append(controlBraceStack, braceDepth)
+					} else if isDoEndLang {
+						// Single-line `return if cond` (modifier form) does not open a multi-line `end` block
+						if strings.HasPrefix(trimmed, ml) && !strings.HasSuffix(trimmed, " end") {
+							doEndDepth++
+						}
+					} else if !pushedBraceThisLine && strings.ContainsRune(masked, '{') {
+						// Push at most ONCE per line when this control statement opens a `{` block!
+						controlBraceStack = append(controlBraceStack, max(0, braceDepth-leadingCloseCount(trimmed)))
+						pushedBraceThisLine = true
 					}
 				}
 			}
-		} else if strings.HasPrefix(trimmed, "else:") || trimmed == "else {" || trimmed == "} else {" {
+		} else if strings.HasPrefix(trimmed, "else:") || trimmed == "else {" || trimmed == "} else {" || (isDoEndLang && trimmed == "else") {
 			complexity += 1
+			if isIndentLang {
+				indentStack = append(indentStack, leadingSpaces(raw))
+			} else if !isDoEndLang && strings.ContainsRune(masked, '{') {
+				controlBraceStack = append(controlBraceStack, max(0, braceDepth-leadingCloseCount(trimmed)))
+			}
 		}
 
-		// Boolean operator sequence changes (`&&`/`||` for C-style, `and`/`or` ONLY for Python/Ruby!)
+		// Boolean operator sequence changes (`&&`/`||` for C-style, `and`/`or` ONLY for Python/Ruby/Elixir/Lua!)
 		var ops []string
-		if isIndentLang || isHashComment {
+		if isIndentLang || isDoEndLang || isHashComment {
 			ops = pyBoolOpRe.FindAllString(trimmed, -1)
 		} else {
 			ops = cStyleBoolOpRe.FindAllString(trimmed, -1)
@@ -276,7 +366,7 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isHashComment,
 			}
 		}
 
-		if !isIndentLang {
+		if !isIndentLang && !isDoEndLang {
 			for i := 0; i < len(masked); i++ {
 				if masked[i] == '{' {
 					braceDepth++
@@ -294,9 +384,21 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isHashComment,
 	return complexity, maxNesting
 }
 
-func extractCallSites(bodyLines []string, startLine int, isIndentLang, isHashComment, isRust bool) []CallSite {
+func leadingCloseCount(trimmed string) int {
+	n := 0
+	for _, r := range trimmed {
+		if r == '}' {
+			n++
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func extractCallSites(bodyLines []string, startLine int, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS bool) []CallSite {
 	var sites []CallSite
-	inBlockComment := false
+	var state maskState
 	for idx, raw := range bodyLines {
 		work := raw
 		if idx == 0 {
@@ -307,6 +409,8 @@ func extractCallSites(bodyLines []string, startLine int, isIndentLang, isHashCom
 				} else {
 					continue
 				}
+			} else if isDoEndLang {
+				continue
 			} else {
 				if bi := strings.IndexByte(work, '{'); bi >= 0 && bi+1 < len(work) {
 					work = work[bi+1:]
@@ -315,8 +419,8 @@ func extractCallSites(bodyLines []string, startLine int, isIndentLang, isHashCom
 				}
 			}
 		}
-		masked, stillInBlock := maskStringsAndComments(work, isHashComment, isRust, inBlockComment)
-		inBlockComment = stillInBlock
+		masked, nextState := maskStringsAndCommentsState(work, isHashComment, isRust, isGo, isJS, state)
+		state = nextState
 		if !strings.ContainsRune(masked, '(') {
 			continue
 		}
@@ -333,7 +437,9 @@ func extractCallSites(bodyLines []string, startLine int, isIndentLang, isHashCom
 			openPos := loc[1] - 1
 			argCount, hasSpread, ok := countCallArgs(masked, openPos, isRust)
 			if !ok {
-				continue
+				// Multi-line call: still record CallSite with HasSpread=true so deleted-function checks fire without arity FPs!
+				argCount = 0
+				hasSpread = true
 			}
 			sites = append(sites, CallSite{
 				Qualifier: qual,
@@ -342,7 +448,7 @@ func extractCallSites(bodyLines []string, startLine int, isIndentLang, isHashCom
 				HasSpread: hasSpread,
 				Line:      startLine + idx,
 			})
-			if len(sites) >= 64 {
+			if len(sites) >= 512 {
 				return sites
 			}
 		}
@@ -414,25 +520,60 @@ func splitTopLevelCSV(s string, isRust bool) []string {
 	return out
 }
 
-// maskStringsAndComments replaces string literal contents and comments with spaces while preserving byte indices.
-// Only treats `#` as a comment when `isHashComment == true` (never truncating Rust `#[cfg]` or JS `this.#x`!).
-func maskStringsAndComments(s string, isHashComment, isRust, inBlock bool) (string, bool) {
+type maskState struct {
+	inBlock     bool
+	inBacktick  bool
+	tripleQuote byte // '"' or '\'' for Python `"""..."""` / `'''...'''`
+}
+
+// maskStringsAndCommentsState replaces string literal contents (including Go raw `` `...` ``, JS template `` `...` `` with `` \` `` escape,
+// Python triple-quoted strings, and language-gated comments!) with spaces while preserving byte indices.
+// Never truncates Python `a // 2` floor division as a comment, and never treats `` ` `` as a string in Rust/Python/Java/C!
+func maskStringsAndCommentsState(s string, isHashComment, isRust, isGo, isJS bool, st maskState) (string, maskState) {
 	buf := make([]byte, len(s))
 	inQuote := byte(0)
+	allowBacktick := isGo || isJS
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if inBlock {
+		if st.inBlock {
 			buf[i] = ' '
 			if c == '*' && i+1 < len(s) && s[i+1] == '/' {
 				buf[i+1] = ' '
 				i++
-				inBlock = false
+				st.inBlock = false
+			}
+			continue
+		}
+		if st.inBacktick {
+			buf[i] = ' '
+			if isJS && c == '\\' && i+1 < len(s) {
+				buf[i+1] = ' '
+				i++
+				continue
+			}
+			if c == '`' {
+				st.inBacktick = false
+			}
+			continue
+		}
+		if st.tripleQuote != 0 {
+			buf[i] = ' '
+			if c == '\\' && i+1 < len(s) {
+				buf[i+1] = ' '
+				i++
+				continue
+			}
+			if c == st.tripleQuote && i+2 < len(s) && s[i+1] == st.tripleQuote && s[i+2] == st.tripleQuote {
+				buf[i+1] = ' '
+				buf[i+2] = ' '
+				i += 2
+				st.tripleQuote = 0
 			}
 			continue
 		}
 		if inQuote != 0 {
 			buf[i] = ' '
-			if c == '\\' && i+1 < len(s) && inQuote != '`' {
+			if c == '\\' && i+1 < len(s) {
 				buf[i+1] = ' '
 				i++
 				continue
@@ -442,33 +583,46 @@ func maskStringsAndComments(s string, isHashComment, isRust, inBlock bool) (stri
 			}
 			continue
 		}
-		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
+		if !isHashComment && c == '/' && i+1 < len(s) && s[i+1] == '/' {
 			for j := i; j < len(s); j++ {
 				buf[j] = ' '
 			}
-			return string(buf), false
+			return string(buf), st
 		}
-		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+		if !isHashComment && c == '/' && i+1 < len(s) && s[i+1] == '*' {
 			buf[i] = ' '
 			buf[i+1] = ' '
 			i++
-			inBlock = true
+			st.inBlock = true
 			continue
 		}
 		if isHashComment && c == '#' {
 			for j := i; j < len(s); j++ {
 				buf[j] = ' '
 			}
-			return string(buf), false
+			return string(buf), st
 		}
-		if c == '"' || c == '`' || (c == '\'' && !(isRust && isRustLifetimePos(s, i))) {
+		if allowBacktick && c == '`' {
+			buf[i] = ' '
+			st.inBacktick = true
+			continue
+		}
+		if isHashComment && (c == '"' || c == '\'') && i+2 < len(s) && s[i+1] == c && s[i+2] == c {
+			buf[i] = ' '
+			buf[i+1] = ' '
+			buf[i+2] = ' '
+			i += 2
+			st.tripleQuote = c
+			continue
+		}
+		if c == '"' || (c == '\'' && !(isRust && isRustLifetimePos(s, i))) {
 			inQuote = c
 			buf[i] = ' '
 			continue
 		}
 		buf[i] = c
 	}
-	return string(buf), inBlock
+	return string(buf), st
 }
 
 func isRustLifetimePos(s string, i int) bool {

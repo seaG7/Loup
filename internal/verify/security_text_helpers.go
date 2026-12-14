@@ -1,0 +1,145 @@
+package verify
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var mcpConcretePinRe = regexp.MustCompile(`(?:@\d|==\s*\d)`)
+
+// hasUnpinnedMCPServerJSON parses MCP JSON server definitions (`mcpServers` and VS Code `servers`)
+// so pinned multi-line configs (`"command": "npx"`, `"args": ["-y", "@scope/pkg@1.2.3"]`) have 0% FP
+// while unpinned, floating (`@latest`/`@next`), or path-qualified `npx.cmd`/`uvx.exe` configs are always caught!
+func hasUnpinnedMCPServerJSON(raw []byte) bool {
+	type mcpSrv struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+	var doc struct {
+		MCPServers map[string]mcpSrv `json:"mcpServers"`
+		Servers    map[string]mcpSrv `json:"servers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || (len(doc.MCPServers) == 0 && len(doc.Servers) == 0) {
+		return mcpUnpinnedRe.Match(raw) && !mcpConcretePinRe.Match(raw)
+	}
+	checkMap := func(m map[string]mcpSrv) bool {
+		for _, srv := range m {
+			base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(srv.Command), `\`, "/")))
+			base = strings.TrimSuffix(strings.TrimSuffix(base, ".exe"), ".cmd")
+			if base != "npx" && base != "uvx" {
+				continue
+			}
+			// Check ONLY the first positional package argument (not trailing `--db user@host` flags!).
+			pkgArg := ""
+			for i := 0; i < len(srv.Args); i++ {
+				a := strings.TrimSpace(srv.Args[i])
+				if a == "" {
+					continue
+				}
+				if a == "-p" || a == "--package" {
+					if i+1 < len(srv.Args) {
+						pkgArg = strings.TrimSpace(srv.Args[i+1])
+					}
+					break
+				}
+				if strings.HasPrefix(a, "--package=") {
+					pkgArg = strings.TrimSpace(strings.TrimPrefix(a, "--package="))
+					break
+				}
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				pkgArg = a
+				break
+			}
+			if !hasConcreteMCPVersionPin(pkgArg) {
+				return true
+			}
+		}
+		return false
+	}
+	return checkMap(doc.MCPServers) || checkMap(doc.Servers)
+}
+
+func hasConcreteMCPVersionPin(pkg string) bool {
+	if pkg == "" {
+		return false
+	}
+	if idx := strings.Index(pkg, "=="); idx > 0 {
+		ver := strings.TrimSpace(pkg[idx+2:])
+		return len(ver) > 0 && ver[0] >= '0' && ver[0] <= '9'
+	}
+	searchFrom := 0
+	if strings.HasPrefix(pkg, "@") {
+		searchFrom = 1
+	}
+	atIdx := strings.IndexByte(pkg[searchFrom:], '@')
+	if atIdx <= 0 {
+		return false
+	}
+	ver := strings.TrimSpace(pkg[searchFrom+atIdx+1:])
+	return len(ver) > 0 && ver[0] >= '0' && ver[0] <= '9'
+}
+
+// stripLineCommentsPreservingStrings strips closed `/* ... */` spans and trailing `//`, `--` (SQL only), `#` comments
+// outside string literals so `/* ok */ code()` or `*ptr = "/Users/jdoe"` NEVER bypasses security checks,
+// and CLI flags like `jest --updateSnapshot` in YAML/JSON are NEVER truncated!
+func stripLineCommentsPreservingStrings(line string, allowHash, allowSQLDash bool) string {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "*/") {
+		return ""
+	}
+	if allowSQLDash && strings.HasPrefix(t, "--") {
+		return ""
+	}
+	if allowHash && strings.HasPrefix(t, "#") {
+		return ""
+	}
+	// JSDoc/block-comment continuation line (` * comment text`) without assignment operator
+	if (strings.HasPrefix(t, "* ") || strings.HasPrefix(t, "*\t") || t == "*") && !strings.Contains(t, "=") {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if ch == '\\' && quote != '`' && i+1 < len(line) {
+				i++
+				b.WriteByte(line[i])
+			} else if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' || ch == '`' {
+			quote = ch
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			break
+		}
+		if allowSQLDash && ch == '-' && i+1 < len(line) && line[i+1] == '-' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			break
+		}
+		if allowHash && ch == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			break
+		}
+		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			end := strings.Index(line[i+2:], "*/")
+			if end < 0 {
+				break // unclosed block comment starts here -> drop rest of line
+			}
+			b.WriteByte(' ')
+			i = i + 2 + end + 1
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return strings.TrimSpace(b.String())
+}

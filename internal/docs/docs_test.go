@@ -40,8 +40,11 @@ func TestGenerateAIContextNilSafeExcludesTestsAndCheckFreshness(t *testing.T) {
 	if strings.Contains(aiMap, "/mock-only") || strings.Contains(aiMap, "TestStartServer") {
 		t.Fatalf("test routes/symbols leaked into AI context map:\n%s", aiMap)
 	}
-	if !strings.Contains(aiMap, "/v1/health") || !strings.Contains(aiMap, "StartServer") {
-		t.Fatalf("prod routes/symbols missing from AI context map:\n%s", aiMap)
+	if !strings.Contains(aiMap, "/v1/health") || !strings.Contains(aiMap, "loup ctx") {
+		t.Fatalf("prod routes or on-demand ctx pointer missing from AI context map:\n%s", aiMap)
+	}
+	if strings.Contains(aiMap, "StartServer") {
+		t.Fatalf("Wave 12: upfront symbol dump MUST be omitted from REPO_MAP (pulled via loup ctx instead):\n%s", aiMap)
 	}
 
 	// Existing OVERVIEW.md WITHOUT closing marker MUST NEVER be wiped!
@@ -133,8 +136,8 @@ func TestWave3PageRankContextBudgetAndEnrichedDocs(t *testing.T) {
 	if idxCore < 0 || idxAppA < 0 || idxCore > idxAppA {
 		t.Fatalf("expected pkg/core ranked ahead of apps/aaa by PageRank:\n%s", aiMap)
 	}
-	if !strings.Contains(aiMap, "go test ./...") || !strings.Contains(aiMap, "struct:Engine(L10)") || !strings.Contains(aiMap, "dag-core") {
-		t.Fatalf("missing Wave 3 enrichments in REPO_MAP:\n%s", aiMap)
+	if !strings.Contains(aiMap, "go test ./...") || !strings.Contains(aiMap, "loup ctx") || !strings.Contains(aiMap, "dag-core") {
+		t.Fatalf("missing Wave 12 enrichments in REPO_MAP:\n%s", aiMap)
 	}
 
 	// 2. 1-shot loup ctx: line ranges, paired tests, outgoing imports, non-exported fallback, SQL table match & --budget!
@@ -152,13 +155,29 @@ func TestWave3PageRankContextBudgetAndEnrichedDocs(t *testing.T) {
 		t.Fatalf("SQL table ctx lookup failed:\n%s", ctxTable)
 	}
 
-	// 3. UpdateAllWithEnrichment writes METRICS.md, DATA.md columns/env, compact ARCHITECTURE.md, and CheckFreshness stays 0 stale!
+	// 3. Wave 12: UpdateAllWithEnrichment NEVER writes personal local METRICS.md into Git; UpdateToDir DOES write it ephemerally!
 	res, err := UpdateAllWithEnrichment(dir, cfg, g, files, nil, "```mermaid\nflowchart TD\n```\n", enrich)
 	if err != nil {
 		t.Fatalf("UpdateAllWithEnrichment failed: %v", err)
 	}
-	if !strings.Contains(strings.Join(res.FilesWritten, ","), "METRICS.md") {
-		t.Fatalf("expected METRICS.md written, got %v", res.FilesWritten)
+	if strings.Contains(strings.Join(res.FilesWritten, ","), "METRICS.md") {
+		t.Fatalf("Wave 12: UpdateAllWithEnrichment MUST NOT commit personal METRICS.md to Git, got %v", res.FilesWritten)
+	}
+	ephemDir := filepath.Join(dir, ".ephem-docs")
+	eRes, err := UpdateToDir(ephemDir, dir, cfg, g, files, nil, "```mermaid\nflowchart TD\n```\n", enrich)
+	if err != nil {
+		t.Fatalf("UpdateToDir failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(eRes.FilesWritten, ","), "METRICS.md") {
+		t.Fatalf("expected UpdateToDir to include METRICS.md in ephemeral cache, got %v", eRes.FilesWritten)
+	}
+	// ResolveOutputMode: defaults to ephemeral on fresh repo, preserves committed when tracked docs exist.
+	freshDir := t.TempDir()
+	if m := ResolveOutputMode(freshDir, config.Config{}); m != "ephemeral" {
+		t.Fatalf("expected fresh repo ResolveOutputMode=ephemeral, got %q", m)
+	}
+	if m := ResolveOutputMode(dir, config.Config{}); m != "committed" {
+		t.Fatalf("expected repo with tracked docs to preserve committed mode, got %q", m)
 	}
 
 	// 4. Wave 6: loup ctx v2 concept search (BM25) + inline active KB note + [[backlinks]] + [ADR] tag + --no-inline-kb!
@@ -224,5 +243,34 @@ func TestWave3PageRankContextBudgetAndEnrichedDocs(t *testing.T) {
 	_ = ContextSliceWithOptions(dir, g, append(files, bigTableFile), nil, "wide", ContextOptions{BudgetTokens: 2000})
 	if bigTableFile.Tables[0].Columns[8] != "c9 INT" {
 		t.Fatalf("ContextSlice mutated caller FileFacts.Tables.Columns in place! got %q", bigTableFile.Tables[0].Columns[8])
+	}
+}
+
+func TestWave12AuditContextFilesDetectsBloatStaleAndRedundantProse(t *testing.T) {
+	dir := t.TempDir()
+	// Create AGENTS.md with stale path, redundant prose duplicating a boundary rule, and token bloat.
+	var bloat strings.Builder
+	bloat.WriteString("# Agent Guide\n\n## Layer Rules\n- Enforced rule `no-ui-db`: never import internal/db from internal/ui.\n- See `internal/oldpkg/ghost.go` for setup.\n")
+	for i := 0; i < 65; i++ {
+		bloat.WriteString("- Keep functions clean and documented with explicit error handling and clear naming conventions.\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(bloat.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	activeRules := []model.RuleSpec{
+		{ID: "no-ui-db", Kind: model.RuleBoundaryDeny},
+	}
+	rep := AuditContextFiles(dir, graph.Build(dir, nil), activeRules)
+	if rep.Passed {
+		t.Fatalf("expected AuditContextFiles to flag bloat, stale path, and redundant prose")
+	}
+	kinds := make(map[string]bool)
+	for _, it := range rep.Issues {
+		kinds[it.Kind] = true
+	}
+	for _, want := range []string{"bloat_tokens", "bloat_directives", "stale_path", "redundant_prose"} {
+		if !kinds[want] {
+			t.Errorf("missing expected audit issue kind %q in %+v", want, rep.Issues)
+		}
 	}
 }

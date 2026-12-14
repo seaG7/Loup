@@ -12,7 +12,10 @@ const (
 
 // CacheSchemaVersion bumps whenever the on-disk CBOR facts cache format changes.
 // Older caches are silently rebuilt rather than failing.
-const CacheSchemaVersion = 3
+const CacheSchemaVersion = 8
+
+// SearchCacheSchemaVersion bumps whenever the on-disk BM25F+Trigram search index format changes.
+const SearchCacheSchemaVersion = 1
 
 // DocsCacheSchemaVersion bumps whenever the on-disk CBOR docs/KB cache format changes.
 const DocsCacheSchemaVersion = 1
@@ -38,16 +41,47 @@ const (
 	EdgeHandles   // Route -> File/Symbol
 	EdgeQueries   // File/Symbol -> Table
 	EdgeDocuments // DocSection -> File/Module/Symbol/Route
+	EdgeDefines   // File -> ExportedSymbol
+	EdgeExtends   // Symbol -> BaseSymbol / Interface
 )
 
-// EdgeConfidence tracks how a graph edge was resolved.
+// EdgeConfidence tracks how a graph edge was resolved (compact uint8).
 type EdgeConfidence uint8
 
 const (
-	ConfAST      EdgeConfidence = 1 // local AST call / Markdown reference
-	ConfManifest EdgeConfidence = 2 // go.mod, tsconfig paths, relative import
-	ConfExact    EdgeConfidence = 3 // go/parser same-package, explicit schema
+	ConfHeuristic EdgeConfidence = 1 // unambiguous single-def repo-wide match
+	ConfAST       EdgeConfidence = 2 // local AST call / barrel pass-through / Markdown reference
+	ConfManifest  EdgeConfidence = 3 // go.mod, tsconfig paths, relative import
+	ConfExact     EdgeConfidence = 4 // go/parser same-package, explicit import binding, schema
 )
+
+// Weight returns the normalized [0..1] confidence weight for ranking & impact scoring.
+func (c EdgeConfidence) Weight() float64 {
+	switch c {
+	case ConfExact:
+		return 0.95
+	case ConfManifest:
+		return 0.90
+	case ConfAST:
+		return 0.80
+	default:
+		return 0.45
+	}
+}
+
+// Label returns a human-readable confidence tier tag.
+func (c EdgeConfidence) Label() string {
+	switch c {
+	case ConfExact:
+		return "exact"
+	case ConfManifest:
+		return "manifest"
+	case ConfAST:
+		return "ast"
+	default:
+		return "heuristic"
+	}
+}
 
 // Node is a compact vertex stored in the CSR graph.
 type Node struct {
@@ -132,46 +166,77 @@ const (
 	SevAdvisory Severity = "advisory"
 )
 
-// Finding is a single deterministic verification diagnostic.
-type Finding struct {
-	RuleID       string   `json:"rule_id"`
-	Category     string   `json:"category"` // test-integrity | prod-integrity | doc-integrity | agent-sec | custom-rule | parse-degradation
-	Severity     Severity `json:"severity"`
-	HardBlocker  bool     `json:"hard_blocker,omitzero"`  // true => inline // loup:allow is rejected
-	AdvisoryOnly bool     `json:"advisory_only,omitzero"` // true => verify.blockers="strict" never promotes to blocker
-	File         string   `json:"file"`
-	Line         int      `json:"line"`
-	EndLine      int      `json:"end_line,omitzero"`
-	Message      string   `json:"message"`
-	Evidence     string   `json:"evidence,omitzero"`
-	ReproCmd     string   `json:"repro_cmd,omitzero"`
-	FixHint      string   `json:"fix_hint,omitzero"`
-	OverriddenBy string   `json:"overridden_by,omitzero"` // "" | "inline-advisory" | "ci-allow-once" | "tty-waive"
+// RiskSummary captures a deterministic, zero-config 0..100 change risk score shared across verify & review.
+type RiskSummary struct {
+	Score         int      `json:"score"`
+	Tier          string   `json:"tier"` // low | medium | high | critical
+	Reasons       []string `json:"reasons,omitzero"`
+	BehavioralLOC int      `json:"behavioral_loc,omitzero"`
+	MechanicalLOC int      `json:"mechanical_loc,omitzero"`
 }
 
-// RuleKind defines the 3 native declarative rule primitives in .loup/rules/*.toml.
+// Finding is a single deterministic verification diagnostic.
+type Finding struct {
+	RuleID         string   `json:"rule_id"`
+	Category       string   `json:"category"` // test-integrity | prod-integrity | doc-integrity | agent-sec | custom-rule | parse-degradation
+	Severity       Severity `json:"severity"`
+	HardBlocker    bool     `json:"hard_blocker,omitzero"`     // Tier A: immune to disabled_rules, [scopes], // loup:allow, and baseline.json
+	NoInlineWaiver bool     `json:"no_inline_waiver,omitzero"` // Tier B: respects BaseRef disabled_rules/[scopes]/baseline, rejects AI inline // loup:allow
+	AdvisoryOnly   bool     `json:"advisory_only,omitzero"`    // true => strict mode never promotes to blocker
+	File           string   `json:"file"`
+	Line           int      `json:"line"`
+	EndLine        int      `json:"end_line,omitzero"`
+	Message        string   `json:"message"`
+	Evidence       string   `json:"evidence,omitzero"`
+	ReproCmd       string    `json:"repro_cmd,omitzero"`
+	FixHint        string    `json:"fix_hint,omitzero"`
+	Fix            *TextEdit `json:"fix,omitzero"`
+	OverriddenBy   string    `json:"overridden_by,omitzero"` // "" | "inline-advisory" | "ci-allow-once" | "baseline" | "tty-waive"
+}
+
+// RuleKind defines the native declarative rule primitives in .loup/rules/*.toml.
 type RuleKind string
 
 const (
-	RuleBoundaryDeny  RuleKind = "boundary_deny"
-	RuleCoChangeGuard RuleKind = "co_change_guard"
-	RulePathGuard     RuleKind = "path_guard"
+	RuleBoundaryDeny    RuleKind = "boundary_deny"
+	RuleBoundaryAllow   RuleKind = "boundary_allow"
+	RuleLayers          RuleKind = "layers"
+	RuleIndependence    RuleKind = "independence"
+	RulePublicInterface RuleKind = "public_interface"
+	RuleCoChangeGuard   RuleKind = "co_change_guard"
+	RulePathGuard       RuleKind = "path_guard"
+	RuleASTPattern      RuleKind = "ast_pattern"
 )
 
 // RuleSpec is a declarative project rule loaded from .loup/rules/*.toml.
 type RuleSpec struct {
-	ID          string            `toml:"id" json:"id"`
-	Description string            `toml:"description" json:"description"`
-	Kind        RuleKind          `toml:"kind" json:"kind"`
-	Scope       []string          `toml:"scope" json:"scope"`
-	DenyTargets []string          `toml:"deny_targets,omitempty" json:"deny_targets,omitzero"`
-	MaxHops     int               `toml:"max_hops,omitempty" json:"max_hops,omitzero"`
-	Target      []string          `toml:"target,omitempty" json:"target,omitzero"`
-	Trigger     string            `toml:"trigger,omitempty" json:"trigger,omitzero"` // exported_signature | schema | any
-	Severity    Severity          `toml:"severity" json:"severity"`
-	Message     string            `toml:"message" json:"message"`
-	Origin      string            `toml:"origin,omitempty" json:"origin,omitzero"`
-	Tests       []RuleTestFixture `toml:"tests,omitempty" json:"tests,omitzero"`
+	ID               string            `toml:"id" json:"id"`
+	Description      string            `toml:"description" json:"description"`
+	Kind             RuleKind          `toml:"kind" json:"kind"`
+	Scope            []string          `toml:"scope,omitempty" json:"scope,omitzero"`
+	DenyTargets      []string          `toml:"deny_targets,omitempty" json:"deny_targets,omitzero"`
+	AllowTargets     []string          `toml:"allow_targets,omitempty" json:"allow_targets,omitzero"`
+	UnclaimedModules string            `toml:"unclaimed_modules,omitempty" json:"unclaimed_modules,omitzero"` // "" | "allow" | "forbid"
+	Layers           [][]string        `toml:"layers,omitempty" json:"layers,omitzero"`                       // ordered top-down layers (lower cannot import higher)
+	Modules          []string          `toml:"modules,omitempty" json:"modules,omitzero"`                     // mutually independent module globs
+	Entrypoints      []string          `toml:"entrypoints,omitempty" json:"entrypoints,omitzero"`             // allowed public interface files for scope
+	Lang             string            `toml:"lang,omitempty" json:"lang,omitzero"`                           // language filter for ast_pattern
+	Pattern          string            `toml:"pattern,omitempty" json:"pattern,omitzero"`                     // structural CST pattern ($VAR / $$$ARGS)
+	All              []string          `toml:"all,omitempty" json:"all,omitzero"`
+	Any              []string          `toml:"any,omitempty" json:"any,omitzero"`
+	Not              string            `toml:"not,omitempty" json:"not,omitzero"`
+	Inside           string            `toml:"inside,omitempty" json:"inside,omitzero"`
+	Has              string            `toml:"has,omitempty" json:"has,omitzero"`
+	Follows          string            `toml:"follows,omitempty" json:"follows,omitzero"`
+	Precedes         string            `toml:"precedes,omitempty" json:"precedes,omitzero"`
+	Fix              string            `toml:"fix,omitempty" json:"fix,omitzero"` // autofix template with $VAR substitution
+	MaxHops          int               `toml:"max_hops,omitempty" json:"max_hops,omitzero"`
+	Target           []string          `toml:"target,omitempty" json:"target,omitzero"`
+	Trigger          string            `toml:"trigger,omitempty" json:"trigger,omitzero"` // exported_signature | schema | any
+	Severity         Severity          `toml:"severity" json:"severity"`
+	Message          string            `toml:"message" json:"message"`
+	Origin           string            `toml:"origin,omitempty" json:"origin,omitzero"`
+	Tests            []RuleTestFixture `toml:"tests,omitempty" json:"tests,omitzero"`
 }
 
 // RuleTestFixture is a polymorphic unit test case embedded in a rule file.
@@ -181,6 +246,7 @@ type RuleTestFixture struct {
 	ChangedExports []string `toml:"changed_exports,omitempty" json:"changed_exports,omitzero"`
 	FromFile       string   `toml:"from_file,omitempty" json:"from_file,omitzero"`
 	Imports        []string `toml:"imports,omitempty" json:"imports,omitzero"`
+	Code           string   `toml:"code,omitempty" json:"code,omitzero"`
 	ShouldMatch    bool     `toml:"should_match" json:"should_match"`
 }
 
@@ -214,8 +280,10 @@ type CommitRunEvent struct {
 	DigestRawLines      int                  `json:"digest_raw,omitzero"`
 	DigestOutLines      int                  `json:"digest_out,omitzero"`
 	Source              string               `json:"src,omitzero"`          // check | ci | wrap | digest | hook
+	CmdClass            string               `json:"cmd_class,omitzero"`    // Normalized command class for `loup stats --gain` & `loup wrap discover`
 	TokensSavedEst      int                  `json:"tokens_saved,omitzero"` // Estimated tokens saved via wrap/digest/ctx
 	HookBlocked         int                  `json:"hook_blocked,omitzero"` // Count of pre-CI hook blocks
+	LoopBreaks          int                  `json:"loop_breaks,omitzero"`  // Count of 3-strike hook retry-loop escalations
 }
 
 // Evidence provides transparent statistical grounding for tuning proposals.
@@ -238,4 +306,27 @@ type TuningProposal struct {
 	Applicable  bool      `json:"applicable,omitzero"` // true ONLY when `loup tune --apply <id>` can safely auto-apply
 	DiffPatch   string    `json:"diff_patch,omitzero"` // optional unified diff preview for safe manual edits
 	RuleTarget  string    `json:"rule_target,omitzero"` // rule ID targeted by prune_dead_rule / downgrade_noisy_rule
+}
+
+// MemoryRecord represents one merge-safe, typed institutional memory entry stored in `.loup/memory.jsonl`
+// (with transparent backwards-compatible loading from legacy `.loup/memory.md`).
+// Lives in Layer 0 so Layer 4 docindex, Layer 5 docs/review, Layer 6 hooks, and Layer 8 cmd share one schema cleanly.
+type MemoryRecord struct {
+	ID         string   `cbor:"1,keyasint" json:"id"`
+	Kind       string   `cbor:"2,keyasint" json:"kind"` // invariant | decision | pitfall | convention
+	Scope      string   `cbor:"3,keyasint" json:"scope"`
+	Text       string   `cbor:"4,keyasint" json:"text"`
+	Tags       []string `cbor:"5,keyasint,omitempty" json:"tags,omitzero"`
+	CreatedAt  string   `cbor:"6,keyasint,omitempty" json:"created_at,omitzero"`
+	Supersedes string   `cbor:"7,keyasint,omitempty" json:"supersedes,omitzero"`
+	Status     string   `cbor:"8,keyasint,omitempty" json:"status,omitzero"` // active | superseded | decayed
+}
+
+// TextEdit represents a deterministic byte-span replacement for `loup check --fix` and SARIF fixes[].
+type TextEdit struct {
+	File        string `json:"file"`
+	StartByte   int    `json:"start_byte"`
+	EndByte     int    `json:"end_byte"`
+	Replacement string `json:"replacement"`
+	RuleID      string `json:"rule_id,omitzero"`
 }

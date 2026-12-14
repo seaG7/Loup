@@ -14,12 +14,30 @@ import (
 var (
 	sqlDownSectionRe   = regexp.MustCompile(`(?i)^\s*--\s*(?:\+goose\s+down|migrate:down|down\b|revert\b)`)
 	sqlUndoMigrationRe = regexp.MustCompile(`(?i)^u\d+__.*\.sql$`)
-	sqlCreateTableRe   = regexp.MustCompile(`(?i)\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlCreateTableRe   = regexp.MustCompile(`(?i)\bcreate\s+(?:(?:temp(?:orary)?|unlogged)\s+)?table\s+(?:if\s+not\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlDropTableRe     = regexp.MustCompile(`(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
-	sqlAlterDropColRe  = regexp.MustCompile(`(?i)\balter\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)[\s\S]*?\bdrop\s+(?:column\s+)?(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
-	sqlAlterNotNullRe  = regexp.MustCompile(`(?i)\balter\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)[\s\S]*?\badd\s+(?:column\s+)?[\s\S]*?\bnot\s+null\b`)
+	sqlAlterTableRe    = regexp.MustCompile(`(?i)\balter\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+([\s\S]+)`)
+	sqlDropColActionRe = regexp.MustCompile(`(?i)^drop\s+(?:column\s+)?(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlSafeDropObjRe   = regexp.MustCompile(`(?i)^drop\s+(?:constraint|index|default|not\s+null|primary\s+key|foreign\s+key|check|key|trigger|rule|policy|identity|expression)\b`)
+	sqlAddColNotNullRe = regexp.MustCompile(`(?i)^add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?[a-zA-Z0-9_."` + "`" + `]+\s+[\s\S]*?\bnot\s+null\b`)
+	sqlAddConstraintRe = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+[a-zA-Z0-9_."` + "`" + `]+\s+)?(?:check|unique|primary\s+key|foreign\s+key)\b`)
+	sqlGeneratedColRe  = regexp.MustCompile(`(?i)\bgenerated\s+(?:always|by\s+default)\s+as\b`)
 	sqlDefaultRe       = regexp.MustCompile(`(?i)\bdefault\b`)
 	sqlCreateIndexRe   = regexp.MustCompile(`(?i)\bcreate\s+(?:unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:[a-zA-Z0-9_."` + "`" + `]+\s+)?on\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlTruncateTableRe = regexp.MustCompile(`(?i)^\s*truncate\s+(?:table\s+)?(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlDeleteFromRe    = regexp.MustCompile(`(?i)^\s*delete\s+from\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlUpdateSetRe     = regexp.MustCompile(`(?i)^\s*update\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+[\s\S]*?\bset\b`)
+	sqlWhereClauseRe   = regexp.MustCompile(`(?i)\bwhere\b`)
+	sqlAlterColTypeRe  = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?[a-zA-Z0-9_."` + "`" + `]+\s+(?:set\s+data\s+)?type\b`)
+	sqlAddCheckRe      = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+[a-zA-Z0-9_."` + "`" + `]+\s+)?check\s*\(`)
+	sqlAddFKRe         = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+[a-zA-Z0-9_."` + "`" + `]+\s+)?foreign\s+key\b`)
+	sqlRenameActionRe  = regexp.MustCompile(`(?i)^rename\s+(?:to\s+|column\s+[a-zA-Z0-9_."` + "`" + `]+\s+to\s+)`)
+	sqlVolatileDefRe   = regexp.MustCompile(`(?i)^add\b[^;\n]*\bdefault\s+[^,;\n]*(?:random|uuid_generate_v\d|gen_random_uuid|clock_timestamp|timeofday)\s*\(`)
+	sqlLockTimeoutRe   = regexp.MustCompile(`(?i)\bset\s+(?:local\s+)?lock_timeout\b`)
+	sqlBeginTxRe       = regexp.MustCompile(`(?i)^\s*(?:begin|start\s+transaction)\b`)
+	sqlEndTxRe         = regexp.MustCompile(`(?i)^\s*(?:commit|rollback|end)\b`)
+	sqlDropIndexRe     = regexp.MustCompile(`(?i)\bdrop\s+index\s+concurrently\b`)
+	sqlNotValidRe      = regexp.MustCompile(`(?i)\bnot\s+valid\b`)
 	sqlPostgresHintRe  = regexp.MustCompile(`(?i)\b(timestamptz|jsonb|serial|bigserial|pg_trgm|using\s+gin|using\s+gist|::\w+)\b`)
 )
 
@@ -36,16 +54,15 @@ type sqlStatement struct {
 // - Skips tables created in the SAME migration file
 // - Enables `SQL_LOCKING_INDEX` (`CONCURRENTLY`) ONLY when Postgres dialect is confirmed (and respects explicit non-postgres sql_dialect!).
 func CheckSQLMigrationSafety(relPath string, baseBytes, headBytes []byte, sqlDialect string, repoHasPostgres bool) []model.Finding {
-	relPath = strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
-	l := strings.ToLower(relPath)
-	if !strings.HasSuffix(l, ".sql") || isRollbackSQLPath(l) || len(headBytes) == 0 {
-		return nil
-	}
-
 	headNorm := strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 	baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
-	added := diffAddedLines(baseNorm, headNorm)
-	if len(added) == 0 {
+	return checkSQLMigrationSafetyWithAdded(relPath, headNorm, diffAddedLines(baseNorm, headNorm), sqlDialect, repoHasPostgres)
+}
+
+func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]string, sqlDialect string, repoHasPostgres bool) []model.Finding {
+	relPath = strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
+	l := strings.ToLower(relPath)
+	if !strings.HasSuffix(l, ".sql") || isRollbackSQLPath(l) || headNorm == "" || len(added) == 0 {
 		return nil
 	}
 
@@ -63,7 +80,14 @@ func CheckSQLMigrationSafety(relPath string, baseBytes, headBytes []byte, sqlDia
 
 	stmts := parseUpSQLStatements(headNorm)
 	createdTables := make(map[string]bool)
+	sqlSev := model.SevBlocker
+	if isNonMigrationSQLScript(l) {
+		sqlSev = model.SevAdvisory
+	}
 	var findings []model.Finding
+	inTx := false
+	hasLockTimeout := false
+	missingLockTimeoutReported := false
 
 	stmtHasAddedLine := func(st sqlStatement) bool {
 		for ln := st.startLine; ln <= st.endLine; ln++ {
@@ -75,6 +99,14 @@ func CheckSQLMigrationSafety(relPath string, baseBytes, headBytes []byte, sqlDia
 	}
 
 	for _, st := range stmts {
+		if sqlBeginTxRe.MatchString(st.text) {
+			inTx = true
+		} else if sqlEndTxRe.MatchString(st.text) {
+			inTx = false
+		}
+		if sqlLockTimeoutRe.MatchString(st.text) {
+			hasLockTimeout = true
+		}
 		if m := sqlCreateTableRe.FindStringSubmatch(st.text); len(m) >= 2 {
 			createdTables[cleanSQLIdent(m[1])] = true
 		}
@@ -82,56 +114,194 @@ func CheckSQLMigrationSafety(relPath string, baseBytes, headBytes []byte, sqlDia
 			continue
 		}
 
-		// 1. SQL_DESTRUCTIVE_DROP (Blocker, waivable via // loup:allow or LOUP_ALLOW_ONCE)
+		// 1. SQL_DESTRUCTIVE_DROP & 2. SQL_UNSAFE_NOT_NULL (per-action ALTER TABLE evaluation so safe DROP NOT NULL/CONSTRAINT
+		//    never false-triggers AND multi-action `ADD COLUMN a DEFAULT 0, ADD COLUMN b NOT NULL` is still caught!)
 		if m := sqlDropTableRe.FindStringSubmatch(st.text); len(m) >= 2 {
 			tbl := cleanSQLIdent(m[1])
 			if !createdTables[tbl] {
 				findings = append(findings, model.Finding{
 					RuleID:   "SQL_DESTRUCTIVE_DROP",
 					Category: "prod-integrity",
-					Severity: model.SevBlocker,
+					Severity: sqlSev,
 					File:     relPath,
 					Line:     st.startLine,
 					Message:  fmt.Sprintf("Destructive SQL DROP TABLE %q in up-migration", tbl),
 					FixHint:  "Ensure expand-and-contract rollout before dropping live schema objects, or waive if intentional.",
 				})
 			}
-		} else if m := sqlAlterDropColRe.FindStringSubmatch(st.text); len(m) >= 3 {
-			tbl := cleanSQLIdent(m[1])
+		} else if tm := sqlTruncateTableRe.FindStringSubmatch(st.text); len(tm) >= 2 {
+			tbl := cleanSQLIdent(tm[1])
 			if !createdTables[tbl] {
 				findings = append(findings, model.Finding{
 					RuleID:   "SQL_DESTRUCTIVE_DROP",
 					Category: "prod-integrity",
-					Severity: model.SevBlocker,
+					Severity: sqlSev,
 					File:     relPath,
 					Line:     st.startLine,
-					Message:  fmt.Sprintf("Destructive ALTER TABLE %q DROP COLUMN %q in up-migration", tbl, cleanSQLIdent(m[2])),
-					FixHint:  "Stop reading the column in deployed code first before dropping it.",
+					Message:  fmt.Sprintf("Destructive SQL TRUNCATE TABLE %q wipes all rows in up-migration", tbl),
+					FixHint:  "Verify data wipe is intentional or scope deletion safely before running in production.",
 				})
 			}
-		}
-
-		// 2. SQL_UNSAFE_NOT_NULL (multi-line aware! Checks `\bdefault\b` across the full statement!)
-		if m := sqlAlterNotNullRe.FindStringSubmatch(st.text); len(m) >= 2 {
-			tbl := cleanSQLIdent(m[1])
-			if !createdTables[tbl] && !sqlDefaultRe.MatchString(st.text) {
+		} else if dm := sqlDeleteFromRe.FindStringSubmatch(st.text); len(dm) >= 2 && !sqlWhereClauseRe.MatchString(st.text) {
+			tbl := cleanSQLIdent(dm[1])
+			if !createdTables[tbl] {
 				findings = append(findings, model.Finding{
-					RuleID:   "SQL_UNSAFE_NOT_NULL",
+					RuleID:   "SQL_DESTRUCTIVE_DROP",
 					Category: "prod-integrity",
-					Severity: model.SevBlocker,
+					Severity: sqlSev,
 					File:     relPath,
 					Line:     st.startLine,
-					Message:  fmt.Sprintf("ALTER TABLE %q adds NOT NULL column without DEFAULT (fails on non-empty tables)", tbl),
-					FixHint:  "Add a DEFAULT value or add nullable -> backfill -> SET NOT NULL.",
+					Message:  fmt.Sprintf("Unbounded SQL DELETE FROM %q without WHERE clause wipes entire table", tbl),
+					FixHint:  "Add an explicit WHERE predicate or waive with `// loup:allow` if a full-table delete is intentional.",
 				})
+			}
+		} else if um := sqlUpdateSetRe.FindStringSubmatch(st.text); len(um) >= 2 && !sqlWhereClauseRe.MatchString(st.text) {
+			tbl := cleanSQLIdent(um[1])
+			if !createdTables[tbl] {
+				findings = append(findings, model.Finding{
+					RuleID:   "SQL_DESTRUCTIVE_DROP",
+					Category: "prod-integrity",
+					Severity: sqlSev,
+					File:     relPath,
+					Line:     st.startLine,
+					Message:  fmt.Sprintf("Unbounded SQL UPDATE %q SET without WHERE clause rewrites every row", tbl),
+					FixHint:  "Add an explicit WHERE predicate or batch backfill safely.",
+				})
+			}
+		} else if am := sqlAlterTableRe.FindStringSubmatch(st.text); len(am) >= 3 {
+			tbl := cleanSQLIdent(am[1])
+			if !createdTables[tbl] {
+				for _, action := range splitTopLevelSQLClauses(am[2]) {
+					act := strings.TrimSpace(action)
+					if act == "" {
+						continue
+					}
+					isHeavyLockingAlter := false
+					if !sqlSafeDropObjRe.MatchString(act) {
+						if dm := sqlDropColActionRe.FindStringSubmatch(act); len(dm) >= 2 {
+							isHeavyLockingAlter = true
+							findings = append(findings, model.Finding{
+								RuleID:   "SQL_DESTRUCTIVE_DROP",
+								Category: "prod-integrity",
+								Severity: sqlSev,
+								File:     relPath,
+								Line:     st.startLine,
+								Message:  fmt.Sprintf("Destructive ALTER TABLE %q DROP COLUMN %q in up-migration", tbl, cleanSQLIdent(dm[1])),
+								FixHint:  "Stop reading the column in deployed code first before dropping it.",
+							})
+						}
+					}
+					if !sqlAddConstraintRe.MatchString(act) && sqlAddColNotNullRe.MatchString(act) &&
+						!sqlDefaultRe.MatchString(act) && !sqlGeneratedColRe.MatchString(act) {
+						findings = append(findings, model.Finding{
+							RuleID:   "SQL_UNSAFE_NOT_NULL",
+							Category: "prod-integrity",
+							Severity: sqlSev,
+							File:     relPath,
+							Line:     st.startLine,
+							Message:  fmt.Sprintf("ALTER TABLE %q adds NOT NULL column without DEFAULT (fails on non-empty tables)", tbl),
+							FixHint:  "Add a DEFAULT value or add nullable -> backfill -> SET NOT NULL.",
+						})
+					}
+					// Postgres-only locking ALTER operations (strictly Advisory!)
+					if isPostgres && sqlAlterColTypeRe.MatchString(act) {
+						isHeavyLockingAlter = true
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_LOCKING_INDEX",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("Postgres ALTER TABLE %q ALTER COLUMN ... TYPE may rewrite table under ACCESS EXCLUSIVE lock", tbl),
+							FixHint:      "Verify binary coercibility or use expand-and-contract column migration on large tables.",
+						})
+					}
+					if isPostgres && sqlAddCheckRe.MatchString(act) && !sqlNotValidRe.MatchString(act) {
+						isHeavyLockingAlter = true
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_LOCKING_INDEX",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("Postgres ALTER TABLE %q ADD CONSTRAINT ... CHECK without NOT VALID scans table under lock", tbl),
+							FixHint:      "Add `NOT VALID` first, then run `ALTER TABLE ... VALIDATE CONSTRAINT` in a separate step.",
+						})
+					}
+					if isPostgres && sqlAddFKRe.MatchString(act) && !sqlNotValidRe.MatchString(act) {
+						isHeavyLockingAlter = true
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_LOCKING_FK",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("Postgres ALTER TABLE %q ADD FOREIGN KEY without NOT VALID acquires SHARE ROW EXCLUSIVE lock on both tables", tbl),
+							FixHint:      "Add `NOT VALID` to the FOREIGN KEY constraint, then run `VALIDATE CONSTRAINT` in a follow-up statement.",
+						})
+					}
+					if sqlRenameActionRe.MatchString(act) {
+						isHeavyLockingAlter = true
+						findings = append(findings, model.Finding{
+							RuleID:   "SQL_BREAKING_RENAME",
+							Category: "prod-integrity",
+							Severity: sqlSev,
+							File:     relPath,
+							Line:     st.startLine,
+							Message:  fmt.Sprintf("ALTER TABLE %q RENAME breaks zero-downtime deployments reading the old name", tbl),
+							FixHint:  "Use expand-and-contract (add new column/table, backfill, switch reads, drop old) instead of in-place RENAME.",
+						})
+					}
+					if isPostgres && sqlVolatileDefRe.MatchString(act) {
+						isHeavyLockingAlter = true
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_VOLATILE_DEFAULT",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("ALTER TABLE %q adds column with volatile DEFAULT (triggers full table rewrite under ACCESS EXCLUSIVE lock)", tbl),
+							FixHint:      "Add the column nullable without volatile DEFAULT, backfill in batches, then attach the DEFAULT.",
+						})
+					}
+					if isPostgres && isHeavyLockingAlter && !hasLockTimeout && !missingLockTimeoutReported {
+						missingLockTimeoutReported = true
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_MISSING_LOCK_TIMEOUT",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("Postgres DDL on existing table %q runs without `SET lock_timeout` guard", tbl),
+							FixHint:      "Set `SET lock_timeout = '2s';` before ALTER TABLE so lock queues cannot stall production traffic.",
+						})
+					}
+				}
 			}
 		}
 
-		// 3. SQL_LOCKING_INDEX (Advisory, ONLY when Postgres dialect is confirmed!)
+		// 3. SQL_LOCKING_INDEX & SQL_CONCURRENT_IN_TX (Postgres)
 		if isPostgres {
+			lowStmt := strings.ToLower(st.text)
+			if inTx && ((sqlCreateIndexRe.MatchString(st.text) && strings.Contains(lowStmt, "concurrently")) || sqlDropIndexRe.MatchString(st.text)) {
+				findings = append(findings, model.Finding{
+					RuleID:   "SQL_CONCURRENT_IN_TX",
+					Category: "prod-integrity",
+					Severity: sqlSev,
+					File:     relPath,
+					Line:     st.startLine,
+					Message:  "CREATE/DROP INDEX CONCURRENTLY cannot execute inside a BEGIN...COMMIT transaction block in Postgres",
+					FixHint:  "Move CONCURRENTLY index operations outside any explicit transaction block.",
+				})
+			}
 			if m := sqlCreateIndexRe.FindStringSubmatch(st.text); len(m) >= 2 {
 				tbl := cleanSQLIdent(m[1])
-				if !createdTables[tbl] && !strings.Contains(strings.ToLower(st.text), "concurrently") {
+				if !createdTables[tbl] && !strings.Contains(lowStmt, "concurrently") {
 					findings = append(findings, model.Finding{
 						RuleID:   "SQL_LOCKING_INDEX",
 						Category: "prod-integrity",
@@ -149,7 +319,7 @@ func CheckSQLMigrationSafety(relPath string, baseBytes, headBytes []byte, sqlDia
 }
 
 // parseUpSQLStatements splits up-migration SQL into `;`-delimited statements with `--` comments,
-// `/* ... */` block comments, and `'...'` string literals masked out (stopping at `-- +goose Down` / `-- migrate:down`).
+// `/* ... */` block comments, `'...'` string literals, and Postgres `$$...$$` / `$tag$...$tag$` dollar-quoted bodies masked out!
 func parseUpSQLStatements(src string) []sqlStatement {
 	lines := strings.Split(src, "\n")
 	var stmts []sqlStatement
@@ -157,6 +327,7 @@ func parseUpSQLStatements(src string) []sqlStatement {
 	curStart := 0
 	inBlockComment := false
 	inSingleQuote := false
+	dollarTag := ""
 
 	flush := func(endLine int) {
 		txt := strings.TrimSpace(cur.String())
@@ -172,7 +343,7 @@ func parseUpSQLStatements(src string) []sqlStatement {
 
 	for i, line := range lines {
 		ln := i + 1
-		if !inBlockComment && !inSingleQuote && sqlDownSectionRe.MatchString(line) {
+		if !inBlockComment && !inSingleQuote && dollarTag == "" && sqlDownSectionRe.MatchString(line) {
 			break
 		}
 		for j := 0; j < len(line); j++ {
@@ -182,6 +353,14 @@ func parseUpSQLStatements(src string) []sqlStatement {
 					inBlockComment = false
 					j++
 				}
+				continue
+			}
+			if dollarTag != "" {
+				if strings.HasPrefix(line[j:], dollarTag) {
+					j += len(dollarTag) - 1
+					dollarTag = ""
+				}
+				cur.WriteByte(' ')
 				continue
 			}
 			if inSingleQuote {
@@ -203,6 +382,14 @@ func parseUpSQLStatements(src string) []sqlStatement {
 				j++
 				continue
 			}
+			if c == '$' && (j == 0 || !isSQLIdentByte(line[j-1])) {
+				if tag, ok := matchDollarQuoteTag(line[j:]); ok {
+					dollarTag = tag
+					j += len(tag) - 1
+					cur.WriteByte(' ')
+					continue
+				}
+			}
 			if c == '\'' {
 				inSingleQuote = true
 				cur.WriteByte(' ')
@@ -223,6 +410,52 @@ func parseUpSQLStatements(src string) []sqlStatement {
 	return stmts
 }
 
+func isSQLIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func splitTopLevelSQLClauses(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if start < len(s) {
+		out = append(out, s[start:])
+	}
+	return out
+}
+
+func matchDollarQuoteTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	for i := 1; i < len(s) && i < 32; i++ {
+		c := s[i]
+		if c == '$' {
+			return s[:i+1], true
+		}
+		isIdent := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && i > 1) || c == '_'
+		if !isIdent {
+			return "", false
+		}
+	}
+	return "", false
+}
+
 // isRollbackSQLPath checks exact directory segment boundaries so `markdown/` or `teardown/` NEVER match `down/`!
 func isRollbackSQLPath(lowerPath string) bool {
 	base := path.Base(lowerPath)
@@ -231,6 +464,26 @@ func isRollbackSQLPath(lowerPath string) bool {
 	}
 	for _, seg := range []string{"revert/", "rollback/", "down/"} {
 		if strings.HasPrefix(lowerPath, seg) || strings.Contains(lowerPath, "/"+seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNonMigrationSQLScript identifies dev reset/seed/fixture scripts (advisory instead of blocking).
+// Real migration directories (migrations/, alembic/, prisma/migrations/, flyway/, liquibase/) NEVER downgrade!
+func isNonMigrationSQLScript(l string) bool {
+	for _, migSeg := range []string{"migrations/", "migrate/", "alembic/", "flyway/", "liquibase/"} {
+		if strings.HasPrefix(l, migSeg) || strings.Contains(l, "/"+migSeg) {
+			return false
+		}
+	}
+	base := path.Base(l)
+	if strings.Contains(base, "seed") || strings.Contains(base, "reset") || strings.Contains(base, "fixture") || strings.Contains(base, "dev_") {
+		return true
+	}
+	for _, seg := range []string{"seeds/", "seed/", "scripts/", "fixtures/", "testdata/", "examples/"} {
+		if strings.HasPrefix(l, seg) || strings.Contains(l, "/"+seg) {
 			return true
 		}
 	}

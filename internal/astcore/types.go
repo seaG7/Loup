@@ -40,11 +40,34 @@ type ErrorSpan struct {
 	EndLine   int `cbor:"2,keyasint"`
 }
 
+// ImportBinding captures one named, default, namespace, or re-exported symbol binding in an import statement.
+type ImportBinding struct {
+	LocalName    string `cbor:"1,keyasint,omitempty" json:"local_name,omitempty"`
+	ImportedName string `cbor:"2,keyasint,omitempty" json:"imported_name,omitempty"`
+	IsDefault    bool   `cbor:"3,keyasint,omitempty" json:"is_default,omitempty"`
+	IsNamespace  bool   `cbor:"4,keyasint,omitempty" json:"is_namespace,omitempty"`
+	IsReExport   bool   `cbor:"5,keyasint,omitempty" json:"is_reexport,omitempty"`
+}
+
 // ImportSpec represents a single import statement.
 type ImportSpec struct {
-	Target string `cbor:"1,keyasint"`
-	Alias  string `cbor:"2,keyasint,omitempty"`
-	Line   int    `cbor:"3,keyasint"`
+	Target   string          `cbor:"1,keyasint"`
+	Alias    string          `cbor:"2,keyasint,omitempty"`
+	Line     int             `cbor:"3,keyasint"`
+	TypeOnly bool            `cbor:"4,keyasint,omitempty"`
+	Bindings []ImportBinding `cbor:"5,keyasint,omitempty"`
+}
+
+// SymbolRef is a compact AST-extracted symbol reference (call, type ref, value ref, extends/implements).
+// Uses EnclosingSymIdx (index into FileFacts.Symbols, -1 for file scope) to keep facts.cbor.zst lean (<512 KiB).
+type SymbolRef struct {
+	Name            string `cbor:"1,keyasint" json:"name"`
+	Qualifier       string `cbor:"2,keyasint,omitempty" json:"qualifier,omitempty"`
+	Kind            string `cbor:"3,keyasint" json:"kind"` // call | type | value | extends | implements
+	EnclosingSymIdx int16  `cbor:"4,keyasint" json:"enclosing_sym_idx"`
+	Line            int    `cbor:"5,keyasint" json:"line"`
+	ArgCount        int    `cbor:"6,keyasint,omitempty" json:"arg_count,omitempty"`
+	HasSpread       bool   `cbor:"7,keyasint,omitempty" json:"has_spread,omitempty"`
 }
 
 // CallSite records a single function or qualified package call with argument count and spread info.
@@ -76,6 +99,11 @@ type SymbolDecl struct {
 	CallSites           []CallSite `cbor:"15,keyasint,omitempty"`
 	CognitiveComplexity int        `cbor:"16,keyasint,omitempty"`
 	MaxNesting          int        `cbor:"17,keyasint,omitempty"`
+	ParentSym           string     `cbor:"18,keyasint,omitempty"`
+	DocSummary          string     `cbor:"19,keyasint,omitempty"`
+	Deprecated          bool       `cbor:"20,keyasint,omitempty"`
+	BranchCount         int        `cbor:"21,keyasint,omitempty"`
+	ParamCount          int        `cbor:"22,keyasint,omitempty"`
 }
 
 // TestCaseAST captures a single test function or table-driven/parametrized subcase.
@@ -92,10 +120,29 @@ type TestCaseAST struct {
 	Calls            []string       `cbor:"10,keyasint,omitempty"`
 	HasOnly          bool           `cbor:"11,keyasint"`
 	HasUncondSkip    bool           `cbor:"12,keyasint"`
-	HasEarlyReturn   bool           `cbor:"13,keyasint"` // top-level return before first assert
+	HasReasonedSkip  bool           `cbor:"17,keyasint,omitempty"` // #[ignore = "reason"], @pytest.mark.xfail (Blocker on existing tests, Advisory on new)
+	HasEarlyReturn   bool           `cbor:"13,keyasint"`           // top-level return before first assert
 	HasSwallowed     bool           `cbor:"14,keyasint"` // assert inside try/catch{} or recover() without fail
 	HasEqualityCheat bool           `cbor:"15,keyasint"` // x == x (excluding .not & *Eq* tests)
 	Literals         []string       `cbor:"16,keyasint,omitempty"`
+	StrengthCounts   [5]int         `cbor:"18,keyasint,omitempty"` // [L0, L1, L2, L3, L4] histogram for ASDM weakening detection
+}
+
+func recordAssertStrength(tc *TestCaseAST, st AssertStrength, isUnknown bool) {
+	tc.AssertCount++
+	if isUnknown {
+		tc.HasUnknownAssert = true
+		if tc.MaxStrength == StrengthL0 {
+			tc.MaxStrength = StrengthUnknown
+		}
+		return
+	}
+	if int(st) >= 0 && int(st) < len(tc.StrengthCounts) {
+		tc.StrengthCounts[st]++
+	}
+	if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
+		tc.MaxStrength = st
+	}
 }
 
 // ProdBranchLiteral captures a literal compared inside an if/switch/match condition in prod code.
@@ -119,6 +166,13 @@ type Directive struct {
 	RuleID string `cbor:"2,keyasint"`
 	Reason string `cbor:"3,keyasint"`
 	Line   int    `cbor:"4,keyasint"`
+}
+
+// InvariantNote captures a code-anchored `// loup:invariant: <text>` decision note.
+type InvariantNote struct {
+	Text   string `cbor:"1,keyasint"`
+	Line   int    `cbor:"2,keyasint"`
+	Symbol string `cbor:"3,keyasint,omitempty"`
 }
 
 // RouteDecl represents a statically detected HTTP/CLI endpoint.
@@ -154,7 +208,10 @@ type FileFacts struct {
 	Signals       []SecuritySignal    `cbor:"13,keyasint,omitempty"`
 	Directives    []Directive         `cbor:"14,keyasint,omitempty"`
 	DeclaredConst map[string]bool     `cbor:"15,keyasint,omitempty"`
-	EnvKeys       []string            `cbor:"17,keyasint,omitempty"`
+	EnvKeys        []string            `cbor:"17,keyasint,omitempty"`
+	JWTVerifyCount int                 `cbor:"18,keyasint,omitempty"`
+	Invariants     []InvariantNote     `cbor:"19,keyasint,omitempty"`
+	Refs           []SymbolRef         `cbor:"20,keyasint,omitempty"`
 }
 
 // Parser is the isolated AST parser boundary (mitigating single-library bus factor).
@@ -212,25 +269,40 @@ func IsTestFile(path string) bool {
 	return strings.HasPrefix(base, "test_") || strings.HasPrefix(base, "test.")
 }
 
-// IsTestHelperFile identifies shared test helper files (testutil/, *helper*.go, conftest.py, helpers.ts).
+// IsTestHelperFile identifies shared test helper files strictly on exact test-directory segment boundaries
+// or explicit test-helper filenames so production files like `src/utils/helpers.ts` or `pkg/http/response_helper.go`
+// are NEVER misclassified and skipped by security/integrity checks!
 func IsTestHelperFile(path string) bool {
 	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(path), `\`, "/"))
-	if strings.Contains(p, "/testutil/") || strings.HasPrefix(p, "testutil/") {
-		return true
-	}
-	if strings.HasSuffix(p, "/conftest.py") || p == "conftest.py" {
-		return true
-	}
-	if strings.Contains(p, "__tests__/helper") || strings.Contains(p, "test/helpers/") ||
-		strings.HasSuffix(p, "/helpers.ts") || strings.HasSuffix(p, "/helpers.js") ||
-		strings.Contains(p, "test_helper") || strings.HasSuffix(p, "_testutil.go") {
-		return true
+	hasSeg := func(seg string) bool {
+		return strings.HasPrefix(p, seg) || strings.Contains(p, "/"+seg)
 	}
 	base := p
 	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
 		base = p[idx+1:]
 	}
-	if strings.Contains(base, "helper") && strings.HasSuffix(base, ".go") {
+
+	// Explicit test-helper filenames (anywhere in repo).
+	switch base {
+	case "conftest.py", "setuptests.ts", "setuptests.tsx", "setuptests.js", "setuptests.jsx",
+		"vitest.setup.ts", "vitest.setup.js", "jest.setup.ts", "jest.setup.js":
+		return true
+	}
+	if strings.HasPrefix(base, "test_helper.") || strings.HasPrefix(base, "testutil.") ||
+		strings.HasPrefix(base, "test_utils.") || strings.HasSuffix(base, "_test_helper.go") ||
+		strings.HasSuffix(base, "_testutil.go") || strings.Contains(base, "testhelper") {
+		return true
+	}
+
+	// Dedicated test-utility directories (exact segment match — never matches contest/, attest/, inspect/).
+	for _, seg := range []string{"testutil/", "testutils/", "testhelpers/", "test_helpers/", "testing/"} {
+		if hasSeg(seg) {
+			return true
+		}
+	}
+	// Helper/fixture files specifically inside a test/spec directory.
+	inTestDir := hasSeg("test/") || hasSeg("tests/") || hasSeg("__tests__/") || hasSeg("spec/") || hasSeg("fixtures/")
+	if inTestDir && (strings.Contains(base, "helper") || strings.Contains(base, "fixture") || strings.Contains(base, "factory") || strings.Contains(base, "setup")) {
 		return true
 	}
 	return false

@@ -111,3 +111,54 @@ func TestDoctorTSConfigStrictNoFPOnCommentOrFalse(t *testing.T) {
 func defaultCfgForTest() config.Config {
 	return config.Default()
 }
+
+func TestWave9InitClaudeMDTemplateAndDoctorHooks(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, ".git", "loup")
+	_ = os.MkdirAll(cacheDir, 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, ".claude"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte("# Existing Claude Notes\n"), 0o644)
+
+	agents := DetectAgentDirs(dir)
+	if len(agents) != 1 || agents[0] != "claude" {
+		t.Fatalf("expected DetectAgentDirs to find [claude], got %v", agents)
+	}
+
+	// Doctor flags missing Loup hooks when .claude/ exists without hooks
+	docBefore := RunDoctor(dir, defaultCfgForTest(), nil)
+	foundGap := false
+	for _, it := range docBefore {
+		if it.Check == "agent_hooks" && it.Status == "GAP" {
+			foundGap = true
+		}
+	}
+	if !foundGap {
+		t.Fatalf("expected agent_hooks GAP when .claude/ exists without Loup hooks, got %+v", docBefore)
+	}
+
+	// Init patches CLAUDE.md with CLI pointer, writes Wave 12 ephemeral defaults in loup.toml, and wires single-step `loup ci`!
+	if _, err := PlanAndApplyInit(dir, InitOptions{CI: "github"}); err != nil {
+		t.Fatal(err)
+	}
+	claudeRaw, _ := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeRaw), "loup ctx") || !strings.Contains(string(claudeRaw), "# Existing Claude Notes") {
+		t.Fatalf("CLAUDE.md was not patched non-destructively:\n%s", string(claudeRaw))
+	}
+	tomlRaw, _ := os.ReadFile(filepath.Join(dir, "loup.toml"))
+	if !strings.Contains(string(tomlRaw), `output_mode = "ephemeral"`) || !strings.Contains(string(tomlRaw), "auto_wrap = false") || !strings.Contains(string(tomlRaw), "kb_dirs") {
+		t.Fatalf("loup.toml template out of date:\n%s", string(tomlRaw))
+	}
+	ciRaw, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "loup-check.yml"))
+	if !strings.Contains(string(ciRaw), `args: "ci"`) {
+		t.Fatalf("GitHub workflow template should use single-step `args: \"ci\"`:\n%s", string(ciRaw))
+	}
+
+	// Uninstall strips marked block from CLAUDE.md while preserving user text!
+	if _, err := Uninstall(dir, cacheDir, false); err != nil {
+		t.Fatal(err)
+	}
+	claudeAfter, _ := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+	if strings.Contains(string(claudeAfter), "loup ctx") || !strings.Contains(string(claudeAfter), "# Existing Claude Notes") {
+		t.Fatalf("Uninstall failed to cleanly strip Loup block from CLAUDE.md:\n%s", string(claudeAfter))
+	}
+}

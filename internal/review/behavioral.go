@@ -1,0 +1,287 @@
+package review
+
+import (
+	"cmp"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
+)
+
+// BehavioralDeltaItem highlights a high-signal runtime behavior shift (risk parameter tweak or dropped error checks).
+type BehavioralDeltaItem struct {
+	File   string `json:"file"`
+	Line   int    `json:"line,omitzero"`
+	Kind   string `json:"kind"` // risk_param | error_checks_decreased
+	Detail string `json:"detail"`
+}
+
+var (
+	behavRiskTokenRe  = regexp.MustCompile(`(?i)(?:timeout|ttl|deadline|retry|retries|limit|max|min|budget|rate|quota|threshold|backoff|pool|strict|verify|auth|tls|ssl|secure|offline|block)`)
+	behavAssignRe     = regexp.MustCompile(`^\s*(?:(?:var|const|let|val|final|export|pub)\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*(?::=|=|:)\s*(.+?)\s*;?\s*$`)
+	behavValTokenRe   = regexp.MustCompile(`\b(?:\d+(?:\.\d+)?\s*\*\s*time\.(?:Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)|\d+(?:_\d+)*(?:\.\d+)?(?:ms|ns|us|s|m|h|d)?|true|false)\b`)
+	behavStructTagRe  = regexp.MustCompile("`[^`]*(?:json|toml|yaml|xml|db|env):[^`]*`")
+	behavErrCheckRe   = regexp.MustCompile(`\bif\b[^{\n]*\berr\s*!=\s*nil\b|\bcatch\s*(?:\([^)]*\))?\s*\{|\bexcept\b|\bErr\s*\(`)
+)
+
+const maxBehavioralDeltas = 8
+
+func computeBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFacts map[string]*astcore.FileFacts, baseRaw, headRaw map[string][]byte) []BehavioralDeltaItem {
+	if len(baseRaw) == 0 || len(headRaw) == 0 {
+		return nil
+	}
+	var out []BehavioralDeltaItem
+	seen := make(map[string]bool)
+
+	for _, ch := range changes {
+		if ch.Kind == gitrepo.ChangeDeleted || ch.Kind == gitrepo.ChangeAdded {
+			continue
+		}
+		norm := filepath.ToSlash(ch.Path)
+		if astcore.IsTestFile(norm) || astcore.IsTestHelperFile(norm) || isReviewDocPath(norm) {
+			continue
+		}
+		bBytes := baseRaw[ch.Path]
+		if len(bBytes) == 0 {
+			bBytes = baseRaw[norm]
+		}
+		hBytes := headRaw[ch.Path]
+		if len(hBytes) == 0 {
+			hBytes = headRaw[norm]
+		}
+		if len(bBytes) == 0 || len(hBytes) == 0 {
+			continue
+		}
+
+		baseLines := strings.Split(strings.ReplaceAll(string(bBytes), "\r\n", "\n"), "\n")
+		headLines := strings.Split(strings.ReplaceAll(string(hBytes), "\r\n", "\n"), "\n")
+
+		// 1. Decreased error-check count inside modified functions/methods.
+		if bf, hf := baseFacts[ch.Path], headFacts[ch.Path]; bf != nil && hf != nil {
+			baseBySym := make(map[string]astcore.SymbolDecl, len(bf.Symbols))
+			for _, s := range bf.Symbols {
+				if astcore.IsFuncOrMethodKind(s.Kind) {
+					baseBySym[s.Kind+":"+s.Name] = s
+				}
+			}
+			for _, hs := range hf.Symbols {
+				if !astcore.IsFuncOrMethodKind(hs.Kind) {
+					continue
+				}
+				bs, ok := baseBySym[hs.Kind+":"+hs.Name]
+				if !ok {
+					continue
+				}
+				bCnt := countErrChecksInRange(baseLines, bs.StartLine, bs.EndLine)
+				hCnt := countErrChecksInRange(headLines, hs.StartLine, hs.EndLine)
+				if hCnt < bCnt {
+					detail := fmt.Sprintf("`%s`: error checks decreased (%d -> %d)", hs.Name, bCnt, hCnt)
+					key := norm + "|err|" + hs.Name
+					if !seen[key] {
+						seen[key] = true
+						out = append(out, BehavioralDeltaItem{
+							File:   norm,
+							Line:   hs.StartLine,
+							Kind:   "error_checks_decreased",
+							Detail: detail,
+						})
+					}
+				}
+			}
+		}
+
+		// 2. Numeric/duration/boolean parameter tweaks on lines mentioning high-signal risk tokens.
+		remLines, addLines := diffChangedLines(baseLines, headLines)
+		baseParams := extractRiskParams(remLines)
+		headParams := extractRiskParams(addLines)
+		for k, hv := range headParams {
+			bv, ok := baseParams[k]
+			if !ok || bv.val == hv.val {
+				continue
+			}
+			dedup := norm + "|param|" + k
+			if seen[dedup] {
+				continue
+			}
+			seen[dedup] = true
+			out = append(out, BehavioralDeltaItem{
+				File:   norm,
+				Line:   hv.line,
+				Kind:   "risk_param",
+				Detail: fmt.Sprintf("`%s`: `%s` -> `%s`", k, bv.val, hv.val),
+			})
+		}
+	}
+
+	slices.SortFunc(out, func(a, b BehavioralDeltaItem) int {
+		if a.Kind != b.Kind {
+			// Put decreased error checks first, then risk parameter changes.
+			if a.Kind == "error_checks_decreased" {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(a.File, b.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Line, b.Line); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Detail, b.Detail)
+	})
+	if len(out) > maxBehavioralDeltas {
+		out = out[:maxBehavioralDeltas]
+	}
+	return out
+}
+
+type riskParamVal struct {
+	val  string
+	line int
+}
+
+type numberedLine struct {
+	line int
+	text string
+}
+
+func diffChangedLines(baseLines, headLines []string) (removed, added []numberedLine) {
+	pre := 0
+	for pre < len(baseLines) && pre < len(headLines) && baseLines[pre] == headLines[pre] {
+		pre++
+	}
+	bEnd := len(baseLines)
+	hEnd := len(headLines)
+	for bEnd > pre && hEnd > pre && baseLines[bEnd-1] == headLines[hEnd-1] {
+		bEnd--
+		hEnd--
+	}
+	baseCounts := make(map[string]int, bEnd-pre)
+	for i := pre; i < bEnd; i++ {
+		baseCounts[strings.TrimSpace(baseLines[i])]++
+	}
+	headCounts := make(map[string]int, hEnd-pre)
+	for i := pre; i < hEnd; i++ {
+		headCounts[strings.TrimSpace(headLines[i])]++
+	}
+	for i := pre; i < bEnd; i++ {
+		t := strings.TrimSpace(baseLines[i])
+		if t == "" {
+			continue
+		}
+		if headCounts[t] > 0 {
+			headCounts[t]--
+			continue
+		}
+		removed = append(removed, numberedLine{line: i + 1, text: baseLines[i]})
+	}
+	for i := pre; i < hEnd; i++ {
+		t := strings.TrimSpace(headLines[i])
+		if t == "" {
+			continue
+		}
+		if baseCounts[t] > 0 {
+			baseCounts[t]--
+			continue
+		}
+		added = append(added, numberedLine{line: i + 1, text: headLines[i]})
+	}
+	return removed, added
+}
+
+func extractRiskParams(lines []numberedLine) map[string]riskParamVal {
+	out := make(map[string]riskParamVal)
+	for _, nl := range lines {
+		t := strings.TrimSpace(nl.text)
+		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+			continue
+		}
+		if behavStructTagRe.MatchString(t) {
+			continue
+		}
+		// Strip trailing inline comments cleanly before inspecting tokens.
+		code := stripLineCommentSimple(t)
+		if !behavRiskTokenRe.MatchString(code) {
+			continue
+		}
+		m := behavAssignRe.FindStringSubmatch(code)
+		if len(m) < 3 {
+			continue
+		}
+		lhs := strings.TrimSpace(m[1])
+		rhs := strings.TrimSpace(m[2])
+		if !behavRiskTokenRe.MatchString(lhs) && !behavRiskTokenRe.MatchString(rhs) {
+			continue
+		}
+		val := behavValTokenRe.FindString(rhs)
+		if val == "" {
+			continue
+		}
+		if _, exists := out[lhs]; !exists {
+			out[lhs] = riskParamVal{val: val, line: nl.line}
+		}
+	}
+	return out
+}
+
+func stripLineCommentSimple(line string) string {
+	inQ := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQ != 0 {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == inQ {
+				inQ = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inQ = c
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[:i]
+		}
+		if c == '#' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func countErrChecksInRange(lines []string, startLine, endLine int) int {
+	if startLine < 1 {
+		startLine = 1
+	}
+	if endLine > len(lines) {
+		endLine = len(lines)
+	}
+	count := 0
+	for i := startLine - 1; i < endLine; i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+			continue
+		}
+		if behavErrCheckRe.MatchString(stripLineCommentSimple(t)) {
+			count++
+		}
+	}
+	return count
+}
+
+func isReviewDocPath(p string) bool {
+	l := strings.ToLower(p)
+	for _, suf := range []string{".md", ".txt", ".svg", ".html", ".css", ".lock", ".sum"} {
+		if strings.HasSuffix(l, suf) {
+			return true
+		}
+	}
+	return false
+}

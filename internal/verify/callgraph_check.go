@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
@@ -9,37 +10,45 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/layout"
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// CheckAlgorithmicReviewV2 runs deterministic Wave 8 structural, call-graph, and complexity gates:
-// 1. CIRCULAR_DEP_INTRODUCED (HardBlocker): Tarjan SCC Base vs Head — ONLY newly introduced cycles (>=2 domains; shrinking a cycle NEVER false-blocks!).
-// 2. PARTIAL_REFACTOR_BROKEN_CALLER:
-//    - Blocker (ConfExact): ONLY deleted, unambiguous, package/module-qualified top-level functions still called by surviving callers.
-//    - Advisory (AdvisoryOnly): arity mismatch on single-line unambiguous calls without spread/forwarding.
-// 3. ORPHANED_NEW_SYMBOL (AdvisoryOnly): newly added UNEXPORTED (private) function with 0 call OR value references in same file/package.
-// 4. COGNITIVE_COMPLEXITY_SPIKE / DEEP_NESTING_ADDED / GOD_FUNCTION_GROWTH (strictly AdvisoryOnly, diff-delta, non-test, all languages).
+// CheckAlgorithmicReviewV2 runs deterministic Wave 8 structural, call-graph, and complexity gates on working tree / unit tests.
 func CheckAlgorithmicReviewV2(repoRoot string, pairs []FilePair, repoFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
+	return CheckAlgorithmicReviewV2AtRef(context.Background(), nil, repoRoot, "", pairs, repoFiles, headGraph)
+}
+
+// CheckAlgorithmicReviewV2AtRef runs Wave 8 structural, call-graph, and complexity gates with strict snapshot accuracy for `--ci`/`A..B`/`--history`:
+// 1. CIRCULAR_DEP_INTRODUCED (HardBlocker): Tarjan SCC Base vs Head at package-directory granularity (skips rebuild if no imports changed, reuses headGraph on working tree!).
+// 2. PARTIAL_REFACTOR_BROKEN_CALLER: deleted pkg-qualified, same-pkg, or named-imported functions + AdvisoryOnly arity.
+// 3. ORPHANED_NEW_SYMBOL (AdvisoryOnly): newly added unexported function with 0 calls or snapshot-accurate callback references.
+// 4. COGNITIVE_COMPLEXITY_SPIKE / DEEP_NESTING_ADDED / GOD_FUNCTION_GROWTH (strictly AdvisoryOnly, diff-delta, polyglot).
+func CheckAlgorithmicReviewV2AtRef(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef string, pairs []FilePair, repoFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
 	if len(pairs) == 0 {
 		return nil
 	}
 
 	// Build snapshot-consistent Head and Base file slices by overlaying `pairs` onto `repoFiles`!
-	// This prevents working-tree contamination during `--ci`, `A..B`, or `--history` checks.
 	headFiles, baseFiles := overlaySnapshotFiles(pairs, repoFiles)
 
 	var findings []model.Finding
 
-	// 1. CIRCULAR_DEP_INTRODUCED (Tarjan SCC Base vs Head with subset containment check!)
-	findings = append(findings, checkCircularDepIntroduced(repoRoot, pairs, baseFiles, headFiles, headGraph)...)
+	// 1. CIRCULAR_DEP_INTRODUCED (package-dir Tarjan SCC Base vs Head with subset containment check!)
+	findings = append(findings, checkCircularDepIntroduced(repoRoot, headRef, pairs, baseFiles, headFiles, headGraph)...)
 
-	// 2. PARTIAL_REFACTOR_BROKEN_CALLER (strict ConfExact Blocker on deleted pkg-qualified func + AdvisoryOnly arity)
-	findings = append(findings, checkPartialRefactorCallers(repoRoot, pairs, headFiles)...)
+	// 2. PARTIAL_REFACTOR_BROKEN_CALLER (qualified + relative + workspace alias + same-pkg Go tests + deleted exported types & methods)
+	findings = append(findings, checkPartialRefactorCallers(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
+	findings = append(findings, checkDeletedExportedTypes(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
+	findings = append(findings, checkDeletedTypeMethods(pairs, headFiles, headGraph)...)
 
-	// 3. ORPHANED_NEW_SYMBOL (strictly private/unexported new funcs only, respecting function values & callbacks!)
-	findings = append(findings, checkOrphanedNewPrivateSymbols(repoRoot, pairs, headFiles)...)
+	// 3. ORPHANED_NEW_SYMBOL, ORPHANED_EXPORT_INTERNAL, ORPHANED_NEW_FILE & DEPRECATED_SYMBOL_USED (strictly AdvisoryOnly)
+	findings = append(findings, checkOrphanedNewPrivateSymbols(ctx, repo, repoRoot, headRef, pairs, headFiles)...)
+	findings = append(findings, checkOrphanedInternalExports(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
+	findings = append(findings, checkOrphanedNewFiles(pairs, headFiles, headGraph)...)
+	findings = append(findings, checkDeprecatedSymbolUsage(pairs, headFiles)...)
 
 	// 4. Diff-delta Cognitive Complexity, Deep Nesting & God Function Growth (strictly AdvisoryOnly, polyglot!)
 	findings = append(findings, checkComplexityDelta(pairs)...)
@@ -86,15 +95,47 @@ func overlaySnapshotFiles(pairs []FilePair, repoFiles []*astcore.FileFacts) (hea
 	return headFiles, baseFiles
 }
 
-func checkCircularDepIntroduced(repoRoot string, pairs []FilePair, baseFiles, headFiles []*astcore.FileFacts, _ *graph.Graph) []model.Finding {
-	if len(headFiles) == 0 {
+func anyImportAdded(pairs []FilePair) bool {
+	for _, p := range pairs {
+		if p.Head == nil || len(p.Head.Imports) == 0 || astcore.IsTestFile(p.Path) {
+			continue
+		}
+		if p.Base == nil {
+			for _, imp := range p.Head.Imports {
+				if !imp.TypeOnly {
+					return true
+				}
+			}
+			continue
+		}
+		baseSet := make(map[string]bool, len(p.Base.Imports))
+		for _, imp := range p.Base.Imports {
+			if !imp.TypeOnly {
+				baseSet[imp.Target] = true
+			}
+		}
+		for _, imp := range p.Head.Imports {
+			if !imp.TypeOnly && !baseSet[imp.Target] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, baseFiles, headFiles []*astcore.FileFacts, existingHeadGraph *graph.Graph) []model.Finding {
+	if len(headFiles) == 0 || !anyImportAdded(pairs) {
 		return nil
 	}
+	// Reuse already-built working-tree graph when headRef == "" to eliminate redundant full-repo graph.Build!
 	baseGraph := graph.Build(repoRoot, baseFiles)
-	headGraph := graph.Build(repoRoot, headFiles)
+	headGraph := existingHeadGraph
+	if headRef != "" || headGraph == nil {
+		headGraph = graph.Build(repoRoot, headFiles)
+	}
 
-	baseSCCs := graphDomainSCCs(baseGraph)
-	headSCCs := graphDomainSCCs(headGraph)
+	baseSCCs := graphPkgDirSCCs(baseGraph)
+	headSCCs := graphPkgDirSCCs(headGraph)
 
 	isSubsetOfAnyBaseSCC := func(comp []string) bool {
 		for _, bc := range baseSCCs {
@@ -119,43 +160,92 @@ func checkCircularDepIntroduced(repoRoot string, pairs []FilePair, baseFiles, he
 		}
 		blameFile := pairs[0].Path
 		for _, p := range pairs {
-			d := graph.InferDomain(p.Path)
-			if slices.Contains(comp, d) {
+			k := cycleNodeKey(p.Path)
+			if slices.Contains(comp, k) {
 				blameFile = p.Path
 				break
 			}
 		}
+		display := make([]string, len(comp))
+		for i, c := range comp {
+			display[i] = strings.TrimPrefix(strings.TrimPrefix(c, "dir:"), "file:")
+		}
 		findings = append(findings, model.Finding{
-			RuleID:      "CIRCULAR_DEP_INTRODUCED",
-			Category:    "prod-integrity",
-			Severity:    model.SevBlocker,
-			HardBlocker: true,
-			File:        blameFile,
-			Line:        1,
-			Message:     fmt.Sprintf("Introduced new circular dependency cycle across domains: %s", strings.Join(comp, " <-> ")),
-			FixHint:     "Invert the dependency via a lower-layer interface/DTO package so the dependency graph remains acyclic.",
+			RuleID:   "CIRCULAR_DEP_INTRODUCED",
+			Category: "prod-integrity",
+			Severity: model.SevBlocker,
+			File:     blameFile,
+			Line:     1,
+			Message:  fmt.Sprintf("Introduced new circular dependency cycle: %s", strings.Join(display, " <-> ")),
+			FixHint:  "Invert the dependency via a lower-layer interface/DTO module so the dependency graph remains acyclic.",
 		})
 	}
 	return findings
 }
 
-func graphDomainSCCs(g *graph.Graph) [][]string {
+// cycleNodeKey partitions Go at package-dir granularity (compilation unit) and ALL other
+// languages (TS/JS/Python/Rust/Java) at file granularity so acyclic `components/ <-> hooks/`
+// directory cross-imports NEVER false-positive!
+func cycleNodeKey(relPath string) string {
+	norm := filepath.ToSlash(relPath)
+	if strings.HasSuffix(strings.ToLower(norm), ".go") {
+		return "dir:" + path.Dir(norm)
+	}
+	return "file:" + norm
+}
+
+func graphPkgDirSCCs(g *graph.Graph) [][]string {
 	if g == nil {
 		return nil
 	}
-	domains, edges := g.DomainEdges()
-	inEdges := make([]layout.InputEdge, 0, len(edges))
-	for pair, w := range edges {
+	nodeSet := make(map[string]bool)
+	edgeWeight := make(map[[2]string]int)
+	for i, n := range g.Nodes {
+		if n.Kind != model.NodeFile || astcore.IsTestFile(n.File) {
+			continue
+		}
+		fromKey := cycleNodeKey(n.File)
+		nodeSet[fromKey] = true
+		for _, e := range g.OutEdges(uint32(i), model.EdgeImports) {
+			if int(e.To) >= len(g.Nodes) || g.Nodes[e.To].Kind != model.NodeFile || astcore.IsTestFile(g.Nodes[e.To].File) {
+				continue
+			}
+			toKey := cycleNodeKey(g.Nodes[e.To].File)
+			nodeSet[toKey] = true
+			if fromKey != toKey {
+				edgeWeight[[2]string{fromKey, toKey}]++
+			}
+		}
+	}
+	nodes := make([]string, 0, len(nodeSet))
+	for k := range nodeSet {
+		nodes = append(nodes, k)
+	}
+	slices.Sort(nodes)
+	inEdges := make([]layout.InputEdge, 0, len(edgeWeight))
+	for pair, w := range edgeWeight {
 		inEdges = append(inEdges, layout.InputEdge{From: pair[0], To: pair[1], Weight: w})
 	}
-	return layout.TarjanSCC(domains, inEdges)
+	return layout.TarjanSCC(nodes, inEdges)
 }
 
-func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []*astcore.FileFacts) []model.Finding {
+func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef string, pairs []FilePair, headFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
 	if len(headFiles) == 0 {
 		return nil
 	}
-	goModPath := readGoModulePath(repoRoot)
+	type goModInfo struct {
+		modPath string
+		modDir  string
+	}
+	goModCache := make(map[string]goModInfo)
+	goModForPkg := func(pkgDir string) (string, string) {
+		if c, ok := goModCache[pkgDir]; ok {
+			return c.modPath, c.modDir
+		}
+		mp, md := readNearestGoModule(repoRoot, pkgDir)
+		goModCache[pkgDir] = goModInfo{modPath: mp, modDir: md}
+		return mp, md
+	}
 
 	// Index surviving exported top-level functions by package dir so moved functions within the same package NEVER false-positive!
 	pkgFuncCounts := make(map[string]map[string]int)
@@ -177,6 +267,7 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 	type deletedFunc struct {
 		pkgDir  string
 		pkgName string
+		goPkg   string
 		name    string
 		srcFile string
 		lang    astcore.Language
@@ -223,6 +314,7 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 					deletedFuncs = append(deletedFuncs, deletedFunc{
 						pkgDir:  dir,
 						pkgName: pkgName,
+						goPkg:   p.Base.Package,
 						name:    name,
 						srcFile: p.Path,
 						lang:    p.Base.Lang,
@@ -241,12 +333,42 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 		return nil
 	}
 
-	importMatchesPkg := func(lang astcore.Language, impTarget, pkgDir string) bool {
-		t := strings.TrimPrefix(strings.ReplaceAll(impTarget, `\`, "/"), "./")
-		if lang == astcore.LangGo && goModPath != "" {
-			return t == goModPath+"/"+pkgDir
+	importMatchesPkg := func(callerDir string, lang astcore.Language, impTarget, pkgDir string) bool {
+		t := strings.ReplaceAll(strings.Trim(impTarget, `"'`), `\`, "/")
+		// Resolve relative TS/JS/Python imports (`./bar`, `../auth/token`) against callerDir!
+		if strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") {
+			resolved := path.Clean(path.Join(callerDir, t))
+			resolved = strings.TrimSuffix(resolved, path.Ext(resolved))
+			return resolved == pkgDir || path.Dir(resolved) == pkgDir
 		}
-		// Require exact path match or full module-prefixed match (avoiding stdlib `net/http` colliding with `http`)
+		t = strings.TrimPrefix(t, "./")
+		if lang == astcore.LangGo {
+			if modPath, modDir := goModForPkg(pkgDir); modPath != "" {
+				relPkg := pkgDir
+				if modDir != "" && modDir != "." {
+					if pkgDir == modDir {
+						relPkg = ""
+					} else if after, ok := strings.CutPrefix(pkgDir, modDir+"/"); ok {
+						relPkg = after
+					}
+				}
+				if relPkg == "" || relPkg == "." {
+					return t == modPath
+				}
+				return t == modPath+"/"+relPkg
+			}
+		}
+		if lang == astcore.LangPython {
+			fields := strings.Fields(t)
+			if len(fields) > 0 {
+				mod := strings.ReplaceAll(fields[0], ".", "/")
+				return mod == pkgDir || strings.TrimPrefix(mod, "src/") == pkgDir || path.Dir(mod) == pkgDir
+			}
+		}
+		if lang == astcore.LangRust {
+			mod := strings.ReplaceAll(strings.TrimPrefix(t, "crate::"), "::", "/")
+			return strings.HasSuffix(pkgDir, "/"+mod) || path.Dir(pkgDir) == mod
+		}
 		if strings.Contains(pkgDir, "/") {
 			return t == pkgDir || strings.HasSuffix(t, "/"+pkgDir)
 		}
@@ -255,30 +377,98 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 
 	var findings []model.Finding
 	seen := make(map[string]bool)
+	goPkgCache := make(map[string]string)
+	tsRawCache := make(map[string][]string)
 
 	for _, caller := range headFiles {
 		if caller == nil {
 			continue
 		}
+		callerDir := path.Dir(caller.Path)
 		importedPkgNames := make(map[string]string)
+		allImportTargets := make([]string, 0, len(caller.Imports))
 		for _, imp := range caller.Imports {
 			t := strings.ReplaceAll(strings.Trim(imp.Target, `"'`), `\`, "/")
+			allImportTargets = append(allImportTargets, t)
 			qual := imp.Alias
 			if qual == "" {
-				qual = path.Base(t)
+				qual = path.Base(strings.Split(t, "::")[0])
+				if strings.Contains(t, "::") {
+					segs := strings.Split(t, "::")
+					if len(segs) >= 2 {
+						qual = segs[len(segs)-2]
+					}
+				}
 			}
 			if qual != "" && qual != "_" && qual != "." {
 				importedPkgNames[qual] = t
 			}
 		}
-		if len(importedPkgNames) == 0 {
-			continue
+
+		localSymNames := make(map[string]bool, len(caller.Symbols))
+		for _, s := range caller.Symbols {
+			localSymNames[s.Name] = true
 		}
 
 		for _, sym := range caller.Symbols {
 			for _, cs := range sym.CallSites {
 				if cs.Qualifier == "" {
-					continue // ConfExact ONLY checks explicit package/module-qualified calls!
+					// Unqualified calls: strictly verify same language, no local shadow, AND exact target file/package match!
+					for _, df := range deletedFuncs {
+						if cs.Callee != df.name || df.srcFile == caller.Path || !isSameLangFamily(caller.Lang, df.lang) || localSymNames[df.name] {
+							continue
+						}
+						sameGoPkg := false
+						if df.lang == astcore.LangGo && callerDir == df.pkgDir {
+							if !strings.HasSuffix(caller.Path, "_test.go") {
+								sameGoPkg = true
+							} else {
+								// Same-package Go `*_test.go` caller: use Base.Package (works even when srcFile was deleted!)
+								// so `package foo_test` NEVER false-positives!
+								srcPkg := df.goPkg
+								if srcPkg == "" {
+									srcPkg = goFilePackageName(ctx, repo, repoRoot, headRef, df.srcFile, goPkgCache)
+								}
+								callerPkg := caller.Package
+								if callerPkg == "" {
+									callerPkg = goFilePackageName(ctx, repo, repoRoot, headRef, caller.Path, goPkgCache)
+								}
+								sameGoPkg = srcPkg != "" && callerPkg == srcPkg
+							}
+						}
+						namedImported := false
+						if !sameGoPkg && df.lang != astcore.LangGo {
+							dfNoExt := strings.TrimSuffix(df.srcFile, path.Ext(df.srcFile))
+							for _, it := range allImportTargets {
+								if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, df.lang, it, dfNoExt, df.name) {
+									namedImported = true
+									break
+								}
+							}
+							// TS/JS workspace & tsconfig path aliases: verify the EXACT specifier on the matching import line resolves to df.srcFile!
+							if !namedImported && isJSTSLang(df.lang) {
+								if _, ok := findTSNamedImportLineForTarget(ctx, repo, repoRoot, headRef, caller, df.srcFile, df.lang, df.name, headGraph, tsRawCache); ok {
+									namedImported = true
+								}
+							}
+						}
+						if sameGoPkg || namedImported {
+							k := fmt.Sprintf("del:%s:%d:%s", caller.Path, cs.Line, cs.Callee)
+							if !seen[k] {
+								seen[k] = true
+								findings = append(findings, model.Finding{
+									RuleID:   "PARTIAL_REFACTOR_BROKEN_CALLER",
+									Category: "prod-integrity",
+									Severity: model.SevBlocker,
+									File:     caller.Path,
+									Line:     cs.Line,
+									Message:  fmt.Sprintf("Caller invokes deleted function `%s` (removed from %s)", cs.Callee, df.srcFile),
+									FixHint:  "Update or remove this caller so the refactor compiles cleanly.",
+								})
+							}
+						}
+					}
+					continue
 				}
 				impTarget, ok := importedPkgNames[cs.Qualifier]
 				if !ok {
@@ -286,7 +476,7 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 				}
 
 				for _, df := range deletedFuncs {
-					if cs.Callee == df.name && importMatchesPkg(df.lang, impTarget, df.pkgDir) {
+					if cs.Callee == df.name && importMatchesPkg(callerDir, df.lang, impTarget, df.pkgDir) {
 						k := fmt.Sprintf("del:%s:%d:%s.%s", caller.Path, cs.Line, cs.Qualifier, cs.Callee)
 						if !seen[k] {
 							seen[k] = true
@@ -307,7 +497,7 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 					continue
 				}
 				for _, af := range arityFuncs {
-					if cs.Callee != af.sym.Name || !importMatchesPkg(af.lang, impTarget, af.pkgDir) {
+					if cs.Callee != af.sym.Name || !importMatchesPkg(callerDir, af.lang, impTarget, af.pkgDir) {
 						continue
 					}
 					tooFew := cs.ArgCount < af.sym.MinArgs
@@ -341,138 +531,109 @@ func checkPartialRefactorCallers(repoRoot string, pairs []FilePair, headFiles []
 	return findings
 }
 
-func readGoModulePath(repoRoot string) string {
-	if repoRoot == "" {
-		return ""
-	}
-	raw, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
-	if err != nil {
-		return ""
-	}
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		t := strings.TrimSpace(line)
-		if rest, ok := strings.CutPrefix(t, "module "); ok {
-			return strings.TrimSpace(rest)
-		}
-	}
-	return ""
-}
-
-// checkOrphanedNewPrivateSymbols flags ONLY newly added unexported (private) functions with 0 call OR
-// function-value/callback references across the same file (outside its own body) and same-package files!
-func checkOrphanedNewPrivateSymbols(repoRoot string, pairs []FilePair, headFiles []*astcore.FileFacts) []model.Finding {
-	filesByDir := make(map[string][]*astcore.FileFacts)
-	for _, f := range headFiles {
-		if f != nil {
-			dir := path.Dir(filepath.ToSlash(f.Path))
-			filesByDir[dir] = append(filesByDir[dir], f)
-		}
-	}
-
-	var findings []model.Finding
-	for _, p := range pairs {
-		if p.Head == nil || astcore.IsTestFile(p.Path) || astcore.IsTestHelperFile(p.Path) {
-			continue
-		}
-		baseNames := make(map[string]bool)
-		if p.Base != nil {
-			for _, s := range p.Base.Symbols {
-				baseNames[s.Name] = true
+func importMatchesSpecificFileOrNamedSymbol(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef, callerPath, callerDir string, lang astcore.Language, impTarget, targetNoExt, symName string) bool {
+	t := strings.ReplaceAll(strings.Trim(impTarget, `"'`), `\`, "/")
+	switch lang {
+	case astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript:
+		if strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") {
+			resolved := path.Clean(path.Join(callerDir, t))
+			resolved = strings.TrimSuffix(resolved, path.Ext(resolved))
+			if resolved != targetNoExt {
+				return false
 			}
-		}
-		dir := path.Dir(filepath.ToSlash(p.Path))
-		pkgFiles := filesByDir[dir]
-
-		// Collect direct call references from OTHER functions (excluding self-recursion inside the candidate!)
-		for _, s := range p.Head.Symbols {
-			if s.Exported || !astcore.IsFuncKind(s.Kind) || baseNames[s.Name] || strings.ContainsRune(s.Name, '.') {
-				continue
+			// Snapshot-accurate read: use HeadRef blob in --ci/range mode, working tree otherwise!
+			var raw []byte
+			var err error
+			if headRef != "" && repo != nil && callerPath != "" {
+				raw, err = repo.ShowFile(ctx, headRef, callerPath)
+			} else if repoRoot != "" && callerPath != "" {
+				raw, err = os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(callerPath)))
 			}
-			if s.Name == "main" || s.Name == "init" || strings.HasPrefix(s.Name, "Test") || strings.HasPrefix(s.Name, "_") || s.LineCount < 5 {
-				continue
-			}
-			if isPrivateSymbolReferenced(repoRoot, p.Path, s, pkgFiles) {
-				continue
-			}
-			findings = append(findings, model.Finding{
-				RuleID:       "ORPHANED_NEW_SYMBOL",
-				Category:     "code-health",
-				Severity:     model.SevAdvisory,
-				AdvisoryOnly: true,
-				File:         p.Path,
-				Line:         s.StartLine,
-				Message:      fmt.Sprintf("Newly added private helper `%s` (%d LOC) has 0 references in package", s.Name, s.LineCount),
-				FixHint:      "Wire this helper into a caller or remove unused dead code.",
-			})
-		}
-	}
-	return findings
-}
-
-func isPrivateSymbolReferenced(repoRoot, symFile string, cand astcore.SymbolDecl, pkgFiles []*astcore.FileFacts) bool {
-	// 1. Check AST Calls & CallSites in every OTHER symbol across same-package files
-	for _, pf := range pkgFiles {
-		for _, other := range pf.Symbols {
-			if pf.Path == symFile && other.Name == cand.Name && other.StartLine == cand.StartLine {
-				continue // Ignore self-recursion!
-			}
-			for _, c := range other.Calls {
-				if c == cand.Name || strings.HasSuffix(c, "."+cand.Name) {
-					return true
+			if err == nil && len(raw) > 0 {
+				if !tsSourceImportsSymbolFromTarget(string(raw), t, symName) {
+					return false
 				}
 			}
-			for _, cs := range other.CallSites {
-				if cs.Callee == cand.Name {
-					return true
-				}
-			}
+			return true
 		}
-	}
-	// 2. Check function-value / callback references (`http.HandleFunc("/", myHandler)`, `slices.SortFunc(xs, cmpFn)`)
-	//    outside the candidate function's own line span [StartLine..EndLine] in same-package files on disk!
-	if repoRoot != "" {
-		for _, pf := range pkgFiles {
-			raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(pf.Path)))
-			if err != nil || len(raw) == 0 {
-				continue
-			}
-			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-			for i, line := range lines {
-				ln := i + 1
-				if pf.Path == symFile && ln >= cand.StartLine && ln <= cand.EndLine {
-					continue
-				}
-				if containsWholeWord(line, cand.Name) {
-					return true
-				}
-			}
+		return false
+	case astcore.LangPython:
+		// Require explicit `from <mod> import ... <symName>` targeting the file/module!
+		if _, afterImport, ok := strings.Cut(t, " import "); ok {
+			return containsWholeWord(afterImport, symName)
 		}
+		return false
+	case astcore.LangRust:
+		return strings.HasSuffix(t, "::"+symName)
 	}
 	return false
 }
 
-func containsWholeWord(line, word string) bool {
-	if word == "" {
-		return false
+func tsSourceImportsSymbolFromTarget(src, impTarget, symName string) bool {
+	// Scan import statements referencing impTarget (handles multi-line `import {\n  a,\n  b\n} from './mod'`).
+	q1 := `"` + impTarget + `"`
+	q2 := `'` + impTarget + `'`
+	idx := 0
+	foundStmt := false
+	for idx < len(src) {
+		p1 := strings.Index(src[idx:], q1)
+		p2 := strings.Index(src[idx:], q2)
+		pos := -1
+		if p1 >= 0 && (p2 < 0 || p1 < p2) {
+			pos = idx + p1
+		} else if p2 >= 0 {
+			pos = idx + p2
+		}
+		if pos < 0 {
+			break
+		}
+		// Walk backward to nearest `import` keyword (bounded to 400 chars).
+		winStart := max(0, pos-400)
+		impIdx := strings.LastIndex(src[winStart:pos], "import")
+		if impIdx >= 0 {
+			foundStmt = true
+			clause := src[winStart+impIdx : pos]
+			if strings.Contains(clause, "* as ") || containsWholeWord(clause, symName) {
+				return true
+			}
+		}
+		idx = pos + len(impTarget) + 2
 	}
-	isWordByte := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	return !foundStmt
+}
+
+// readNearestGoModule walks ancestor directories of pkgDir to support multi-module Go monorepos,
+// returning BOTH the module path and its repo-relative module root directory.
+func readNearestGoModule(repoRoot, pkgDir string) (modPath, modDir string) {
+	if repoRoot == "" {
+		return "", ""
 	}
-	start := 0
+	dir := filepath.ToSlash(pkgDir)
 	for {
-		idx := strings.Index(line[start:], word)
-		if idx < 0 {
-			return false
+		cand := filepath.Join(repoRoot, "go.mod")
+		curDir := ""
+		if dir != "" && dir != "." {
+			cand = filepath.Join(repoRoot, filepath.FromSlash(dir), "go.mod")
+			curDir = dir
 		}
-		abs := start + idx
-		leftOK := abs == 0 || !isWordByte(line[abs-1])
-		rightPos := abs + len(word)
-		rightOK := rightPos >= len(line) || !isWordByte(line[rightPos])
-		if leftOK && rightOK {
-			return true
+		if raw, err := os.ReadFile(cand); err == nil {
+			for line := range strings.SplitSeq(string(raw), "\n") {
+				t := strings.TrimSpace(line)
+				if rest, ok := strings.CutPrefix(t, "module "); ok {
+					return strings.TrimSpace(rest), curDir
+				}
+			}
 		}
-		start = abs + len(word)
+		if dir == "" || dir == "." {
+			break
+		}
+		next := path.Dir(dir)
+		if next == dir {
+			break
+		}
+		dir = next
 	}
+	return "", ""
 }
 
 func checkComplexityDelta(pairs []FilePair) []model.Finding {
@@ -494,18 +655,7 @@ func checkComplexityDelta(pairs []FilePair) []model.Finding {
 			}
 			prev, existed := baseSyms[s.Kind+":"+s.Name]
 
-			if s.CognitiveComplexity >= 20 && (!existed || s.CognitiveComplexity >= prev.CognitiveComplexity+5) {
-				findings = append(findings, model.Finding{
-					RuleID:       "COGNITIVE_COMPLEXITY_SPIKE",
-					Category:     "code-health",
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					File:         p.Path,
-					Line:         s.StartLine,
-					Message:      fmt.Sprintf("Function `%s` has high cognitive complexity (%d, was %d)", s.Name, s.CognitiveComplexity, prev.CognitiveComplexity),
-					FixHint:      "Extract cohesive sub-helpers or flatten early returns to reduce branching depth.",
-				})
-			}
+			// Emit at most ONE highest-signal complexity advisory per function (no triple-firing spam!).
 			if s.MaxNesting >= 5 && (!existed || s.MaxNesting > prev.MaxNesting) {
 				findings = append(findings, model.Finding{
 					RuleID:       "DEEP_NESTING_ADDED",
@@ -514,11 +664,21 @@ func checkComplexityDelta(pairs []FilePair) []model.Finding {
 					AdvisoryOnly: true,
 					File:         p.Path,
 					Line:         s.StartLine,
-					Message:      fmt.Sprintf("Function `%s` reaches nesting depth %d (was %d)", s.Name, s.MaxNesting, prev.MaxNesting),
+					Message:      fmt.Sprintf("Function `%s` reaches nesting depth %d (was %d; complexity=%d, %d LOC)", s.Name, s.MaxNesting, prev.MaxNesting, s.CognitiveComplexity, s.LineCount),
 					FixHint:      "Use guard clauses / early returns instead of deeply nested conditionals.",
 				})
-			}
-			if s.LineCount > 100 && (!existed || s.LineCount >= prev.LineCount+30) {
+			} else if s.CognitiveComplexity >= 25 && (!existed || s.CognitiveComplexity >= prev.CognitiveComplexity+5) {
+				findings = append(findings, model.Finding{
+					RuleID:       "COGNITIVE_COMPLEXITY_SPIKE",
+					Category:     "code-health",
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
+					File:         p.Path,
+					Line:         s.StartLine,
+					Message:      fmt.Sprintf("Function `%s` has high cognitive complexity (%d, was %d; %d LOC)", s.Name, s.CognitiveComplexity, prev.CognitiveComplexity, s.LineCount),
+					FixHint:      "Extract cohesive sub-helpers or flatten early returns to reduce branching depth.",
+				})
+			} else if s.LineCount > 120 && (!existed || s.LineCount >= prev.LineCount+30) {
 				findings = append(findings, model.Finding{
 					RuleID:       "GOD_FUNCTION_GROWTH",
 					Category:     "code-health",

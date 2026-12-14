@@ -1,0 +1,254 @@
+package verify
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+// ExecutionStage identifies where in the development lifecycle verification runs.
+// loup:invariant: Tier-A HardBlocker, Tier-B NoInlineWaiver, and Core Integrity rules must never be weakened by stage, profile, or mode.
+type ExecutionStage string
+
+const (
+	StageLocal      ExecutionStage = "local"       // Hook inner-loop (fast, <500ms, low friction)
+	StagePR         ExecutionStage = "pr"          // Manual `loup check` & CI PRs (risk-tiered balanced)
+	StageMergeQueue ExecutionStage = "merge_queue" // merge_group / push to default_branch (strict)
+	StageRelease    ExecutionStage = "release"     // refs/tags/* or --stage release (strict + waiver audit)
+)
+
+// RepoProfile represents inferred or explicit repository maturity.
+type RepoProfile string
+
+const (
+	ProfilePrototype RepoProfile = "prototype" // <30 non-test source files & no CI/CODEOWNERS/rules
+	ProfileProduct   RepoProfile = "product"   // 30..499 files or has CI/rules
+	ProfilePlatform  RepoProfile = "platform"  // >=500 files or CODEOWNERS + >=8 domains
+)
+
+// DetectProfile infers repo maturity automatically unless overridden in loup.toml (`verify.profile`).
+func DetectProfile(repoRoot string, files []*astcore.FileFacts, cfg config.Config) RepoProfile {
+	switch strings.ToLower(strings.TrimSpace(cfg.Verify.Profile)) {
+	case "prototype":
+		return ProfilePrototype
+	case "product":
+		return ProfileProduct
+	case "platform":
+		return ProfilePlatform
+	}
+	srcCount := 0
+	domains := make(map[string]bool)
+	for _, f := range files {
+		if f == nil || astcore.IsTestFile(f.Path) || astcore.IsTestHelperFile(f.Path) {
+			continue
+		}
+		srcCount++
+		domains[graph.InferDomain(f.Path)] = true
+	}
+	hasCodeowners := false
+	hasCI := false
+	hasRules := false
+	if repoRoot != "" {
+		for _, cand := range []string{"CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"} {
+			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(cand))); err == nil {
+				hasCodeowners = true
+				break
+			}
+		}
+		for _, cand := range []string{".github/workflows", ".gitlab-ci.yml", ".circleci"} {
+			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(cand))); err == nil {
+				hasCI = true
+				break
+			}
+		}
+		if entries, err := os.ReadDir(filepath.Join(repoRoot, ".loup", "rules")); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".toml") {
+					hasRules = true
+					break
+				}
+			}
+		}
+	}
+	if srcCount >= 500 || (hasCodeowners && len(domains) >= 8) {
+		return ProfilePlatform
+	}
+	if srcCount < 30 && !hasCI && !hasCodeowners && !hasRules {
+		return ProfilePrototype
+	}
+	return ProfileProduct
+}
+
+// DetectStage determines the execution stage from explicit options or CI environment variables.
+// Manual `loup check` defaults to StagePR so local runs match CI PR gates exactly;
+// `loup hook stop` explicitly passes StageLocal for fast non-blocking inner-loop ergonomics.
+func DetectStage(opts Options) ExecutionStage {
+	switch strings.ToLower(strings.TrimSpace(opts.Stage)) {
+	case string(StageLocal):
+		return StageLocal
+	case string(StagePR):
+		return StagePR
+	case string(StageMergeQueue):
+		return StageMergeQueue
+	case string(StageRelease):
+		return StageRelease
+	}
+	if opts.CI {
+		ref := strings.TrimSpace(os.Getenv("GITHUB_REF"))
+		if strings.HasPrefix(ref, "refs/tags/") || os.Getenv("CI_COMMIT_TAG") != "" {
+			return StageRelease
+		}
+		ev := strings.ToLower(strings.TrimSpace(os.Getenv("GITHUB_EVENT_NAME")))
+		if ev == "merge_group" {
+			return StageMergeQueue
+		}
+		if ev == "push" {
+			branch := strings.TrimPrefix(ref, "refs/heads/")
+			defBranch := strings.TrimSpace(opts.Config.Git.DefaultBranch)
+			if branch == "main" || branch == "master" || strings.HasPrefix(branch, "release/") || (defBranch != "" && defBranch != "auto" && branch == defBranch) {
+				return StageMergeQueue
+			}
+		}
+		return StagePR
+	}
+	return StagePR
+}
+
+// effectiveVerifyMode resolves `verify.mode` while honoring legacy `verify.blockers = "strict"`.
+func effectiveVerifyMode(cfg config.Config, override string) string {
+	m := strings.ToLower(strings.TrimSpace(cmp.Or(override, cfg.Verify.Mode)))
+	if m == "" || m == "auto" {
+		if strings.EqualFold(cfg.Verify.Blockers, "strict") {
+			return "strict"
+		}
+		return "auto"
+	}
+	return m
+}
+
+// isCoreIntegrityBlocker identifies findings that MUST NEVER be downgraded on Stage 1 `low` risk PRs:
+// Tier A HardBlockers, Tier B NoInlineWaiver (test anti-cheat & security), SQL migration drops,
+// broken callers, and user-declared custom/ast-grep blockers.
+func isCoreIntegrityBlocker(f model.Finding) bool {
+	if f.HardBlocker || f.NoInlineWaiver {
+		return true
+	}
+	if strings.HasPrefix(f.RuleID, "CUSTOM:") || strings.HasPrefix(f.RuleID, "ASTGREP:") {
+		return f.Severity == model.SevBlocker
+	}
+	switch f.RuleID {
+	case "SQL_DESTRUCTIVE_DROP", "SQL_UNSAFE_NOT_NULL", "PARTIAL_REFACTOR_BROKEN_CALLER":
+		return f.Severity == model.SevBlocker
+	case "CIRCULAR_DEP_INTRODUCED":
+		// Go package cycles are compile-breaking -> always Core Integrity; non-Go cycles may downgrade on low-risk PRs!
+		return f.Severity == model.SevBlocker && strings.HasSuffix(strings.ToLower(f.File), ".go")
+	case "TEST_LITERAL_LEAKED_TO_PROD":
+		// Synthetic sentinel leaks remain core blockers; non-sentinels are already SevAdvisory.
+		return f.Severity == model.SevBlocker
+	}
+	return false
+}
+
+// isWorkflowHygieneBlocker identifies non-core workflow/doc/hygiene blockers that stay Advisory
+// on Stage 0 local inner-loop and Stage 1 `low`-risk PRs, and enforce on Medium+ PRs & trunk/release.
+func isWorkflowHygieneBlocker(ruleID string) bool {
+	switch ruleID {
+	case "DOC_SYMBOL_OR_PATH_DRIFT",
+		"KB_BROKEN_PATH_LINK", "KB_BROKEN_SYMBOL_LINK", "KB_BROKEN_WIKILINK", "KB_YAML_PARSE_ERROR",
+		"CIRCULAR_DEP_INTRODUCED", "GENERATED_FILE_HAND_EDIT",
+		"HARDCODED_HOME_PATH", "SNAPSHOT_AUTO_UPDATE_FLAG",
+		"ENV_TEST_BRANCH_IN_PROD", "UNSAFE_MCP_CONFIG", "PHANTOM_PACKAGE_404":
+		return true
+	}
+	return false
+}
+
+// applyStageAndRiskPolicy applies the 4-stage & risk-tiered enforcement matrix cleanly.
+func applyStageAndRiskPolicy(findings []model.Finding, stage ExecutionStage, mode string, profile RepoProfile, risk model.RiskSummary) []model.Finding {
+	out := slices.Clone(findings)
+
+	promoteStrict := mode == "strict"
+	if mode == "auto" {
+		switch stage {
+		case StageMergeQueue, StageRelease:
+			promoteStrict = true
+		case StagePR:
+			if risk.Tier == "high" || risk.Tier == "critical" {
+				promoteStrict = true
+			}
+		}
+	}
+
+	downgradeWorkflow := mode == "fast"
+	if mode == "auto" {
+		switch stage {
+		case StageLocal:
+			// Stage 0 (hook Stop inner-loop): Core Integrity (HardBlockers, test anti-cheat, SQL drop,
+			// broken callers, user CUSTOM/ASTGREP blockers) ALWAYS enforce; workflow/doc hygiene stays Advisory!
+			downgradeWorkflow = true
+		case StagePR:
+			if risk.Tier == "low" || (profile == ProfilePrototype && risk.Score < 65) {
+				downgradeWorkflow = true
+			}
+		}
+	}
+
+	for i := range out {
+		f := &out[i]
+		if promoteStrict && f.Severity == model.SevAdvisory && !f.AdvisoryOnly {
+			f.Severity = model.SevBlocker
+		}
+		if downgradeWorkflow && f.Severity == model.SevBlocker && !isCoreIntegrityBlocker(*f) && isWorkflowHygieneBlocker(f.RuleID) {
+			f.Severity = model.SevAdvisory
+		}
+	}
+	return out
+}
+
+type inlineAllowKey struct {
+	file   string
+	line   int
+	ruleID string
+}
+
+// detectUnusedInlineAllows emits Ruff-RUF100-style `UNUSED_LOUP_ALLOW` findings for stale
+// `// loup:allow <RULE>` directives in changed files that did not match any finding.
+func detectUnusedInlineAllows(pairs []FilePair, matched map[inlineAllowKey]bool, stage ExecutionStage) []model.Finding {
+	sev := model.SevAdvisory
+	if stage == StageMergeQueue || stage == StageRelease {
+		sev = model.SevBlocker
+	}
+	var out []model.Finding
+	for _, p := range pairs {
+		if p.Head == nil {
+			continue
+		}
+		for _, d := range p.Head.Directives {
+			if d.Kind != "allow" || d.Reason == "" {
+				continue
+			}
+			k := inlineAllowKey{file: p.Path, line: d.Line, ruleID: strings.ToUpper(d.RuleID)}
+			if !matched[k] {
+				out = append(out, model.Finding{
+					RuleID:       "UNUSED_LOUP_ALLOW",
+					Category:     "code-health",
+					Severity:     sev,
+					AdvisoryOnly: stage == StageLocal || stage == StagePR,
+					File:         p.Path,
+					Line:         d.Line,
+					Message:      fmt.Sprintf("Unused inline directive `// loup:allow %s` (no matching finding on line %d or %d)", d.RuleID, d.Line, d.Line+1),
+					FixHint:      "Remove the stale `// loup:allow` directive so suppressions stay clean.",
+				})
+			}
+		}
+	}
+	return out
+}

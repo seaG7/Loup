@@ -1,0 +1,272 @@
+package verify
+
+import (
+	"encoding/base64"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+)
+
+// acNode is a compact pure-Go Aho-Corasick automaton node for O(N) multi-pattern literal prefiltering
+// over 60+ Gitleaks-grade vendor secret prefixes before ANY regex runs!
+type acNode struct {
+	next map[byte]int
+	fail int
+	out  []int // indices into secretRuleTable
+}
+
+type ahoCorasick struct {
+	nodes []acNode
+}
+
+func buildAhoCorasick(keywords []acKeyword) *ahoCorasick {
+	ac := &ahoCorasick{nodes: []acNode{{next: make(map[byte]int)}}}
+	for _, kw := range keywords {
+		cur := 0
+		low := strings.ToLower(kw.lit)
+		for i := 0; i < len(low); i++ {
+			ch := low[i]
+			nxt, ok := ac.nodes[cur].next[ch]
+			if !ok {
+				nxt = len(ac.nodes)
+				ac.nodes = append(ac.nodes, acNode{next: make(map[byte]int)})
+				ac.nodes[cur].next[ch] = nxt
+			}
+			cur = nxt
+		}
+		ac.nodes[cur].out = append(ac.nodes[cur].out, kw.ruleIdx)
+	}
+	// BFS failure links
+	var q []int
+	for _, nxt := range ac.nodes[0].next {
+		q = append(q, nxt)
+	}
+	for len(q) > 0 {
+		u := q[0]
+		q = q[1:]
+		for ch, v := range ac.nodes[u].next {
+			q = append(q, v)
+			f := ac.nodes[u].fail
+			for f != 0 {
+				if _, ok := ac.nodes[f].next[ch]; ok {
+					break
+				}
+				f = ac.nodes[f].fail
+			}
+			if nf, ok := ac.nodes[f].next[ch]; ok && nf != v {
+				ac.nodes[v].fail = nf
+			}
+			if len(ac.nodes[ac.nodes[v].fail].out) > 0 {
+				ac.nodes[v].out = append(ac.nodes[v].out, ac.nodes[ac.nodes[v].fail].out...)
+			}
+		}
+	}
+	return ac
+}
+
+// matchRuleIndices scans `text` case-insensitively in O(len(text)) and returns the deduplicated set of triggered rule indices.
+func (ac *ahoCorasick) matchRuleIndices(text string) []int {
+	cur := 0
+	var hits []int
+	var seen [128]bool
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		for cur != 0 {
+			if _, ok := ac.nodes[cur].next[ch]; ok {
+				break
+			}
+			cur = ac.nodes[cur].fail
+		}
+		if nxt, ok := ac.nodes[cur].next[ch]; ok {
+			cur = nxt
+		}
+		for _, rid := range ac.nodes[cur].out {
+			if rid < len(seen) && !seen[rid] {
+				seen[rid] = true
+				hits = append(hits, rid)
+			}
+		}
+	}
+	return hits
+}
+
+type acKeyword struct {
+	lit     string
+	ruleIdx int
+}
+
+type vendorSecretRule struct {
+	name        string
+	keywords    []string
+	re          *regexp.Regexp
+	secretGroup int     // capture group index containing the secret material ONLY (0 = full match)
+	minEntropy  float64 // 0 -> default 3.5
+}
+
+var (
+	secretACOnce      sync.Once
+	secretACAutomaton *ahoCorasick
+	vendorSecretRules []vendorSecretRule
+
+	// Generic hardcoded secret assignment -> STRICTLY AdvisoryOnly: true (len >= 20, entropy >= 4.3, mixed classes, non-UUID/path)
+	genericSecretAssignRe = regexp.MustCompile(`(?i)\b[a-z0-9_]*(?:api_?key|secret_?key|auth_?token|access_?token|private_?key|client_?secret|signing_?key|webhook_?secret|db_?password)[a-z0-9_]*\s*(?::=|=|:)\s*["']([A-Za-z0-9_+=/.-]{20,})["']`)
+	uuidLiteralRe         = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	b64PEMProbeRe         = regexp.MustCompile(`\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]{24,}`)
+)
+
+func initSecretRulesAC() {
+	secretACOnce.Do(func() {
+		vendorSecretRules = []vendorSecretRule{
+			// AI & LLM Providers
+			{"OpenAI API key", []string{"sk-proj-", "sk-svcacct-"}, regexp.MustCompile(`\b(sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}[A-Za-z0-9])\b`), 1, 3.6},
+			{"Anthropic API key", []string{"sk-ant-"}, regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]{20,}[A-Za-z0-9])\b`), 1, 3.6},
+			{"Legacy sk-* API key", []string{"sk-"}, regexp.MustCompile(`\b(sk-[A-Za-z0-9]{32,})\b`), 1, 3.8},
+			{"HuggingFace token", []string{"hf_"}, regexp.MustCompile(`\b(hf_[A-Za-z0-9]{30,})\b`), 1, 3.6},
+			{"Replicate API token", []string{"r8_"}, regexp.MustCompile(`\b(r8_[A-Za-z0-9]{36,})\b`), 1, 3.6},
+			{"Groq API key", []string{"gsk_"}, regexp.MustCompile(`\b(gsk_[A-Za-z0-9]{40,})\b`), 1, 3.6},
+			{"Perplexity API key", []string{"pplx-"}, regexp.MustCompile(`\b(pplx-[A-Za-z0-9]{40,})\b`), 1, 3.6},
+			{"xAI API key", []string{"xai-"}, regexp.MustCompile(`\b(xai-[A-Za-z0-9]{40,})\b`), 1, 3.6},
+			{"Cohere / Fireworks key", []string{"fw_"}, regexp.MustCompile(`\b(fw_[A-Za-z0-9]{24,})\b`), 1, 3.6},
+			// Cloud Providers (AWS, GCP, Azure, DigitalOcean, Cloudflare, Fly, Vercel, Render, Supabase)
+			{"AWS Access Key ID", []string{"akia", "asia"}, regexp.MustCompile(`\b((?:AKIA|ASIA)[0-9A-Z]{16})\b`), 1, 3.2},
+			{"Google API key", []string{"aiza"}, regexp.MustCompile(`\b(AIza[0-9A-Za-z_-]{35})\b`), 1, 3.6},
+			{"GCP OAuth token", []string{"ya29."}, regexp.MustCompile(`\b(ya29\.[0-9A-Za-z_-]{30,})\b`), 1, 3.6},
+			{"DigitalOcean PAT", []string{"dop_v1_", "doo_v1_", "dor_v1_"}, regexp.MustCompile(`\b(do[por]_v1_[a-f0-9]{64})\b`), 1, 3.4},
+			{"Alibaba Access Key", []string{"ltai"}, regexp.MustCompile(`\b(LTAI[A-Za-z0-9]{16,24})\b`), 1, 3.4},
+			{"Cloudflare API token", []string{"cfat_", "cfrt_"}, regexp.MustCompile(`\b(cf[ar]t_[A-Za-z0-9_-]{32,})\b`), 1, 3.6},
+			{"Fly.io token", []string{"fo1_", "fm2_"}, regexp.MustCompile(`\b((?:fo1|fm2)_[A-Za-z0-9_-]{32,})\b`), 1, 3.6},
+			{"Vercel token", []string{"vcp_", "vck_"}, regexp.MustCompile(`\b(vc[pk]_[A-Za-z0-9]{24,})\b`), 1, 3.6},
+			{"Render API key", []string{"rnd_"}, regexp.MustCompile(`\b(rnd_[A-Za-z0-9]{24,})\b`), 1, 3.6},
+			{"Supabase secret key", []string{"sbp_", "sb_secret_"}, regexp.MustCompile(`\b((?:sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{24,}))\b`), 1, 3.4},
+			{"PlanetScale token", []string{"pscale_tkn_", "pscale_pw_"}, regexp.MustCompile(`\b(pscale_(?:tkn|pw)_[A-Za-z0-9_-]{32,})\b`), 1, 3.6},
+			{"Neon API key", []string{"napi_"}, regexp.MustCompile(`\b(napi_[A-Za-z0-9]{40,})\b`), 1, 3.6},
+			{"HashiCorp Vault token", []string{"hvs.", "hvb."}, regexp.MustCompile(`\b(hv[sb]\.[A-Za-z0-9_-]{24,})\b`), 1, 3.6},
+			{"Terraform Cloud token", []string{".atlasv1."}, regexp.MustCompile(`\b([A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_-]{60,})\b`), 1, 3.6},
+			{"Pulumi access token", []string{"pul-"}, regexp.MustCompile(`\b(pul-[a-f0-9]{40})\b`), 1, 3.4},
+			{"Doppler token", []string{"dp.pt.", "dp.st.", "dp.sa."}, regexp.MustCompile(`\b(dp\.(?:pt|st|sa)\.[A-Za-z0-9_-]{32,})\b`), 1, 3.6},
+			// Source Control & Packages
+			{"GitHub token", []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, regexp.MustCompile(`\b((?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{59,}))\b`), 1, 3.6},
+			{"GitLab PAT", []string{"glpat-", "gldt-", "glrt-", "gloas-"}, regexp.MustCompile(`\b((?:glpat|gldt|glrt|gloas)-[A-Za-z0-9_-]{20,})\b`), 1, 3.6},
+			{"NPM access token", []string{"npm_"}, regexp.MustCompile(`\b(npm_[A-Za-z0-9]{36})\b`), 1, 3.6},
+			{"PyPI API token", []string{"pypi-"}, regexp.MustCompile(`\b(pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,})\b`), 1, 3.6},
+			{"Cargo crates.io token", []string{"cio"}, regexp.MustCompile(`\b(cio[A-Za-z0-9]{32})\b`), 1, 3.6},
+			{"RubyGems API key", []string{"rubygems_"}, regexp.MustCompile(`\b(rubygems_[a-f0-9]{48})\b`), 1, 3.4},
+			{"Docker Hub PAT", []string{"dckr_pat_"}, regexp.MustCompile(`\b(dckr_pat_[A-Za-z0-9_-]{27,})\b`), 1, 3.6},
+			{"NuGet API key", []string{"oy2"}, regexp.MustCompile(`\b(oy2[a-z0-9]{43})\b`), 1, 3.5},
+			{"Clojars deploy token", []string{"clojars_"}, regexp.MustCompile(`\b(CLOJARS_[A-Za-z0-9]{40,})\b`), 1, 3.5},
+			// Payments & Commerce
+			{"Stripe Live Secret Key", []string{"sk_live_", "rk_live_"}, regexp.MustCompile(`\b((?:sk|rk)_live_[A-Za-z0-9]{20,})\b`), 1, 3.6},
+			{"Stripe Webhook Secret", []string{"whsec_"}, regexp.MustCompile(`\b(whsec_[A-Za-z0-9]{32,})\b`), 1, 3.6},
+			{"Square Access Token", []string{"sq0atp-", "sq0csp-", "eaaa"}, regexp.MustCompile(`\b((?:sq0(?:atp|csp)-[A-Za-z0-9_-]{22,}|EAAA[A-Za-z0-9_-]{60}))\b`), 1, 3.6},
+			{"Shopify token", []string{"shpat_", "shpca_", "shppa_", "shpss_"}, regexp.MustCompile(`\b(shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32})\b`), 1, 3.4},
+			{"Paddle API key", []string{"pdl_live_"}, regexp.MustCompile(`\b(pdl_live_[A-Za-z0-9_-]{32,})\b`), 1, 3.6},
+			{"Plaid secret", []string{"access-production-"}, regexp.MustCompile(`\b(access-production-[a-f0-9-]{36})\b`), 1, 3.2},
+			{"Adyen API key", []string{"aqeyhmfx"}, regexp.MustCompile(`\b(AQEyhmfx[A-Za-z0-9_+=/%-]{40,})\b`), 1, 3.6},
+			// Messaging, Email, Auth & Observability
+			{"Slack token", []string{"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "xapp-"}, regexp.MustCompile(`\b((?:xox[baprs]|xapp)-[A-Za-z0-9-]{16,})\b`), 1, 3.4},
+			{"Slack Webhook", []string{"hooks.slack.com/services/"}, regexp.MustCompile(`(https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{24})`), 1, 3.6},
+			{"Discord Bot/Webhook", []string{"discord.com/api/webhooks/"}, regexp.MustCompile(`(https://(?:canary\.|ptb\.)?discord\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,})`), 1, 3.6},
+			{"Telegram Bot token", []string{":aa"}, regexp.MustCompile(`\b([0-9]{8,10}:AA[A-Za-z0-9_-]{33})\b`), 1, 3.6},
+			{"SendGrid API key", []string{"sg."}, regexp.MustCompile(`\b(SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})\b`), 1, 3.8},
+			{"Resend API key", []string{"re_"}, regexp.MustCompile(`\b(re_[A-Za-z0-9]{24,})\b`), 1, 3.6},
+			{"Mailgun API key", []string{"key-"}, regexp.MustCompile(`\b(key-[0-9a-f]{32})\b`), 1, 3.4},
+			{"Mailchimp API key", []string{"-us"}, regexp.MustCompile(`\b([0-9a-f]{32}-us[0-9]{1,2})\b`), 1, 3.4},
+			{"Postmark server token", []string{"x-postmark-server-token"}, regexp.MustCompile(`(?i)x-postmark-server-token["']?\s*[:=]\s*["']([0-9a-f-]{36})["']`), 1, 3.2},
+			{"Twilio API key", []string{"sk"}, regexp.MustCompile(`\b(SK[0-9a-fA-F]{32})\b`), 1, 3.4},
+			{"Sentry auth token", []string{"sntrys_", "sntryu_"}, regexp.MustCompile(`\b(sntry[su]_[A-Za-z0-9_+/=]{40,})\b`), 1, 3.6},
+			{"Datadog API/App key", []string{"dd_api_key", "dd_app_key"}, regexp.MustCompile(`(?i)dd_(?:api|app)_key["']?\s*[:=]\s*["']([a-f0-9]{32,40})["']`), 1, 3.3},
+			{"Grafana Cloud token", []string{"glc_", "glsa_"}, regexp.MustCompile(`\b((?:glc|glsa)_[A-Za-z0-9_+/=-]{32,})\b`), 1, 3.6},
+			{"New Relic key", []string{"nrak-", "nraa-"}, regexp.MustCompile(`\b(NRA[KA]-[A-Z0-9]{27})\b`), 1, 3.5},
+			{"Linear API key", []string{"lin_api_"}, regexp.MustCompile(`\b(lin_api_[A-Za-z0-9]{36,})\b`), 1, 3.6},
+			{"Notion integration token", []string{"ntn_", "secret_"}, regexp.MustCompile(`\b((?:ntn_[A-Za-z0-9]{40,}|secret_[A-Za-z0-9]{43}))\b`), 1, 3.6},
+			{"Airtable PAT", []string{"pat"}, regexp.MustCompile(`\b(pat[A-Za-z0-9]{14}\.[a-f0-9]{64})\b`), 1, 3.5},
+			{"Clerk secret key", []string{"sk_live_"}, regexp.MustCompile(`\b(sk_live_[A-Za-z0-9]{40,})\b`), 1, 3.6},
+			{"Figma PAT", []string{"figd_"}, regexp.MustCompile(`\b(figd_[A-Za-z0-9_-]{40})\b`), 1, 3.6},
+			{"Mapbox secret token", []string{"sk.eyj"}, regexp.MustCompile(`\b(sk\.eyJ[A-Za-z0-9_-]{60,})\b`), 1, 3.8},
+			{"1Password service token", []string{"ops_eyj"}, regexp.MustCompile(`\b(ops_eyJ[A-Za-z0-9+/=]{100,})\b`), 1, 3.8},
+			{"Age secret key", []string{"age-secret-key-1"}, regexp.MustCompile(`\b(AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58})\b`), 1, 3.6},
+		}
+
+		var kws []acKeyword
+		for i, r := range vendorSecretRules {
+			for _, kw := range r.keywords {
+				kws = append(kws, acKeyword{lit: kw, ruleIdx: i})
+			}
+		}
+		secretACAutomaton = buildAhoCorasick(kws)
+	})
+}
+
+// scanLineVendorSecretsAC uses the O(N) Aho-Corasick prefilter + secretGroup-only entropy check
+// + Base64 PEM probe, returning (matchedRuleName, isHighConfidence) for line.
+func scanLineVendorSecretsAC(line string) (string, bool) {
+	initSecretRulesAC()
+
+	// 1. Base64-encoded PEM private key probe (`-----BEGIN` -> `LS0tLS1CRUdJTi`)
+	for _, b64m := range b64PEMProbeRe.FindAllString(line, -1) {
+		if decoded, err := base64.StdEncoding.DecodeString(padB64(b64m[:min(len(b64m), 64)])); err == nil {
+			if strings.Contains(string(decoded), "PRIVATE KEY") {
+				return "Base64-encoded PEM private key", true
+			}
+		}
+	}
+
+	// 2. Aho-Corasick O(N) prefilter -> run ONLY matching regexes!
+	ruleIDs := secretACAutomaton.matchRuleIndices(line)
+	for _, rid := range ruleIDs {
+		r := vendorSecretRules[rid]
+		matches := r.re.FindAllStringSubmatch(line, -1)
+		for _, m := range matches {
+			tok := m[0]
+			if r.secretGroup > 0 && r.secretGroup < len(m) {
+				tok = m[r.secretGroup]
+			}
+			if isPlaceholderSecret(tok) {
+				continue
+			}
+			minEnt := r.minEntropy
+			if minEnt <= 0 {
+				minEnt = 3.5
+			}
+			if shannonEntropy(tok) >= minEnt && hasMixedCharClasses(tok) {
+				return r.name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// scanLineGenericSecretAdvisory checks for generic hardcoded secret variable assignments
+// (`api_key = "..."`, `client_secret = "..."`) with strict anti-FP thresholds (len >= 20, entropy >= 4.3,
+// mixed classes, non-UUID, non-path, non-placeholder) — ALWAYS returns AdvisoryOnly: true!
+func scanLineGenericSecretAdvisory(line string) (string, bool) {
+	m := genericSecretAssignRe.FindStringSubmatch(line)
+	if len(m) < 2 {
+		return "", false
+	}
+	val := m[1]
+	if len(val) < 20 || isPlaceholderSecret(val) || uuidLiteralRe.MatchString(val) {
+		return "", false
+	}
+	if strings.Contains(val, "/") && !strings.ContainsAny(val, "+=") {
+		return "", false // looks like a file path or URL path
+	}
+	if shannonEntropy(val) >= 4.3 && hasMixedCharClasses(val) {
+		return fmt.Sprintf("High-entropy literal assigned to secret-like identifier (len=%d, H=%.2f)", len(val), shannonEntropy(val)), true
+	}
+	return "", false
+}
+
+func padB64(s string) string {
+	s = strings.TrimRight(s, "=")
+	if rem := len(s) % 4; rem == 1 {
+		s = s[:len(s)-1]
+	} else if rem != 0 {
+		s += strings.Repeat("=", 4-rem)
+	}
+	return s
+}

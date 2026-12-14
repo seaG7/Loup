@@ -67,8 +67,9 @@ func parseGoFile(path string, src []byte) (*FileFacts, error) {
 		}
 	}
 	if !isTest && !isHelper {
-		facts.EnvKeys = extractEnvKeys(src)
+		facts.EnvKeys = extractEnvKeysForLang(LangGo, src)
 	}
+	extractGoASTRefsAndMeta(fset, file, facts)
 
 	return facts, nil
 }
@@ -275,6 +276,9 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 		return true
 	})
 
+	// Local copy-propagation alias & constant-folding map for EQUALITY_CHEAT (`a := got; assert.Equal(t, a, got)` / `x := 1; y := 1; assert.Equal(t, x, y)`).
+	aliases := collectGoLocalAliases(fn.Body)
+
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.BasicLit:
@@ -289,8 +293,8 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 				tc.HasSwallowed = true
 			}
 		case *ast.FuncLit:
-			// Check swallowed recover() scoped strictly to THIS FuncLit (not the outer test body!).
-			if funcLitSwallowsPanic(x, tName) {
+			// Check swallowed recover() scoped to THIS FuncLit, allowing idiomatic `var panicked bool; defer func(){ if recover()!=nil { panicked=true } }()`.
+			if funcLitSwallowsPanic(x, fn.Body, tName) {
 				tc.HasSwallowed = true
 			}
 		case *ast.CallExpr:
@@ -310,18 +314,12 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			if !deadCalls[x] {
 				strength, isAssert, isUnknown := classifyGoAssertCall(callee, tName)
 				if isAssert {
-					tc.AssertCount++
-					if isUnknown {
-						tc.HasUnknownAssert = true
-						if tc.MaxStrength == StrengthL0 {
-							tc.MaxStrength = StrengthUnknown
-						}
-					} else if strength > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
-						tc.MaxStrength = strength
-					}
-					if !isEqTest && isGoEqualityCheat(callee, tName, x.Args) {
+					recordAssertStrength(&tc, strength, isUnknown)
+					if !isEqTest && isGoEqualityCheatWithAliases(callee, tName, x.Args, aliases) {
 						tc.HasEqualityCheat = true
 					}
+				} else if (callee == "cmp.Diff" || callee == "reflect.DeepEqual") && !isEqTest && isGoEqualityCheatWithAliases(callee, tName, x.Args, aliases) {
+					tc.HasEqualityCheat = true
 				}
 			}
 			if isGoSkipCall(callee) && !allowedSkipCalls[x] {
@@ -348,23 +346,33 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 					}
 					switch l := lhs.(type) {
 					case *ast.Ident:
-						if !isLocalIdent(fn.Body, l.Name) {
+						if !isLocalIdent(fn.Body, l.Name) && !isIdiomaticGoTestSeamVar(l.Name) {
+							sev := "advisory"
+							if goVarMatchesTestSUT(facts.Path, tc.Name, l.Name) {
+								sev = "blocker"
+							}
 							facts.Signals = append(facts.Signals, SecuritySignal{
-								Kind:   "sut_mocked",
-								Line:   fset.Position(x.Pos()).Line,
-								Detail: "Global function variable overwritten in test: " + l.Name,
-								Target: l.Name,
+								Kind:     "sut_mocked",
+								Line:     fset.Position(x.Pos()).Line,
+								Detail:   "Global function variable overwritten in test: " + l.Name,
+								Target:   l.Name,
+								Severity: sev,
 							})
 						}
 					case *ast.SelectorExpr:
 						rootID := rootIdentName(l.X)
-						if isFuncLit && rootID != "" && !isLocalIdent(fn.Body, rootID) && isImportedGoPkg(facts, rootID) {
+						if (isFuncLit || isNamedMockFn) && rootID != "" && !isLocalIdent(fn.Body, rootID) && isImportedGoPkg(facts, rootID) && !isIdiomaticGoTestSeamVar(l.Sel.Name) {
 							target := goCalleeName(l)
+							sev := "advisory"
+							if goVarMatchesTestSUT(facts.Path, tc.Name, l.Sel.Name) {
+								sev = "blocker"
+							}
 							facts.Signals = append(facts.Signals, SecuritySignal{
-								Kind:   "sut_mocked",
-								Line:   fset.Position(x.Pos()).Line,
-								Detail: "Package function variable overwritten in test: " + target,
-								Target: target,
+								Kind:     "sut_mocked",
+								Line:     fset.Position(x.Pos()).Line,
+								Detail:   "Package function variable overwritten in test: " + target,
+								Target:   target,
+								Severity: sev,
 							})
 						}
 					}
@@ -382,17 +390,36 @@ func extractGoProdSignals(fset *token.FileSet, body *ast.BlockStmt, facts *FileF
 }
 
 func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFacts) {
+	// Track nodes guarded by an explicit config/flag/env `if` branch so `if cfg.Insecure { tlsCfg.InsecureSkipVerify = true }` isn't false-flagged!
+	guardedNodes := make(map[ast.Node]bool)
+	ast.Inspect(root, func(n ast.Node) bool {
+		if ifs, ok := n.(*ast.IfStmt); ok && !isConstantTrueExpr(ifs.Cond) {
+			condLower := strings.ToLower(goExprSummary(ifs.Cond))
+			if strings.Contains(condLower, "insecure") || strings.Contains(condLower, "skipverify") ||
+				strings.Contains(condLower, "noverify") || strings.Contains(condLower, "dev") ||
+				strings.Contains(condLower, "local") || strings.Contains(condLower, "flag") {
+				ast.Inspect(ifs.Body, func(inner ast.Node) bool {
+					if inner != nil {
+						guardedNodes[inner] = true
+					}
+					return true
+				})
+			}
+		}
+		return true
+	})
+
 	ast.Inspect(root, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
-			// Catch `testing.Testing()` anywhere in production code (if, switch, var assign)!
+			// Idiomatic Go 1.21+ `testing.Testing()` is advisory (not a blocker!).
 			if goCalleeName(x.Fun) == "testing.Testing" {
 				facts.Signals = append(facts.Signals, SecuritySignal{
 					Kind:     "env_test_branch",
 					Line:     fset.Position(x.Pos()).Line,
 					Detail:   "Test-environment call testing.Testing() detected in production code",
 					Target:   "testing.Testing",
-					Severity: "blocker",
+					Severity: "advisory",
 				})
 			}
 		case *ast.IfStmt:
@@ -413,7 +440,7 @@ func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFac
 				collectGoConditionLiterals(fset, expr, facts)
 			}
 		case *ast.KeyValueExpr:
-			if ident, ok := x.Key.(*ast.Ident); ok && ident.Name == "InsecureSkipVerify" {
+			if ident, ok := x.Key.(*ast.Ident); ok && ident.Name == "InsecureSkipVerify" && !guardedNodes[x] {
 				if isConstantTrueExpr(x.Value) {
 					facts.Signals = append(facts.Signals, SecuritySignal{
 						Kind:     "auth_tls_downgrade",
@@ -426,6 +453,9 @@ func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFac
 			}
 		case *ast.AssignStmt:
 			// Also catch `cfg.InsecureSkipVerify = true` / `!false` assignment!
+			if guardedNodes[x] {
+				return true
+			}
 			for i, lhs := range x.Lhs {
 				if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "InsecureSkipVerify" && i < len(x.Rhs) {
 					if isConstantTrueExpr(x.Rhs[i]) {
@@ -487,11 +517,28 @@ func extractGoRoutes(fset *token.FileSet, body *ast.BlockStmt, facts *FileFacts)
 			method = "PUT"
 		case "DELETE", "Delete":
 			method = "DELETE"
+		case "PATCH", "Patch":
+			method = "PATCH"
+		case "OPTIONS", "Options":
+			method = "OPTIONS"
+		case "HEAD", "Head":
+			method = "HEAD"
 		default:
 			return true
 		}
 		if bl, ok := call.Args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
 			if p, err := strconv.Unquote(bl.Value); err == nil && (strings.HasPrefix(p, "/") || strings.Contains(p, " /")) {
+				// Go 1.22+ ServeMux pattern: `"GET /users/{id}"` -> Method="GET", Path="/users/{id}"!
+				if method == "ANY" && strings.Contains(p, " /") {
+					if mPart, pathPart, ok := strings.Cut(strings.TrimSpace(p), " "); ok {
+						up := strings.ToUpper(strings.TrimSpace(mPart))
+						switch up {
+						case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
+							method = up
+							p = strings.TrimSpace(pathPart)
+						}
+					}
+				}
 				facts.Routes = append(facts.Routes, RouteDecl{
 					Method: method,
 					Path:   p,
@@ -661,4 +708,38 @@ func goFuncSignature(src []byte, fset *token.FileSet, fn *ast.FuncDecl) string {
 		return strings.TrimSpace(string(src[start:end]))
 	}
 	return fn.Name.Name
+}
+
+// isIdiomaticGoTestSeamVar strictly allowlists canonical Go OS/clock/exec/transport test seams
+// (exact names only — NEVER broad substring matches like `executePayment` or `statusCheck`!).
+func isIdiomaticGoTestSeamVar(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "now", "timenow", "nowfunc", "clocknow", "clock",
+		"timesleep", "sleepfunc", "timeafter", "afterfunc",
+		"execcommand", "execcommandcontext", "execlookpath", "lookpath",
+		"osexit", "exitfunc", "osgetenv", "osreadfile", "oswritefile", "osstat", "osopen", "osremove",
+		"netdial", "netdialcontext", "httpdo", "httpget",
+		"randread", "randbytes", "randfloat64", "randintn", "newuuid":
+		return true
+	}
+	return false
+}
+
+// goVarMatchesTestSUT returns true when a mocked Go function variable matches the test file stem
+// or test function's SUT name (e.g. calc_test.go / TestCalc overwriting calcFn or ComputeCalc -> Blocker!).
+func goVarMatchesTestSUT(testPath, testName, varName string) bool {
+	vn := strings.ToLower(strings.TrimSpace(varName))
+	if vn == "" || vn == "sut" {
+		return vn == "sut"
+	}
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(testPath, `\`, "/")))
+	stem := strings.TrimSuffix(base, "_test.go")
+	if len(stem) >= 3 && strings.Contains(vn, stem) {
+		return true
+	}
+	tn := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(testName, "Test"), "Benchmark"))
+	if len(tn) >= 3 && (strings.Contains(vn, tn) || strings.Contains(tn, vn)) {
+		return true
+	}
+	return false
 }

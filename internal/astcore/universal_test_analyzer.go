@@ -128,11 +128,8 @@ func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endL
 				}
 				lc := strings.ToLower(callee)
 				if isUniversalAssertCallee(lc) {
-					tc.AssertCount++
 					st := classifyUniversalAssertStrength(lc)
-					if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
-						tc.MaxStrength = st
-					}
+					recordAssertStrength(&tc, st, false)
 					if !isEqTest && isUniversalEqualityCheat(lc, callTxt) {
 						tc.HasEqualityCheat = true
 					}
@@ -206,6 +203,16 @@ func universalStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) 
 		return true
 	}
 	if k == "if_statement" || k == "if_expression" {
+		// Exempt legitimate platform/OS/env test guards (`System.getenv`, `RuntimeInformation.IsOSPlatform`, `ENV[`, `PHP_OS`, etc.)!
+		if cond := stmt.ChildByFieldName("condition", lang); cond != nil {
+			cl := strings.ToLower(cond.Text(src))
+			if strings.Contains(cl, "getenv") || strings.Contains(cl, "getenvironmentvariable") ||
+				strings.Contains(cl, "os.name") || strings.Contains(cl, "isosplatform") ||
+				strings.Contains(cl, "php_os") || strings.Contains(cl, "ruby_platform") ||
+				strings.Contains(cl, "env[") || strings.Contains(cl, "env.fetch") {
+				return false
+			}
+		}
 		hasRet := false
 		gts.Walk(stmt, func(n *gts.Node, _ int) gts.WalkAction {
 			nk := n.Type(lang)
@@ -358,6 +365,26 @@ func checkUniversalProdSignal(node *gts.Node, line int, src []byte, facts *FileF
 		facts.Signals = append(facts.Signals, SecuritySignal{
 			Kind: "auth_tls_downgrade", Line: line, Target: "VERIFY_NONE",
 			Detail: "TLS verification disabled via VERIFY_NONE", Severity: "blocker",
+		})
+	case strings.Contains(txt, "ALLOW_ALL_HOSTNAME_VERIFIER"):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "ALLOW_ALL_HOSTNAME_VERIFIER",
+			Detail: "Java TLS hostname verification disabled via ALLOW_ALL_HOSTNAME_VERIFIER", Severity: "blocker",
+		})
+	case strings.Contains(txt, "X509TrustManager") && strings.Contains(txt, "checkServerTrusted"):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "X509TrustManager",
+			Detail: "Custom Java X509TrustManager overrides checkServerTrusted (potential TLS trust-all bypass)", Severity: "blocker",
+		})
+	case strings.Contains(txt, "DangerousAcceptAnyServerCertificateValidator"):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "DangerousAcceptAnyServerCertificateValidator",
+			Detail: "C# TLS certificate validation bypassed via DangerousAcceptAnyServerCertificateValidator", Severity: "blocker",
+		})
+	case (strings.Contains(lt, `'verify'`) || strings.Contains(lt, `"verify"`)) && strings.Contains(lt, "=>") && strings.Contains(lt, "false"):
+		facts.Signals = append(facts.Signals, SecuritySignal{
+			Kind: "auth_tls_downgrade", Line: line, Target: "verify => false",
+			Detail: "PHP HTTP client TLS verification disabled (`verify => false`)", Severity: "blocker",
 		})
 	}
 }

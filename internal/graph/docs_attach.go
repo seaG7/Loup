@@ -239,27 +239,49 @@ func (g *Graph) PersonalizedCentrality(seeds []string) map[string]float64 {
 		seedWeights[id] /= totalSeed
 	}
 
-	// Precompute deduplicated undirected non-test neighbors per file node for determinism & speed
-	adj := make(map[uint32][]uint32, len(fileIDs))
+	// Precompute weighted undirected non-test neighbors (Aider-grade symbol-reference weights + import fallback!)
+	type wNbr struct {
+		id uint32
+		w  float64
+	}
+	adj := make(map[uint32][]wNbr, len(fileIDs))
+	adjSum := make(map[uint32]float64, len(fileIDs))
 	for _, u := range fileIDs {
-		seenN := make(map[uint32]struct{})
+		weights := make(map[uint32]float64)
+		for v, sw := range g.symFileOut[u] {
+			if included[v] && v != u {
+				weights[v] += sw * 2.0
+			}
+		}
+		for _, v := range g.symFileIn[u] {
+			if included[v] && v != u {
+				sw := g.symFileOut[v][u]
+				if sw <= 0 {
+					sw = 0.5
+				}
+				weights[v] += sw * 1.5
+			}
+		}
 		for _, e := range g.OutEdges(u, model.EdgeImports) {
 			if included[e.To] && e.To != u {
-				seenN[e.To] = struct{}{}
+				weights[e.To] += 0.35
 			}
 		}
 		for _, e := range g.InEdges(u, model.EdgeImports) {
 			if included[e.From] && e.From != u {
-				seenN[e.From] = struct{}{}
+				weights[e.From] += 0.35
 			}
 		}
-		if len(seenN) > 0 {
-			nbrs := make([]uint32, 0, len(seenN))
-			for v := range seenN {
-				nbrs = append(nbrs, v)
+		if len(weights) > 0 {
+			nbrs := make([]wNbr, 0, len(weights))
+			tot := 0.0
+			for v, w := range weights {
+				nbrs = append(nbrs, wNbr{id: v, w: w})
+				tot += w
 			}
-			slices.Sort(nbrs)
+			slices.SortFunc(nbrs, func(a, b wNbr) int { return cmp.Compare(a.id, b.id) })
 			adj[u] = nbrs
+			adjSum[u] = tot
 		}
 	}
 
@@ -280,15 +302,15 @@ func (g *Graph) PersonalizedCentrality(seeds []string) map[string]float64 {
 				continue
 			}
 			nbrs := adj[u]
-			if len(nbrs) == 0 {
+			tot := adjSum[u]
+			if len(nbrs) == 0 || tot <= 0 {
 				for _, sid := range seedIDs {
 					next[sid] += damping * r * seedWeights[sid]
 				}
 				continue
 			}
-			share := damping * r / float64(len(nbrs))
-			for _, v := range nbrs {
-				next[v] += share
+			for _, nb := range nbrs {
+				next[nb.id] += damping * r * (nb.w / tot)
 			}
 		}
 		for _, id := range fileIDs {

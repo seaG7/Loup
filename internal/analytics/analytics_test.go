@@ -1,7 +1,6 @@
 package analytics
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -137,7 +136,7 @@ func TestRunsSelfAuditPIIScrubbingAnd90DayRuleHealth(t *testing.T) {
 		}
 	}
 
-	// Verify XSS-safe dashboard rendering with single quotes in Proposal ID!
+	// Verify CLI + Markdown report rendering cleanly without panicking on special chars!
 	rep := &FullReport{
 		RepoName: "demo",
 		Proposals: []model.TuningProposal{{
@@ -147,16 +146,11 @@ func TestRunsSelfAuditPIIScrubbingAnd90DayRuleHealth(t *testing.T) {
 			Applicable: true,
 		}},
 	}
-	p, err := rep.WriteHTMLDashboard(dir)
-	if err != nil {
-		t.Fatal(err)
+	if cli := rep.FormatCLI(); !strings.Contains(cli, "LOUP BRUTAL ANALYTICS: demo") {
+		t.Errorf("unexpected FormatCLI output:\n%s", cli)
 	}
-	raw, _ := os.ReadFile(filepath.Clean(p))
-	if strings.Contains(string(raw), "onclick=\"copyCmd('") {
-		t.Errorf("unsafe JS inline string literal detected in dashboard.html")
-	}
-	if !strings.Contains(string(raw), `onclick="copyCmd(this.dataset.cmd)"`) {
-		t.Errorf("expected data-cmd safe handler in dashboard.html")
+	if md := rep.RenderMarkdown(); !strings.Contains(md, "Engineering & AI Efficiency Metrics (demo)") {
+		t.Errorf("unexpected RenderMarkdown output:\n%s", md)
 	}
 }
 
@@ -240,22 +234,35 @@ func TestWave5SourcePartitionedMetricsAndROI(t *testing.T) {
 	if len(wm.WeeklyBuckets) != 2 {
 		t.Fatalf("expected 2 weekly buckets, got %+v", wm.WeeklyBuckets)
 	}
-	nonAppRep := &FullReport{
-		RepoName: "demo",
-		Proposals: []model.TuningProposal{
-			{ID: "manual-only", Kind: "rework_hotspot", Title: "Manual", Applicable: false},
-			{ID: "auto-ok", Kind: "add_boundary", Title: "Auto", Applicable: true},
-		},
+
+	// Wave 9: Local working-tree fix loops (`wrap` and `check` on SAME HEAD SHA with advancing timestamp)
+	// MUST credit Digest1ShotFixed and RuleHealth.FixedInNextCommit, while duplicate CI re-runs on same SHA stay excluded!
+	localLoopEvents := []model.CommitRunEvent{
+		{Timestamp: t0, Branch: "feat", CommitSHA: "head1", Source: "wrap", Passed: false, DigestRawLines: 200, DigestOutLines: 15, FailureClasses: map[model.FailureClass]int{model.FailTestAssertion: 2}},
+		{Timestamp: t0.Add(30 * time.Second), Branch: "feat", CommitSHA: "head1", Source: "wrap", Passed: true, DigestRawLines: 180, DigestOutLines: 1},
+		{Timestamp: t0, Branch: "feat", CommitSHA: "head1", Source: "check", Passed: false, FindingsByRule: map[string]int{"SQL_DESTRUCTIVE_DROP": 1}},
+		{Timestamp: t0.Add(45 * time.Second), Branch: "feat", CommitSHA: "head1", Source: "check", Passed: true},
+		// Same-SHA CI re-run must still be ignored:
+		{Timestamp: t0.Add(2 * time.Minute), Branch: "ci-br", CommitSHA: "ci1", Source: "ci", Passed: false, FindingsByRule: map[string]int{"TEST_DELETED": 1}},
+		{Timestamp: t0.Add(3 * time.Minute), Branch: "ci-br", CommitSHA: "ci1", Source: "ci", Passed: true},
 	}
-	htmlPath, err := nonAppRep.WriteHTMLDashboard(d1)
-	if err != nil {
-		t.Fatal(err)
+	lm := AggregateRuns(localLoopEvents, nil, t0.Add(time.Hour))
+	if lm.DigestRuns != 1 || lm.Digest1ShotFixed != 1 {
+		t.Fatalf("expected local wrap fix loop on same HEAD SHA to credit Digest1ShotFixed=1/1, got %d/%d", lm.Digest1ShotFixed, lm.DigestRuns)
 	}
-	rawHTML, _ := os.ReadFile(htmlPath)
-	if strings.Contains(string(rawHTML), "loup tune --apply manual-only") {
-		t.Fatalf("HTML dashboard rendered Apply button for non-applicable proposal!")
+	var sqlFixed, ciFixed int
+	for _, rh := range lm.RuleHealth {
+		if rh.RuleID == "SQL_DESTRUCTIVE_DROP" {
+			sqlFixed = rh.FixedInNextCommit
+		}
+		if rh.RuleID == "TEST_DELETED" {
+			ciFixed = rh.FixedInNextCommit
+		}
 	}
-	if !strings.Contains(string(rawHTML), "loup tune --apply auto-ok") {
-		t.Fatalf("HTML dashboard missing Apply button for applicable proposal!")
+	if sqlFixed != 1 {
+		t.Fatalf("expected local check fix loop on same HEAD SHA to credit SQL_DESTRUCTIVE_DROP FixedInNextCommit=1, got %d", sqlFixed)
+	}
+	if ciFixed != 0 {
+		t.Fatalf("expected same-SHA CI re-run NOT to credit FixedInNextCommit, got %d", ciFixed)
 	}
 }

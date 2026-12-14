@@ -1,0 +1,444 @@
+package digest
+
+import (
+	"cmp"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// ClassifyCommand partitions wrapped commands into dual modes:
+//   - "compact": exit-0 informational commands (`git status/diff/log/show`, `gh pr/issue/run`, `ls/tree/find`, `rg/grep`, `docker ps/logs`, `kubectl get/logs`)
+//   - "gate": test/build/lint/typecheck commands (exit-0 -> 1-line PASS, non-zero -> structured Repair Brief)
+//
+// Also returns a normalized `cmdClass` string for `loup stats --gain` and `loup wrap discover`.
+func ClassifyCommand(args []string) (mode string, cmdClass string) {
+	if len(args) == 0 {
+		return "gate", "unknown"
+	}
+	base0 := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.Trim(args[0], `"'`))), ".exe")
+	sub1 := ""
+	sub2 := ""
+	for i := 1; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		if strings.HasPrefix(tok, "-") {
+			// Skip value for git -C/-c
+			if base0 == "git" && (tok == "-C" || tok == "-c") && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if sub1 == "" {
+			sub1 = strings.ToLower(tok)
+		} else if sub2 == "" {
+			sub2 = strings.ToLower(tok)
+			break
+		}
+	}
+
+	cmdClass = base0
+	if sub1 != "" {
+		cmdClass = base0 + " " + sub1
+	}
+
+	switch base0 {
+	case "git":
+		switch sub1 {
+		case "status", "diff", "log", "show":
+			return "compact", "git " + sub1
+		}
+	case "gh":
+		switch sub1 {
+		case "pr", "issue", "run":
+			if sub2 != "" {
+				return "compact", "gh " + sub1 + " " + sub2
+			}
+			return "compact", "gh " + sub1
+		}
+	case "ls", "dir", "tree", "find", "rg", "grep":
+		return "compact", base0
+	case "docker":
+		switch sub1 {
+		case "ps", "logs":
+			return "compact", "docker " + sub1
+		}
+	case "kubectl":
+		switch sub1 {
+		case "get", "logs":
+			return "compact", "kubectl " + sub1
+		}
+	}
+	return "gate", cmdClass
+}
+
+// IsSecretBearingCommand returns true for commands whose stdout is likely to contain credentials,
+// tokens, or private env vars — these are hard-exempt from local zstd tee storage AND auto-wrap!
+func IsSecretBearingCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	base0 := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.Trim(args[0], `"'`))), ".exe")
+	switch base0 {
+	case "env", "printenv", "export", "set", "vault", "op", "gpg", "gpg2", "ssh-keygen", "pass", "security":
+		return true
+	}
+	joined := strings.ToLower(strings.Join(args, " "))
+	for _, needle := range []string{
+		"secretsmanager", "get-secret-value", "get-parameter", "ssm get",
+		"get secret", "get secrets", "auth token", "print-access-token",
+		"credentials", "id_rsa", "id_ed25519", ".pem", ".key",
+	} {
+		if strings.Contains(joined, needle) {
+			return true
+		}
+	}
+	for _, a := range args[1:] {
+		la := strings.ToLower(filepath.Base(strings.Trim(a, `"'`)))
+		if la == ".env" || strings.HasPrefix(la, ".env.") {
+			return true
+		}
+	}
+	return false
+}
+
+// CompactStream compacts exit-0 informational command output deterministically while preserving
+// all actionable file paths, symbols, headers, and error hints within `budgetTokens`.
+func CompactStream(args []string, raw []byte, budgetTokens int, filters []WrapFilter) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	mode, cmdClass := ClassifyCommand(args)
+	maxChars := max(800, cmp.Or(budgetTokens, 2000)*4)
+
+	text := ansiRe.ReplaceAllString(string(raw), "")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+
+	// 1. Apply matching declarative WrapFilters first (if any).
+	if matched, outLines := applyWrapFilters(cmdClass, strings.Join(args, " "), lines, filters); matched {
+		res := capCompactOutput(outLines, maxChars)
+		return res, true
+	}
+
+	if mode != "compact" {
+		return "", false
+	}
+
+	var out []string
+	switch {
+	case cmdClass == "git status":
+		out = compactGitStatus(lines)
+	case cmdClass == "git diff" || cmdClass == "git show":
+		out = compactGitDiff(lines)
+	case cmdClass == "git log":
+		out = compactGitLog(lines)
+	case strings.HasPrefix(cmdClass, "gh "):
+		out = compactGHOutput(lines)
+	case cmdClass == "ls" || cmdClass == "dir" || cmdClass == "tree" || cmdClass == "find":
+		out = compactFileListing(lines)
+	case cmdClass == "rg" || cmdClass == "grep":
+		out = compactGrepOutput(lines)
+	case strings.HasPrefix(cmdClass, "docker ") || strings.HasPrefix(cmdClass, "kubectl "):
+		out = compactDedupLogs(lines)
+	default:
+		out = compactDedupLogs(lines)
+	}
+
+	if len(out) == 0 {
+		return "", false
+	}
+	return capCompactOutput(out, maxChars), true
+}
+
+func compactGitStatus(lines []string) []string {
+	var branch string
+	var staged, unstaged, untracked []string
+	section := ""
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "(use \"git ") || strings.HasPrefix(t, "no changes added") {
+			continue
+		}
+		if strings.HasPrefix(t, "On branch ") || strings.HasPrefix(t, "HEAD detached") || strings.HasPrefix(t, "## ") {
+			branch = t
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "Changes to be committed:"):
+			section = "staged"
+			continue
+		case strings.HasPrefix(t, "Changes not staged for commit:"):
+			section = "unstaged"
+			continue
+		case strings.HasPrefix(t, "Untracked files:"):
+			section = "untracked"
+			continue
+		}
+		// Short porcelain lines (` M foo.go`, `?? bar.go`)
+		if len(ln) >= 3 && ln[2] == ' ' && section == "" {
+			code := ln[:2]
+			p := strings.TrimSpace(ln[3:])
+			if code == "??" {
+				untracked = append(untracked, p)
+			} else if code[0] != ' ' {
+				staged = append(staged, strings.TrimSpace(code)+" "+p)
+			} else {
+				unstaged = append(unstaged, strings.TrimSpace(code)+" "+p)
+			}
+			continue
+		}
+		switch section {
+		case "staged":
+			staged = append(staged, t)
+		case "unstaged":
+			unstaged = append(unstaged, t)
+		case "untracked":
+			untracked = append(untracked, t)
+		}
+	}
+	var out []string
+	if branch != "" {
+		out = append(out, branch)
+	}
+	if len(staged)+len(unstaged)+len(untracked) == 0 {
+		return lines
+	}
+	out = append(out, fmt.Sprintf("summary: staged=%d unstaged=%d untracked=%d", len(staged), len(unstaged), len(untracked)))
+	emitGroup := func(hdr string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		out = append(out, hdr+":")
+		limit := min(len(items), 30)
+		for _, it := range items[:limit] {
+			out = append(out, "  "+it)
+		}
+		if len(items) > limit {
+			out = append(out, fmt.Sprintf("  ... (+%d more)", len(items)-limit))
+		}
+	}
+	emitGroup("staged", staged)
+	emitGroup("unstaged", unstaged)
+	emitGroup("untracked", untracked)
+	return out
+}
+
+func compactGitDiff(lines []string) []string {
+	var out []string
+	contextStreak := 0
+	for _, ln := range lines {
+		switch {
+		case strings.HasPrefix(ln, "diff --git ") || strings.HasPrefix(ln, "commit ") || strings.HasPrefix(ln, "Author:") || strings.HasPrefix(ln, "Date:"):
+			contextStreak = 0
+			out = append(out, ln)
+		case strings.HasPrefix(ln, "index ") || strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "+++ "):
+			// Skip boilerplate index hashes, keep --- / +++ only for renames/deletes
+			if strings.HasPrefix(ln, "index ") {
+				continue
+			}
+			out = append(out, ln)
+		case strings.HasPrefix(ln, "@@ ") || strings.HasPrefix(ln, "+") || strings.HasPrefix(ln, "-"):
+			contextStreak = 0
+			out = append(out, ln)
+		default:
+			// Keep at most 1 surrounding context line per hunk to slash token waste!
+			contextStreak++
+			if contextStreak <= 1 && strings.TrimSpace(ln) != "" {
+				out = append(out, ln)
+			}
+		}
+	}
+	return out
+}
+
+func compactGitLog(lines []string) []string {
+	var out []string
+	var sha, author, date, subj string
+	flush := func() {
+		if sha == "" {
+			return
+		}
+		short := sha
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		out = append(out, fmt.Sprintf("%s %s (%s, %s)", short, strings.TrimSpace(subj), strings.TrimSpace(author), strings.TrimSpace(date)))
+		sha, author, date, subj = "", "", "", ""
+	}
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "commit ") {
+			flush()
+			sha = strings.TrimSpace(strings.TrimPrefix(ln, "commit "))
+			continue
+		}
+		if sha != "" {
+			if strings.HasPrefix(ln, "Author:") {
+				author = strings.TrimSpace(strings.TrimPrefix(ln, "Author:"))
+				if idx := strings.IndexByte(author, '<'); idx > 0 {
+					author = strings.TrimSpace(author[:idx])
+				}
+			} else if strings.HasPrefix(ln, "Date:") {
+				date = strings.TrimSpace(strings.TrimPrefix(ln, "Date:"))
+			} else if subj == "" && strings.TrimSpace(ln) != "" {
+				subj = strings.TrimSpace(ln)
+			}
+		} else if strings.TrimSpace(ln) != "" {
+			// Already `--oneline` format
+			out = append(out, strings.TrimSpace(ln))
+		}
+	}
+	flush()
+	if len(out) > 40 {
+		rem := len(out) - 40
+		out = append(out[:40], fmt.Sprintf("... (+%d older commits)", rem))
+	}
+	return out
+}
+
+func compactGHOutput(lines []string) []string {
+	var out []string
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "Showing ") || strings.HasPrefix(t, "View this ") {
+			continue
+		}
+		out = append(out, ln)
+	}
+	return compactDedupLogs(out)
+}
+
+func compactFileListing(lines []string) []string {
+	if len(lines) <= 45 {
+		return lines
+	}
+	byDir := make(map[string][]string)
+	var dirs []string
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			continue
+		}
+		norm := strings.ReplaceAll(t, `\`, "/")
+		d := filepath.ToSlash(filepath.Dir(norm))
+		if _, ok := byDir[d]; !ok {
+			dirs = append(dirs, d)
+		}
+		byDir[d] = append(byDir[d], filepath.Base(norm))
+	}
+	slices.Sort(dirs)
+	out := []string{fmt.Sprintf("listing summary: %d entries across %d director(y/ies)", len(lines), len(dirs))}
+	for _, d := range dirs[:min(len(dirs), 35)] {
+		files := byDir[d]
+		sample := files[:min(len(files), 5)]
+		suffix := ""
+		if len(files) > 5 {
+			suffix = fmt.Sprintf(" (+%d more)", len(files)-5)
+		}
+		out = append(out, fmt.Sprintf("  %s/ (%d): %s%s", d, len(files), strings.Join(sample, ", "), suffix))
+	}
+	if len(dirs) > 35 {
+		out = append(out, fmt.Sprintf("  ... (+%d more directories)", len(dirs)-35))
+	}
+	return out
+}
+
+var grepLineRe = regexp.MustCompile(`^([^:\s][^:]*):(\d+):(.*)$`)
+
+func compactGrepOutput(lines []string) []string {
+	if len(lines) <= 40 {
+		return lines
+	}
+	type match struct {
+		line string
+		text string
+	}
+	byFile := make(map[string][]match)
+	var order []string
+	var other []string
+	for _, ln := range lines {
+		if m := grepLineRe.FindStringSubmatch(ln); len(m) == 4 {
+			fp := m[1]
+			if _, ok := byFile[fp]; !ok {
+				order = append(order, fp)
+			}
+			byFile[fp] = append(byFile[fp], match{line: m[2], text: strings.TrimSpace(m[3])})
+		} else if strings.TrimSpace(ln) != "" {
+			other = append(other, ln)
+		}
+	}
+	if len(order) == 0 {
+		return compactDedupLogs(lines)
+	}
+	out := []string{fmt.Sprintf("matches: %d lines across %d file(s)", len(lines), len(order))}
+	for _, fp := range order[:min(len(order), 30)] {
+		ms := byFile[fp]
+		out = append(out, fmt.Sprintf("%s (%d):", fp, len(ms)))
+		for _, m := range ms[:min(len(ms), 5)] {
+			txt := m.text
+			if runes := []rune(txt); len(runes) > 120 {
+				txt = string(runes[:119]) + "…"
+			}
+			out = append(out, fmt.Sprintf("  L%s: %s", m.line, txt))
+		}
+		if len(ms) > 5 {
+			out = append(out, fmt.Sprintf("  ... (+%d more matches in file)", len(ms)-5))
+		}
+	}
+	if len(order) > 30 {
+		out = append(out, fmt.Sprintf("... (+%d more files)", len(order)-30))
+	}
+	if len(other) > 0 && len(other) <= 5 {
+		out = append(out, other...)
+	}
+	return out
+}
+
+func compactDedupLogs(lines []string) []string {
+	var out []string
+	var prev string
+	repeat := 0
+	flush := func() {
+		if prev == "" {
+			return
+		}
+		if repeat > 1 {
+			out = append(out, fmt.Sprintf("%s  (x%d)", prev, repeat))
+		} else {
+			out = append(out, prev)
+		}
+		prev = ""
+		repeat = 0
+	}
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		if ln == prev {
+			repeat++
+			continue
+		}
+		flush()
+		prev = ln
+		repeat = 1
+	}
+	flush()
+	return out
+}
+
+func capCompactOutput(lines []string, maxChars int) string {
+	var b strings.Builder
+	written := 0
+	for i, ln := range lines {
+		if b.Len()+len(ln)+1 > maxChars {
+			fmt.Fprintf(&b, "... (+%d lines omitted to stay within token budget)\n", len(lines)-i)
+			break
+		}
+		b.WriteString(ln)
+		b.WriteByte('\n')
+		written++
+	}
+	_ = written
+	return b.String()
+}

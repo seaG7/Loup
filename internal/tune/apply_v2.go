@@ -182,7 +182,8 @@ func inferSharedFoundationBoundaries(g *graph.Graph, activeRules []model.RuleSpe
 			continue
 		}
 		id := "boundary-foundation-" + slug(f)
-		sampleTarget := validImps[0] + "/x.go"
+		sampleExt, stdlibImp := inferPrimaryExtAndStdlib(g)
+		sampleTarget := validImps[0] + "/x" + sampleExt
 		out = append(out, model.TuningProposal{
 			ID:         id,
 			Kind:       "add_boundary",
@@ -208,14 +209,14 @@ func inferSharedFoundationBoundaries(g *graph.Graph, activeRules []model.RuleSpe
 				Tests: []model.RuleTestFixture{
 					{
 						Name:        "blocks_foundation_importing_caller",
-						FromFile:    f + "/sample.go",
+						FromFile:    f + "/sample" + sampleExt,
 						Imports:     []string{sampleTarget},
 						ShouldMatch: true,
 					},
 					{
 						Name:        "allows_foundation_stdlib",
-						FromFile:    f + "/sample.go",
-						Imports:     []string{"fmt"},
+						FromFile:    f + "/sample" + sampleExt,
+						Imports:     []string{stdlibImp},
 						ShouldMatch: false,
 					},
 				},
@@ -224,6 +225,41 @@ func inferSharedFoundationBoundaries(g *graph.Graph, activeRules []model.RuleSpe
 		})
 	}
 	return out
+}
+
+func inferPrimaryExtAndStdlib(g *graph.Graph) (ext, stdlib string) {
+	if g == nil {
+		return ".go", "fmt"
+	}
+	counts := make(map[string]int)
+	for _, n := range g.Nodes {
+		if n.Kind != model.NodeFile || n.File == "" {
+			continue
+		}
+		e := strings.ToLower(filepath.Ext(n.File))
+		switch e {
+		case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs":
+			counts[e]++
+		}
+	}
+	bestExt := ".go"
+	bestCnt := 0
+	for e, c := range counts {
+		if c > bestCnt || (c == bestCnt && e < bestExt) {
+			bestCnt = c
+			bestExt = e
+		}
+	}
+	switch bestExt {
+	case ".ts", ".tsx", ".js", ".jsx":
+		return ".ts", "node:path"
+	case ".py":
+		return ".py", "os"
+	case ".rs":
+		return ".rs", "std::fmt"
+	default:
+		return ".go", "fmt"
+	}
 }
 
 func ruleMatchesZeroFiles(r model.RuleSpec, workingFiles []string) bool {

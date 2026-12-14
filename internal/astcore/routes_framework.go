@@ -1,0 +1,165 @@
+package astcore
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var (
+	nestControllerRe  = regexp.MustCompile(`@Controller\s*\(\s*['"]([^'"]*)['"]\s*\)`)
+	nestVerbRe        = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
+	honoRouteRe       = regexp.MustCompile(`\b(?:app|hono|api|router|route|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `]*)['"` + "`" + `]`)
+	springBaseRe      = regexp.MustCompile(`@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"`)
+	springVerbRe      = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:(?:value|path)\s*=\s*)?(?:"([^"]*)")?\s*\)`)
+	aspnetRouteRe     = regexp.MustCompile(`\[Route\s*\(\s*"([^"]*)"\s*\)\s*\]`)
+	aspnetVerbRe      = regexp.MustCompile(`\[Http(Get|Post|Put|Patch|Delete|Head|Options)(?:\s*\(\s*"([^"]*)"\s*\))?\s*\]`)
+	aspnetMinimalRe   = regexp.MustCompile(`\.\s*Map(Get|Post|Put|Patch|Delete|Methods)\s*\(\s*"(/[^"]*)"`)
+	nextAppRoutePathRe = regexp.MustCompile(`(?:^|/)app/(.+)/route\.(?:[cm]?[jt]sx?)$`)
+)
+
+// extractFrameworkRoutes supplements built-in and universal AST parsers with modern web framework route
+// conventions (Next.js App Router, NestJS, Hono, Java Spring, C# ASP.NET) without bloating ts_parser.go.
+func extractFrameworkRoutes(ff *FileFacts, src []byte) {
+	if ff == nil || len(src) == 0 || IsTestFile(ff.Path) {
+		return
+	}
+	seen := make(map[string]bool, len(ff.Routes)+8)
+	for _, r := range ff.Routes {
+		seen[strings.ToUpper(r.Method)+" "+r.Path] = true
+	}
+	addRoute := func(method, routePath string, line int) {
+		method = strings.ToUpper(strings.TrimSpace(method))
+		routePath = normalizeFrameworkRoutePath(routePath)
+		if routePath == "" || !strings.HasPrefix(routePath, "/") {
+			return
+		}
+		key := method + " " + routePath
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		ff.Routes = append(ff.Routes, RouteDecl{Method: method, Path: routePath, Line: line})
+	}
+
+	normPath := strings.ReplaceAll(filepath.ToSlash(ff.Path), `\`, "/")
+	lines := strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n")
+
+	switch ff.Lang {
+	case LangTypeScript, LangTSX, LangJavaScript:
+		// 1. Next.js App Router (`app/api/**/route.{ts,js}`): exported GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS
+		if m := nextAppRoutePathRe.FindStringSubmatch(normPath); len(m) >= 2 {
+			routePath := "/" + strings.TrimPrefix(m[1], "/")
+			for _, sym := range ff.Symbols {
+				if !sym.Exported {
+					continue
+				}
+				switch sym.Name {
+				case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
+					addRoute(sym.Name, routePath, sym.StartLine)
+				}
+			}
+		}
+		// 2. NestJS (`@Controller('users')` + `@Get(':id')`) & Hono (`hono.get('/health', ...)`)
+		ctrlBase := ""
+		for i, raw := range lines {
+			code := stripFrameworkLineComment(ff.Lang, raw)
+			if cm := nestControllerRe.FindStringSubmatch(code); len(cm) >= 2 {
+				ctrlBase = cm[1]
+			}
+			if vm := nestVerbRe.FindStringSubmatch(code); len(vm) >= 2 {
+				sub := ""
+				if len(vm) >= 3 {
+					sub = vm[2]
+				}
+				addRoute(vm[1], joinRoutePaths(ctrlBase, sub), i+1)
+			}
+			for _, hm := range honoRouteRe.FindAllStringSubmatch(code, -1) {
+				if len(hm) >= 3 {
+					addRoute(hm[1], hm[2], i+1)
+				}
+			}
+		}
+
+	case "java", "kotlin":
+		base := ""
+		for i, raw := range lines {
+			code := stripFrameworkLineComment(ff.Lang, raw)
+			if bm := springBaseRe.FindStringSubmatch(code); len(bm) >= 2 {
+				if base == "" {
+					base = bm[1]
+				} else {
+					addRoute("ANY", joinRoutePaths(base, bm[1]), i+1)
+				}
+			}
+			if vm := springVerbRe.FindStringSubmatch(code); len(vm) >= 2 {
+				sub := ""
+				if len(vm) >= 3 {
+					sub = vm[2]
+				}
+				addRoute(vm[1], joinRoutePaths(base, sub), i+1)
+			}
+		}
+
+	case "c_sharp", "csharp":
+		base := ""
+		for i, raw := range lines {
+			code := stripFrameworkLineComment(ff.Lang, raw)
+			if bm := aspnetRouteRe.FindStringSubmatch(code); len(bm) >= 2 {
+				base = bm[1]
+			}
+			if vm := aspnetVerbRe.FindStringSubmatch(code); len(vm) >= 2 {
+				sub := ""
+				if len(vm) >= 3 {
+					sub = vm[2]
+				}
+				addRoute(vm[1], joinRoutePaths(base, sub), i+1)
+			}
+			for _, mm := range aspnetMinimalRe.FindAllStringSubmatch(code, -1) {
+				if len(mm) >= 3 {
+					meth := mm[1]
+					if strings.EqualFold(meth, "Methods") {
+						meth = "ANY"
+					}
+					addRoute(meth, mm[2], i+1)
+				}
+			}
+		}
+	}
+}
+
+func joinRoutePaths(base, sub string) string {
+	b := strings.Trim(strings.TrimSpace(base), "/")
+	s := strings.Trim(strings.TrimSpace(sub), "/")
+	switch {
+	case b == "" && s == "":
+		return "/"
+	case b == "":
+		return "/" + s
+	case s == "":
+		return "/" + b
+	default:
+		return "/" + b + "/" + s
+	}
+}
+
+func normalizeFrameworkRoutePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	return p
+}
+
+func stripFrameworkLineComment(lang Language, line string) string {
+	if tail := findLineCommentTail(lang, line); tail != "" {
+		return line[:len(line)-len(tail)]
+	}
+	return line
+}

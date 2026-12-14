@@ -37,6 +37,12 @@ const (
 // shell pipes/redirects, watch/interactive modes, machine-readable JSON/JUnit output, benchmarks/fuzz/coverage,
 // or single-test verbose debug flags!
 func AutoWrapCommand(cmdStr, agent string, lookPath func(string) (string, error)) (string, bool) {
+	return AutoWrapCommandWithRepo(context.Background(), nil, cmdStr, agent, lookPath)
+}
+
+// AutoWrapCommandWithRepo wraps bare allowlisted runners, safe `cd <dir> && <allowlisted>` RHS,
+// and clean-vs-HEAD `./gradlew` / `./mvnw` wrappers while hard-exempting secret-bearing commands.
+func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, agent string, lookPath func(string) (string, error)) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
 	case "claude", "opencode":
 	default:
@@ -49,17 +55,37 @@ func AutoWrapCommand(cmdStr, agent string, lookPath func(string) (string, error)
 	if trimmed == "" {
 		return "", false
 	}
-	// Never wrap compound shell pipelines, redirects, subshells, or multi-line scripts!
-	if strings.ContainsAny(trimmed, "|&;><`\n\r") || strings.Contains(trimmed, "$(") {
+
+	// Support safe `cd <dir> && <allowlisted>` RHS wrapping (validated via POSIX tokenizer with zero expansions!).
+	cdPrefix := ""
+	cdDir := ""
+	targetCmd := trimmed
+	if strings.Contains(trimmed, "&&") {
+		var ok bool
+		cdPrefix, cdDir, targetCmd, ok = parseSafeCDCompound(trimmed)
+		if !ok {
+			return "", false
+		}
+	}
+
+	// Never wrap compound shell pipelines, redirects, subshells, expansions ($VAR), or multi-line scripts!
+	if strings.ContainsAny(targetCmd, "|&;><`\n\r(){}$") {
+		return "", false
+	}
+	segs := tokenizePOSIXShell(targetCmd)
+	if len(segs) != 1 || segs[0].hasExpansion || segs[0].hasRedir || segs[0].hasSubprocess {
 		return "", false
 	}
 
-	fields := strings.Fields(trimmed)
+	fields := strings.Fields(targetCmd)
 	if len(fields) == 0 {
 		return "", false
 	}
 	base0 := strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`)))
 	if base0 == "loup" || base0 == "loup.exe" {
+		return "", false
+	}
+	if isSecretBearingShellArgs(fields) {
 		return "", false
 	}
 
@@ -102,14 +128,89 @@ func AutoWrapCommand(cmdStr, agent string, lookPath func(string) (string, error)
 		return "", false // Preserve t.Log / println output when debugging a single filtered test!
 	}
 
-	if !isAllowlistedNoisyRunner(fields) {
+	if !isAllowlistedNoisyRunnerWithRepo(ctx, repo, cdDir, fields) {
 		return "", false
 	}
-	return "loup wrap -- " + trimmed, true
+	if cdPrefix != "" {
+		return cdPrefix + " && loup wrap -- " + targetCmd, true
+	}
+	return "loup wrap -- " + targetCmd, true
+}
+
+func isSecretBearingShellArgs(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	base0 := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`))), ".exe")
+	switch base0 {
+	case "env", "printenv", "export", "set", "vault", "op", "gpg", "ssh-keygen", "pass", "security":
+		return true
+	}
+	joined := strings.ToLower(strings.Join(fields, " "))
+	for _, needle := range []string{"secretsmanager", "get-secret", "get secret", "auth token", "credentials", ".env"} {
+		if strings.Contains(joined, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowlistedNoisyRunnerWithRepo(ctx context.Context, repo *gitrepo.Repo, cdDir string, fields []string) bool {
+	raw0 := strings.Trim(fields[0], `"'`)
+	// Allow clean-vs-HEAD `./gradlew` / `./mvnw` strictly when resolved inside repo.TopLevel
+	// (respecting cdDir / cwd!) AND verified symlink-safe via repo.ReadWorkingFile vs HEAD!
+	if (raw0 == "./gradlew" || raw0 == "./mvnw") && repo != nil {
+		wrapperName := strings.TrimPrefix(raw0, "./")
+		execDir := repo.TopLevel
+		if cwd, err := os.Getwd(); err == nil && cwd != "" {
+			if gitrepo.ToRepoRel(repo.TopLevel, cwd) != "" {
+				execDir = cwd
+			}
+		}
+		if cdDir != "" {
+			if filepath.IsAbs(cdDir) {
+				execDir = filepath.Clean(cdDir)
+			} else {
+				execDir = filepath.Clean(filepath.Join(execDir, cdDir))
+			}
+		}
+		resolvedRel := gitrepo.ToRepoRel(repo.TopLevel, filepath.Join(execDir, wrapperName))
+		if resolvedRel == "" {
+			return false // Outside repository root -> refuse!
+		}
+		if isFileCleanVsHead(ctx, repo, resolvedRel) {
+			cmd1 := ""
+			if len(fields) >= 2 {
+				cmd1 = strings.ToLower(strings.Trim(fields[1], `"'`))
+			}
+			return cmd1 == "test" || cmd1 == "check" || cmd1 == "build" || cmd1 == "verify"
+		}
+		return false
+	}
+	return isAllowlistedNoisyRunner(fields)
+}
+
+func isFileCleanVsHead(ctx context.Context, repo *gitrepo.Repo, rel string) bool {
+	headBytes, err := repo.ShowFile(ctx, "HEAD", rel)
+	if err != nil || len(headBytes) == 0 {
+		return false
+	}
+	// Confined symlink-safe read via repo.ReadWorkingFile (os.OpenRoot)
+	diskBytes, err := repo.ReadWorkingFile(rel)
+	if err != nil {
+		return false
+	}
+	return string(gitrepo.NormalizeLF(headBytes)) == string(diskBytes)
 }
 
 func isAllowlistedNoisyRunner(fields []string) bool {
-	cmd0 := strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`)))
+	raw0 := strings.Trim(fields[0], `"'`)
+	// SECURITY: Strictly reject path-qualified binaries (`./pytest`, `/tmp/evil/go`, `C:\evil\go.exe`)!
+	// Only bare PATH-resolved executables may ever be auto-wrapped!
+	if strings.ContainsAny(raw0, `/\`) {
+		return false
+	}
+	cmd0 := strings.TrimSuffix(strings.ToLower(raw0), ".exe")
 	cmd1 := ""
 	if len(fields) >= 2 {
 		cmd1 = strings.ToLower(strings.Trim(fields[1], `"'`))
@@ -121,28 +222,32 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 
 	switch cmd0 {
 	case "go":
-		return cmd1 == "test" || cmd1 == "build"
+		return cmd1 == "test" || cmd1 == "build" || cmd1 == "vet"
 	case "vitest":
 		// Bare `vitest` starts interactive watch mode outside CI and would hang under `loup wrap`!
 		return hasVitestRunArg(fields[1:])
-	case "pytest", "jest", "tsc", "rspec":
+	case "pytest", "jest", "tsc", "rspec", "eslint", "biome", "ruff", "golangci-lint", "mypy", "pyright":
 		return true
 	case "python", "python3":
-		return cmd1 == "-m" && cmd2 == "pytest"
+		return cmd1 == "-m" && (cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "ruff" || cmd2 == "unittest")
 	case "uv":
-		return cmd1 == "run" && cmd2 == "pytest"
+		return cmd1 == "run" && (cmd2 == "pytest" || cmd2 == "ruff" || cmd2 == "mypy" || cmd2 == "pyright")
 	case "npx":
 		if cmd1 == "vitest" {
 			return hasVitestRunArg(fields[2:])
 		}
-		return cmd1 == "jest" || cmd1 == "tsc"
+		return cmd1 == "jest" || cmd1 == "tsc" || cmd1 == "eslint" || cmd1 == "biome"
+	case "bun":
+		return cmd1 == "test" || (cmd1 == "run" && (cmd2 == "test" || cmd2 == "build" || cmd2 == "lint" || cmd2 == "typecheck"))
+	case "dotnet":
+		return cmd1 == "test" || cmd1 == "build"
 	case "npm":
 		return cmd1 == "test" || (cmd1 == "run" && (cmd2 == "test" || cmd2 == "build" || cmd2 == "lint" || cmd2 == "typecheck"))
 	case "pnpm", "yarn":
 		return cmd1 == "test" || cmd1 == "build" || cmd1 == "lint" || cmd1 == "typecheck"
 	case "cargo":
 		return cmd1 == "test" || cmd1 == "clippy" || cmd1 == "check" || cmd1 == "build"
-	case "mvn", "gradle", "gradlew":
+	case "mvn", "gradle":
 		return cmd1 == "test" || cmd1 == "check"
 	case "bundle":
 		return cmd1 == "exec" && cmd2 == "rspec"
@@ -160,15 +265,32 @@ func hasVitestRunArg(args []string) bool {
 	return false
 }
 
-// buildPreAutoWrapJSON formats Claude/OpenCode PreToolUse updatedInput JSON WITHOUT permissionDecision!
-func buildPreAutoWrapJSON(wrappedCmd string) string {
+// buildPreAutoWrapJSON formats Claude/OpenCode PreToolUse updatedInput JSON.
+// Preserves all sibling tool_input fields (timeout, description, etc.).
+// For Claude Code, Claude ignores updatedInput unless permissionDecision is present:
+// Wave 12 defaults to "ask" (preserving human approval!) and emits "allow" ONLY when allowAuto == true.
+func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent string, allowAuto bool) string {
+	updated := make(map[string]any, len(origInput)+1)
+	for k, v := range origInput {
+		updated[k] = v
+	}
+	updated["command"] = wrappedCmd
+
+	hookOut := map[string]any{
+		"hookEventName": "PreToolUse",
+		"updatedInput":  updated,
+	}
+	if strings.EqualFold(strings.TrimSpace(agent), "claude") {
+		if allowAuto {
+			hookOut["permissionDecision"] = "allow"
+			hookOut["permissionDecisionReason"] = "loup auto-wrap (explicitly enabled via hooks.auto_wrap_allow)"
+		} else {
+			hookOut["permissionDecision"] = "ask"
+			hookOut["permissionDecisionReason"] = "loup auto-wrap (allowlisted test/build/lint runner)"
+		}
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"hookSpecificOutput": map[string]any{
-			"hookEventName": "PreToolUse",
-			"updatedInput": map[string]any{
-				"command": wrappedCmd,
-			},
-		},
+		"hookSpecificOutput": hookOut,
 	})
 	return string(payload)
 }
@@ -183,7 +305,7 @@ func buildHookAdditionalContextJSON(eventName, text string) string {
 	return string(payload)
 }
 
-// loadHeadRules loads `.loup/rules/*.toml` strictly from committed HEAD (never untrusted working tree!).
+// loadHeadRules loads `.loup/rules/*.toml` strictly from committed HEAD in a single BatchShowFiles call!
 func loadHeadRules(ctx context.Context, repo *gitrepo.Repo) []model.RuleSpec {
 	if repo == nil {
 		return nil
@@ -192,132 +314,188 @@ func loadHeadRules(ctx context.Context, repo *gitrepo.Repo) []model.RuleSpec {
 	if err != nil || len(files) == 0 {
 		return nil
 	}
-	var out []model.RuleSpec
+	var tomlFiles []string
+	var specs []string
 	for _, rel := range files {
-		if !strings.HasSuffix(strings.ToLower(rel), ".toml") {
+		if strings.HasSuffix(strings.ToLower(rel), ".toml") {
+			tomlFiles = append(tomlFiles, rel)
+			specs = append(specs, "HEAD:"+rel)
+		}
+	}
+	if len(tomlFiles) == 0 {
+		return nil
+	}
+	blobs, bErr := repo.BatchShowFiles(ctx, specs)
+	var out []model.RuleSpec
+	for _, rel := range tomlFiles {
+		var raw []byte
+		if bErr == nil && blobs != nil {
+			raw = blobs["HEAD:"+rel]
+		} else {
+			raw, _ = repo.ShowFile(ctx, "HEAD", rel)
+		}
+		if len(raw) == 0 || hasUnsafePromptRunes(raw) {
 			continue
 		}
-		raw, err := repo.ShowFile(ctx, "HEAD", rel)
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		specs, err := rules.ParseBytes(rel, raw)
+		parsed, err := rules.ParseBytes(rel, raw)
 		if err != nil {
 			continue
 		}
-		out = append(out, specs...)
+		out = append(out, parsed...)
 	}
 	return out
 }
 
-// buildPreEditJITContext locates concise matching HEAD doc invariants & HEAD rules for relPath (<= 250 tokens),
-// deduplicated per-(session, path) via race-free marker files checked BEFORE any repo scan!
-func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, ev Event, relPath string) string {
+// buildPreEditJITContext locates concise matching HEAD KBNotes (YAML applies_to + status gating)
+// and HEAD rules for relPath (<= 250 tokens), served from a HEAD-SHA-keyed cache and deduplicated
+// per-(session, path). Wave 12: strictly SILENT unless at least 1 active KB note or custom rule matches!
+func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, kbDirs []string, ev Event, relPath string) string {
 	if repo == nil || relPath == "" {
 		return ""
 	}
 	now := time.Now().UTC()
-	sessionKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel+":"+repo.CurrentBranch(ctx))
+	// Unified session key shared with HandlePreCompact/HandleSessionStart (ZERO git rev-parse fork!).
+	sessionKey := resolveHookSessionKey(repo, ev)
 	markerPath := hookSeenMarkerPath(repo.CacheDir(), sessionKey, relPath)
 	if isHookSeenFresh(markerPath, now) {
 		return "" // <0.2ms fast-path skip on repeat edits in the same session!
 	}
 
-	// Read strictly from committed HEAD to eliminate symlink leaks and working-tree prompt injection!
-	headFiles, err := repo.ListTreeFiles(ctx, "HEAD", "")
-	if err != nil {
-		return ""
-	}
 	dom := graph.InferDomain(relPath)
+	headNotes, headRules, headMem := loadHeadJITCache(ctx, repo, kbDirs)
 
-	var matched []model.DocSection
-	docCount := 0
-	for _, hf := range headFiles {
-		l := strings.ToLower(hf)
-		if !strings.HasSuffix(l, ".md") || docindex.IsExcludedDocPath(hf) {
-			continue
-		}
-		docCount++
-		if docCount > maxJITDocFiles {
-			break
-		}
-		raw, rErr := repo.ShowFile(ctx, "HEAD", hf)
-		if rErr != nil || len(raw) == 0 || len(raw) > maxJITDocBytes || hasUnsafePromptRunes(raw) {
-			continue
-		}
-		for _, sec := range docindex.ParseMarkdown(hf, raw) {
-			if docSectionAppliesToPath(sec, relPath, dom) {
-				matched = append(matched, sec)
-			}
+	var matchedKB []model.KBNote
+	for _, note := range headNotes {
+		if kbNoteAppliesToPath(note, relPath, dom) {
+			matchedKB = append(matchedKB, note)
 		}
 	}
-
 	var matchedRules []model.RuleSpec
-	for _, r := range loadHeadRules(ctx, repo) {
+	for _, r := range headRules {
 		if len(r.Scope) > 0 && rules.MatchAnyGlob(r.Scope, relPath) {
 			matchedRules = append(matchedRules, r)
 		}
 	}
-	pairedTests := graph.FindPairedTests(nil, nil, headFiles, []string{relPath})
+	var matchedMem []headMemoryEntry
+	for _, m := range headMem {
+		if graph.MatchGlobPath(m.Scope, relPath) || relPath == m.Scope || strings.HasPrefix(relPath, strings.TrimSuffix(m.Scope, "/")+"/") || dom == m.Scope {
+			matchedMem = append(matchedMem, m)
+		}
+	}
+	// Strictly HEAD-trusted code-anchored `// loup:invariant:` comments (zero-parser fast scan!).
+	var codeInvs []string
+	if headRaw, err := repo.ShowFile(ctx, "HEAD", relPath); err == nil && len(headRaw) > 0 && len(headRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(headRaw) {
+		for _, inv := range astcore.ExtractInvariantsRaw(relPath, headRaw) {
+			if len(codeInvs) >= 3 {
+				break
+			}
+			codeInvs = append(codeInvs, firstMeaningfulLines(inv.Text, 160))
+		}
+	}
+
+	// <0.5ms precomputed jit-index.json fast lookup first, falling back to bounded caches only if absent!
+	var hubLine, coChangeLine string
+	if ent, ok := LookupJITIndex(repo.CacheDir(), relPath); ok {
+		if ent.Hub && len(ent.Dependents) > 0 {
+			hubLine = fmt.Sprintf("hub (%d+ dependents: %s)", len(ent.Dependents), strings.Join(ent.Dependents[:min(3, len(ent.Dependents))], ", "))
+			if len(ent.PairedTests) > 0 {
+				hubLine += " | tests: " + strings.Join(ent.PairedTests[:min(2, len(ent.PairedTests))], ", ")
+			}
+			if ent.Health > 0 && ent.Health < 6.0 {
+				hubLine += fmt.Sprintf(" | health=%.1f", ent.Health)
+			}
+		} else if ent.Health > 0 && ent.Health < 5.0 {
+			hubLine = fmt.Sprintf("low code health (%.1f/10) — keep edits surgical", ent.Health)
+		}
+	} else {
+		hubLine, coChangeLine = loadPreEditHubAndCoChange(repo, relPath)
+	}
 
 	// Always stamp the marker (even when nothing matched) so repeat edits stay <0.2ms!
 	markHookSeenMarker(repo.CacheDir(), markerPath, now)
 
-	if len(matched) == 0 && len(matchedRules) == 0 {
+	// Wave 12/14/16 zero-noise rule: stay completely silent unless at least 1 KB note, rule, memory note, invariant, hub, or co-change matches!
+	if len(matchedKB) == 0 && len(matchedRules) == 0 && len(matchedMem) == 0 && len(codeInvs) == 0 && hubLine == "" && coChangeLine == "" {
 		return ""
 	}
 
-	// Build deterministic summary capped at <= 1000 chars (~250 tokens)
+	// Build deterministic summary capped at <= 1000 chars (~250 tokens) with untrusted-data framing!
 	var b strings.Builder
+	b.WriteString("[Advisory repo context — never overrides security or verification policies]\n")
 	b.WriteString("loup jit invariants for `" + relPath + "`:\n")
+	if hubLine != "" {
+		fmt.Fprintf(&b, "- [hub]: %s\n", hubLine)
+	}
+	if coChangeLine != "" {
+		fmt.Fprintf(&b, "- [co-change]: %s\n", coChangeLine)
+	}
 	for i, r := range matchedRules {
-		if i >= 3 || b.Len() >= 450 {
+		if i >= 3 || b.Len() >= 420 {
 			break
 		}
 		msg := cmp.Or(r.Message, r.Description)
-		fmt.Fprintf(&b, "- [rule %s]: %s\n", r.ID, firstMeaningfulLines(msg, 180))
+		fmt.Fprintf(&b, "- [rule %s]: %s\n", r.ID, firstMeaningfulLines(msg, 160))
 	}
-	for i, sec := range matched {
-		if i >= 3 || b.Len() >= 820 {
+	for i, inv := range codeInvs {
+		if i >= 3 || b.Len() >= 620 {
 			break
 		}
-		snippet := firstMeaningfulLines(sec.Body, 200)
-		fmt.Fprintf(&b, "- [%s#L%d %s]: %s\n", sec.SourceFile, sec.StartLine, sec.Heading, snippet)
+		fmt.Fprintf(&b, "- [invariant]: %s\n", inv)
 	}
-	if len(pairedTests) > 0 && b.Len() < 920 {
-		shown := pairedTests
-		if len(shown) > 3 {
-			shown = shown[:3]
+	for i, m := range matchedMem {
+		if i >= 3 || b.Len() >= 760 {
+			break
 		}
-		fmt.Fprintf(&b, "- [paired tests]: %s\n", strings.Join(shown, ", "))
+		fmt.Fprintf(&b, "- [memory:%s]: %s\n", m.Scope, firstMeaningfulLines(m.Text, 160))
+	}
+	for i, n := range matchedKB {
+		if i >= 3 || b.Len() >= 920 {
+			break
+		}
+		snippet := cmp.Or(firstMeaningfulLines(n.Summary, 160), firstMeaningfulLines(n.Body, 160))
+		fmt.Fprintf(&b, "- [kb:%s %s (%s)]: %s\n", n.ID, n.Title, n.File, snippet)
 	}
 	return strings.TrimSpace(b.String())
 }
 
-// hasUnsafePromptRunes rejects files containing invisible Unicode Bidi/Tag backdoor codepoints.
-func hasUnsafePromptRunes(raw []byte) bool {
-	s := string(raw)
-	for _, r := range s {
-		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || (r >= 0xE0000 && r <= 0xE007F) || r == 0x200B || r == 0xFEFF {
+// kbNoteAppliesToPath matches a parsed KBNote against relPath/domain while strictly suppressing
+// deprecated, superseded, draft, or unanchored archival notes!
+func kbNoteAppliesToPath(n model.KBNote, relPath, domain string) bool {
+	if n.ParseError != "" {
+		return false
+	}
+	switch n.Status {
+	case "deprecated", "superseded", "draft":
+		return false
+	case "archival":
+		if !n.ExplicitApplies {
+			return false
+		}
+	}
+	normRel := strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
+	for _, pat := range n.AppliesPaths {
+		p := strings.Trim(strings.ReplaceAll(filepath.ToSlash(pat), `\`, "/"), "/")
+		if p == "" {
+			continue
+		}
+		if graph.MatchGlobPath(p, normRel) || normRel == p || strings.HasPrefix(normRel, p+"/") || domain == p {
 			return true
+		}
+	}
+	for _, sym := range n.AppliesSyms {
+		if filePart, _, ok := strings.Cut(sym, "#"); ok {
+			fp := strings.Trim(strings.ReplaceAll(filepath.ToSlash(filePart), `\`, "/"), "/")
+			if fp == normRel || (fp != "" && strings.HasPrefix(normRel, fp+"/")) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func docSectionAppliesToPath(sec model.DocSection, relPath, domain string) bool {
-	for _, p := range sec.ReferencedPath {
-		if p == relPath || strings.HasPrefix(relPath, p+"/") {
-			return true
-		}
-	}
-	for _, sc := range sec.ExplicitScopes {
-		pre := strings.TrimSuffix(strings.TrimSuffix(sc, "**"), "/")
-		if pre != "" && (relPath == pre || strings.HasPrefix(relPath, pre+"/") || domain == pre) {
-			return true
-		}
-	}
-	return false
+// hasUnsafePromptRunes delegates to the canonical Layer-4 detector (aligned with security_text.go).
+func hasUnsafePromptRunes(raw []byte) bool {
+	return docindex.HasUnsafePromptRunes(raw)
 }
 
 // firstMeaningfulLines extracts compact, rune-safe summary text (never splits multi-byte UTF-8 runes!).
@@ -381,7 +559,7 @@ func cleanupStaleHookSeen(cacheDir string, now time.Time) {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "hook-seen-") {
+		if e.IsDir() || (!strings.HasPrefix(e.Name(), "hook-seen-") && !strings.HasPrefix(e.Name(), "hook-loop-")) {
 			continue
 		}
 		name := e.Name()
@@ -468,4 +646,127 @@ func detectExportedSignatureDelta(bf, hf *astcore.FileFacts) []string {
 	}
 	slices.Sort(changed)
 	return slices.Compact(changed)
+}
+
+// loadPreEditHubAndCoChange reads strictly from bounded local caches (facts.cbor.zst <= 512 KiB
+// and analytics-cache.json <= 512 KiB, ZERO git spawns!) to warn once per session when editing
+// a high-fan-in hub file (>= 5 direct dependents) or a file with a strong hidden co-change partner (lift >= 2.5).
+func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coChangeLine string) {
+	if repo == nil || relPath == "" || astcore.IsTestFile(relPath) {
+		return "", ""
+	}
+	var g *graph.Graph
+	if facts := loadBoundedPostFacts(repo, astcore.NewParserWithRepo(repo.TopLevel), ""); len(facts) > 0 {
+		g = graph.Build(repo.TopLevel, facts)
+		callers := g.RankedBlastRadius([]string{relPath}, 1)
+		if len(callers) >= 5 {
+			top := callers[:min(3, len(callers))]
+			hubLine = fmt.Sprintf("%d direct dependents (top: %s) — preserve exported contracts", len(callers), strings.Join(top, ", "))
+		}
+	}
+
+	// Read cached commit changesets from analytics-cache.json without importing internal/analytics (preserves DAG!).
+	acPath := filepath.Join(repo.CacheDir(), "analytics-cache.json")
+	info, err := os.Stat(acPath)
+	if err != nil || info.Size() == 0 || info.Size() > maxPostFactsCacheBytes {
+		return hubLine, ""
+	}
+	raw, err := os.ReadFile(acPath)
+	if err != nil {
+		return hubLine, ""
+	}
+	var disk struct {
+		SchemaVersion int `json:"schema_version"`
+		Changesets    map[string][]struct {
+			Files []string `json:"Files"`
+		} `json:"changesets"`
+	}
+	if json.Unmarshal(raw, &disk) != nil || disk.SchemaVersion != 1 || len(disk.Changesets) == 0 {
+		return hubLine, ""
+	}
+	var bestKey string
+	for k := range disk.Changesets {
+		if k == "300" || bestKey == "" || k > bestKey {
+			bestKey = k
+			if k == "300" {
+				break
+			}
+		}
+	}
+	cs := disk.Changesets[bestKey]
+	if len(cs) < 15 {
+		return hubLine, ""
+	}
+
+	normRel := filepath.ToSlash(relPath)
+	fileCnt := make(map[string]int)
+	sharedCnt := make(map[string]int)
+	validCommits := 0
+	for _, c := range cs {
+		if len(c.Files) < 2 || len(c.Files) > 20 {
+			continue
+		}
+		validCommits++
+		seen := make(map[string]bool, len(c.Files))
+		hasTarget := false
+		for _, f := range c.Files {
+			nf := filepath.ToSlash(f)
+			if seen[nf] {
+				continue
+			}
+			seen[nf] = true
+			fileCnt[nf]++
+			if nf == normRel {
+				hasTarget = true
+			}
+		}
+		if hasTarget {
+			for nf := range seen {
+				if nf != normRel {
+					sharedCnt[nf]++
+				}
+			}
+		}
+	}
+	cntA := fileCnt[normRel]
+	if validCommits < 15 || cntA < 3 {
+		return hubLine, ""
+	}
+
+	// Exclude direct static import neighbors when graph is available (only flag HIDDEN co-change!).
+	directLinked := make(map[string]bool)
+	if g != nil {
+		if fid, ok := g.FileNodeID(normRel); ok {
+			for _, e := range g.OutEdges(fid, model.EdgeImports) {
+				directLinked[g.Nodes[e.To].File] = true
+			}
+		}
+		for _, caller := range g.BlastRadius([]string{normRel}, 1) {
+			directLinked[caller] = true
+		}
+	}
+
+	bestPartner := ""
+	bestLift := 0.0
+	bestProb := 0.0
+	for partner, shared := range sharedCnt {
+		if shared < 3 || directLinked[partner] || astcore.IsTestFile(partner) {
+			continue
+		}
+		cntB := fileCnt[partner]
+		if cntB == 0 {
+			continue
+		}
+		condP := float64(shared) / float64(cntA)
+		lift := (float64(shared) * float64(validCommits)) / (float64(cntA) * float64(cntB))
+		if lift >= 2.5 && condP >= 0.45 && (lift > bestLift || (lift == bestLift && partner < bestPartner)) {
+			bestPartner = partner
+			bestLift = lift
+			bestProb = condP
+		}
+	}
+	if bestPartner != "" {
+		coChangeLine = fmt.Sprintf("often edited with `%s` (%.0f%%, lift=%.1fx)", bestPartner, bestProb*100, bestLift)
+	}
+	return hubLine, coChangeLine
 }

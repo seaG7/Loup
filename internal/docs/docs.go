@@ -26,13 +26,15 @@ const (
 	volatileEndMark    = "<!-- /loup:volatile:hotspots -->"
 )
 
-// DocsEnrichment carries optional Layer-7 data (commands, active rules, analytics hotspots, METRICS.md)
+// DocsEnrichment carries optional Layer-7 data (commands, active rules, active KB notes, hotspots, METRICS.md)
 // into Layer-5 docs generation while preserving strict 8-layer DAG isolation.
 type DocsEnrichment struct {
 	Commands        []string
 	ActiveRules     []string
+	KBNotes         []model.KBNote
 	Hotspots        []string
 	MetricsMarkdown string
+	Profile         string // optional: prototype | product | platform (adaptive default budget: 400 / 500 / 600)
 }
 
 // UpdateResult summarizes zero-token deterministic doc generation.
@@ -48,17 +50,36 @@ func GenerateAIContext(g *graph.Graph, files []*astcore.FileFacts, budgetTokens 
 	return GenerateAIContextWithEnrichment(g, files, budgetTokens, DocsEnrichment{})
 }
 
-// GenerateAIContextWithEnrichment builds `.loup/context/REPO_MAP.md` ranked by PageRank / fan-in centrality,
-// including symbol kinds & line numbers, build/test commands, active guardrails, and rework/co-change hotspots.
+// GenerateAIContextWithEnrichment builds a hyper-compact startup Repo Map (default <=600 tokens, $0 LLM)
+// containing ONLY non-inferable facts (commands, active guardrails, active KB index, top domain topology,
+// and pull-based `loup ctx` guidance — NO upfront symbol dumps that trigger the ETH Zurich +20% token penalty!).
 func GenerateAIContextWithEnrichment(g *graph.Graph, files []*astcore.FileFacts, budgetTokens int, enrich DocsEnrichment) (string, int) {
-	budgetTokens = max(200, cmp.Or(budgetTokens, 1800))
-
 	cleanFiles := make([]*astcore.FileFacts, 0, len(files))
 	for _, f := range files {
 		if f != nil && !astcore.IsTestFile(f.Path) {
 			cleanFiles = append(cleanFiles, f)
 		}
 	}
+	if budgetTokens <= 0 {
+		switch strings.ToLower(strings.TrimSpace(enrich.Profile)) {
+		case "prototype":
+			budgetTokens = 400
+		case "product":
+			budgetTokens = 500
+		case "platform":
+			budgetTokens = 600
+		default:
+			switch {
+			case len(cleanFiles) < 30:
+				budgetTokens = 400
+			case len(cleanFiles) < 250:
+				budgetTokens = 500
+			default:
+				budgetTokens = 600
+			}
+		}
+	}
+	budgetTokens = max(200, budgetTokens)
 
 	fileCent := make(map[string]float64)
 	domCent := make(map[string]float64)
@@ -149,70 +170,98 @@ func GenerateAIContextWithEnrichment(g *graph.Graph, files []*astcore.FileFacts,
 		b.WriteString(volatileEndMark + "\n")
 	}
 
-	// 5. Production routes only (never leak test mock routes!)
+	// 5. Production routes summary (path-only without volatile line numbers to eliminate churn!)
 	var routes []string
 	for _, f := range cleanFiles {
 		for _, r := range f.Routes {
-			routes = append(routes, fmt.Sprintf("- `%s %s` (`%s:%d`)", r.Method, r.Path, f.Path, r.Line))
+			routes = append(routes, fmt.Sprintf("- `%s %s` (`%s`)", r.Method, r.Path, f.Path))
 		}
 	}
-	if len(routes) > 0 && b.Len()/4 < budgetTokens-120 {
+	if len(routes) > 0 && b.Len()/4 < budgetTokens-100 {
 		slices.Sort(routes)
+		routes = slices.Compact(routes)
 		b.WriteString("\n## Entrypoints & Routes\n")
 		for i, r := range routes {
-			if b.Len()/4 >= budgetTokens-100 {
-				fmt.Fprintf(&b, "- ...(+%d more routes)\n", len(routes)-i)
+			if i >= 10 || b.Len()/4 >= budgetTokens-80 {
+				fmt.Fprintf(&b, "- ...(+%d more routes — run `loup ctx <route>`)\n", len(routes)-i)
 				break
 			}
 			b.WriteString(r + "\n")
 		}
 	}
 
-	// 6. Exported Contracts by Domain (files already sorted by PageRank centrality!)
-	byDomain := make(map[string][]string)
-	for _, f := range cleanFiles {
-		dom := graph.InferDomain(f.Path)
-		var syms []string
-		for _, s := range f.Symbols {
-			if !s.Exported {
-				continue
-			}
-			if s.StartLine > 0 {
-				syms = append(syms, fmt.Sprintf("%s:%s(L%d)", shortSymKind(s.Kind), s.Name, s.StartLine))
-			} else {
-				syms = append(syms, fmt.Sprintf("%s:%s", shortSymKind(s.Kind), s.Name))
-			}
+	// 5b. Compact Active Knowledge Base index (<= 140 tokens) so AI agents discover docs/kb/ on cold start!
+	var activeKB []model.KBNote
+	for _, n := range enrich.KBNotes {
+		if n.Status == "active" && n.ParseError == "" {
+			activeKB = append(activeKB, n)
 		}
-		if len(syms) > 0 {
-			if len(syms) > 6 {
-				syms = append(syms[:6], fmt.Sprintf("+%d", len(syms)-6))
+	}
+	if len(activeKB) > 0 && b.Len()/4 < budgetTokens-120 {
+		slices.SortFunc(activeKB, func(a, b model.KBNote) int { return cmp.Compare(a.ID, b.ID) })
+		b.WriteString("\n## Active Knowledge Base\n")
+		kbStart := b.Len()
+		for i, n := range activeKB {
+			if i >= 8 || (b.Len()-kbStart)/4 >= 140 || b.Len()/4 >= budgetTokens-70 {
+				fmt.Fprintf(&b, "- ...(+%d more notes — run `loup kb list`)\n", len(activeKB)-i)
+				break
 			}
-			byDomain[dom] = append(byDomain[dom], fmt.Sprintf("  - `%s`: %s", f.Path, strings.Join(syms, ", ")))
+			scope := ""
+			if len(n.AppliesPaths) > 0 {
+				scope = " (`" + strings.Join(n.AppliesPaths[:min(len(n.AppliesPaths), 2)], "`, `") + "`)"
+			}
+			fmt.Fprintf(&b, "- `%s`: %s%s\n", n.ID, n.Title, scope)
 		}
 	}
 
-	b.WriteString("\n## Exported Contracts by Domain\n")
-	for i, d := range domains {
-		rows := byDomain[d]
-		if len(rows) == 0 {
-			continue
-		}
-		if b.Len()/4 >= budgetTokens-60 {
-			fmt.Fprintf(&b, "- ...(+%d more domains — run `loup ctx <domain>`)\n", len(domains)-i)
-			break
-		}
-		fmt.Fprintf(&b, "- **%s**\n", d)
-		for _, row := range rows {
-			if b.Len()/4 >= budgetTokens-40 {
-				b.WriteString("  - ...(truncated to stay within startup token budget)\n")
-				break
-			}
-			b.WriteString(row + "\n")
-		}
-	}
+	// 5c. Top Core Abstractions by PageRank (~120 tok) so cold-start sessions orient without an extra Read round-trip!
+	writeCoreAbstractionsSection(&b, g, cleanFiles, budgetTokens)
+
+	// 6. On-demand progressive disclosure pointer (NO upfront symbol dump — pull contracts via `loup ctx`!)
+	b.WriteString("\n## On-Demand Contract Lookup\n")
+	b.WriteString("- Run `loup ctx <file|symbol|domain>` for exact exported contracts, callers, and KB invariants.\n")
+	b.WriteString("- Run `loup ctx --diff` for current change blast radius and paired test commands.\n")
 
 	out := b.String()
 	return out, max(1, len(out)/4)
+}
+
+// ResolveOutputMode determines whether generated docs go to ephemeral `<git-dir>/loup/docs/` or tracked repo files.
+// Migration safety: if `docs.output_mode` is unset AND tracked `REPO_MAP.md` or `ARCHITECTURE.md` already exist
+// on disk, preserves `"committed"` (churn-proofed!) so existing tracked docs never silently rot.
+func ResolveOutputMode(repoRoot string, cfg config.Config) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.Docs.OutputMode)) {
+	case "ephemeral", "committed", "ci-artifact":
+		return strings.ToLower(strings.TrimSpace(cfg.Docs.OutputMode))
+	}
+	outDir := cmp.Or(cfg.View.OutputDir, "docs/loup")
+	if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(AIContextFile))); err == nil {
+		return "committed"
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(outDir), "ARCHITECTURE.md")); err == nil {
+		return "committed"
+	}
+	return "ephemeral"
+}
+
+// UpdateToDir writes ALL derived docs (including METRICS.md when provided) into an arbitrary directory
+// such as ephemeral `<git-dir>/loup/docs/` or a CI artifact/Pages folder — ZERO git diff churn!
+func UpdateToDir(outDir, repoRoot string, cfg config.Config, g *graph.Graph, files []*astcore.FileFacts, co *gitrepo.Codeowners, mermaidDiagram string, enrich DocsEnrichment) (*UpdateResult, error) {
+	rendered, res := renderAllDocs(repoRoot, cfg, g, files, co, mermaidDiagram, enrich)
+	if strings.TrimSpace(enrich.MetricsMarkdown) != "" {
+		rendered["METRICS.md"] = enrich.MetricsMarkdown
+	}
+	res.FilesWritten = nil
+	for rel, content := range rendered {
+		base := path.Base(rel)
+		full := filepath.Join(outDir, base)
+		if err := writeFileCreatingDirs(full, []byte(content)); err != nil {
+			return nil, err
+		}
+		res.FilesWritten = append(res.FilesWritten, filepath.ToSlash(full))
+	}
+	slices.Sort(res.FilesWritten)
+	return res, nil
 }
 
 // UpdateAll writes .loup/context/REPO_MAP.md and layered docs/loup/{OVERVIEW,ARCHITECTURE,DATA}.md.
@@ -220,14 +269,10 @@ func UpdateAll(repoRoot string, cfg config.Config, g *graph.Graph, files []*astc
 	return UpdateAllWithEnrichment(repoRoot, cfg, g, files, co, mermaidDiagram, DocsEnrichment{})
 }
 
-// UpdateAllWithEnrichment writes all living docs (and optional docs/loup/METRICS.md when enrich.MetricsMarkdown != "").
+// UpdateAllWithEnrichment writes tracked living docs in committed mode (NEVER writes personal local METRICS.md
+// into Git; METRICS.md belongs strictly in ephemeral `<git-dir>/loup/docs/` or `loup stats --format markdown`!).
 func UpdateAllWithEnrichment(repoRoot string, cfg config.Config, g *graph.Graph, files []*astcore.FileFacts, co *gitrepo.Codeowners, mermaidDiagram string, enrich DocsEnrichment) (*UpdateResult, error) {
 	rendered, res := renderAllDocs(repoRoot, cfg, g, files, co, mermaidDiagram, enrich)
-	if strings.TrimSpace(enrich.MetricsMarkdown) != "" {
-		outDir := cmp.Or(cfg.View.OutputDir, "docs/loup")
-		metricsRel := filepath.ToSlash(filepath.Join(outDir, "METRICS.md"))
-		rendered[metricsRel] = enrich.MetricsMarkdown
-	}
 	for rel, content := range rendered {
 		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 		if err := writeFileCreatingDirs(full, []byte(content)); err != nil {
@@ -294,7 +339,7 @@ func renderAllDocs(repoRoot string, cfg config.Config, g *graph.Graph, files []*
 
 	outDir := cmp.Or(cfg.View.OutputDir, "docs/loup")
 	ovRel := filepath.ToSlash(filepath.Join(outDir, "OVERVIEW.md"))
-	out[ovRel] = renderOverview(filepath.Join(repoRoot, filepath.FromSlash(ovRel)), cfg, g, co)
+	out[ovRel] = renderOverview(filepath.Join(repoRoot, filepath.FromSlash(ovRel)), cfg, g, co, enrich.KBNotes)
 
 	archRel := filepath.ToSlash(filepath.Join(outDir, "ARCHITECTURE.md"))
 	out[archRel] = renderArchitecture(g, files, mermaidDiagram)
@@ -305,6 +350,28 @@ func renderAllDocs(repoRoot string, cfg config.Config, g *graph.Graph, files []*
 	res.TotalExports = exportsCount
 	out[dataRel] = dataDoc
 	return out, res
+}
+
+// RenderSingleDoc renders ONLY one requested doc ("REPO_MAP.md", "OVERVIEW.md", "ARCHITECTURE.md", "DATA.md", or "METRICS.md")
+// without rendering unused siblings or writing disk files (fast path for `loup docs show`).
+func RenderSingleDoc(fileName, repoRoot string, cfg config.Config, g *graph.Graph, files []*astcore.FileFacts, co *gitrepo.Codeowners, mermaidDiagram string, enrich DocsEnrichment) string {
+	switch fileName {
+	case "REPO_MAP.md":
+		aiMap, _ := GenerateAIContextWithEnrichment(g, files, cfg.Docs.StartupTokenBudget, enrich)
+		return aiMap
+	case "OVERVIEW.md":
+		outDir := cmp.Or(cfg.View.OutputDir, "docs/loup")
+		return renderOverview(filepath.Join(repoRoot, filepath.FromSlash(outDir), "OVERVIEW.md"), cfg, g, co, enrich.KBNotes)
+	case "ARCHITECTURE.md":
+		return renderArchitecture(g, files, mermaidDiagram)
+	case "DATA.md":
+		dataDoc, _, _ := renderDataDoc(files)
+		return dataDoc
+	case "METRICS.md":
+		return enrich.MetricsMarkdown
+	default:
+		return ""
+	}
 }
 
 func sectionMatchesTarget(sec model.DocSection, target string) bool {
@@ -330,12 +397,49 @@ func sectionMatchesTarget(sec model.DocSection, target string) bool {
 	return false
 }
 
+func symKindPriority(kind string) int {
+	switch strings.ToLower(kind) {
+	case "interface", "trait", "struct", "class", "type":
+		return 0
+	case "func", "function", "method", "method_definition":
+		return 1
+	case "enum":
+		return 2
+	default: // const, var
+		return 3
+	}
+}
+
 // renderOverview preserves human-authored prose outside <!-- loup:auto:overview --> (NEVER clobbers existing human content!).
-func renderOverview(existingPath string, cfg config.Config, g *graph.Graph, co *gitrepo.Codeowners) string {
+func renderOverview(existingPath string, cfg config.Config, g *graph.Graph, co *gitrepo.Codeowners, kbNotes []model.KBNote) string {
 	domains, _ := g.DomainEdges()
+	kbCountByDomain := make(map[string]int)
+	for _, n := range kbNotes {
+		if n.Status != "active" || n.ParseError != "" {
+			continue
+		}
+		seenDom := make(map[string]bool)
+		for _, ap := range n.AppliesPaths {
+			norm := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ap), `\`, "/"), "./")
+			isDirGlob := strings.HasSuffix(norm, "/") || strings.HasSuffix(norm, "/**") || strings.HasSuffix(norm, "/*")
+			pre := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(norm, "**"), "*"), "/")
+			if pre == "" {
+				continue
+			}
+			probe := pre
+			if isDirGlob {
+				probe = pre + "/f"
+			}
+			d := graph.InferDomain(probe)
+			if !seenDom[d] {
+				seenDom[d] = true
+				kbCountByDomain[d]++
+			}
+		}
+	}
 	var auto strings.Builder
 	auto.WriteString(autoStartMark + "\n")
-	auto.WriteString("| Domain | Owner | Summary |\n| :--- | :--- | :--- |\n")
+	auto.WriteString("| Domain | Owner | KB Notes | Summary |\n| :--- | :--- | :---: | :--- |\n")
 	for _, d := range domains {
 		meta := cfg.Domains[d]
 		owner := meta.Owner
@@ -350,7 +454,7 @@ func renderOverview(existingPath string, cfg config.Config, g *graph.Graph, co *
 		}
 		owner = escapeMDCell(cmp.Or(owner, "—"))
 		summary := escapeMDCell(cmp.Or(meta.Summary, "Auto-discovered module domain"))
-		fmt.Fprintf(&auto, "| `%s` | %s | %s |\n", d, owner, summary)
+		fmt.Fprintf(&auto, "| `%s` | %s | %d | %s |\n", d, owner, kbCountByDomain[d], summary)
 	}
 	auto.WriteString(autoEndMark)
 
@@ -419,8 +523,8 @@ func renderArchitecture(g *graph.Graph, files []*astcore.FileFacts, mermaidDiagr
 	}
 
 	b.WriteString("## Domain Summary (Ranked by Centrality)\n\n")
-	b.WriteString("| Domain | Files | LOC | Core Files (Top by PageRank) | Cross-Domain Deps |\n")
-	b.WriteString("| :--- | :---: | :---: | :--- | :--- |\n")
+	b.WriteString("| Domain | Files | Core Files (Top by PageRank) | Cross-Domain Deps |\n")
+	b.WriteString("| :--- | :---: | :--- | :--- |\n")
 	for _, d := range domains {
 		dFiles := byDomFiles[d]
 		if len(dFiles) == 0 {
@@ -435,7 +539,7 @@ func renderArchitecture(g *graph.Graph, files []*astcore.FileFacts, mermaidDiagr
 		const maxShown = 5
 		var topNames []string
 		for _, f := range dFiles[:min(maxShown, len(dFiles))] {
-			topNames = append(topNames, fmt.Sprintf("`%s` (%d)", path.Base(f.Path), f.LineCount))
+			topNames = append(topNames, fmt.Sprintf("`%s`", path.Base(f.Path)))
 		}
 		if len(dFiles) > maxShown {
 			topNames = append(topNames, fmt.Sprintf("+%d more", len(dFiles)-maxShown))
@@ -446,8 +550,9 @@ func renderArchitecture(g *graph.Graph, files []*astcore.FileFacts, mermaidDiagr
 		if len(deps) > 0 {
 			depStr = "`" + strings.Join(deps, "`, `") + "`"
 		}
-		fmt.Fprintf(&b, "| `%s` | %d | %d | %s | %s |\n", d, len(dFiles), domLOC[d], escapeMDCell(strings.Join(topNames, ", ")), escapeMDCell(depStr))
+		fmt.Fprintf(&b, "| `%s` | %d | %s | %s |\n", d, len(dFiles), escapeMDCell(strings.Join(topNames, ", ")), escapeMDCell(depStr))
 	}
+	_ = domLOC
 	b.WriteByte('\n')
 
 	// Per-domain focused Mermaid subdiagrams (up to top 5 domains with internal file-to-file edges, max 12 edges each).
@@ -571,13 +676,13 @@ func renderDataDoc(files []*astcore.FileFacts) (doc string, routesCount, exports
 
 	for _, f := range sortedFiles {
 		for _, r := range f.Routes {
-			routes = append(routes, fmt.Sprintf("| `%s` | `%s` | `%s:%d` |", r.Method, escapeMDCell(r.Path), f.Path, r.Line))
+			routes = append(routes, fmt.Sprintf("| `%s` | `%s` | `%s` |", r.Method, escapeMDCell(r.Path), f.Path))
 			routesCount++
 		}
 		for _, tbl := range f.Tables {
 			row, ok := tableByName[tbl.Name]
 			if !ok {
-				row = &tableRow{name: tbl.Name, src: fmt.Sprintf("%s:%d", f.Path, tbl.Line)}
+				row = &tableRow{name: tbl.Name, src: f.Path}
 				tableByName[tbl.Name] = row
 			}
 			for _, c := range tbl.Columns {
@@ -600,9 +705,14 @@ func renderDataDoc(files []*astcore.FileFacts) (doc string, routesCount, exports
 
 	if len(routes) > 0 {
 		slices.Sort(routes)
+		routes = slices.Compact(routes)
 		b.WriteString("## HTTP / API Routes\n\n| Method | Path | Source |\n| :--- | :--- | :--- |\n")
-		for _, r := range routes {
+		const maxRoutes = 150
+		for _, r := range routes[:min(maxRoutes, len(routes))] {
 			b.WriteString(r + "\n")
+		}
+		if len(routes) > maxRoutes {
+			fmt.Fprintf(&b, "\n_...(+%d more routes — run `loup ctx <route>`)_\n", len(routes)-maxRoutes)
 		}
 		b.WriteString("\n")
 	} else {
@@ -616,7 +726,8 @@ func renderDataDoc(files []*astcore.FileFacts) (doc string, routesCount, exports
 		}
 		slices.Sort(names)
 		b.WriteString("## Database Tables (SQL DDL)\n\n| Table | Columns | Defined In |\n| :--- | :--- | :--- |\n")
-		for _, name := range names {
+		const maxTables = 100
+		for _, name := range names[:min(maxTables, len(names))] {
 			row := tableByName[name]
 			colStr := "—"
 			if len(row.cols) > 0 {
@@ -628,6 +739,9 @@ func renderDataDoc(files []*astcore.FileFacts) (doc string, routesCount, exports
 			}
 			fmt.Fprintf(&b, "| `%s` | %s | `%s` |\n", row.name, escapeMDCell(colStr), row.src)
 		}
+		if len(names) > maxTables {
+			fmt.Fprintf(&b, "\n_...(+%d more tables)_\n", len(names)-maxTables)
+		}
 		b.WriteString("\n")
 	}
 
@@ -638,13 +752,17 @@ func renderDataDoc(files []*astcore.FileFacts) (doc string, routesCount, exports
 		}
 		slices.Sort(keys)
 		b.WriteString("## Environment Variables\n\n| Key | Referenced In |\n| :--- | :--- |\n")
-		for _, k := range keys {
+		const maxEnv = 100
+		for _, k := range keys[:min(maxEnv, len(keys))] {
 			fs := slices.Clone(envFiles[k])
 			slices.Sort(fs)
 			if len(fs) > 4 {
 				fs = append(fs[:4:4], fmt.Sprintf("+%d more", len(fs)-4))
 			}
 			fmt.Fprintf(&b, "| `%s` | `%s` |\n", k, escapeMDCell(strings.Join(fs, "`, `")))
+		}
+		if len(keys) > maxEnv {
+			fmt.Fprintf(&b, "\n_...(+%d more env vars)_\n", len(keys)-maxEnv)
 		}
 		b.WriteString("\n")
 	}

@@ -57,4 +57,25 @@ func TestBuildCommitReviewPacketAndSurfaceDelta(t *testing.T) {
 	if len(pkt2.Blockers) != 1 || !strings.Contains(txt2, "[BLOCKER] TEST_DELETED") || !strings.Contains(txt2, "fix: restore test") {
 		t.Errorf("expected embedded blockers with fix hint in self-contained review:\n%s", txt2)
 	}
+
+	// Wave 10: advisories, applicable KB invariants, affected tests, and Markdown output with Mermaid diff!
+	advFindings := []model.Finding{
+		{RuleID: "COGNITIVE_COMPLEXITY_SPIKE", Severity: model.SevAdvisory, AdvisoryOnly: true, File: "internal/order/order.go", Line: 10, Message: "complexity 20"},
+	}
+	kb := []model.KBNote{
+		{ID: "order-rules", Title: "Order Invariants", File: "docs/kb/order.md", Status: "active", Summary: "Always validate idempotency key", AppliesPaths: []string{"internal/order/**"}},
+		{ID: "old-rule", Title: "Deprecated", File: "docs/kb/old.md", Status: "deprecated", AppliesPaths: []string{"internal/order/**"}},
+	}
+	pkt3 := BuildWithOptions(changes, baseFacts, headFacts, advFindings, g, BuildOptions{
+		KBNotes:      kb,
+		WorkingFiles: []string{"internal/order/order.go", "internal/order/order_test.go"},
+		DiffMermaid:  "flowchart LR\n  A --> B",
+	})
+	if len(pkt3.Advisories) != 1 || len(pkt3.ApplicableKBNotes) != 1 || pkt3.ApplicableKBNotes[0].ID != "order-rules" || len(pkt3.AffectedTests) == 0 {
+		t.Fatalf("Wave 10 review packet missing advisories/KB/tests: %+v", pkt3)
+	}
+	md := pkt3.FormatMarkdown()
+	if !strings.Contains(md, "COGNITIVE_COMPLEXITY_SPIKE") || !strings.Contains(md, "Order Invariants") || !strings.Contains(md, "```mermaid") {
+		t.Errorf("FormatMarkdown missing advisories/KB/mermaid:\n%s", md)
+	}
 }

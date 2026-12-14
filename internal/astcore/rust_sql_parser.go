@@ -64,12 +64,22 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 		switch kind {
 		case "use_declaration":
 			// Strip optional visibility (`pub `, `pub(crate) `) and expand brace groups `use crate::{a, b};`!
-			txt := strings.TrimSpace(strings.TrimSuffix(node.Text(src), ";"))
+			rawTxt := strings.TrimSpace(strings.TrimSuffix(node.Text(src), ";"))
+			isPub := strings.HasPrefix(rawTxt, "pub ") || strings.HasPrefix(rawTxt, "pub(")
+			txt := rawTxt
 			if idx := strings.Index(txt, "use "); idx >= 0 {
 				txt = strings.TrimSpace(txt[idx+4:])
 			}
 			for _, expanded := range expandRustUseTargets(txt) {
-				facts.Imports = append(facts.Imports, ImportSpec{Target: expanded, Line: line})
+				var binds []ImportBinding
+				if b, ok := rustBindingFromExpanded(expanded, isPub); ok {
+					binds = []ImportBinding{b}
+				}
+				facts.Imports = append(facts.Imports, ImportSpec{
+					Target:   expanded,
+					Line:     line,
+					Bindings: binds,
+				})
 			}
 
 		case "function_item":
@@ -79,7 +89,8 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 			}
 			name := nameNode.Text(src)
 			fnText := node.Text(src)
-			exported := strings.HasPrefix(strings.TrimSpace(fnText), "pub ")
+			trimmedFn := strings.TrimSpace(fnText)
+			exported := strings.HasPrefix(trimmedFn, "pub ") || strings.HasPrefix(trimmedFn, "pub(")
 			attrs := rustPrecedingAttrs(node, tsLang, src)
 			hasTestAttr := isRustTestAttr(attrs)
 			inCfgTest := isTestFile || hasTestAttr || rustInsideCfgTest(node, tsLang, src)
@@ -108,10 +119,11 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 				return gts.WalkContinue
 			}
 			txt := node.Text(src)
+			trimmedTxt := strings.TrimSpace(txt)
 			facts.Symbols = append(facts.Symbols, SymbolDecl{
 				Name:      nameNode.Text(src),
 				Kind:      strings.TrimSuffix(kind, "_item"),
-				Exported:  strings.HasPrefix(strings.TrimSpace(txt), "pub ") && !rustInsideCfgTest(node, tsLang, src),
+				Exported:  (strings.HasPrefix(trimmedTxt, "pub ") || strings.HasPrefix(trimmedTxt, "pub(")) && !rustInsideCfgTest(node, tsLang, src),
 				Signature: firstLineTrimmed(txt),
 				StartLine: line,
 				EndLine:   endLine,
@@ -128,7 +140,7 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 							Line:     line,
 							Detail:   "Test-environment branch cfg!(test) detected in production code",
 							Target:   "cfg!(test)",
-							Severity: "blocker",
+							Severity: "advisory",
 						})
 					}
 					for _, lit := range collectRustStringLiterals(cond, tsLang, src) {
@@ -157,7 +169,7 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 
 	if !isTestFile {
 		prodSrc := maskRustTestRanges(src, cfgTestByteRanges)
-		facts.EnvKeys = extractEnvKeys(prodSrc)
+		facts.EnvKeys = extractEnvKeysForLang(LangRust, prodSrc)
 		extractRustRoutes(prodSrc, facts)
 	}
 
@@ -230,22 +242,26 @@ func isRustTestAttr(attrs string) bool {
 func isRustUncondIgnore(attrs string) bool {
 	compact := strings.ReplaceAll(attrs, " ", "")
 	return strings.Contains(compact, "#[ignore]") ||
-		strings.Contains(compact, "#[ignore=") ||
 		strings.Contains(compact, "cfg_attr(all(),ignore)")
+}
+
+func isRustReasonedIgnore(attrs string) bool {
+	compact := strings.ReplaceAll(attrs, " ", "")
+	return strings.Contains(compact, "#[ignore=")
 }
 
 func analyzeRustTestAST(fnNode *gts.Node, name, attrs string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
 	tc := TestCaseAST{
-		Name:          name,
-		StartLine:     startLine,
-		EndLine:       endLine,
-		HasUncondSkip: isRustUncondIgnore(attrs),
-		Literals:      collectRustStringLiterals(fnNode, lang, src),
+		Name:            name,
+		StartLine:       startLine,
+		EndLine:         endLine,
+		HasUncondSkip:   isRustUncondIgnore(attrs),
+		HasReasonedSkip: isRustReasonedIgnore(attrs),
+		Literals:        collectRustStringLiterals(fnNode, lang, src),
 	}
 	tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
 	if strings.Contains(attrs, "should_panic") {
-		tc.AssertCount++
-		tc.MaxStrength = StrengthL3
+		recordAssertStrength(&tc, StrengthL3, false)
 	}
 
 	isEqTest := isReflexivityTestName(name)
@@ -282,23 +298,16 @@ func analyzeRustTestAST(fnNode *gts.Node, name, attrs string, startLine, endLine
 				case shortMac == "assert_eq" || shortMac == "assert_ne" || shortMac == "assert" ||
 					shortMac == "debug_assert_eq" || shortMac == "debug_assert_ne" || shortMac == "debug_assert" ||
 					shortMac == "assert_matches":
-					tc.AssertCount++
 					st := StrengthL4
 					if shortMac == "assert" || shortMac == "debug_assert" || shortMac == "assert_matches" {
 						st = StrengthL3
 					}
-					if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
-						tc.MaxStrength = st
-					}
+					recordAssertStrength(&tc, st, false)
 					if !isEqTest && isRustEqualityCheat(n, shortMac, lang, src) {
 						tc.HasEqualityCheat = true
 					}
 				case strings.Contains(shortMac, "assert_snapshot") || shortMac == "proptest":
-					tc.AssertCount++
-					tc.HasUnknownAssert = true
-					if tc.MaxStrength == StrengthL0 {
-						tc.MaxStrength = StrengthUnknown
-					}
+					recordAssertStrength(&tc, StrengthUnknown, true)
 				default:
 					if _, ok := callSet[mName+"!"]; !ok {
 						callSet[mName+"!"] = struct{}{}
@@ -337,19 +346,45 @@ func analyzeRustTestAST(fnNode *gts.Node, name, attrs string, startLine, endLine
 	return tc
 }
 
+// expandRustUseTargets recursively expands nested Rust `use` brace groups (`use crate::{a::{b, c}, d};`).
 func expandRustUseTargets(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
 	open := strings.IndexByte(raw, '{')
 	closeIdx := strings.LastIndexByte(raw, '}')
 	if open < 0 || closeIdx <= open {
-		if raw == "" {
-			return nil
-		}
 		return []string{raw}
 	}
 	prefix := strings.TrimSpace(raw[:open])
 	inner := raw[open+1 : closeIdx]
+
+	// Split inner strictly at brace depth 0 so nested `{b, c}` groups stay intact!
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, inner[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if start < len(inner) {
+		parts = append(parts, inner[start:])
+	}
+
 	var out []string
-	for part := range strings.SplitSeq(inner, ",") {
+	for _, part := range parts {
 		p := strings.TrimSpace(part)
 		if p == "" || p == "self" {
 			if clean := strings.TrimSuffix(prefix, "::"); clean != "" {
@@ -357,7 +392,11 @@ func expandRustUseTargets(raw string) []string {
 			}
 			continue
 		}
-		out = append(out, prefix+p)
+		if strings.ContainsRune(p, '{') {
+			out = append(out, expandRustUseTargets(prefix+p)...)
+		} else {
+			out = append(out, prefix+p)
+		}
 	}
 	return out
 }
@@ -491,8 +530,9 @@ func firstLineTrimmed(s string) string {
 	if idx := strings.IndexByte(s, '{'); idx > 0 {
 		s = s[:idx]
 	}
-	if idx := strings.IndexByte(s, '\n'); idx > 0 {
-		s = s[:idx]
+	collapsed := strings.Join(strings.Fields(s), " ")
+	if len(collapsed) > 240 {
+		collapsed = collapsed[:240]
 	}
-	return strings.TrimSpace(s)
+	return collapsed
 }

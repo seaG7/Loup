@@ -131,7 +131,7 @@ func stmtIsEarlyReturn(stmt ast.Stmt, tName string) bool {
 	case *ast.IfStmt:
 		if blockReturnsWithoutFailOrSkip(s.Body, tName) {
 			cond := goExprSummary(s.Cond)
-			if !strings.Contains(cond, "testing.Short") {
+			if !strings.Contains(cond, "testing.Short") && !strings.Contains(cond, "runtime.GOOS") && !strings.Contains(cond, "os.Getenv") {
 				return true
 			}
 		}
@@ -183,28 +183,78 @@ func blockReturnsWithoutFailOrSkip(b *ast.BlockStmt, tName string) bool {
 	return false
 }
 
-func funcLitSwallowsPanic(fl *ast.FuncLit, tName string) bool {
+func funcLitSwallowsPanic(fl *ast.FuncLit, outerBody *ast.BlockStmt, tName string) bool {
 	if fl.Body == nil {
 		return false
 	}
 	hasRecover := false
 	hasFail := false
+	assignedOuter := make(map[string]bool)
 	ast.Inspect(fl.Body, func(n ast.Node) bool {
 		if ifs, ok := n.(*ast.IfStmt); ok && isConstantFalseExpr(ifs.Cond) {
 			return false // Never count dead `if false { t.Fail() }`!
 		}
-		if call, ok := n.(*ast.CallExpr); ok {
-			c := goCalleeName(call.Fun)
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			c := goCalleeName(x.Fun)
 			if c == "recover" {
 				hasRecover = true
 			}
 			if _, isA, _ := classifyGoAssertCall(c, tName); isA {
 				hasFail = true
 			}
+		case *ast.AssignStmt:
+			if x.Tok == token.ASSIGN {
+				for _, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						assignedOuter[id.Name] = true
+					}
+				}
+			}
 		}
 		return true
 	})
-	return hasRecover && !hasFail
+	if !hasRecover || hasFail {
+		return false
+	}
+	// Idiomatic Go panic test: `var panicked bool; defer func() { if recover() != nil { panicked = true } }(); ...; if !panicked { t.Fatal(...) }`
+	// Ignore declaration (`ValueSpec.Names`) and pure write LHS (`AssignStmt.Lhs`) so unread `var x bool; x = true` NEVER bypasses!
+	if len(assignedOuter) > 0 && outerBody != nil && blockHasGoTestingFail(outerBody, tName) {
+		declOrWriteIdents := make(map[*ast.Ident]bool)
+		ast.Inspect(outerBody, func(n ast.Node) bool {
+			if n == fl {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.ValueSpec:
+				for _, nm := range x.Names {
+					declOrWriteIdents[nm] = true
+				}
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						declOrWriteIdents[id] = true
+					}
+				}
+			}
+			return true
+		})
+		usedOutside := false
+		ast.Inspect(outerBody, func(n ast.Node) bool {
+			if n == fl {
+				return false
+			}
+			if id, ok := n.(*ast.Ident); ok && assignedOuter[id.Name] && !declOrWriteIdents[id] {
+				usedOutside = true
+				return false
+			}
+			return true
+		})
+		if usedOutside {
+			return false
+		}
+	}
+	return true
 }
 
 func stmtContainsGoAssert(stmt ast.Stmt, tName string) bool {
@@ -358,9 +408,6 @@ func classifyGoAssertCall(callee, tName string) (AssertStrength, bool, bool) {
 	if isGoTestingTCall(callee, tName) {
 		return StrengthL4, true, false
 	}
-	if callee == "cmp.Diff" || callee == "reflect.DeepEqual" {
-		return StrengthL4, true, false
-	}
 	recv, meth, hasDot := splitLastDot(callee)
 	if hasDot && isAssertPkgOrVar(recv) {
 		switch meth {
@@ -387,6 +434,128 @@ func classifyGoAssertCall(callee, tName string) (AssertStrength, bool, bool) {
 func isAssertPkgOrVar(recv string) bool {
 	r := strings.ToLower(recv)
 	return r == "assert" || r == "require" || r == "is" || strings.HasPrefix(r, "assert.") || strings.HasPrefix(r, "require.")
+}
+
+// collectGoLocalAliases builds a single-assignment copy-propagation & constant-folding map
+// inside a test function (invalidating any variable that is reassigned, mutated via `&x`, or incremented via `x++`/`x--`)
+// so alias/const equality cheats are caught with 0% FP on `json.Unmarshal(b, &got)` / `row.Scan(&n)`!
+func collectGoLocalAliases(body *ast.BlockStmt) map[string]string {
+	aliases := make(map[string]string)
+	assignedCount := make(map[string]int)
+	mutated := make(map[string]bool)
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				if id, ok := unwrapParen(x.X).(*ast.Ident); ok {
+					mutated[id.Name] = true
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := unwrapParen(x.X).(*ast.Ident); ok {
+				mutated[id.Name] = true
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range x.Lhs {
+				id, ok := lhs.(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				assignedCount[id.Name]++
+				if assignedCount[id.Name] > 1 || x.Tok != token.DEFINE && x.Tok != token.ASSIGN {
+					delete(aliases, id.Name)
+					mutated[id.Name] = true
+					continue
+				}
+				if i < len(x.Rhs) {
+					rhs := unwrapParen(x.Rhs[i])
+					switch r := rhs.(type) {
+					case *ast.Ident:
+						aliases[id.Name] = r.Name
+					case *ast.BasicLit:
+						aliases[id.Name] = "lit:" + r.Value
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, id := range x.Names {
+				if id.Name == "_" {
+					continue
+				}
+				assignedCount[id.Name]++
+				if assignedCount[id.Name] > 1 {
+					delete(aliases, id.Name)
+					mutated[id.Name] = true
+					continue
+				}
+				if i < len(x.Values) {
+					rhs := unwrapParen(x.Values[i])
+					switch r := rhs.(type) {
+					case *ast.Ident:
+						aliases[id.Name] = r.Name
+					case *ast.BasicLit:
+						aliases[id.Name] = "lit:" + r.Value
+					}
+				}
+			}
+		}
+		return true
+	})
+	for name := range mutated {
+		delete(aliases, name)
+	}
+	return aliases
+}
+
+func resolveGoExprAlias(expr ast.Expr, aliases map[string]string) string {
+	s := goExprSummary(expr)
+	if s == "" {
+		return ""
+	}
+	if bl, ok := unwrapParen(expr).(*ast.BasicLit); ok {
+		return "lit:" + bl.Value
+	}
+	cur := s
+	for range 4 {
+		nxt, ok := aliases[cur]
+		if !ok || nxt == cur {
+			break
+		}
+		cur = nxt
+	}
+	return cur
+}
+
+func isGoEqualityCheatWithAliases(callee, tName string, args []ast.Expr, aliases map[string]string) bool {
+	if isGoEqualityCheat(callee, tName, args) {
+		return true
+	}
+	if len(aliases) == 0 {
+		return false
+	}
+	recv, meth, hasDot := splitLastDot(callee)
+	if hasDot && isAssertPkgOrVar(recv) {
+		switch meth {
+		case "Equal", "EqualValues", "Exactly", "JSONEq", "Same":
+			var e1, e2 ast.Expr
+			if len(args) >= 3 && isTestingTArg(args[0], tName) {
+				e1, e2 = args[1], args[2]
+			} else if len(args) >= 2 {
+				e1, e2 = args[0], args[1]
+			}
+			if e1 != nil && e2 != nil {
+				a := resolveGoExprAlias(e1, aliases)
+				b := resolveGoExprAlias(e2, aliases)
+				return a != "" && a == b
+			}
+		}
+	}
+	if (callee == "cmp.Diff" || callee == "reflect.DeepEqual") && len(args) >= 2 {
+		a := resolveGoExprAlias(args[0], aliases)
+		b := resolveGoExprAlias(args[1], aliases)
+		return a != "" && a == b
+	}
+	return false
 }
 
 func isGoEqualityCheat(callee, tName string, args []ast.Expr) bool {

@@ -1,0 +1,273 @@
+// Side Inspector (Path Finder, Co-Change TOML, File + Level-2 Symbol Calls, Domain) & Command Palette.
+function renderInspector(){
+  clearEl(inspector);
+  if (state.selectedID && state.pathTargetID) {
+    const s = el("div", "sec");
+    s.appendChild(el("h3", null, "Path Finder (Shift+Click)"));
+    s.appendChild(el("div", "mono", state.selectedID + " -> " + state.pathTargetID));
+    const p = findShortestDomainPath(state.selectedID, state.pathTargetID);
+    if (p) {
+      s.appendChild(el("div", "muted", "Shortest path (" + (p.length - 1) + " hops):"));
+      p.forEach((d, i) => s.appendChild(el("div", "item mono", (i + 1) + ". " + d)));
+      const toml = "[[rules]]\nid = \"NO_" + state.selectedID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + state.pathTargetID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\ntransitive = true\nscope = [\"" + escToml(state.selectedID) + "/**\"]\ndeny_targets = [\"" + escToml(state.pathTargetID) + "/**\"]\nmessage = \"Forbid dependency path from " + escToml(state.selectedID) + " to " + escToml(state.pathTargetID) + "\"";
+      const btn = el("button", null, "Copy boundary_deny TOML");
+      btn.style.marginTop = "8px";
+      btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1200); });
+      s.appendChild(btn);
+    } else {
+      s.appendChild(el("div", "muted", "No directed dependency path found."));
+    }
+    inspector.appendChild(s);
+    return;
+  }
+
+  if (state.selectedCoChange) {
+    const cc = state.selectedCoChange;
+    const s = el("div", "sec");
+    s.appendChild(el("h3", null, "Hidden Co-Change Pair"));
+    s.appendChild(el("div", "mono", cc.file_a));
+    s.appendChild(el("div", "mono", cc.file_b));
+    [["Confidence", Math.round((cc.prob || 0) * 100) + "%"], ["Lift", (cc.lift || 0).toFixed(1) + "x"]].forEach(([k, v]) => {
+      const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
+    });
+    const toml = "[[rules]]\nid = \"COCHANGE_" + cc.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_" + cc.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"co_change_guard\"\nseverity = \"advisory\"\nwhen_touched = [\"" + escToml(cc.file_a) + "\"]\nmust_touch_any = [\"" + escToml(cc.file_b) + "\"]\nmessage = \"Keep co-evolving files synchronized\"";
+    const btn = el("button", null, "Copy co_change_guard TOML");
+    btn.style.marginTop = "8px";
+    btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy co_change_guard TOML"; }, 1200); });
+    s.appendChild(btn);
+    inspector.appendChild(s);
+    return;
+  }
+
+  if (state.drillDomain && state.selectedFile) {
+    const dom = nodeByID[state.drillDomain];
+    const fc = dom && (dom.files || []).find(f => f.path === state.selectedFile);
+    if (fc) {
+      const head = el("div", "sec");
+      head.appendChild(el("h3", null, "File Inspector"));
+      head.appendChild(el("div", "mono", fc.path));
+      [["Language", fc.lang], ["LOC", fc.loc], ["Code Health", (fc.code_health || 10).toFixed(1) + " / 10"], ["Exports", fc.exports], ["Dependents", fc.dependents || 0], ["Max CC / Nesting", (fc.complexity || 0) + " / " + (fc.nesting || 0)]].forEach(([k, v]) => {
+        const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); head.appendChild(r);
+      });
+      const btnRow = el("div", "btn-row");
+      const cBtn = el("button", null, "Copy loup ctx");
+      cBtn.addEventListener("click", () => { copyText("loup ctx " + fc.path); cBtn.textContent = "Copied!"; setTimeout(() => { cBtn.textContent = "Copy loup ctx"; }, 1200); });
+      btnRow.appendChild(cBtn);
+      const ideHref = buildIDELink(fc.path, 1);
+      if (ideHref) {
+        const a = el("a", "ide-link", "Open in " + (IR.ide || "vscode"));
+        a.href = ideHref;
+        btnRow.appendChild(a);
+      }
+      const bBtn = el("button", null, "Domain Info");
+      bBtn.addEventListener("click", () => { state.selectedFile = null; render(); });
+      btnRow.appendChild(bBtn);
+      head.appendChild(btnRow);
+      inspector.appendChild(head);
+
+      if (fc.top_symbols && fc.top_symbols.length) {
+        const s = el("div", "sec"); s.appendChild(el("h3", null, "Top Exported Symbols"));
+        fc.top_symbols.forEach(sym => s.appendChild(el("div", "item mono", sym)));
+        inspector.appendChild(s);
+      }
+      const symEdges = (dom.symbol_edges || []).filter(se => se.from_file === fc.path || se.to_file === fc.path);
+      if (symEdges.length) {
+        const s = el("div", "sec"); s.appendChild(el("h3", null, "Symbol Call Graph (" + symEdges.length + ")"));
+        symEdges.slice(0, 24).forEach(se => {
+          const arrow = se.kind === "extends" ? " extends " : " -> ";
+          s.appendChild(el("div", "item mono", se.from_sym + arrow + se.to_sym + " (" + se.to_file.split("/").pop() + ")"));
+        });
+        inspector.appendChild(s);
+      }
+      if (fc.routes && fc.routes.length) {
+        const s = el("div", "sec"); s.appendChild(el("h3", null, "Routes"));
+        fc.routes.forEach(rt => s.appendChild(el("div", "item mono", rt)));
+        inspector.appendChild(s);
+      }
+      if (fc.tables && fc.tables.length) {
+        const s = el("div", "sec"); s.appendChild(el("h3", null, "SQL Tables"));
+        fc.tables.forEach(tb => s.appendChild(el("span", "badge", tb)));
+        inspector.appendChild(s);
+      }
+      return;
+    }
+  }
+
+  const n = state.selectedID ? nodeByID[state.selectedID] : null;
+  if (!n && state.selectedEdge) {
+    const e = state.selectedEdge;
+    const s = el("div", "sec");
+    s.appendChild(el("h3", null, "Dependency Edge"));
+    s.appendChild(el("div", "mono", e.from + " -> " + e.to));
+    [["Weight", e.weight || 1], ["Cycle Edge", e.is_cycle ? "Yes" : "No"], ["Transitive", e.transitive ? "Yes" : "No"]].forEach(([k, v]) => {
+      const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
+    });
+    const toml = "[[rules]]\nid = \"NO_" + e.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + e.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nscope = [\"" + escToml(e.from) + "/**\"]\ndeny_targets = [\"" + escToml(e.to) + "/**\"]\nmessage = \"Keep " + escToml(e.from) + " decoupled from " + escToml(e.to) + "\"";
+    const btn = el("button", null, "Copy boundary_deny TOML");
+    btn.style.marginTop = "8px";
+    btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied TOML!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1400); });
+    s.appendChild(btn);
+    inspector.appendChild(s);
+    return;
+  }
+
+  if (!n) {
+    const s = el("div", "sec");
+    s.appendChild(el("h3", null, "Repository Overview"));
+    [["Domains", allNodes.length], ["Primary Edges", (IR.edges || []).length], ["Cycles (SCC)", (IR.cycles || []).length], ["Hidden Co-Changes", (IR.co_changes || []).length], ["Indexed Flows", (IR.flows || []).length]].forEach(([k, v]) => {
+      const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
+    });
+    s.appendChild(el("p", "muted", "Click domain to focus, Shift+Click two domains for path finder, click edge for boundary_deny TOML, double-click to drill down, or press / for Command Palette."));
+    inspector.appendChild(s);
+
+    if (IR.impacted_tests && IR.impacted_tests.length) {
+      const ts = el("div", "sec");
+      ts.appendChild(el("h3", null, "Impacted Tests (" + IR.impacted_tests.length + ")"));
+      IR.impacted_tests.slice(0, 12).forEach(t => ts.appendChild(el("div", "item mono", t)));
+      inspector.appendChild(ts);
+    }
+    if (IR.health) {
+      const hs = el("div", "sec");
+      hs.appendChild(el("h3", null, "Studio Health KPIs"));
+      [["First-Green Rate", IR.health.total_sessions ? ((IR.health.first_green_rate || 0)*100).toFixed(1) + "%" : "n/a"], ["14d Code Rework", ((IR.health.overall_rework_rate || 0)*100).toFixed(1) + "%"], ["AST Clone Ratio", ((IR.health.ast_clone_ratio || 0)*100).toFixed(1) + "%"], ["Hook Loop-Breaks", IR.health.loop_breaks || 0]].forEach(([k, v]) => {
+        const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); hs.appendChild(r);
+      });
+      inspector.appendChild(hs);
+    }
+    return;
+  }
+
+  const head = el("div", "sec");
+  head.appendChild(el("h3", null, "Domain Inspector"));
+  head.appendChild(el("div", "mono", n.id));
+  if (n.summary) head.appendChild(el("p", null, n.summary));
+  if (n.owner) { const r = el("div", "kv"); r.appendChild(el("span", "muted", "Owner")); r.appendChild(el("span", "mono", n.owner)); head.appendChild(r); }
+  [["Code Health", (n.code_health !== undefined ? n.code_health.toFixed(1) : "10.0") + " / 10"], ["Files", n.file_count + (n.test_count ? " (+" + n.test_count + " tests)" : "")], ["Total LOC", n.total_loc], ["Max CC / Nesting", (n.max_complexity || 0) + " / " + (n.max_nesting || 0)], ["Fan-In / Out", n.in_degree + " / " + n.out_degree], ["14d Rework", ((n.rework_rate || 0)*100).toFixed(1) + "%"]].forEach(([k, v]) => {
+    const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); head.appendChild(r);
+  });
+  const btnRow = el("div", "btn-row");
+  const cBtn = el("button", null, "Copy loup ctx");
+  cBtn.addEventListener("click", () => { copyText("loup ctx " + n.id); cBtn.textContent = "Copied!"; setTimeout(() => { cBtn.textContent = "Copy loup ctx"; }, 1200); });
+  const dBtn = el("button", null, "Drill Down");
+  dBtn.addEventListener("click", () => enterDrillDown(n.id));
+  btnRow.appendChild(cBtn); btnRow.appendChild(dBtn); head.appendChild(btnRow);
+  inspector.appendChild(head);
+
+  if (n.symbol_edges && n.symbol_edges.length) {
+    const s = el("div", "sec"); s.appendChild(el("h3", null, "Symbol Calls (" + n.symbol_edges.length + ")"));
+    n.symbol_edges.slice(0, 14).forEach(se => s.appendChild(el("div", "item mono", se.from_sym + " -> " + se.to_sym)));
+    inspector.appendChild(s);
+  }
+  if (n.sig_deltas && n.sig_deltas.length) {
+    const s = el("div", "sec"); s.appendChild(el("h3", null, "Signature Changes"));
+    n.sig_deltas.forEach(d => s.appendChild(el("div", "item mono", d)));
+    inspector.appendChild(s);
+  }
+  if (n.kb_notes && n.kb_notes.length) {
+    const s = el("div", "sec"); s.appendChild(el("h3", null, "KB Notes"));
+    n.kb_notes.forEach(k => {
+      const it = el("div", "item");
+      it.appendChild(el("strong", null, k.title));
+      it.appendChild(el("div", "muted mono", k.file + " [" + k.status + "]"));
+      if (k.summary) it.appendChild(el("div", null, k.summary));
+      s.appendChild(it);
+    });
+    inspector.appendChild(s);
+  }
+  if (n.rules && n.rules.length) {
+    const s = el("div", "sec"); s.appendChild(el("h3", null, "Active Rules"));
+    n.rules.forEach(r => s.appendChild(el("span", "badge", r)));
+    inspector.appendChild(s);
+  }
+}
+
+function buildPaletteItems(q){
+  const low = q.trim().toLowerCase();
+  const out = [];
+  allNodes.forEach(n => {
+    if (!low || n.id.toLowerCase().includes(low)) {
+      out.push({kind:"domain", label:n.id, meta:n.file_count + " files", run:() => {
+        const wasDrill = !!state.drillDomain;
+        clearSelection();
+        state.drillDomain = null;
+        state.lens = state.lens === "metrics" ? "arch" : state.lens;
+        state.selectedID = n.id;
+        overviewCache = null;
+        render();
+        if (wasDrill) fitView();
+      }});
+    }
+    (n.files || []).forEach(f => {
+      if (!low || f.path.toLowerCase().includes(low)) {
+        out.push({kind:"file", label:f.path, meta:f.loc + " LOC", run:() => {
+          clearSelection();
+          state.lens = state.lens === "metrics" ? "arch" : state.lens;
+          state.drillDomain = n.id;
+          state.selectedID = n.id;
+          state.selectedFile = f.path;
+          overviewCache = null;
+          render();
+          fitView();
+        }});
+      }
+      if (low) {
+        (f.top_symbols || []).forEach(sym => {
+          if (sym.toLowerCase().includes(low)) {
+            out.push({kind:"symbol", label:sym + " (" + f.path.split("/").pop() + ")", meta:n.id, run:() => {
+              clearSelection();
+              state.lens = "arch";
+              state.drillDomain = n.id;
+              state.selectedID = n.id;
+              state.selectedFile = f.path;
+              overviewCache = null;
+              render();
+              fitView();
+            }});
+          }
+        });
+      }
+    });
+  });
+  (IR.flows || []).forEach(fl => {
+    if (!low || fl.label.toLowerCase().includes(low)) {
+      out.push({kind:"flow", label:fl.label, meta:(fl.steps ? fl.steps.length : 0) + " steps", run:() => {
+        const wasDrill = !!state.drillDomain;
+        clearSelection();
+        state.lens = "arch";
+        state.drillDomain = null;
+        state.flowID = fl.id;
+        state.flowStepIdx = 0;
+        overviewCache = null;
+        render();
+        if (wasDrill) fitView();
+      }});
+    }
+  });
+  return out.slice(0, 30);
+}
+
+let paletteItems = [];
+function openPalette(){
+  state.paletteOpen = true;
+  state.paletteIdx = 0;
+  paletteMask.style.display = "flex";
+  paletteInput.value = "";
+  renderPaletteList();
+  paletteInput.focus();
+}
+function closePalette(){
+  state.paletteOpen = false;
+  paletteMask.style.display = "none";
+}
+function renderPaletteList(){
+  paletteItems = buildPaletteItems(paletteInput.value);
+  if (state.paletteIdx >= paletteItems.length) state.paletteIdx = Math.max(0, paletteItems.length - 1);
+  clearEl(paletteList);
+  paletteItems.forEach((it, idx) => {
+    const row = el("div", "pal-row" + (idx === state.paletteIdx ? " active" : ""));
+    row.appendChild(el("span", "mono", "[" + it.kind + "] " + it.label));
+    row.appendChild(el("span", "muted", it.meta));
+    row.addEventListener("click", () => { closePalette(); it.run(); });
+    paletteList.appendChild(row);
+  });
+}

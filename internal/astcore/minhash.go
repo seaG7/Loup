@@ -7,11 +7,12 @@ import (
 	"unicode"
 )
 
-// ComputeMinHash computes a 16-lane MinHash fingerprint over 3-gram normalized tokens.
-// Handles Type-2 (renamed identifiers/whitespace) and Type-3 (minor line edits) clones.
+// ComputeMinHash computes a 16-lane MinHash fingerprint over 5-gram normalized tokens
+// with coalesced multi-char operators so unrelated short helpers never collide at 100%.
 func ComputeMinHash(code string) (MinHashSig, bool) {
 	tokens := tokenizeNormalized(code)
-	if len(tokens) < 3 {
+	const shingleSize = 5
+	if len(tokens) < shingleSize {
 		return MinHashSig{}, false
 	}
 
@@ -29,13 +30,14 @@ func ComputeMinHash(code string) (MinHashSig, bool) {
 	}
 
 	h := fnv.New64a()
-	for i := 0; i <= len(tokens)-3; i++ {
+	for i := 0; i <= len(tokens)-shingleSize; i++ {
 		h.Reset()
-		_, _ = h.Write([]byte(tokens[i]))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(tokens[i+1]))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(tokens[i+2]))
+		for k := range shingleSize {
+			if k > 0 {
+				_, _ = h.Write([]byte{0})
+			}
+			_, _ = h.Write([]byte(tokens[i+k]))
+		}
 		base := h.Sum64()
 
 		for lane := range len(sig) {
@@ -120,6 +122,17 @@ func tokenizeNormalized(src string) []string {
 		}
 		flush()
 		if !unicode.IsSpace(rune(c)) {
+			// Coalesce multi-character operators (`:=`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, `->`, `=>`, `::`)
+			// so they count as 1 token instead of consuming 2 shingle slots!
+			if i+1 < len(src) {
+				pair := src[i : i+2]
+				switch pair {
+				case ":=", "==", "!=", "<=", ">=", "&&", "||", "->", "=>", "::", "+=", "-=", "*=", "/=":
+					out = append(out, pair)
+					i++
+					continue
+				}
+			}
 			out = append(out, string(c))
 		}
 	}

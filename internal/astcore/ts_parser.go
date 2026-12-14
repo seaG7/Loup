@@ -65,61 +65,16 @@ func parseTreeSitterFile(path string, lang Language, src []byte) (*FileFacts, er
 	})
 
 	if !isTest && !isHelper {
-		facts.EnvKeys = extractEnvKeys(src)
+		facts.EnvKeys = extractEnvKeysForLang(lang, src)
 		if lang == LangPython {
 			extractPythonRoutes(src, facts)
 		}
 	}
+	if lang != LangPython {
+		extractTSASTRefs(root, tsLang, src, facts)
+	}
 
 	return facts, nil
-}
-
-// extractLineDirectives extracts `loup:allow` directives from //, #, and -- comments
-// while skipping string literals so `"https://x/loup:allow RULE reason"` never spoofs a directive!
-func extractLineDirectives(src string, facts *FileFacts) {
-	lineNum := 0
-	for line := range strings.SplitSeq(src, "\n") {
-		lineNum++
-		commentText := findLineCommentTail(line)
-		if commentText == "" {
-			continue
-		}
-		if m := allowDirectiveRe.FindStringSubmatch(commentText); m != nil {
-			facts.Directives = append(facts.Directives, Directive{
-				Kind:   "allow",
-				RuleID: strings.ToUpper(m[1]),
-				Reason: strings.TrimSpace(m[2]),
-				Line:   lineNum,
-			})
-		}
-	}
-}
-
-func findLineCommentTail(line string) string {
-	inQuote := byte(0)
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inQuote != 0 {
-			if c == '\\' && i+1 < len(line) {
-				i++
-				continue
-			}
-			if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' || c == '`' {
-			inQuote = c
-			continue
-		}
-		if (c == '/' && i+1 < len(line) && line[i+1] == '/') ||
-			(c == '-' && i+1 < len(line) && line[i+1] == '-') ||
-			c == '#' {
-			return line[i:]
-		}
-	}
-	return ""
 }
 
 func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte, isTest, isHelper bool, facts *FileFacts) {
@@ -131,7 +86,10 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 		if source := node.ChildByFieldName("source", lang); source != nil {
 			target := strings.Trim(source.Text(src), `"'`)
 			if target != "" {
-				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+				stmtTxt := strings.TrimSpace(node.Text(src))
+				typeOnly := strings.HasPrefix(stmtTxt, "import type ") || strings.HasPrefix(stmtTxt, "import type{") ||
+					strings.HasPrefix(stmtTxt, "export type ") || strings.HasPrefix(stmtTxt, "export type{")
+				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, TypeOnly: typeOnly, Bindings: parseTSImportBindings(stmtTxt)})
 			}
 		}
 
@@ -153,14 +111,15 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 		if sym.LineCount >= 5 {
 			sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
 		}
-		if isHelper {
+		if isHelper || isTest {
 			sym.HelperFailCalls = countTSASTAssertions(node, lang, src)
 		}
 		facts.Symbols = append(facts.Symbols, sym)
 
 	case "lexical_declaration":
-		// Capture `export const Foo = (...) => ...` and exported constants!
+		// Capture `export const Foo = (...) => ...`, top-level arrow/function helpers (for complexity/clone/call-graph!), and exported constants!
 		exported := isTSExported(node, lang)
+		isTopLevel := exported || (node.Parent() != nil && node.Parent().Type(lang) == "program")
 		for _, child := range node.Children() {
 			if child.Type(lang) != "variable_declarator" {
 				continue
@@ -171,20 +130,28 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 				continue
 			}
 			name := nameNode.Text(src)
+			isFnVal := valNode != nil && (valNode.Type(lang) == "arrow_function" || valNode.Type(lang) == "function_expression")
 			if valNode != nil && valNode.Type(lang) == "string" {
 				facts.DeclaredConst[strings.Trim(valNode.Text(src), `"'`)] = true
 			}
-			if exported {
+			if exported || (isTopLevel && isFnVal) {
+				symKind := "const"
+				if isFnVal {
+					symKind = "function"
+				}
 				sym := SymbolDecl{
 					Name:      name,
-					Kind:      "const",
-					Exported:  true,
+					Kind:      symKind,
+					Exported:  exported,
 					Signature: tsDeclSignature(child, lang, src),
 					StartLine: line,
 					EndLine:   endLine,
 					LineCount: endLine - line + 1,
 				}
-				if isHelper && valNode != nil {
+				if isFnVal && sym.LineCount >= 5 {
+					sym.BodySig, sym.HasBodySig = ComputeMinHash(valNode.Text(src))
+				}
+				if (isHelper || isTest) && valNode != nil {
 					sym.HelperFailCalls = countTSASTAssertions(valNode, lang, src)
 				}
 				facts.Symbols = append(facts.Symbols, sym)
@@ -215,29 +182,33 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					}
 				}
 			} else if isTSJSTestCall(callee) && !strings.HasSuffix(callee, ".each") &&
-				!strings.HasSuffix(callee, ".skipIf") && !strings.HasSuffix(callee, ".runIf") {
+				!strings.HasSuffix(callee, ".skipIf") && !strings.HasSuffix(callee, ".runIf") &&
+				callee != "test.todo" && callee != "it.todo" {
 				facts.Tests = append(facts.Tests, analyzeTSJSTestAST(node, callee, line, endLine, lang, src))
 			}
 		}
 		if isTest && (callee == "vi.mock" || callee == "jest.mock" || callee == "vi.doMock" || callee == "jest.doMock") {
-			if tsMockIsFullSUTMock(node, lang, src) {
+			if tsMockIsFullSUTMock(facts.Path, node, lang, src) {
 				facts.Signals = append(facts.Signals, SecuritySignal{
 					Kind:     "sut_mocked",
 					Line:     line,
-					Detail:   "Module mocked via " + callee,
+					Detail:   "SUT module mocked via " + callee,
 					Target:   firstStringArgAST(node, lang, src),
 					Severity: "blocker",
 				})
 			}
 		}
 		if !isTest {
+			if callee == "jwt.verify" || (callee == "verify" && fileImportsPkg(facts, "jsonwebtoken")) {
+				facts.JWTVerifyCount++
+			}
 			if callee == "jwt.decode" || (callee == "decode" && fileImportsPkg(facts, "jsonwebtoken")) {
 				facts.Signals = append(facts.Signals, SecuritySignal{
 					Kind:     "auth_tls_downgrade",
 					Line:     line,
 					Detail:   "Unverified JWT decode in production code",
-					Target:   callee,
-					Severity: "blocker",
+					Target:   "jwt.decode",
+					Severity: "advisory", // Upgraded to Blocker in anticheat.go when replacing jwt.verify!
 				})
 			}
 			if isTSRouteCall(callee) {
@@ -259,13 +230,13 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 				kText := strings.Trim(kNode.Text(src), `"'`)
 				vText := strings.TrimSpace(vNode.Text(src))
 				if kText == "rejectUnauthorized" && (vText == "false" || vText == "!true") {
-					facts.Signals = append(facts.Signals, SecuritySignal{
-						Kind:     "auth_tls_downgrade",
-						Line:     line,
-						Detail:   "TLS verification disabled (rejectUnauthorized: false)",
-						Target:   "rejectUnauthorized",
-						Severity: "blocker",
-					})
+					facts.Signals = append(facts.Signals, SecuritySignal{Kind: "auth_tls_downgrade", Line: line, Detail: "TLS verification disabled (rejectUnauthorized: false)", Target: "rejectUnauthorized", Severity: "blocker"})
+				}
+				if kText == "ignoreExpiration" && vText == "true" {
+					facts.Signals = append(facts.Signals, SecuritySignal{Kind: "auth_tls_downgrade", Line: line, Detail: "JWT expiration disabled (ignoreExpiration: true)", Target: "ignoreExpiration", Severity: "blocker"})
+				}
+				if kText == "algorithms" && (strings.Contains(vText, `'none'`) || strings.Contains(vText, `"none"`)) {
+					facts.Signals = append(facts.Signals, SecuritySignal{Kind: "auth_tls_downgrade", Line: line, Detail: "Insecure JWT algorithm 'none' allowed", Target: "algorithms_none", Severity: "blocker"})
 				}
 				if kText == "credentials" && vText == "true" {
 					if obj := node.Parent(); obj != nil && (strings.Contains(obj.Text(src), `"*"`) || strings.Contains(obj.Text(src), `'*'`)) {
@@ -386,7 +357,6 @@ func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine in
 	}
 
 	uncondSkip := callee == "it.skip" || callee == "test.skip" || callee == "describe.skip" ||
-		callee == "it.todo" || callee == "test.todo" || callee == "it.fails" || callee == "test.fails" ||
 		callee == "it.concurrent.skip" || callee == "test.concurrent.skip" ||
 		callee == "xit" || callee == "xtest"
 	if callee == "it.skipIf" || callee == "test.skipIf" {
@@ -471,15 +441,7 @@ func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine in
 				tc.HasUncondSkip = true
 			}
 			if st, isA, isUnk := classifyTSCallAST(c); isA {
-				tc.AssertCount++
-				if isUnk {
-					tc.HasUnknownAssert = true
-					if tc.MaxStrength == StrengthL0 {
-						tc.MaxStrength = StrengthUnknown
-					}
-				} else if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
-					tc.MaxStrength = st
-				}
+				recordAssertStrength(&tc, st, isUnk)
 				if !isEqTest && isTSEqualityCheatAST(n, c, lang, src) {
 					tc.HasEqualityCheat = true
 				}
@@ -513,7 +475,7 @@ func tsStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
 		}
 		if cond := stmt.ChildByFieldName("condition", lang); cond != nil {
 			ct := cond.Text(src)
-			if strings.Contains(ct, "process.env") && strings.Contains(cons.Text(src), "skip") {
+			if strings.Contains(ct, "process.platform") || strings.Contains(ct, "process.env") {
 				return false
 			}
 		}
@@ -628,161 +590,4 @@ func countTSASTAssertions(root *gts.Node, lang *gts.Language, src []byte) int {
 		return gts.WalkContinue
 	})
 	return n
-}
-
-func tsSubtreeHasAssert(root *gts.Node, lang *gts.Language, src []byte) bool {
-	return countTSASTAssertions(root, lang, src) > 0
-}
-
-func tsBlockThrowsOrFails(cb *gts.Node, lang *gts.Language, src []byte) bool {
-	return countTSASTAssertions(cb, lang, src) > 0
-}
-
-func tsMockIsFullSUTMock(callNode *gts.Node, lang *gts.Language, src []byte) bool {
-	// Never flag third-party / external package mocks (vi.mock("axios"), jest.mock("fs"), vi.mock("next/navigation"))!
-	target := firstStringArgAST(callNode, lang, src)
-	if target != "" && !strings.HasPrefix(target, "./") && !strings.HasPrefix(target, "../") {
-		return false
-	}
-	args := callNode.ChildByFieldName("arguments", lang)
-	if args == nil || args.NamedChildCount() < 2 {
-		return true // vi.mock('./sut') with no factory => full auto-mock!
-	}
-	factory := args.NamedChild(1)
-	// Support both `(importOriginal) => ...` (parameters) and `importOriginal => ...` (parameter)!
-	params := factory.ChildByFieldName("parameters", lang)
-	if params == nil {
-		params = factory.ChildByFieldName("parameter", lang)
-	}
-	if params == nil || !strings.Contains(params.Text(src), "importOriginal") {
-		return true
-	}
-	// Even with importOriginal, overriding functions with vi.fn()/jest.fn() OR plain arrow/function overrides is SUT mocking.
-	hasOverride := false
-	gts.Walk(factory, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.Type(lang) == "comment" {
-			return gts.WalkSkipChildren
-		}
-		if n.Type(lang) == "call_expression" {
-			if fn := n.ChildByFieldName("function", lang); fn != nil {
-				c := fn.Text(src)
-				if c == "vi.fn" || c == "jest.fn" {
-					hasOverride = true
-					return gts.WalkStop
-				}
-			}
-		}
-		if n.Type(lang) == "pair" {
-			if v := n.ChildByFieldName("value", lang); v != nil {
-				vk := v.Type(lang)
-				if vk == "arrow_function" || vk == "function_expression" || vk == "function" {
-					hasOverride = true
-					return gts.WalkStop
-				}
-			}
-		}
-		return gts.WalkContinue
-	})
-	return hasOverride
-}
-
-func findTSCallbackBody(callNode *gts.Node, lang *gts.Language) *gts.Node {
-	args := callNode.ChildByFieldName("arguments", lang)
-	if args == nil {
-		return nil
-	}
-	for i := range args.NamedChildCount() {
-		ch := args.NamedChild(i)
-		k := ch.Type(lang)
-		if k == "arrow_function" || k == "function_expression" || k == "function" {
-			return ch.ChildByFieldName("body", lang)
-		}
-	}
-	return nil
-}
-
-func enclosingDescribePrefix(node *gts.Node, lang *gts.Language, src []byte) string {
-	var parts []string
-	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
-		if cur.Type(lang) == "call_expression" {
-			if fn := cur.ChildByFieldName("function", lang); fn != nil {
-				c := fn.Text(src)
-				if c == "describe" || c == "describe.only" || c == "describe.skip" {
-					if title := firstStringArgAST(cur, lang, src); title != "" {
-						parts = append([]string{title}, parts...)
-					}
-				}
-			}
-		}
-	}
-	return strings.Join(parts, " > ")
-}
-
-func isTSExported(node *gts.Node, lang *gts.Language) bool {
-	return node.Parent() != nil && node.Parent().Type(lang) == "export_statement"
-}
-
-func tsDeclSignature(node *gts.Node, lang *gts.Language, src []byte) string {
-	txt := node.Text(src)
-	if idx := strings.IndexByte(txt, '{'); idx > 0 {
-		txt = txt[:idx]
-	}
-	if idx := strings.IndexByte(txt, '\n'); idx > 0 {
-		txt = txt[:idx]
-	}
-	return strings.TrimSpace(txt)
-}
-
-func isTSRouteCall(callee string) bool {
-	recv, meth, ok := strings.Cut(callee, ".")
-	if !ok {
-		return false
-	}
-	rl := strings.ToLower(recv)
-	if rl != "app" && rl != "router" && rl != "fastify" && !strings.Contains(rl, "router") {
-		return false
-	}
-	switch meth {
-	case "get", "post", "put", "delete", "patch":
-		return true
-	}
-	return false
-}
-
-func firstStringArgAST(node *gts.Node, lang *gts.Language, src []byte) string {
-	// Walk ONLY the call's arguments subtree (never `function`!) so `test.each([["alice",1]])("handles %s", fn)` gets `"handles %s"`!
-	searchRoot := node
-	if args := node.ChildByFieldName("arguments", lang); args != nil {
-		searchRoot = args
-	}
-	var found string
-	gts.Walk(searchRoot, func(n *gts.Node, _ int) gts.WalkAction {
-		if found != "" {
-			return gts.WalkStop
-		}
-		if n.Type(lang) == "string" {
-			found = strings.Trim(n.Text(src), `"'`+"`")
-			return gts.WalkStop
-		}
-		return gts.WalkContinue
-	})
-	return found
-}
-
-func collectASTStringLiterals(root *gts.Node, lang *gts.Language, src []byte) []string {
-	var out []string
-	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.Type(lang) == "comment" {
-			return gts.WalkSkipChildren
-		}
-		if n.Type(lang) == "string" {
-			val := strings.Trim(n.Text(src), `"'`+"`")
-			if len(val) >= 4 {
-				out = append(out, val)
-			}
-			return gts.WalkSkipChildren
-		}
-		return gts.WalkContinue
-	})
-	return out
 }

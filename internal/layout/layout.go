@@ -280,9 +280,12 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		}
 	}
 
-	// Stage 5: Sugiyama Layered Layout (Barycenter BEFORE Wrap so wide layers minimize crossings cleanly!)
-	layers := assignLongestPathLayers(coreIDs, primaryDAG)
-	orderBarycenter(layers, primaryDAG, 6)
+	// Stage 5: Sugiyama v2 Layered Layout:
+	//   5a. Tight-Span Layering (minimizes total weighted edge span)
+	//   5b. Virtual Dummy Nodes + Barycenter + Adjacent-Transpose with crossing-count checkpoint
+	//   5c. Row wrap + Brandes–Köpf 4-pass horizontal coordinate alignment
+	layers := assignTightSpanLayers(coreIDs, primaryDAG)
+	layers = orderSugiyamaWithDummies(layers, primaryDAG, 6)
 	layers = wrapWideLayers(layers, maxPerRow)
 
 	const padX = 36.0
@@ -344,6 +347,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		curY += dockGapY - gapY*0.75
 	}
 
+	bkX := assignBKCoordinates(layers, primaryDAG, cardW, gapX, padX, canvasW)
 	coreLayoutNodes := make([]LayoutNode, 0, len(coreIDs))
 	for layerIdx, row := range layers {
 		if len(row) == 0 {
@@ -353,13 +357,17 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		startX := (canvasW - rowW) / 2
 		for ord, id := range row {
 			n := nodeMap[id]
+			nx := math.Round(startX + float64(ord)*(cardW+gapX))
+			if aligned, ok := bkX[id]; ok {
+				nx = aligned
+			}
 			ln := LayoutNode{
 				ID:        id,
 				Label:     n.Label,
 				Role:      RoleNormal,
 				Layer:     layerIdx,
 				Order:     ord,
-				X:         math.Round(startX + float64(ord)*(cardW+gapX)),
+				X:         nx,
 				Y:         math.Round(curY),
 				W:         cardW,
 				H:         cardH,
@@ -391,6 +399,49 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		return cmp.Compare(a[1], b[1])
 	})
 
+	// Precompute per-node outgoing & incoming edge ordering for horizontal port spreading.
+	outOrder := make(map[string][]string, len(posMap))
+	inOrder := make(map[string][]string, len(posMap))
+	for _, pair := range allEdgeKeys {
+		u, v := pair[0], pair[1]
+		outOrder[u] = append(outOrder[u], v)
+		inOrder[v] = append(inOrder[v], u)
+	}
+	for u, list := range outOrder {
+		slices.SortFunc(list, func(a, b string) int {
+			ax := posMap[a].X + posMap[a].W/2
+			bx := posMap[b].X + posMap[b].W/2
+			if c := cmp.Compare(ax, bx); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		outOrder[u] = list
+	}
+	for v, list := range inOrder {
+		slices.SortFunc(list, func(a, b string) int {
+			ax := posMap[a].X + posMap[a].W/2
+			bx := posMap[b].X + posMap[b].W/2
+			if c := cmp.Compare(ax, bx); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		inOrder[v] = list
+	}
+	outPortIdx := make(map[[2]string][2]int, len(allEdgeKeys))
+	for u, list := range outOrder {
+		for i, v := range list {
+			outPortIdx[[2]string{u, v}] = [2]int{i, len(list)}
+		}
+	}
+	inPortIdx := make(map[[2]string][2]int, len(allEdgeKeys))
+	for v, list := range inOrder {
+		for i, u := range list {
+			inPortIdx[[2]string{u, v}] = [2]int{i, len(list)}
+		}
+	}
+
 	for _, pair := range allEdgeKeys {
 		u, v := pair[0], pair[1]
 		w := edgeMap[pair]
@@ -411,10 +462,14 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 			IsCycle:    isCyc,
 			Reversed:   isRev,
 			Transitive: isTrans,
-			Points:     computeEdgePorts(posMap[u], posMap[v]),
 		}
 		allOut = append(allOut, le)
-		if isCore && !isTrans {
+	}
+
+	// Stage 6: True Orthogonal Polyline Routing + Left-Edge Channel Assignment (`8px` pitch, zero overlapping trunks!)
+	allOut = routeEdgesOrthogonal(allOut, posMap, outPortIdx, inPortIdx, canvasW, padX)
+	for _, le := range allOut {
+		if coreSet[le.From] && coreSet[le.To] && !le.Transitive {
 			primaryOut = append(primaryOut, le)
 		}
 	}
@@ -430,49 +485,6 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		Height:            canvasH,
 		CollapsedCount:    collapsedCount,
 	}
-}
-
-func assignLongestPathLayers(nodes []string, dagEdges []InputEdge) [][]string {
-	inDeg := make(map[string]int, len(nodes))
-	adj := make(map[string][]string, len(nodes))
-	for _, e := range dagEdges {
-		adj[e.From] = append(adj[e.From], e.To)
-		inDeg[e.To]++
-	}
-	sorted := slices.Clone(nodes)
-	slices.Sort(sorted)
-
-	rank := make(map[string]int, len(nodes))
-	var q []string
-	for _, n := range sorted {
-		if inDeg[n] == 0 {
-			q = append(q, n)
-		}
-	}
-	for len(q) > 0 {
-		u := q[0]
-		q = q[1:]
-		for _, v := range adj[u] {
-			if rank[u]+1 > rank[v] {
-				rank[v] = rank[u] + 1
-			}
-			inDeg[v]--
-			if inDeg[v] == 0 {
-				q = append(q, v)
-			}
-		}
-	}
-	maxRank := 0
-	for _, n := range sorted {
-		if rank[n] > maxRank {
-			maxRank = rank[n]
-		}
-	}
-	layers := make([][]string, maxRank+1)
-	for _, n := range sorted {
-		layers[rank[n]] = append(layers[rank[n]], n)
-	}
-	return layers
 }
 
 func wrapWideLayers(layers [][]string, maxPerRow int) [][]string {
@@ -492,78 +504,11 @@ func wrapWideLayers(layers [][]string, maxPerRow int) [][]string {
 	return out
 }
 
-func orderBarycenter(layers [][]string, edges []InputEdge, passes int) {
-	if len(layers) <= 1 {
-		return
+func spreadPortX(n LayoutNode, idx, total int) float64 {
+	if total <= 1 {
+		return math.Round(n.X + n.W/2)
 	}
-	parents := make(map[string][]string)
-	children := make(map[string][]string)
-	for _, e := range edges {
-		children[e.From] = append(children[e.From], e.To)
-		parents[e.To] = append(parents[e.To], e.From)
-	}
-
-	sortRow := func(rowIdx int, nbrs map[string][]string, refPos map[string]int) {
-		row := layers[rowIdx]
-		bary := make(map[string]float64, len(row))
-		for i, id := range row {
-			sum, cnt := 0.0, 0
-			for _, nb := range nbrs[id] {
-				if p, ok := refPos[nb]; ok {
-					sum += float64(p)
-					cnt++
-				}
-			}
-			if cnt > 0 {
-				bary[id] = sum / float64(cnt)
-			} else {
-				bary[id] = float64(i)
-			}
-		}
-		slices.SortFunc(row, func(a, b string) int {
-			if c := cmp.Compare(bary[a], bary[b]); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
-		})
-	}
-
-	buildPos := func(row []string) map[string]int {
-		m := make(map[string]int, len(row))
-		for i, id := range row {
-			m[id] = i
-		}
-		return m
-	}
-
-	for range passes {
-		for r := 1; r < len(layers); r++ {
-			sortRow(r, parents, buildPos(layers[r-1]))
-		}
-		for r := len(layers) - 2; r >= 0; r-- {
-			sortRow(r, children, buildPos(layers[r+1]))
-		}
-	}
-}
-
-func computeEdgePorts(from, to LayoutNode) [][2]float64 {
-	fx := math.Round(from.X + from.W/2)
-	tx := math.Round(to.X + to.W/2)
-	if from.Y == to.Y {
-		// Same-row edge: arc cleanly below both cards instead of cutting through card text!
-		fy := math.Round(from.Y + from.H)
-		arcY := math.Round(fy + 26)
-		return [][2]float64{{fx, fy}, {fx, arcY}, {tx, arcY}, {tx, fy}}
-	}
-	if from.Y < to.Y {
-		fy := math.Round(from.Y + from.H)
-		ty := math.Round(to.Y)
-		midY := math.Round((fy + ty) / 2)
-		return [][2]float64{{fx, fy}, {fx, midY}, {tx, midY}, {tx, ty}}
-	}
-	// Back-edge (cycle / upward): route cleanly from top to bottom with slight horizontal offset
-	fy := math.Round(from.Y)
-	ty := math.Round(to.Y + to.H)
-	midY := math.Round((fy + ty) / 2)
-	return [][2]float64{{fx, fy}, {fx + 14, midY}, {tx + 14, midY}, {tx, ty}}
+	const margin = 18.0
+	span := max(0.0, n.W-2*margin)
+	return math.Round(n.X + margin + span*float64(idx)/float64(total-1))
 }

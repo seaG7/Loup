@@ -1,18 +1,57 @@
 name: "Loup Commit Integrity Action"
-description: "Zero-Node.js Composite Action downloading a verified static Loup binary directly into RUNNER_TOOL_CACHE"
+description: "Zero-Node.js Composite Action running Loup integrity checks, PR diff annotations, Mermaid blast-radius summaries, and diff-scoped test selection"
 inputs:
   version:
     description: "Loup release version tag (e.g. v0.3.0)"
     required: false
     default: "v0.3.0"
   args:
-    description: "Space-separated arguments passed to loup"
+    description: "Arguments passed to loup (default: single-pass `ci`; supports quoted values like --mutate-cmd \"go test ./...\")"
     required: false
-    default: "check --ci"
+    default: "ci"
   sha256:
     description: "Expected SHA-256 checksum of the release archive (optional pinned override; falls back to release checksums.txt)"
     required: false
     default: ""
+  diff-summary:
+    description: "Append Mermaid diff & blast-radius diagram (`loup view --diff --ci --format mermaid`) to $GITHUB_STEP_SUMMARY"
+    required: false
+    default: "true"
+  annotations:
+    description: "Emit GitHub ::error:: annotations for blocker findings"
+    required: false
+    default: "true"
+  changed-tests:
+    description: "Run `loup changed --tests --ci --format github-outputs` and expose affected_tests/test_commands/code/sql/openapi outputs"
+    required: false
+    default: "false"
+  generate-map:
+    description: "Generate standalone offline HTML architecture map (`loup map`) and expose map_path output"
+    required: false
+    default: "false"
+
+outputs:
+  exit_code:
+    description: "Exit code returned by loup"
+    value: ${{ steps.loup-run.outputs.exit_code }}
+  affected_tests:
+    description: "Space-separated paired test files (when changed-tests=true)"
+    value: ${{ steps.loup-changed.outputs.affected_tests }}
+  test_commands:
+    description: "Semicolon-separated (` ; `) inferred test commands (when changed-tests=true)"
+    value: ${{ steps.loup-changed.outputs.test_commands }}
+  code:
+    description: "true if source code files changed (when changed-tests=true)"
+    value: ${{ steps.loup-changed.outputs.code }}
+  sql:
+    description: "true if SQL files changed (when changed-tests=true)"
+    value: ${{ steps.loup-changed.outputs.sql }}
+  openapi:
+    description: "true if OpenAPI specs changed (when changed-tests=true)"
+    value: ${{ steps.loup-changed.outputs.openapi }}
+  map_path:
+    description: "Path to generated offline loup-map.html (when generate-map=true)"
+    value: ${{ steps.loup-map.outputs.map_path }}
 
 runs:
   using: "composite"
@@ -73,22 +112,153 @@ runs:
         fi
         echo "$BIN_DIR" >> "$GITHUB_PATH"
 
-    - name: Run Loup and publish Fork-Safe Step Summary
+    - name: Run diff-scoped test selector (optional)
+      id: loup-changed
+      if: inputs.changed-tests == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        loup changed --tests --ci --format github-outputs >> "$GITHUB_OUTPUT"
+
+    - name: Generate offline architecture map (optional)
+      id: loup-map
+      if: inputs.generate-map == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        MAP_OUT="${RUNNER_TEMP:-/tmp}/loup-map.html"
+        loup map --out "$MAP_OUT"
+        echo "map_path=${MAP_OUT}" >> "$GITHUB_OUTPUT"
+
+    - name: Run Loup and publish Fork-Safe Step Summary & PR Annotations
+      id: loup-run
       shell: bash
       env:
         LOUP_ARGS: ${{ inputs.args }}
+        LOUP_DIFF_SUMMARY: ${{ inputs.diff-summary }}
+        LOUP_ANNOTATIONS: ${{ inputs.annotations }}
       run: |
         set -o pipefail
         OUT_FILE="${RUNNER_TEMP:-/tmp}/loup-summary-$$.txt"
-        trap 'rm -f "$OUT_FILE"' EXIT
-        read -ra ARGS <<< "$LOUP_ARGS"
+        ARGS_FILE="${RUNNER_TEMP:-/tmp}/loup-args-$$.bin"
+        trap 'rm -f "$OUT_FILE" "$ARGS_FILE"' EXIT
+
+        # Fail-closed quote-aware argument split (ZERO eval; probes python3 cleanly so Windows Store stub never silently fails-open!)
+        ARGS=()
+        if command -v python3 >/dev/null 2>&1 && python3 -c 'import shlex' >/dev/null 2>&1; then
+          if ! python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode() + b"\0") for t in shlex.split(os.environ.get("LOUP_ARGS", ""))]' > "$ARGS_FILE"; then
+            echo "loup action: invalid quoting in inputs.args" >&2
+            exit 3
+          fi
+          while IFS= read -r -d '' tok; do
+            ARGS+=("$tok")
+          done < "$ARGS_FILE"
+        else
+          read -ra ARGS <<< "$LOUP_ARGS"
+        fi
+        if [ -n "${LOUP_ARGS// /}" ] && [ "${#ARGS[@]}" -eq 0 ]; then
+          echo "loup action: failed to parse non-empty inputs.args" >&2
+          exit 3
+        fi
+
+        # Wave 12: When running `loup ci`, native Go code emits ::error:: annotations and writes
+        # $GITHUB_STEP_SUMMARY directly in a single pass (zero bash regex scraping, zero double indexing!).
+        # Place action-driven flags BEFORE positional args (`${ARGS[@]:1}`) so Go flag.FlagSet always parses them!
+        if [ "${ARGS[0]:-}" = "ci" ]; then
+          CI_EXTRA=()
+          if [ "$LOUP_ANNOTATIONS" = "false" ]; then
+            CI_EXTRA+=(--annotations=false)
+          fi
+          if [ "$LOUP_DIFF_SUMMARY" = "false" ]; then
+            CI_EXTRA+=(--summary-out=)
+          fi
+          loup ci "${CI_EXTRA[@]}" "${ARGS[@]:1}"
+          STATUS=$?
+          echo "exit_code=${STATUS}" >> "$GITHUB_OUTPUT"
+          exit "$STATUS"
+        fi
+
         loup "${ARGS[@]}" 2>&1 | tee "$OUT_FILE"
         STATUS=${PIPESTATUS[0]}
+        echo "exit_code=${STATUS}" >> "$GITHUB_OUTPUT"
+
+        # Emit up to 10 GitHub PR diff annotations matching Loup's 2-line `check --format text` output:
+        #   [BLOCKER] RULE_ID  file:line
+        #     message
+        if [ "$LOUP_ANNOTATIONS" = "true" ] && [ "${ARGS[0]:-}" = "check" ]; then
+          ANN_COUNT=0
+          PENDING_RULE=""
+          PENDING_FILE=""
+          PENDING_LINE=""
+          esc_prop() {
+            local s="$1"
+            s="${s//%/%25}"
+            s="${s//$'\r'/%0D}"
+            s="${s//$'\n'/%0A}"
+            s="${s//,/%2C}"
+            s="${s//:/%3A}"
+            printf '%s' "$s"
+          }
+          esc_msg() {
+            local s="$1"
+            s="${s//%/%25}"
+            s="${s//$'\r'/%0D}"
+            s="${s//$'\n'/%0A}"
+            printf '%s' "$s"
+          }
+          while IFS= read -r line; do
+            if [ -n "$PENDING_RULE" ]; then
+              MSG=$(printf '%s' "$line" | sed 's/^[[:space:]]*//')
+              printf '::error file=%s,line=%s,title=Loup %s::%s\n' \
+                "$(esc_prop "$PENDING_FILE")" "$PENDING_LINE" "$(esc_prop "$PENDING_RULE")" "$(esc_msg "$MSG")"
+              PENDING_RULE=""
+              ANN_COUNT=$((ANN_COUNT + 1))
+              if [ "$ANN_COUNT" -ge 10 ]; then
+                break
+              fi
+              continue
+            fi
+            if [[ "$line" =~ ^[[:space:]]*\[BLOCKER\][[:space:]]+([A-Z0-9_:-]+)[[:space:]]+(.+):([0-9]+)[[:space:]]*$ ]]; then
+              PENDING_RULE="${BASH_REMATCH[1]}"
+              PENDING_FILE="${BASH_REMATCH[2]}"
+              PENDING_LINE="${BASH_REMATCH[3]}"
+            fi
+          done < "$OUT_FILE"
+        fi
+
         {
           echo "## Loup Commit Integrity Report"
-          echo '````text'
+          echo '``````text'
           head -c 900000 "$OUT_FILE"
           echo ""
-          echo '````'
+          echo '``````'
         } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$LOUP_DIFF_SUMMARY" = "true" ] && [ "${ARGS[0]:-}" = "check" ]; then
+          VIEW_ARGS=(view --diff --ci --format mermaid)
+          for ((i=1; i<${#ARGS[@]}; i++)); do
+            if [ "${ARGS[$i]}" = "--base" ] && [ $((i+1)) -lt "${#ARGS[@]}" ]; then
+              VIEW_ARGS+=(--base "${ARGS[$((i+1))]}")
+              break
+            elif [[ "${ARGS[$i]}" == --base=* ]]; then
+              VIEW_ARGS+=("${ARGS[$i]}")
+              break
+            fi
+          done
+          DIFF_MMD=$(loup "${VIEW_ARGS[@]}" 2>/dev/null || true)
+          if [ -n "$DIFF_MMD" ]; then
+            {
+              echo ""
+              echo "### Diff & Blast Radius"
+              if [[ "$DIFF_MMD" == \`\`\`* ]]; then
+                printf '%s\n' "$DIFF_MMD"
+              else
+                echo '``````mermaid'
+                printf '%s\n' "$DIFF_MMD"
+                echo '``````'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
         exit "$STATUS"

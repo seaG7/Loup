@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -22,13 +20,14 @@ import (
 
 func cmdHook(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup hook <install|uninstall|pre|post|stop>")
+		fmt.Fprintln(os.Stderr, "usage: loup hook <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop>")
 		return model.ExitRuntimeError
 	}
 	switch args[0] {
 	case "install":
 		fs := flag.NewFlagSet("hook install", flag.ContinueOnError)
 		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | all")
+		scope := fs.String("scope", "local", "Config scope: local (.claude/settings.local.json) | repo | global")
 		dryRun := fs.Bool("dry-run", false, "Preview files without writing")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
@@ -38,7 +37,7 @@ func cmdHook(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup hook install: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		res, err := hooks.Install(root, *agent, *dryRun)
+		res, err := hooks.InstallWithScope(root, *agent, *scope, *dryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup hook install: %v\n", err)
 			return model.ExitRuntimeError
@@ -53,6 +52,7 @@ func cmdHook(ctx context.Context, args []string) int {
 	case "uninstall":
 		fs := flag.NewFlagSet("hook uninstall", flag.ContinueOnError)
 		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | all")
+		scope := fs.String("scope", "local", "Config scope: local | repo | global")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
 		}
@@ -61,7 +61,7 @@ func cmdHook(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup hook uninstall: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		res, err := hooks.Uninstall(root, *agent)
+		res, err := hooks.UninstallWithScope(root, *agent, *scope)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup hook uninstall: %v\n", err)
 			return model.ExitRuntimeError
@@ -69,7 +69,31 @@ func cmdHook(ctx context.Context, args []string) int {
 		fmt.Printf("loup hook uninstall: cleaned %d file(s)\n", len(res.Files))
 		return model.ExitOK
 
-	case "pre", "post", "stop":
+	case "git-install":
+		fs := flag.NewFlagSet("hook git-install", flag.ContinueOnError)
+		dryRun := fs.Bool("dry-run", false, "Preview git pre-commit hook without writing")
+		if err := fs.Parse(args[1:]); err != nil {
+			return model.ExitRuntimeError
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup hook git-install: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		repo, _, err := gitrepo.OpenFast(ctx, cwd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup hook git-install: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		p, err := hooks.InstallGitHook(repo.CommonDir, *dryRun)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup hook git-install: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup hook git-install: configured %s\n", p)
+		return model.ExitOK
+
+	case "pre", "post", "stop", "pre-compact", "session-start", "subagent-stop":
 		fs := flag.NewFlagSet("hook "+args[0], flag.ContinueOnError)
 		agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode")
 		_ = fs.Parse(args[1:])
@@ -86,26 +110,40 @@ func cmdHook(ctx context.Context, args []string) int {
 		case "post":
 			parser := loadTrustedHookParser(ctx, repo)
 			dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
+		case "pre-compact":
+			dec = hooks.HandlePreCompact(ctx, repo, ev)
+		case "session-start":
+			dec = hooks.HandleSessionStart(ctx, repo, ev)
+		case "subagent-stop":
+			parser := loadTrustedHookParser(ctx, repo)
+			dec = hooks.HandleSubagentStop(ctx, repo, cfg, parser, ev)
 		case "stop":
 			parser := loadTrustedHookParser(ctx, repo)
-			// Build/load warm CSR graph + RepoFiles using HEAD-trusted parser so boundary_deny,
-			// DUPLICATE_HELPER_REUSE, and cross-file cheats ALL enforce cleanly on Stop!
+			// Build/load warm CSR graph + RepoFiles + KBNotes using HEAD-trusted config/parser so
+			// boundary_deny, DUPLICATE_HELPER_REUSE, KB_BROKEN_*, and cross-file cheats ALL enforce on Stop!
 			if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 {
 				if changes, cErr := repo.DiffWorkingTree(ctx, "HEAD"); cErr == nil && len(changes) > 0 {
-					files, g, _ := indexRepo(ctx, repo, parser)
-					dec = hooks.HandleStopWithChanges(ctx, repo, cfg, parser, g, files, changes, ev)
+					files, g, workingFiles := indexRepo(ctx, repo, parser)
+					kbCfg := cfg
+					kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, "HEAD", cfg.Docs.KBDirs)
+					kbNotes, _ := indexDocs(ctx, repo, kbCfg, workingFiles)
+					dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, kbNotes, changes, ev)
 				}
 			}
 		}
 
-		// Record ONLY blocked hooks (never passing pre/post — preserves sub-20ms hot path & honest FirstGreenRate!).
-		if dec.Blocked && repo != nil && cfg.Analytics.Enabled {
+		// Record blocked hooks AND loop-breaker escalations (never passing pre/post — preserves sub-20ms hot path!).
+		if (dec.Blocked || dec.LoopBroken) && repo != nil && cfg.Analytics.Enabled {
 			byRule := make(map[string]int, len(dec.RuleIDs))
 			for _, id := range dec.RuleIDs {
 				byRule[id]++
 			}
+			loopBreaks := 0
+			if dec.LoopBroken {
+				loopBreaks = 1
+			}
 			headSHA, _ := repo.HeadSHA(ctx)
-			_ = analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
+			_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 				SchemaVersion:  1,
 				Timestamp:      time.Now().UTC(),
 				Branch:         repo.CurrentBranch(ctx),
@@ -113,23 +151,20 @@ func cmdHook(ctx context.Context, args []string) int {
 				Passed:         false,
 				Source:         "hook",
 				HookBlocked:    1,
+				LoopBreaks:     loopBreaks,
 				FindingsByRule: byRule,
 				FailureClasses: map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))},
 			})
 		}
 
-		if dec.Blocked {
-			if dec.Message != "" {
-				fmt.Fprintln(os.Stderr, dec.Message)
-			}
-			return hooks.ExitHookBlock
+		exitCode, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, args[0], dec)
+		if stdoutMsg != "" {
+			fmt.Println(stdoutMsg)
 		}
-		if dec.StdoutJSON != "" {
-			fmt.Println(dec.StdoutJSON)
-		} else if dec.Message != "" {
-			fmt.Fprintln(os.Stderr, dec.Message)
+		if stderrMsg != "" {
+			fmt.Fprintln(os.Stderr, stderrMsg)
 		}
-		return model.ExitOK
+		return exitCode
 
 	default:
 		fmt.Fprintf(os.Stderr, "loup hook: unknown subcommand %q (expected install|uninstall|pre|post|stop)\n", args[0])
@@ -148,7 +183,7 @@ func resolveHookRepoRoot(ctx context.Context) (string, error) {
 	return cwd, nil
 }
 
-// openRepoTrustedFromHead loads loup.toml strictly from HEAD (NEVER untrusted working tree!)
+// openRepoTrustedFromHead loads loup.toml strictly from HEAD via pure-Go OpenFast + SHA-keyed cache (<1ms!)
 // so an agent cannot poison hooks by editing loup.toml on a clean tree first!
 func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config) {
 	cfg := config.Default()
@@ -157,58 +192,18 @@ func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config)
 	if err != nil {
 		return nil, cfg
 	}
-	repo, err := gitrepo.Open(ctx, cwd)
+	repo, headSHA, err := gitrepo.OpenFast(ctx, cwd)
 	if err != nil {
 		return nil, cfg
 	}
-	if raw, sErr := repo.ShowFile(ctx, "HEAD", config.DefaultFileName); sErr == nil && len(raw) > 0 {
-		headCfg := config.Default()
-		if toml.Unmarshal(raw, &headCfg) == nil {
-			config.NormalizeAndApplyEnv(&headCfg)
-			return repo, headCfg
-		}
-	}
-	return repo, cfg
+	return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA)
 }
 
 // loadTrustedHookParser loads `.loup/languages/*.{toml,scm}` strictly from HEAD (NEVER untrusted working tree!).
 func loadTrustedHookParser(ctx context.Context, repo *gitrepo.Repo) astcore.Parser {
-	if repo == nil {
-		return astcore.NewParser()
-	}
-	treeFiles, err := repo.ListTreeFiles(ctx, "HEAD", astcore.CustomLangsDir)
-	if err != nil || len(treeFiles) == 0 {
-		return astcore.NewParser()
-	}
-	var specs []string
-	for _, rel := range treeFiles {
-		l := strings.ToLower(rel)
-		if strings.HasSuffix(l, ".toml") || strings.HasSuffix(l, ".scm") {
-			specs = append(specs, "HEAD:"+rel)
-		}
-	}
-	blobs, bErr := repo.BatchShowFiles(ctx, specs)
-	tomlBlobs := make(map[string][]byte)
-	scmBlobs := make(map[string][]byte)
-	for _, rel := range treeFiles {
-		l := strings.ToLower(rel)
-		if !strings.HasSuffix(l, ".toml") && !strings.HasSuffix(l, ".scm") {
-			continue
-		}
-		var raw []byte
-		if bErr == nil && blobs != nil {
-			raw = blobs["HEAD:"+rel]
-		} else {
-			raw, _ = repo.ShowFile(ctx, "HEAD", rel)
-		}
-		if len(raw) == 0 {
-			continue
-		}
-		if strings.HasSuffix(l, ".toml") {
-			tomlBlobs[rel] = raw
-		} else {
-			scmBlobs[rel] = raw
-		}
-	}
-	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
+	return loadTrustedParserAtRef(ctx, repo, "HEAD")
+}
+
+func loadTrustedParserAtRef(ctx context.Context, repo *gitrepo.Repo, ref string) astcore.Parser {
+	return verify.LoadTrustedParser(ctx, repo, ref, astcore.NewParser())
 }

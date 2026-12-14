@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 
@@ -15,6 +16,7 @@ import (
 )
 
 // Graph is an Export-Only Compressed Sparse Row (CSR) dependency graph preserving EdgeKind & Confidence.
+// loup:invariant: FileCentrality memoization assumes EdgeImports are immutable after graph.Build; AttachDocs only adds EdgeDocuments.
 type Graph struct {
 	SchemaVersion int
 	ModulePath    string // Go module path from go.mod if present
@@ -29,6 +31,15 @@ type Graph struct {
 
 	byCanonical map[string]uint32
 	byFile      map[string]uint32
+
+	// Two-tier symbol resolution metadata (populated by buildSymbolEdges in Layer 3)
+	symCallers map[string][]SymbolCaller
+	symFileOut map[uint32]map[uint32]float64
+	symFileIn  map[uint32][]uint32
+
+	resolver   *depResolver
+	centOnce   sync.Once
+	cachedCent map[string]float64
 }
 
 type edgeKey struct {
@@ -133,6 +144,7 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 	}
 
 	resolver := newDepResolver(repoRoot, sorted, g.byFile)
+	g.resolver = resolver
 	for _, f := range sorted {
 		if f == nil {
 			continue
@@ -142,6 +154,9 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 			continue
 		}
 		for _, imp := range f.Imports {
+			if imp.TypeOnly {
+				continue // TypeScript `import type` / `export type` is erased at compile time (zero runtime cycle!)
+			}
 			targets, conf := resolver.resolve(f.Path, f.Lang, imp.Target)
 			for _, toID := range targets {
 				addUniqueEdge(fromID, toID, model.EdgeImports, conf)
@@ -149,6 +164,7 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 		}
 	}
 
+	buildSymbolEdges(g, sorted, resolver, addUniqueEdge)
 	g.buildCSR()
 	return g
 }
@@ -273,20 +289,52 @@ func (g *Graph) BlastRadius(changedFiles []string, maxHops int) []string {
 	return impacted
 }
 
-// ReachesTarget checks whether fromFile reaches any file matching matchFn via EdgeImports within maxHops.
-func (g *Graph) ReachesTarget(fromFile string, maxHops int, matchFn func(targetFile string) bool) (string, bool) {
+// ResolveImportFiles resolves an import target from `fromPath` using the Graph's cached workspace/tsconfig/go.mod resolver.
+func (g *Graph) ResolveImportFiles(fromPath string, lang astcore.Language, target string) []string {
+	if g == nil || g.resolver == nil {
+		return nil
+	}
+	ids, _ := g.resolver.resolve(fromPath, lang, target)
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if int(id) < len(g.Nodes) && g.Nodes[id].Kind == model.NodeFile {
+			out = append(out, g.Nodes[id].File)
+		}
+	}
+	return out
+}
+
+// ReverseReachable returns all production/source files that reach any file in `targets`
+// within `maxHops` via EdgeImports (used to catch transitive boundary_deny regressions when a middle file changes!).
+func (g *Graph) ReverseReachable(targets []string, maxHops int) []string {
+	if g == nil || maxHops <= 0 || len(targets) == 0 {
+		return nil
+	}
+	return g.BlastRadius(targets, maxHops)
+}
+
+// ReachesTargetPath checks whether fromFile reaches any file matching matchFn via EdgeImports within maxHops,
+// returning the full witness chain [fromFile, ..., targetFile] for clear architectural diagnostics.
+func (g *Graph) ReachesTargetPath(fromFile string, maxHops int, matchFn func(targetFile string) bool) ([]string, bool) {
+	if g == nil {
+		return nil, false
+	}
 	if maxHops <= 0 {
 		maxHops = 1
 	}
 	startID, ok := g.FileNodeID(fromFile)
 	if !ok {
-		return "", false
+		return nil, false
 	}
 	type item struct {
 		id   uint32
 		hops int
 	}
 	visited := map[uint32]bool{startID: true}
+	parent := make(map[uint32]uint32)
 	q := []item{{id: startID, hops: 0}}
 	for len(q) > 0 {
 		cur := q[0]
@@ -300,13 +348,32 @@ func (g *Graph) ReachesTarget(fromFile string, maxHops int, matchFn func(targetF
 				continue
 			}
 			visited[nxt] = true
+			parent[nxt] = cur.id
 			if g.Nodes[nxt].Kind == model.NodeFile && matchFn(g.Nodes[nxt].File) {
-				return g.Nodes[nxt].File, true
+				var chain []string
+				for n := nxt; ; {
+					chain = append(chain, g.Nodes[n].File)
+					if n == startID {
+						break
+					}
+					n = parent[n]
+				}
+				slices.Reverse(chain)
+				return chain, true
 			}
 			q = append(q, item{id: nxt, hops: cur.hops + 1})
 		}
 	}
-	return "", false
+	return nil, false
+}
+
+// ReachesTarget checks whether fromFile reaches any file matching matchFn via EdgeImports within maxHops.
+func (g *Graph) ReachesTarget(fromFile string, maxHops int, matchFn func(targetFile string) bool) (string, bool) {
+	chain, ok := g.ReachesTargetPath(fromFile, maxHops, matchFn)
+	if !ok || len(chain) == 0 {
+		return "", false
+	}
+	return chain[len(chain)-1], true
 }
 
 // DomainEdges aggregates file-level EdgeImports into domain -> domain counts (excluding test files).
@@ -399,12 +466,19 @@ func (g *Graph) DirectDependents(relPath string) []string {
 }
 
 // FileCentrality computes deterministic PageRank + fan-in centrality over production file imports.
-// Higher score = more central/depended-upon file in the repository architecture.
+// Memoized once per Graph instance so repeated callers (risk, review, ctx, docs) pay zero extra PageRank passes.
 func (g *Graph) FileCentrality() map[string]float64 {
-	scores := make(map[string]float64)
 	if g == nil || len(g.Nodes) == 0 {
-		return scores
+		return map[string]float64{}
 	}
+	g.centOnce.Do(func() {
+		g.cachedCent = g.computeFileCentrality()
+	})
+	return g.cachedCent
+}
+
+func (g *Graph) computeFileCentrality() map[string]float64 {
+	scores := make(map[string]float64)
 	var prodIDs []uint32
 	idxByNode := make(map[uint32]int)
 	for _, n := range g.Nodes {
@@ -504,9 +578,9 @@ func (g *Graph) DomainCentrality() map[string]float64 {
 	return out
 }
 
-// RankedBlastRadius returns BlastRadius sorted by FileCentrality descending (tie-break by path).
+// RankedBlastRadius returns SymbolBlastRadius sorted by FileCentrality descending (tie-break by path).
 func (g *Graph) RankedBlastRadius(changedFiles []string, maxHops int) []string {
-	br := g.BlastRadius(changedFiles, maxHops)
+	br := g.SymbolBlastRadius(changedFiles, maxHops)
 	if len(br) <= 1 {
 		return br
 	}
@@ -527,8 +601,24 @@ func InferDomain(relPath string) string {
 	if len(parts) <= 1 {
 		return "root"
 	}
-	// Java/Kotlin Maven/Gradle standard layout: src/main/java/<org>/<domain>/...
+	// Java/Kotlin/Scala Maven/Gradle standard layout:
+	// src/{main,test}/{java,kotlin,scala}/[com/org/io/<company>/]<domain>/...
 	if len(parts) >= 5 && parts[0] == "src" && (parts[1] == "main" || parts[1] == "test") {
+		langDir := strings.ToLower(parts[2])
+		if langDir == "java" || langDir == "kotlin" || langDir == "scala" {
+			idx := 3
+			switch strings.ToLower(parts[idx]) {
+			case "com", "org", "io", "net", "dev", "edu", "gov", "me", "co":
+				if idx+2 < len(parts)-1 {
+					idx += 2 // skip TLD + org (e.g. com/acme) -> land on <domain>
+				} else if idx+1 < len(parts)-1 {
+					idx++
+				}
+			}
+			if idx < len(parts)-1 {
+				return parts[idx]
+			}
+		}
 		return parts[2] + "/" + parts[3]
 	}
 	switch parts[0] {

@@ -2,22 +2,17 @@ package verify
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/modfile"
-	"golang.org/x/mod/module"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -278,7 +273,7 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 		if toml.Unmarshal(src, &lock) == nil {
 			for _, p := range lock.Packages {
 				if p.Name != "" && p.Version != "" {
-					addLockHash(out, p.Name+"@"+p.Version, p.Checksum, "")
+					addLockHash(out, p.Name+"@"+p.Version, p.Checksum, p.Source)
 				}
 			}
 		}
@@ -289,6 +284,7 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 				Name    string `toml:"name"`
 				Version string `toml:"version"`
 				Files   []struct {
+					File string `toml:"file"`
 					Hash string `toml:"hash"`
 				} `toml:"files"`
 			} `toml:"package"`
@@ -298,12 +294,16 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 				if p.Name == "" || p.Version == "" {
 					continue
 				}
-				key := strings.ToLower(p.Name) + "@" + p.Version
-				addLockHash(out, key, "", "")
+				baseKey := strings.ToLower(p.Name) + "@" + p.Version
 				for _, f := range p.Files {
-					if f.Hash != "" {
-						addLockHash(out, key, f.Hash, "")
+					if f.Hash == "" {
+						continue
 					}
+					key := baseKey
+					if f.File != "" {
+						key = baseKey + "#" + f.File
+					}
+					addLockHash(out, key, f.Hash, "")
 				}
 			}
 		}
@@ -314,9 +314,11 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 				Name    string `toml:"name"`
 				Version string `toml:"version"`
 				SDist   struct {
+					URL  string `toml:"url"`
 					Hash string `toml:"hash"`
 				} `toml:"sdist"`
 				Wheels []struct {
+					URL  string `toml:"url"`
 					Hash string `toml:"hash"`
 				} `toml:"wheels"`
 			} `toml:"package"`
@@ -326,12 +328,23 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 				if p.Name == "" || p.Version == "" {
 					continue
 				}
-				key := strings.ToLower(p.Name) + "@" + p.Version
-				addLockHash(out, key, p.SDist.Hash, "")
-				for _, w := range p.Wheels {
-					if w.Hash != "" {
-						addLockHash(out, key, w.Hash, "")
+				baseKey := strings.ToLower(p.Name) + "@" + p.Version
+				if p.SDist.Hash != "" {
+					sKey := baseKey + "#sdist"
+					if p.SDist.URL != "" {
+						sKey = baseKey + "#" + filepath.Base(p.SDist.URL)
 					}
+					addLockHash(out, sKey, p.SDist.Hash, p.SDist.URL)
+				}
+				for _, w := range p.Wheels {
+					if w.Hash == "" {
+						continue
+					}
+					wKey := baseKey
+					if w.URL != "" {
+						wKey = baseKey + "#" + filepath.Base(w.URL)
+					}
+					addLockHash(out, wKey, w.Hash, w.URL)
 				}
 			}
 		}
@@ -418,132 +431,6 @@ func findLineContaining(text, needle string) int {
 		}
 	}
 	return 1
-}
-
-// CheckPhantomPackages checks ONLY newly added manifest dependencies against official package registries
-// to stop AI slopsquatting (hallucinated non-existent packages -> HTTP 404).
-// STRICTLY OPT-IN (only called when verify.phantom_package_check = true) and FAIL-CLOSED when offline / LOUP_OFFLINE=1!
-func CheckPhantomPackages(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, client *http.Client, endpoints RegistryEndpoints) []model.Finding {
-	if offline || isOfflineEnv() || len(headSrc) == 0 {
-		return nil
-	}
-	ecosystem, addedPkgs := extractAddedManifestPackages(path, baseSrc, headSrc)
-	if ecosystem == "" || len(addedPkgs) == 0 {
-		return nil
-	}
-	endpoints = fillEndpoints(endpoints)
-	if client == nil {
-		client = &http.Client{Timeout: 4 * time.Second}
-	}
-
-	// Cap to 25 packages with bounded 4-worker concurrency + 8s shared deadline!
-	if len(addedPkgs) > 25 {
-		addedPkgs = addedPkgs[:25]
-	}
-	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
-	found404 := make([]bool, len(addedPkgs))
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for i, pkg := range addedPkgs {
-		wg.Add(1)
-		go func(idx int, name string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			found404[idx] = probePackageNotFound(pctx, client, endpoints, ecosystem, name)
-		}(i, pkg)
-	}
-	wg.Wait()
-
-	var findings []model.Finding
-	for i, pkg := range addedPkgs {
-		if found404[i] {
-			findings = append(findings, model.Finding{
-				RuleID:      "PHANTOM_PACKAGE_404",
-				Category:    "agent-sec",
-				Severity:    model.SevBlocker,
-				HardBlocker: true,
-				File:        filepath.ToSlash(path),
-				Line:        findLineContaining(string(headSrc), pkg),
-				Message:     fmt.Sprintf("Slopsquatting risk: newly added %s package %q returned HTTP 404 from official registry", ecosystem, pkg),
-				FixHint:     "Verify the exact package name exists on the official registry; remove hallucinated or typosquatted package names.",
-			})
-		}
-	}
-	return findings
-}
-
-// ProbeSinglePackage404 checks a single package name (used by `loup hook pre` on install commands when opt-in enabled).
-func ProbeSinglePackage404(ctx context.Context, ecosystem, pkg string, offline bool, client *http.Client, endpoints RegistryEndpoints) bool {
-	if offline || isOfflineEnv() || pkg == "" {
-		return false
-	}
-	endpoints = fillEndpoints(endpoints)
-	if client == nil {
-		client = &http.Client{Timeout: 3 * time.Second}
-	}
-	return probePackageNotFound(ctx, client, endpoints, ecosystem, pkg)
-}
-
-func probePackageNotFound(ctx context.Context, client *http.Client, ep RegistryEndpoints, ecosystem, pkg string) bool {
-	var targetURL string
-	switch ecosystem {
-	case "npm":
-		if !npmPkgValidRe.MatchString(pkg) {
-			return false
-		}
-		targetURL = strings.TrimRight(ep.NPM, "/") + "/" + url.PathEscape(pkg)
-	case "pypi":
-		if !pypiPkgValidRe.MatchString(pkg) {
-			return false
-		}
-		targetURL = strings.TrimRight(ep.PyPI, "/") + "/pypi/" + url.PathEscape(pkg) + "/json"
-	case "crates":
-		if !cratePkgValidRe.MatchString(pkg) {
-			return false
-		}
-		targetURL = strings.TrimRight(ep.Crates, "/") + "/api/v1/crates/" + url.PathEscape(pkg)
-	case "go":
-		// SECURITY P0-7: Strictly validate & escape Go module path via golang.org/x/mod/module (blocks SSRF/path traversal!).
-		if err := module.CheckPath(pkg); err != nil || isGoPrivateMod(pkg) {
-			return false
-		}
-		escaped, err := module.EscapePath(pkg)
-		if err != nil {
-			return false
-		}
-		targetURL = strings.TrimRight(ep.GoProxy, "/") + "/" + escaped + "/@v/list"
-	default:
-		return false
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return false
-	}
-	req.Header.Set("User-Agent", "loup-slopsquat-check/0.3")
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusNotFound
-}
-
-func isGoPrivateMod(modPath string) bool {
-	gp := cmp.Or(os.Getenv("GOPRIVATE"), os.Getenv("GONOPROXY"))
-	if gp == "" {
-		return false
-	}
-	for pat := range strings.SplitSeq(gp, ",") {
-		pat = strings.TrimSpace(pat)
-		if pat != "" && (modPath == pat || strings.HasPrefix(modPath, strings.TrimSuffix(pat, "*")+"/")) {
-			return true
-		}
-	}
-	return false
 }
 
 func extractAddedManifestPackages(path string, baseSrc, headSrc []byte) (ecosystem string, added []string) {
@@ -746,4 +633,51 @@ func parseRequirementsTxtDeps(src []byte) map[string]bool {
 		}
 	}
 	return out
+}
+
+// CheckPackageLifecycleScripts detects newly added or modified dangerous npm lifecycle hooks
+// (`preinstall`, `install`, `postinstall`, `prepare`) in `package.json` — a primary supply-chain/AI-backdoor vector.
+func CheckPackageLifecycleScripts(relPath string, baseSrc, headSrc []byte) []model.Finding {
+	relPath = filepath.ToSlash(relPath)
+	if !strings.EqualFold(filepath.Base(relPath), "package.json") || len(headSrc) == 0 {
+		return nil
+	}
+	parseScripts := func(raw []byte) map[string]string {
+		var pkg struct {
+			Scripts map[string]string `json:"scripts"`
+		}
+		if len(raw) == 0 || json.Unmarshal(raw, &pkg) != nil {
+			return nil
+		}
+		return pkg.Scripts
+	}
+	baseScripts := parseScripts(baseSrc)
+	headScripts := parseScripts(headSrc)
+	if len(headScripts) == 0 {
+		return nil
+	}
+	dangerous := []string{"preinstall", "install", "postinstall", "prepare"}
+	var findings []model.Finding
+	for _, hook := range dangerous {
+		hVal := strings.TrimSpace(headScripts[hook])
+		if hVal == "" {
+			continue
+		}
+		bVal := strings.TrimSpace(baseScripts[hook])
+		if hVal == bVal {
+			continue
+		}
+		line := findLineContaining(string(headSrc), `"`+hook+`"`)
+		findings = append(findings, model.Finding{
+			RuleID:         "PACKAGE_LIFECYCLE_SCRIPT_ADDED",
+			Category:       "agent-sec",
+			Severity:       model.SevBlocker,
+			NoInlineWaiver: true,
+			File:           relPath,
+			Line:           line,
+			Message:        fmt.Sprintf("Lifecycle script %q added/modified in %s: %q", hook, relPath, hVal),
+			FixHint:        "Audit install-time scripts carefully — package.json lifecycle hooks execute arbitrary commands during `npm install`.",
+		})
+	}
+	return findings
 }

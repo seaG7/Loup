@@ -142,19 +142,26 @@ func (r *Repo) resolveLocalOrOrigin(ctx context.Context, ref string) string {
 }
 
 // ResolveDefaultBranch resolves the base branch dynamically without hardcoding "main".
-// Priority: explicitBase -> configDefault (if != "auto") -> CI env -> origin/HEAD -> HEAD.
+// Priority: explicitBase -> CI PR base env (GITHUB_BASE_REF / CI_MERGE_REQUEST_TARGET_BRANCH_NAME) ->
+// configDefault (if != "auto") -> CI repo default env -> origin/HEAD -> HEAD.
 // Automatically falls back to origin/<ref> when only remote tracking refs exist (GitHub Actions / GitLab CI!).
 func (r *Repo) ResolveDefaultBranch(ctx context.Context, explicitBase, configDefault string) string {
 	if explicitBase != "" {
 		return r.resolveLocalOrOrigin(ctx, explicitBase)
 	}
+	// SECURITY P0: CI PR target branch env vars ALWAYS override repo configDefault so an untrusted
+	// PR-HEAD `loup.toml` setting `default_branch = "HEAD~1"` can never skip earlier PR commits!
+	if prBase := cmp.Or(
+		os.Getenv("GITHUB_BASE_REF"),
+		os.Getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
+	); prBase != "" {
+		return r.resolveLocalOrOrigin(ctx, prBase)
+	}
 	if configDefault != "" && configDefault != "auto" {
 		return r.resolveLocalOrOrigin(ctx, configDefault)
 	}
 	if ci := cmp.Or(
-		os.Getenv("GITHUB_BASE_REF"),
 		os.Getenv("GITHUB_EVENT_REPOSITORY_DEFAULT_BRANCH"),
-		os.Getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
 		os.Getenv("CI_DEFAULT_BRANCH"),
 	); ci != "" {
 		return r.resolveLocalOrOrigin(ctx, ci)
@@ -265,25 +272,45 @@ func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChang
 // DiffNumStat returns total added + deleted text lines across a commit range or working tree
 // (including newly created untracked text files when headRef == "").
 func (r *Repo) DiffNumStat(ctx context.Context, baseRef, headRef string) int {
-	args := []string{"-c", "core.quotepath=false", "diff", "--numstat"}
+	total := 0
+	for _, n := range r.DiffNumStatByFile(ctx, baseRef, headRef) {
+		total += n
+	}
+	return total
+}
+
+// DiffNumStatByFile returns per-file added + deleted text lines across a commit range or working tree
+// (including untracked text files when headRef == "").
+func (r *Repo) DiffNumStatByFile(ctx context.Context, baseRef, headRef string) map[string]int {
+	out := make(map[string]int)
+	args := []string{"-c", "core.quotepath=false", "diff", "--numstat", "-z"}
 	if headRef != "" {
 		args = append(args, baseRef+".."+headRef)
 	} else if baseRef != "" {
 		args = append(args, baseRef)
 	}
-	total := 0
 	if raw, err := r.gitBytes(ctx, args...); err == nil && len(raw) > 0 {
-		for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-			fields := bytes.Fields(line)
-			if len(fields) < 2 {
+		tokens := bytes.Split(raw, []byte{0})
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if len(tok) == 0 {
 				continue
 			}
-			// Binary files report "-" "-"
-			if a, err := strconv.Atoi(string(fields[0])); err == nil && a > 0 {
-				total += a
+			// Format with -z: "<add>\t<del>\t<path>" or for renames "<add>\t<del>\t\0<old>\0<new>"
+			parts := bytes.SplitN(tok, []byte{'\t'}, 3)
+			if len(parts) < 3 {
+				continue
 			}
-			if d, err := strconv.Atoi(string(fields[1])); err == nil && d > 0 {
-				total += d
+			addN, _ := strconv.Atoi(string(parts[0]))
+			delN, _ := strconv.Atoi(string(parts[1]))
+			relPath := string(parts[2])
+			if relPath == "" && i+2 < len(tokens) {
+				// Rename entry: parts[2] is empty, followed by oldPath and newPath NUL-terminated tokens.
+				relPath = string(tokens[i+2])
+				i += 2
+			}
+			if relPath != "" && (addN > 0 || delN > 0) {
+				out[filepath.ToSlash(relPath)] += max(0, addN) + max(0, delN)
 			}
 		}
 	}
@@ -298,20 +325,22 @@ func (r *Repo) DiffNumStat(ctx context.Context, baseRef, headRef string) int {
 				if count > 256 {
 					break
 				}
-				p := filepath.Join(r.TopLevel, filepath.FromSlash(string(tok)))
+				rel := filepath.ToSlash(string(tok))
+				p := filepath.Join(r.TopLevel, filepath.FromSlash(rel))
 				if info, sErr := os.Stat(p); sErr != nil || info.IsDir() || info.Size() > 512*1024 {
 					continue
 				}
 				if data, rErr := os.ReadFile(p); rErr == nil && len(data) > 0 && !bytes.ContainsRune(data[:min(len(data), 512)], 0) {
-					total += bytes.Count(data, []byte{'\n'})
+					n := bytes.Count(data, []byte{'\n'})
 					if data[len(data)-1] != '\n' {
-						total++
+						n++
 					}
+					out[rel] += n
 				}
 			}
 		}
 	}
-	return total
+	return out
 }
 
 // ListTreeFiles lists tracked POSIX paths under prefix at a specific git ref.
@@ -337,7 +366,17 @@ func (r *Repo) ListTreeFiles(ctx context.Context, ref, prefix string) ([]string,
 // DirtyPaths returns tracked POSIX relative paths that have unstaged or staged changes.
 // Used alongside ListBlobOIDs so clean tracked files hit cache with ZERO disk reads!
 func (r *Repo) DirtyPaths(ctx context.Context) (map[string]bool, error) {
-	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=no", "-z")
+	return r.statusPaths(ctx, "--untracked-files=no")
+}
+
+// DirtyAndUntrackedPaths returns all modified, deleted, AND non-ignored untracked POSIX relative paths
+// (used by MCP session cache invalidation so new files never serve stale context!).
+func (r *Repo) DirtyAndUntrackedPaths(ctx context.Context) (map[string]bool, error) {
+	return r.statusPaths(ctx, "--untracked-files=all")
+}
+
+func (r *Repo) statusPaths(ctx context.Context, untrackedFlag string) (map[string]bool, error) {
+	raw, err := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain", untrackedFlag, "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -632,6 +671,24 @@ func parseRawDiffZ(raw []byte) []FileChange {
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return out
+}
+
+// RecentCommitSubjects returns up to limit commit subjects in baseRef..HEAD (newest first).
+func (r *Repo) RecentCommitSubjects(ctx context.Context, baseRef string, limit int) []string {
+	if limit <= 0 || baseRef == "" || baseRef == "HEAD" || strings.HasPrefix(baseRef, "-") {
+		return nil
+	}
+	out, err := r.git(ctx, "log", fmt.Sprintf("-n%d", limit), "--format=%s", baseRef+"..HEAD")
+	if err != nil {
+		return nil
+	}
+	var res []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			res = append(res, t)
+		}
+	}
+	return res
 }
 
 func (r *Repo) git(ctx context.Context, args ...string) (string, error) {

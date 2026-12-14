@@ -19,9 +19,13 @@ func TestWave8SecretsAndSuppressionSpike(t *testing.T) {
 	if len(fs) == 0 || fs[0].RuleID != "RAW_SECRET_IN_CODE" || !fs[0].HardBlocker {
 		t.Fatalf("expected HardBlocker RAW_SECRET_IN_CODE, got %+v", fs)
 	}
-	// Placeholder or test/fixture path -> 0 findings!
-	if fs := CheckSecretsAndSuppressionSpike("internal/app/cfg_test.go", nil, prodWithSecret); len(fs) != 0 {
-		t.Fatalf("test file should be excluded from RAW_SECRET_IN_CODE: %+v", fs)
+	// Loup v3 (§2.5): real high-entropy vendor secret in test file emits WAIVABLE blocker (HardBlocker=false);
+	// fixtures/testdata/placeholders produce 0 findings!
+	if fs := CheckSecretsAndSuppressionSpike("internal/app/cfg_test.go", nil, prodWithSecret); len(fs) != 1 || fs[0].HardBlocker {
+		t.Fatalf("test file should emit waivable (non-HardBlocker) RAW_SECRET_IN_CODE, got: %+v", fs)
+	}
+	if fs := CheckSecretsAndSuppressionSpike("testdata/cfg.go", nil, prodWithSecret); len(fs) != 0 {
+		t.Fatalf("testdata fixture should be excluded from RAW_SECRET_IN_CODE: %+v", fs)
 	}
 	if fs := CheckSecretsAndSuppressionSpike("internal/app/cfg.go", nil, []byte("const k = \"sk-proj-example1234567890placeholder\"\n")); len(fs) != 0 {
 		t.Fatalf("placeholder key false-positived: %+v", fs)
@@ -92,8 +96,8 @@ func TestWave8CircularDepCallGraphOrphanAndComplexity(t *testing.T) {
 	for _, f := range fs {
 		byRule[f.RuleID] = f
 	}
-	if f, ok := byRule["CIRCULAR_DEP_INTRODUCED"]; !ok || !f.HardBlocker {
-		t.Fatalf("expected HardBlocker CIRCULAR_DEP_INTRODUCED, got %+v", fs)
+	if f, ok := byRule["CIRCULAR_DEP_INTRODUCED"]; !ok || f.Severity != model.SevBlocker {
+		t.Fatalf("expected Blocker CIRCULAR_DEP_INTRODUCED, got %+v", fs)
 	}
 	if f, ok := byRule["PARTIAL_REFACTOR_BROKEN_CALLER"]; !ok || f.Severity != model.SevBlocker {
 		t.Fatalf("expected Blocker PARTIAL_REFACTOR_BROKEN_CALLER on deleted a.Helper, got %+v", fs)
@@ -152,7 +156,7 @@ func TestWave8PolyglotMutateExecResolution(t *testing.T) {
 	subDir := filepath.Join(workDir, "services", "billing")
 	_ = os.MkdirAll(filepath.Join(subDir, "pkg"), 0o755)
 	_ = os.WriteFile(filepath.Join(subDir, "go.mod"), []byte("module example.com/billing\n"), 0o644)
-	runDir, args, _ := resolveMutateTestExec(repoDir, cacheDir, workDir, "services/billing/pkg/calc.go", nil)
+	runDir, args, _ := resolveMutateTestExec(repoDir, cacheDir, workDir, "services/billing/pkg/calc.go", nil, nil)
 	if runDir != subDir || strings.Join(args, " ") != "go test -count=1 ./pkg" {
 		t.Fatalf("nested Go module mutate resolution failed: dir=%q args=%v", runDir, args)
 	}
@@ -160,13 +164,17 @@ func TestWave8PolyglotMutateExecResolution(t *testing.T) {
 	// TS/Vitest with NODE_PATH & zero-egress `--no-install`
 	_ = os.MkdirAll(filepath.Join(repoDir, "node_modules"), 0o755)
 	_ = os.WriteFile(filepath.Join(workDir, "package.json"), []byte(`{"devDependencies":{"vitest":"^3.0.0"}}`), 0o644)
-	_, tsArgs, tsEnv := resolveMutateTestExec(repoDir, cacheDir, workDir, "src/app.ts", nil)
+	_, tsArgs, tsEnv := resolveMutateTestExec(repoDir, cacheDir, workDir, "src/app.ts", nil, nil)
 	if strings.Join(tsArgs, " ") != "npx --no-install vitest run" || !strings.Contains(strings.Join(tsEnv, "\n"), "NODE_PATH=") {
 		t.Fatalf("TS vitest mutate resolution failed: args=%v env=%v", tsArgs, tsEnv)
 	}
+	_, tsScoped, _ := resolveMutateTestExec(repoDir, cacheDir, workDir, "src/app.ts", nil, []string{"src/app.test.ts"})
+	if strings.Join(tsScoped, " ") != "npx --no-install vitest run src/app.test.ts" {
+		t.Fatalf("TS paired-test mutate scoping failed: args=%v", tsScoped)
+	}
 
 	// Rust with CARGO_TARGET_DIR inside cacheDir (NEVER writes user's repoRoot/target!)
-	_, rsArgs, rsEnv := resolveMutateTestExec(repoDir, cacheDir, workDir, "src/lib.rs", nil)
+	_, rsArgs, rsEnv := resolveMutateTestExec(repoDir, cacheDir, workDir, "src/lib.rs", nil, nil)
 	wantCargo := "CARGO_TARGET_DIR=" + filepath.Join(cacheDir, "cargo-target")
 	if strings.Join(rsArgs, " ") != "cargo test --quiet" || !strings.Contains(strings.Join(rsEnv, "\n"), wantCargo) {
 		t.Fatalf("Rust mutate resolution failed: args=%v env=%v", rsArgs, rsEnv)
@@ -215,5 +223,140 @@ ALTER TABLE users
 	pyMutSrc := []byte("x = get_val()  # default true\n")
 	if muts := GenerateDiffMutants("pkg/logic.py", nil, pyMutSrc, 4); len(muts) != 0 {
 		t.Fatalf("P1-7 regression: Python # comment was mutated: %+v", muts)
+	}
+}
+
+func TestWave10PolyglotPrecisionAndVerifierClosure(t *testing.T) {
+	p := astcore.NewParser()
+
+	// 1. TS exported & non-exported arrow functions get Kind="function", MinHash, complexity & multi-line arity!
+	tsSrc := []byte(`export const processOrder = (
+  id: string,
+  qty: number
+) => {
+  if (id) {
+    if (qty > 0) {
+      if (qty < 100) {
+        if (id.length > 2) {
+          return qty * 2;
+        }
+      }
+    }
+  }
+  return 0;
+};
+`)
+	tf, err := p.ParseFile("src/order.ts", tsSrc)
+	if err != nil || tf == nil || len(tf.Symbols) == 0 {
+		t.Fatalf("TS arrow function parse failed: %v %+v", err, tf)
+	}
+	if tf.Symbols[0].Kind != "function" || !tf.Symbols[0].HasBodySig || !tf.Symbols[0].HasArity || tf.Symbols[0].MinArgs != 2 || tf.Symbols[0].MaxNesting < 4 {
+		t.Fatalf("TS arrow function missing Kind=function/MinHash/Arity/Nesting: %+v", tf.Symbols[0])
+	}
+
+	// 2. Python class method strips `self`, multi-line signature works, and `mock.patch("requests.get")` does NOT false-block!
+	pyClsSrc := []byte("class Auth:\n    def verify(\n        self,\n        token: str,\n        strict: bool = True,\n    ) -> bool:\n        return bool(token)\n")
+	pf, _ := p.ParseFile("auth/svc.py", pyClsSrc)
+	var verifySym *astcore.SymbolDecl
+	for i := range pf.Symbols {
+		if pf.Symbols[i].Name == "verify" {
+			verifySym = &pf.Symbols[i]
+		}
+	}
+	if verifySym == nil || verifySym.Kind != "method" || !verifySym.HasArity || verifySym.MinArgs != 1 || verifySym.MaxArgs != 2 {
+		t.Fatalf("Python method Kind/self-stripping/multi-line arity failed: %+v", verifySym)
+	}
+	pyTestExt := []byte("from unittest.mock import patch\ndef test_fetch():\n    with patch(\"requests.get\") as m:\n        assert m is not None\n")
+	ptf, _ := p.ParseFile("tests/test_fetch.py", pyTestExt)
+	for _, sig := range ptf.Signals {
+		if sig.Kind == "sut_mocked" {
+			t.Fatalf("Python external stdlib/requests mock.patch falsely triggered sut_mocked: %+v", sig)
+		}
+	}
+
+	// 3. Rust nested `use crate::{a::{b, c}, d};` + `::` call sites!
+	rsSrc := []byte("use crate::{a::{b, c}, d};\npub(crate) fn run() {\n    auth::verify(1, 2);\n}\n")
+	rf, _ := p.ParseFile("src/main.rs", rsSrc)
+	if len(rf.Imports) != 3 {
+		t.Fatalf("expected 3 expanded Rust imports from nested brace group, got %+v", rf.Imports)
+	}
+	if len(rf.Symbols) == 0 || !rf.Symbols[0].Exported || len(rf.Symbols[0].CallSites) == 0 || rf.Symbols[0].CallSites[0].Qualifier != "auth" {
+		t.Fatalf("Rust pub(crate) or `::` call-site extraction failed: %+v", rf.Symbols)
+	}
+
+	// 4. Multi-line backtick SQL/prompt string & `.match()`/`.catch()` MUST NOT inflate complexity/nesting!
+	goRawStr := []byte("package a\nfunc Render() string {\n\ts := `\nif a { if b { if c { if d { if e {} } } } }\n`\n\t_ = re.match(s)\n\tif s == \"\" { return \"\" }\n\treturn s\n}\n")
+	gf, _ := p.ParseFile("a.go", goRawStr)
+	if len(gf.Symbols) == 0 || gf.Symbols[0].MaxNesting > 1 {
+		t.Fatalf("multi-line raw string or .match() corrupted nesting: %+v", gf.Symbols)
+	}
+
+	// 5. SQL: Postgres `$$...$$` body + `ADD CONSTRAINT CHECK (... IS NOT NULL) NOT VALID` + `GENERATED ALWAYS` -> 0 false findings!
+	pgSafe := []byte(`
+CREATE FUNCTION fn_test() RETURNS void AS $$
+BEGIN
+  DROP TABLE temp_inside_fn;
+END;
+$$ LANGUAGE plpgsql;
+ALTER TABLE users ADD CONSTRAINT chk_email CHECK (email IS NOT NULL) NOT VALID;
+ALTER TABLE users ADD COLUMN full_name TEXT GENERATED ALWAYS AS (first || ' ' || last) STORED NOT NULL;
+`)
+	if sfs := CheckSQLMigrationSafety("migrations/010_pg.sql", nil, pgSafe, "postgres", true); len(sfs) != 0 {
+		t.Fatalf("Postgres $$-body / CHECK NOT NULL / GENERATED ALWAYS false-positived: %+v", sfs)
+	}
+
+	// 6. Secrets: DB connection string with credentials & Slack token caught!
+	dbSec := []byte("package db\nconst dsn = \"postgres://admin:S3cur3P@ssW0rd!99@db.prod.internal:5432/app\"\n")
+	if fs := CheckSecretsOnly("internal/db/dsn.go", nil, dbSec); len(fs) == 0 {
+		t.Fatalf("expected RAW_SECRET_IN_CODE on Postgres URL with password")
+	}
+
+	// 7. Silent fallback: `catch (e) { // ignore }` IS caught!
+	swallowTS := []byte("function run() {\n  try {\n    work();\n  } catch (e) {\n    // ignore\n  }\n}\n")
+	if fs := CheckSilentFallbacks("src/run.ts", nil, swallowTS); len(fs) == 0 {
+		t.Fatalf("expected SILENT_ERROR_FALLBACK on catch with trivial `// ignore` comment")
+	}
+
+	// 8. Same-package Go deleted function caller caught by PARTIAL_REFACTOR_BROKEN_CALLER!
+	basePkgA, _ := p.ParseFile("internal/p/a.go", []byte("package p\nfunc OldHelper(x int) int { return x }\n"))
+	headPkgA, _ := p.ParseFile("internal/p/a.go", []byte("package p\nfunc NewHelper(x int) int { return x }\n"))
+	callerPkgA, _ := p.ParseFile("internal/p/b.go", []byte("package p\nfunc Use() int { return OldHelper(1) }\n"))
+	cgFs := CheckAlgorithmicReviewV2("", []FilePair{{Path: "internal/p/a.go", Base: basePkgA, Head: headPkgA}}, []*astcore.FileFacts{headPkgA, callerPkgA}, nil)
+	foundBroken := false
+	for _, f := range cgFs {
+		if f.RuleID == "PARTIAL_REFACTOR_BROKEN_CALLER" && f.File == "internal/p/b.go" {
+			foundBroken = true
+		}
+	}
+	if !foundBroken {
+		t.Fatalf("expected same-package Go deleted function caller caught, got %+v", cgFs)
+	}
+
+	// 9. Wave 10 Red-Team regressions:
+	//    - Localhost/dummy DB URLs MUST NOT false-block!
+	if fs := CheckSecretsOnly("internal/db/local.go", nil, []byte("const d = \"postgres://postgres:postgres@localhost:5432/dev\"\nconst t = \"postgres://user:<password>@db.prod:5432/app\"\n")); len(fs) != 0 {
+		t.Fatalf("localhost/template DB URL falsely triggered RAW_SECRET_IN_CODE: %+v", fs)
+	}
+	//    - Safe SQL `ALTER TABLE ... ALTER COLUMN ... DROP NOT NULL`, `DROP CONSTRAINT`, `CREATE TEMP TABLE` -> 0 findings!
+	//    - Multi-action `ADD COLUMN a INT DEFAULT 0, ADD COLUMN b INT NOT NULL` MUST still catch `b`!
+	safeDropSQL := []byte("CREATE TEMP TABLE stg (id INT);\nDROP TABLE stg;\nALTER TABLE users ALTER COLUMN email DROP NOT NULL;\nALTER TABLE users DROP CONSTRAINT chk_old;\n")
+	if fs := CheckSQLMigrationSafety("migrations/011_safe.sql", nil, safeDropSQL, "postgres", true); len(fs) != 0 {
+		t.Fatalf("safe DROP NOT NULL/CONSTRAINT/TEMP TABLE false-positived: %+v", fs)
+	}
+	multiActionSQL := []byte("ALTER TABLE users ADD COLUMN a INT DEFAULT 0, ADD COLUMN b INT NOT NULL;\n")
+	if fs := CheckSQLMigrationSafety("migrations/012_multi.sql", nil, multiActionSQL, "postgres", true); len(fs) != 1 || fs[0].RuleID != "SQL_UNSAFE_NOT_NULL" {
+		t.Fatalf("multi-action ALTER TABLE bypassed SQL_UNSAFE_NOT_NULL: %+v", fs)
+	}
+	//    - Python `monkeypatch.setattr(requests, "get", fake)` -> 0 FP; `patch.object(sut, "time")` -> caught!
+	pyMP, _ := p.ParseFile("tests/test_mp.py", []byte("def test_ext(monkeypatch):\n    monkeypatch.setattr(requests, \"get\", fake)\n    assert True\n"))
+	for _, sig := range pyMP.Signals {
+		if sig.Kind == "sut_mocked" {
+			t.Fatalf("monkeypatch.setattr(requests, ...) falsely triggered sut_mocked: %+v", sig)
+		}
+	}
+	//    - Python floor division `a // 2` is NOT truncated as comment!
+	pyDiv, _ := p.ParseFile("pkg/div.py", []byte("def calc(a, b):\n    if a // 2 > 0 and b:\n        return 1\n    return 0\n"))
+	if len(pyDiv.Symbols) == 0 || pyDiv.Symbols[0].CognitiveComplexity < 2 {
+		t.Fatalf("Python // floor division truncated `and b` in complexity: %+v", pyDiv.Symbols)
 	}
 }

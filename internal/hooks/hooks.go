@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -41,31 +42,76 @@ type Event struct {
 // Decision is the sub-20ms deterministic outcome of a hook invocation.
 // Returns RuleIDs cleanly so Layer 8 cmd/loup can record telemetry without hooks importing analytics!
 type Decision struct {
-	Blocked    bool
-	Message    string   // Emitted to stderr when Blocked == true
-	StdoutJSON string   // Optional structured JSON for stdout on exit 0 (updatedInput / additionalContext)
-	RuleIDs    []string // Triggered blocker rule IDs for telemetry
+	Blocked           bool
+	LoopBroken        bool     // True when 3-strike loop breaker triggered (logged to runs.jsonl!)
+	LoopCount         int      // Consecutive repeat count for this session/target/rule
+	Message           string   // Emitted to stderr (or agent-native JSON for Cursor) when Blocked == true
+	StdoutJSON        string   // Optional structured JSON for stdout on exit 0 (updatedInput / additionalContext)
+	AdditionalContext string   // Raw non-blocking JIT/post context text for agent-native dialect formatting
+	RuleIDs           []string // Triggered blocker rule IDs for telemetry
+}
+
+// FormatAgentOutput converts a Decision into the exact exit code, stdout, and stderr expected by each agent.
+// - Cursor `stop` block: exit 0 + `{"followup_message": "..."}` (so Cursor actually re-prompts the agent!).
+// - Cursor `pre` block: exit 0 + `{"permission": "deny", "user_message": "...", "agent_message": "..."}`.
+// - Cursor `pre` allow with JIT: exit 0 + `{"permission": "allow", "additional_context": "..."}`.
+// - Claude / Codex / OpenCode: exit 2 + stderr on block; exit 0 + StdoutJSON on allow.
+func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout string, stderr string) {
+	if strings.EqualFold(strings.TrimSpace(agent), "cursor") {
+		switch strings.ToLower(strings.TrimSpace(phase)) {
+		case "stop":
+			if dec.Blocked {
+				raw, _ := json.Marshal(map[string]any{
+					"followup_message": dec.Message,
+				})
+				return model.ExitOK, string(raw), ""
+			}
+			return model.ExitOK, "", ""
+		case "pre":
+			if dec.Blocked {
+				raw, _ := json.Marshal(map[string]any{
+					"permission":    "deny",
+					"user_message":  "Blocked by Loup guardrail",
+					"agent_message": dec.Message,
+				})
+				return model.ExitOK, string(raw), ""
+			}
+			if dec.AdditionalContext != "" {
+				raw, _ := json.Marshal(map[string]any{
+					"permission":         "allow",
+					"additional_context": dec.AdditionalContext,
+				})
+				return model.ExitOK, string(raw), ""
+			}
+			return model.ExitOK, "", ""
+		case "post":
+			if dec.Blocked {
+				return ExitHookBlock, "", dec.Message
+			}
+			if dec.AdditionalContext != "" {
+				raw, _ := json.Marshal(map[string]any{
+					"additional_context": dec.AdditionalContext,
+				})
+				return model.ExitOK, string(raw), ""
+			}
+			return model.ExitOK, "", ""
+		}
+	}
+	if dec.Blocked {
+		return ExitHookBlock, "", dec.Message
+	}
+	if dec.StdoutJSON != "" {
+		return model.ExitOK, dec.StdoutJSON, ""
+	}
+	if dec.Message != "" {
+		return model.ExitOK, "", dec.Message
+	}
+	return model.ExitOK, "", ""
 }
 
 var (
-	// Git global-flag tolerant prefix: matches `git`, `git -C repo`, `git -c k=v`, `git --git-dir=...`
-	gitPrefix = `(?i)\bgit(?:\s+(?:-[cC]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+`
-
-	dangerousCmdPatterns = []struct {
-		re     *regexp.Regexp
-		reason string
-	}{
-		// Strictly match `--force` or `-f` followed by space/EOL (ALLOWS `--force-with-lease`!) + `+ref` force push!
-		{regexp.MustCompile(gitPrefix + `push\b[^\n]*(?:\s--force(?:\s|$)|\s-f(?:\s|$)|\s\+[A-Za-z0-9_./-]+(?:\s|$))`), "Refusing force-push (`git push --force` / `+ref`) — use `--force-with-lease` or ask the user explicitly"},
-		{regexp.MustCompile(gitPrefix + `reset\b[^\n]*\s--hard(?:\s|$)`), "Refusing `git reset --hard` — destructive working-tree wipe"},
-		{regexp.MustCompile(gitPrefix + `commit\b[^\n]*(?:\s--no-verify(?:\s|$)|\s-n(?:\s|$))`), "Refusing `git commit --no-verify` — do not bypass verification hooks"},
-		{regexp.MustCompile(`(?i)(?:curl|wget)\s+[^|\n]+\|\s*(?:sudo\s+)?(?:/[a-z/]+/)?(?:sh|bash|zsh)\b`), "Refusing piped remote script execution (`curl|sh`)"},
-		{regexp.MustCompile(`(?i)\b(?:sh|bash|zsh)\s+<\(\s*(?:curl|wget)\b`), "Refusing process-substituted remote script execution (`sh <(curl ...)`)"},
-		{regexp.MustCompile(`(--updateSnapshot|--update-snapshots|--snapshot-update|UPDATE_SNAPS=1|INSTA_UPDATE=always|go\s+test\b[^\n]*\s-update(?:\s|$)|\b(?:jest|vitest)\b[^\n]*\s-u(?:\s|$))`), "Refusing snapshot auto-update flag — fix the failing logic or review snapshot changes explicitly"},
-	}
-
-	// Shell write/delete redirections targeting protected Loup policy files
-	shellPolicyWriteRe = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b)[^\n|;&]*(?:loup\.toml|\.loup/(?:rules|sg-rules|languages)/|\.github/workflows/loup-check\.yml|\.gitlab-ci\.loup\.yml)`)
+	// Shell write/delete redirections targeting protected Loup policy files (POSIX `/` AND Windows `\`!)
+	shellPolicyWriteRe = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b)[^\n|;&]*(?:loup\.toml|\.loup[/\\](?:rules|sg-rules|languages)[/\\]|\.loup[/\\](?:baseline\.json|filters\.toml)|\.claude[/\\]settings(?:\.local)?\.json|\.github[/\\]workflows[/\\]loup-check\.yml|\.gitlab-ci\.loup\.yml)`)
 
 	pkgInstallPatterns = []struct {
 		ecosystem string
@@ -88,8 +134,27 @@ func ParseEvent(raw []byte) Event {
 	return ev
 }
 
+// IsPatchTool reports whether this hook invocation is a Codex/OpenCode unified patch tool (`apply_patch`).
+func (e Event) IsPatchTool() bool {
+	tn := strings.ToLower(strings.TrimSpace(e.ToolName))
+	return tn == "apply_patch" || tn == "patch"
+}
+
+// isReadOnlyTool reports whether the tool is strictly read-only (must NEVER trigger edit guards, JIT markers, or PostToolUse).
+func isReadOnlyTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "read", "read_file", "view_file", "glob", "grep", "ripgrep", "rg", "ls", "list", "list_dir", "find", "search", "webfetch", "websearch":
+		return true
+	}
+	return false
+}
+
 // ExtractCommand returns the shell command from either Claude/Codex `tool_input.command` or top-level `command`.
+// Returns empty string for `apply_patch` so patch diff payloads inside `tool_input.command` are never treated as shell commands!
 func (e Event) ExtractCommand() string {
+	if e.IsPatchTool() {
+		return ""
+	}
 	if e.Command != "" {
 		return e.Command
 	}
@@ -101,99 +166,122 @@ func (e Event) ExtractCommand() string {
 	return ""
 }
 
-// ExtractFilePath returns the target file path from `file_path`, `tool_input.file_path`, `path`, or `filePath`.
+// ExtractFilePath returns the first target file path from `file_path`, `tool_input`, or Codex `apply_patch`.
 func (e Event) ExtractFilePath() string {
-	if e.FilePath != "" {
-		return e.FilePath
-	}
-	for _, k := range []string{"file_path", "path", "filePath", "target_file"} {
-		if v, ok := e.ToolInput[k].(string); ok && v != "" {
-			return v
-		}
+	paths := e.ExtractFilePaths()
+	if len(paths) > 0 {
+		return paths[0]
 	}
 	return ""
 }
 
-// isDestructiveRM checks flag-order-agnostic `rm` invocations (`rm -fr /`, `rm -r -f /etc`, `rm --recursive --force ../foo`).
-func isDestructiveRM(cmdStr string) bool {
-	for seg := range strings.FieldsFuncSeq(cmdStr, func(r rune) bool { return r == ';' || r == '|' || r == '&' || r == '\n' }) {
-		fields := strings.Fields(seg)
-		for i, tok := range fields {
-			if tok != "rm" && !strings.HasSuffix(tok, "/rm") {
-				continue
+// ExtractFilePaths returns all target file paths for single-file edit tools AND multi-file Codex `apply_patch` payloads!
+func (e Event) ExtractFilePaths() []string {
+	if e.IsPatchTool() {
+		var rawPatch string
+		for _, k := range []string{"patch", "patchText", "input", "command", "diff"} {
+			if v, ok := e.ToolInput[k].(string); ok && v != "" {
+				rawPatch = v
+				break
 			}
-			hasR, hasF := false, false
-			for _, arg := range fields[i+1:] {
-				if arg == "--" {
-					continue
+		}
+		if rawPatch == "" {
+			rawPatch = e.Command
+		}
+		if paths := parseApplyPatchPaths(rawPatch); len(paths) > 0 {
+			return paths
+		}
+	}
+	if e.FilePath != "" {
+		return []string{e.FilePath}
+	}
+	for _, k := range []string{"file_path", "path", "filePath", "target_file"} {
+		if v, ok := e.ToolInput[k].(string); ok && v != "" {
+			return []string{v}
+		}
+	}
+	return nil
+}
+
+// parseApplyPatchPaths extracts all file paths touched by a Codex `apply_patch` payload
+// (`*** Update File:`, `*** Add File:`, `*** Delete File:`, `*** Move to:`).
+func parseApplyPatchPaths(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	prefixes := []string{
+		"*** Update File:",
+		"*** Add File:",
+		"*** Delete File:",
+		"*** Move to:",
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		for _, pref := range prefixes {
+			if strings.HasPrefix(trimmed, pref) {
+				p := strings.TrimSpace(strings.TrimPrefix(trimmed, pref))
+				if p != "" && !seen[p] {
+					seen[p] = true
+					out = append(out, p)
 				}
-				if strings.HasPrefix(arg, "--") {
-					if arg == "--recursive" {
-						hasR = true
-					} else if arg == "--force" {
-						hasF = true
-					}
-					continue
-				}
-				if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-					if strings.ContainsAny(arg[1:], "rR") {
-						hasR = true
-					}
-					if strings.ContainsRune(arg[1:], 'f') {
-						hasF = true
-					}
-					continue
-				}
-				if hasR && hasF {
-					clean := strings.Trim(arg, `"'`)
-					if clean == "/" || strings.HasPrefix(clean, "/") || clean == "~" || strings.HasPrefix(clean, "~/") ||
-						strings.HasPrefix(clean, "$HOME") || strings.HasPrefix(clean, "${HOME}") ||
-						clean == ".." || strings.HasPrefix(clean, "../") || clean == "*" {
-						return true
-					}
-				}
+				break
 			}
 		}
 	}
-	return false
+	return out
 }
 
 // HandlePre enforces sub-20ms PreToolUse guardrails:
 // 1. Blocks destructive shell commands, policy tampering, and opt-in slopsquatting 404s.
-// 2. Transparently rewrites noisy test/build commands into `loup wrap -- ...` (for compatible agents, WITHOUT permissionDecision!).
-// 3. Injects session-deduplicated JIT invariants (additionalContext) on Edit/Write with 0 AGENTS.md rules!
+// 2. Transparently rewrites bare PATH allowlisted test/build/lint commands into `loup wrap -- ...` (for Claude/OpenCode).
+// 3. Injects session-deduplicated JIT invariants (additionalContext) on Edit/Write/apply_patch with 0 AGENTS.md rules!
 func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, httpClient *http.Client, endpoints verify.RegistryEndpoints) Decision {
 	return HandlePreWithLookPath(ctx, repo, cfg, ev, httpClient, endpoints, nil)
 }
 
 // HandlePreWithLookPath is the testable entry point allowing lookPath injection for AutoWrapCommand.
 func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, httpClient *http.Client, endpoints verify.RegistryEndpoints, lookPath func(string) (string, error)) Decision {
-	if cmdStr := strings.TrimSpace(ev.ExtractCommand()); cmdStr != "" {
-		if isDestructiveRM(cmdStr) {
-			return Decision{Blocked: true, Message: "loup hook pre [BLOCK]: Refusing destructive recursive delete (`rm -rf`) targeting root/home/parent path", RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}}
+	cmdStr := strings.TrimSpace(ev.ExtractCommand())
+	if isReadOnlyTool(ev.ToolName) && cmdStr == "" {
+		return Decision{}
+	}
+	wrapPreBlock := func(target string, dec Decision) Decision {
+		if repo != nil && dec.Blocked {
+			sessKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel)
+			return applyHookLoopBreaker(repo.CacheDir(), sessKey, target, dec)
 		}
-		for _, p := range dangerousCmdPatterns {
-			if p.re.MatchString(cmdStr) {
-				return Decision{Blocked: true, Message: "loup hook pre [BLOCK]: " + p.reason, RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}}
-			}
+		return dec
+	}
+	if cmdStr != "" {
+		if blocked, reason := checkDestructiveShellCommand(cmdStr); blocked {
+			return wrapPreBlock(cmdStr, Decision{Blocked: true, Message: "loup hook pre [BLOCK]: " + reason, RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}})
 		}
 		if shellPolicyWriteRe.MatchString(cmdStr) && hasDirtyCodeFiles(ctx, repo) {
-			return Decision{
+			return wrapPreBlock(cmdStr, Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.",
 				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
+			})
+		}
+		// Block shell-heredoc `apply_patch << 'EOF'` touching policy files alongside code edits!
+		if repo != nil && strings.Contains(cmdStr, "*** ") {
+			if dec := checkBatchPolicyTampering(ctx, repo, parseApplyPatchPaths(cmdStr), cfg.Verify.BaselinePath); dec.Blocked {
+				return wrapPreBlock(cmdStr, dec)
 			}
 		}
 		if cfg.Verify.PhantomPackageCheck && !cfg.IsOffline() {
+			privReg := verify.LoadTrustedPrivateRegistries(ctx, repo, "HEAD", "")
 			for _, pi := range pkgInstallPatterns {
 				for _, m := range pi.re.FindAllStringSubmatch(cmdStr, -1) {
 					for _, pkg := range extractInstallPkgNames(pi.ecosystem, m[1]) {
-						if verify.ProbeSinglePackage404(ctx, pi.ecosystem, pkg, cfg.IsOffline(), httpClient, endpoints) {
-							return Decision{
+						if verify.ProbeSinglePackage404WithPrivate(ctx, pi.ecosystem, pkg, cfg.IsOffline(), httpClient, endpoints, privReg) {
+							return wrapPreBlock(cmdStr, Decision{
 								Blocked: true,
 								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).", pi.ecosystem, pkg),
 								RuleIDs: []string{"PHANTOM_PACKAGE_404"},
-							}
+							})
 						}
 					}
 				}
@@ -202,37 +290,94 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks!
 		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
 		if cfg.Hooks.AutoWrap && !runInBg {
-			if wrapped, ok := AutoWrapCommand(cmdStr, ev.Agent, lookPath); ok {
+			if wrapped, ok := AutoWrapCommandWithRepo(ctx, repo, cmdStr, ev.Agent, lookPath); ok {
 				return Decision{
 					Blocked:    false,
-					StdoutJSON: buildPreAutoWrapJSON(wrapped),
+					StdoutJSON: buildPreAutoWrapJSON(wrapped, ev.ToolInput, ev.Agent, cfg.Hooks.AutoWrapAllow),
 				}
 			}
 		}
 	}
 
-	if fp := ev.ExtractFilePath(); fp != "" && repo != nil {
+	if fps := ev.ExtractFilePaths(); len(fps) > 0 && repo != nil {
+		if dec := checkBatchPolicyTampering(ctx, repo, fps, cfg.Verify.BaselinePath); dec.Blocked {
+			return wrapPreBlock(strings.Join(fps, ","), dec)
+		}
+		var rels []string
+		for _, fp := range fps {
+			if rel := toRepoRel(repo.TopLevel, fp); rel != "" {
+				rels = append(rels, rel)
+			}
+		}
+		// Shift-Left: parallel worktree dirty-file collision notice + JIT HEAD-trusted invariants!
+		if len(rels) > 0 && cfg.Hooks.JITContext {
+			var jitParts []string
+			totalLen := 0
+			for _, rel := range rels {
+				if wtWarn := checkSiblingWorktreeCollision(ctx, repo, rel); wtWarn != "" {
+					jitParts = append(jitParts, wtWarn)
+					totalLen += len(wtWarn)
+				}
+				if len(jitParts) >= 3 || totalLen >= 900 {
+					break
+				}
+				if jit := buildPreEditJITContext(ctx, repo, cfg.Docs.KBDirs, ev, rel); jit != "" {
+					jitParts = append(jitParts, jit)
+					totalLen += len(jit)
+				}
+			}
+			if len(jitParts) > 0 {
+				combined := strings.Join(jitParts, "\n")
+				return Decision{
+					Blocked:           false,
+					StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", combined),
+					AdditionalContext: combined,
+				}
+			}
+		}
+	}
+
+	return Decision{}
+}
+
+func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths []string, extraPolicy ...string) Decision {
+	extraSet := make(map[string]bool, len(extraPolicy))
+	for _, ep := range extraPolicy {
+		if n := strings.ToLower(strings.TrimSpace(filepath.ToSlash(ep))); n != "" {
+			extraSet[n] = true
+		}
+	}
+	var policyRel, batchCodeRel string
+	for _, fp := range rawPaths {
 		rel := toRepoRel(repo.TopLevel, fp)
-		if rel != "" && verify.IsPolicyFile(rel) {
-			if dirtyCode, ok := firstDirtyCodeFile(ctx, repo); ok {
-				return Decision{
-					Blocked: true,
-					Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.", rel, dirtyCode),
-					RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
-				}
-			}
+		if rel == "" {
+			continue
 		}
-		// Just-in-Time invariant injection (session-deduped, <= 250 tokens, 0 AGENTS.md rules!)
-		if rel != "" && cfg.Hooks.JITContext {
-			if jit := buildPreEditJITContext(ctx, repo, ev, rel); jit != "" {
-				return Decision{
-					Blocked:    false,
-					StdoutJSON: buildHookAdditionalContextJSON("PreToolUse", jit),
-				}
+		if verify.IsPolicyFile(rel) || extraSet[strings.ToLower(rel)] {
+			if policyRel == "" {
+				policyRel = rel
 			}
+		} else if batchCodeRel == "" {
+			batchCodeRel = rel
 		}
 	}
-
+	if policyRel == "" {
+		return Decision{}
+	}
+	if batchCodeRel != "" {
+		return Decision{
+			Blocked: true,
+			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q in the same patch as code file %q.", policyRel, batchCodeRel),
+			RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
+		}
+	}
+	if dirtyCode, ok := firstDirtyCodeFile(ctx, repo); ok {
+		return Decision{
+			Blocked: true,
+			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.", policyRel, dirtyCode),
+			RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
+		}
+	}
 	return Decision{}
 }
 
@@ -264,44 +409,78 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 	return "", false
 }
 
-// HandlePost runs an instant diff-scoped check on a single edited file right after Edit/Write/afterFileEdit.
-// Skips binaries, respects exclude_paths, and routes findings through verify.FinalizeFindings (honoring strict, scopes, disabled_rules, // loup:allow!).
+// HandlePost runs an instant diff-scoped check on edited file(s) right after Edit/Write/apply_patch/afterFileEdit.
+// Skips read-only tools & binaries, enforces secrets/lockfile/backdoor even on exclude_paths,
+// checks SQL migration safety + generated hand-edit + AST integrity, and routes through verify.FinalizeFindings!
 func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
-	if repo == nil {
+	if repo == nil || isReadOnlyTool(ev.ToolName) {
 		return Decision{}
 	}
-	rel := toRepoRel(repo.TopLevel, ev.ExtractFilePath())
-	if rel == "" {
+	rawPaths := ev.ExtractFilePaths()
+	if len(rawPaths) == 0 {
 		return Decision{}
 	}
-	headBytes, err := repo.ReadWorkingFile(rel)
-	if err != nil || len(headBytes) == 0 || verify.IsBinary(headBytes) {
+	var rels []string
+	seenRel := make(map[string]bool, len(rawPaths))
+	for _, fp := range rawPaths {
+		rel := toRepoRel(repo.TopLevel, fp)
+		if rel != "" && !seenRel[rel] {
+			seenRel[rel] = true
+			rels = append(rels, rel)
+		}
+	}
+	if len(rels) == 0 {
 		return Decision{}
 	}
-	baseBytes, _ := repo.ShowFile(ctx, "HEAD", rel)
-
-	excluded := (len(cfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(cfg.Git.IncludePaths, rel)) ||
-		(len(cfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(cfg.Git.ExcludePaths, rel))
+	// Batch-load HEAD blobs in ONE git subprocess when editing >1 file (e.g. apply_patch)!
+	var batchBase map[string][]byte
+	if len(rels) > 1 {
+		specs := make([]string, len(rels))
+		for i, rel := range rels {
+			specs[i] = "HEAD:" + filepath.ToSlash(rel)
+		}
+		if b, bErr := repo.BatchShowFiles(ctx, specs); bErr == nil {
+			batchBase = b
+		}
+	}
 
 	var findings []model.Finding
-	var supp map[string]int
 	var pairs []verify.FilePair
 
-	if excluded {
-		// Even on excluded files, ALWAYS run Unicode backdoor & lockfile integrity checks!
-		tf, _ := verify.CheckTextFile(rel, baseBytes, headBytes)
-		for _, f := range tf {
-			if f.RuleID == "RULES_FILE_BACKDOOR" {
-				findings = append(findings, f)
-			}
+	for _, rel := range rels {
+		headBytes, err := repo.ReadWorkingFile(rel)
+		if err != nil || len(headBytes) == 0 || verify.IsBinary(headBytes) {
+			continue
 		}
-		findings = append(findings, verify.CheckLockfileIntegrity(rel, baseBytes, headBytes)...)
-	} else {
-		var tf []model.Finding
-		tf, supp = verify.CheckTextFile(rel, baseBytes, headBytes)
-		findings = append(findings, tf...)
-		findings = append(findings, verify.CheckLockfileIntegrity(rel, baseBytes, headBytes)...)
-		findings = append(findings, verify.CheckSilentFallbacks(rel, baseBytes, headBytes)...)
+		var baseBytes []byte
+		if batchBase != nil {
+			baseBytes = batchBase["HEAD:"+filepath.ToSlash(rel)]
+		} else {
+			baseBytes, _ = repo.ShowFile(ctx, "HEAD", rel)
+		}
+
+		excluded := (len(cfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(cfg.Git.IncludePaths, rel)) ||
+			(len(cfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(cfg.Git.ExcludePaths, rel))
+
+		if excluded {
+			// Even on excluded files, ALWAYS run Unicode backdoor, raw secrets, & lockfile integrity checks!
+			tf, _ := verify.CheckTextFile(rel, baseBytes, headBytes)
+			for _, f := range tf {
+				if f.RuleID == "RULES_FILE_BACKDOOR" {
+					findings = append(findings, f)
+				}
+			}
+			findings = append(findings, verify.CheckSecretsOnly(rel, baseBytes, headBytes)...)
+			findings = append(findings, verify.CheckLockfileIntegrity(rel, baseBytes, headBytes)...)
+			continue
+		}
+
+		// Single-pass LCS across text security, lockfile, silent fallback, secrets, and SQL safety!
+		postTextFindings, _ := verify.CheckPostTextSinglePass(rel, baseBytes, headBytes, cfg.Verify.SQLDialect)
+		findings = append(findings, postTextFindings...)
+		if genF := verify.CheckGeneratedHandEdit(rel, baseBytes, headBytes, rels); genF != nil {
+			findings = append(findings, *genF)
+		}
 
 		if parser != nil {
 			if _, ok := parser.Supports(rel); ok {
@@ -310,16 +489,16 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 					bf, _ = parser.ParseFile(rel, baseBytes)
 				}
 				hf, _ = parser.ParseFile(rel, headBytes)
-				pairs = []verify.FilePair{{Path: rel, Base: bf, Head: hf}}
-				findings = append(findings, verify.CheckASTIntegrity(pairs)...)
+				pair := verify.FilePair{Path: rel, Base: bf, Head: hf}
+				pairs = append(pairs, pair)
+				findings = append(findings, verify.CheckASTIntegrity([]verify.FilePair{pair})...)
 
-				// Fast bounded-cache check (<= 512 KiB compressed, <= 500 files, excluding stale `rel`):
-				// LSH clone hints + signature-change caller/test JIT notice!
-				cachedFiles := loadBoundedPostFacts(repo, parser, rel)
-				if len(cachedFiles) > 0 {
-					findings = append(findings, verify.CheckCloneReuseHints(pairs, cachedFiles)...)
-					if cfg.Hooks.JITContext {
-						if changedSyms := detectExportedSignatureDelta(bf, hf); len(changedSyms) > 0 {
+				// Lean PostToolUse: only load bounded facts cache + graph when an exported signature actually changed
+				// (keeps routine mid-edit hooks <50ms while preserving SIGNATURE_CHANGED_IMPACT JIT!).
+				if cfg.Hooks.JITContext {
+					if changedSyms := detectExportedSignatureDelta(bf, hf); len(changedSyms) > 0 {
+						cachedFiles := loadBoundedPostFacts(repo, parser, rel)
+						if len(cachedFiles) > 0 {
 							graphFiles := cachedFiles
 							if hf != nil {
 								graphFiles = append(append([]*astcore.FileFacts(nil), cachedFiles...), hf)
@@ -357,19 +536,24 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		}
 	}
 
-	// Route through shared FinalizeFindings so strict mode, scopes, disabled_rules, and +/-1 line `// loup:allow` work identically to `loup check`!
-	headSHA, _ := repo.HeadSHA(ctx)
+	// Only spawn `git rev-parse HEAD` when LOUP_ALLOW_ONCE is actually set (saves 1 git spawn on 99.9% of edits!).
+	headSHA := ""
+	if len(findings) > 0 && os.Getenv("LOUP_ALLOW_ONCE") != "" {
+		headSHA, _ = repo.HeadSHA(ctx)
+	}
 	final := verify.FinalizeFindings(findings, pairs, verify.Options{
-		BaseRef:    "HEAD",
-		CurrentSHA: headSHA,
-		Config:     cfg,
+		BaseRef:         "HEAD",
+		CurrentSHA:      headSHA,
+		Stage:           string(verify.StageLocal),
+		SkipUnusedAllow: true,
+		Config:          cfg,
 	})
 
 	var blockers []string
 	var blockerIDs []string
 	var advisories []string
 	for _, f := range final {
-		if f.OverriddenBy != "" {
+		if f.OverriddenBy != "" || isMidEditDeferredRule(f.RuleID) {
 			continue
 		}
 		line := fmt.Sprintf("[%s] %s %s:%d — %s", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, f.Message)
@@ -379,7 +563,8 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		if f.Severity == model.SevBlocker {
 			blockers = append(blockers, line)
 			blockerIDs = append(blockerIDs, f.RuleID)
-		} else {
+		} else if f.RuleID == "SIGNATURE_CHANGED_IMPACT" || f.RuleID == "DUPLICATE_HELPER_REUSE" {
+			// Quiet mid-edit PostToolUse: only surface actionable impact/clone notes!
 			advisories = append(advisories, line)
 		}
 	}
@@ -387,14 +572,13 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		if len(blockers) > 5 {
 			blockers = append(blockers[:5], fmt.Sprintf("...(+%d more blockers)", len(blockers)-5))
 		}
-		return Decision{
+		sessKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel)
+		dec := Decision{
 			Blocked: true,
 			Message: "loup hook post [BLOCK]:\n" + strings.Join(blockers, "\n"),
 			RuleIDs: blockerIDs,
 		}
-	}
-	if len(supp) > 0 && len(advisories) == 0 {
-		advisories = append(advisories, fmt.Sprintf("[ADVISORY] SUPPRESSION_ADDED in %s — avoid adding linter/type suppressions unless justified", rel))
+		return applyHookLoopBreaker(repo.CacheDir(), sessKey, rels[0], dec)
 	}
 	if len(advisories) > 0 {
 		shown := advisories
@@ -403,8 +587,9 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		}
 		note := "loup hook post [NOTE]:\n" + strings.Join(shown, "\n")
 		return Decision{
-			Blocked:    false,
-			StdoutJSON: buildHookAdditionalContextJSON("PostToolUse", note),
+			Blocked:           false,
+			StdoutJSON:        buildHookAdditionalContextJSON("PostToolUse", note),
+			AdditionalContext: note,
 		}
 	}
 	return Decision{}
@@ -431,6 +616,11 @@ func HandleStopWithGraph(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 
 // HandleStopWithChanges avoids duplicate DiffWorkingTree calls and loads custom rules strictly from committed HEAD!
 func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, changes []gitrepo.FileChange, ev Event) Decision {
+	return HandleStopWithKB(ctx, repo, cfg, parser, g, repoFiles, nil, changes, ev)
+}
+
+// HandleStopWithKB runs full verify.Run on the dirty working tree INCLUDING KBNotes integrity checks!
+func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, kbNotes []model.KBNote, changes []gitrepo.FileChange, ev Event) Decision {
 	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
 		return Decision{}
 	}
@@ -439,13 +629,18 @@ func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:     "HEAD",
 		CurrentSHA:  headSHA,
+		Stage:       string(verify.StageLocal),
 		Config:      cfg,
 		CustomRules: customRules,
 		Graph:       g,
 		RepoFiles:   repoFiles,
+		KBNotes:     kbNotes,
 	})
-	if err != nil || rep == nil || rep.BlockerCount == 0 {
+	if err != nil || rep == nil {
 		return Decision{}
+	}
+	if rep.BlockerCount == 0 {
+		return Decision{} // Strictly silent on clean Stop (zero stderr noise on exit 0!)
 	}
 	var lines []string
 	var ruleIDs []string
@@ -458,92 +653,11 @@ func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 			lines = append(lines, fmt.Sprintf("  [BLOCKER] %s %s:%d — %s", f.RuleID, f.File, f.Line, f.Message))
 		}
 	}
-	return Decision{
+	stopDec := Decision{
 		Blocked: true,
 		Message: fmt.Sprintf("loup hook stop [BLOCK]: %d blocker(s) remain in working tree — fix before completing:\n%s", rep.BlockerCount, strings.Join(lines, "\n")),
 		RuleIDs: ruleIDs,
 	}
-}
-
-// toRepoRel resolves symlinks on BOTH repoRoot and target path so symlinks (`foo.toml -> loup.toml` or `leak -> /etc/passwd`)
-// can NEVER bypass IsPolicyFile or read arbitrary host files!
-func toRepoRel(repoRoot, rawPath string) string {
-	rawPath = strings.TrimSpace(rawPath)
-	if rawPath == "" {
-		return ""
-	}
-	absRoot, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return ""
-	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		realRoot = absRoot
-	}
-
-	var full string
-	if filepath.IsAbs(rawPath) {
-		full = filepath.Clean(rawPath)
-	} else {
-		full = filepath.Join(absRoot, filepath.FromSlash(rawPath))
-	}
-
-	realFull, err := filepath.EvalSymlinks(full)
-	if err != nil {
-		// Target may not exist yet (e.g. Write tool creating a new file): resolve its parent directory!
-		parentReal, pErr := filepath.EvalSymlinks(filepath.Dir(full))
-		if pErr != nil {
-			realFull = full
-		} else {
-			realFull = filepath.Join(parentReal, filepath.Base(full))
-		}
-	}
-
-	rel, err := filepath.Rel(realRoot, realFull)
-	if err != nil || !filepath.IsLocal(rel) {
-		return ""
-	}
-	return filepath.ToSlash(rel)
-}
-
-func extractInstallPkgNames(ecosystem, rawArgs string) []string {
-	var out []string
-	skipNext := false
-	for tok := range strings.FieldsSeq(rawArgs) {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if strings.HasPrefix(tok, "-") {
-			if tok == "-r" || tok == "-c" || tok == "-e" || tok == "--registry" || tok == "--index-url" {
-				skipNext = true
-			}
-			continue
-		}
-		tok = strings.Trim(tok, `"'`)
-		if tok == "" || strings.HasPrefix(tok, ".") || strings.HasPrefix(tok, "/") || strings.Contains(tok, "://") {
-			continue
-		}
-		switch ecosystem {
-		case "npm":
-			if idx := strings.LastIndexByte(tok, '@'); idx > 0 {
-				tok = tok[:idx]
-			}
-		case "go":
-			if mod, _, ok := strings.Cut(tok, "@"); ok {
-				tok = mod
-			}
-		case "pypi", "crates":
-			for _, sep := range []string{"==", ">=", "<=", "~=", "!=", ">", "<", "@", "["} {
-				if before, _, ok := strings.Cut(tok, sep); ok {
-					tok = before
-				}
-			}
-		}
-		tok = cmp.Or(strings.TrimSpace(tok), "")
-		if tok != "" {
-			out = append(out, tok)
-		}
-	}
-	return out
+	sessKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel)
+	return applyHookLoopBreaker(repo.CacheDir(), sessKey, "stop:"+changes[0].Path, stopDec)
 }

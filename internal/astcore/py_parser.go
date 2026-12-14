@@ -14,7 +14,11 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 	case "import_statement", "import_from_statement":
 		text := node.Text(src)
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "from "), "import "))
-		facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+		facts.Imports = append(facts.Imports, ImportSpec{
+			Target:   target,
+			Line:     line,
+			Bindings: parsePyImportBindings(text),
+		})
 
 	case "function_definition", "class_definition":
 		nameNode := node.ChildByFieldName("name", lang)
@@ -22,9 +26,17 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			return
 		}
 		name := nameNode.Text(src)
+		symKind := strings.TrimSuffix(kind, "_definition")
+		var clsName string
+		if kind == "function_definition" {
+			clsName = enclosingPyClass(node, lang, src)
+			if clsName != "" {
+				symKind = "method"
+			}
+		}
 		sym := SymbolDecl{
 			Name:      name,
-			Kind:      strings.TrimSuffix(kind, "_definition"),
+			Kind:      symKind,
 			Exported:  !strings.HasPrefix(name, "_"),
 			Signature: pyDeclSignature(node, lang, src),
 			StartLine: line,
@@ -34,15 +46,15 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 		if sym.LineCount >= 5 {
 			sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
 		}
-		if isHelper {
+		if isHelper || isTest {
 			sym.HelperFailCalls = countPyASTAssertions(node, lang, src)
 		}
 		facts.Symbols = append(facts.Symbols, sym)
 
 		if isTest && kind == "function_definition" && strings.HasPrefix(name, "test_") {
 			qualName := name
-			if cls := enclosingPyClass(node, lang, src); cls != "" {
-				qualName = cls + "." + name
+			if clsName != "" {
+				qualName = clsName + "." + name
 			}
 			facts.Tests = append(facts.Tests, analyzePythonTestAST(node, qualName, line, endLine, lang, src))
 		}
@@ -54,8 +66,8 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 		}
 		callee := fnNode.Text(src)
 		if isTest {
-			// Per 02-VERIFIER-SPEC §2.1: match ONLY real mocking calls (never HTTP `client.patch("/api/...")`!),
-			// and allow partial `patch.object` on external collaborators!
+			// Per 02-VERIFIER-SPEC §2.1: match ONLY real mocking calls targeting local SUT code
+			// (NEVER flag HTTP `client.patch("/api/...")`, `monkeypatch.setenv`, or stdlib/3rd-party mocks like `requests.get`!).
 			isSUTPatch := strings.Contains(callee, "monkeypatch.setattr") ||
 				callee == "patch" || callee == "mock.patch" ||
 				callee == "unittest.mock.patch" || callee == "mocker.patch"
@@ -68,19 +80,30 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				}
 			}
 			if isSUTPatch {
-				facts.Signals = append(facts.Signals, SecuritySignal{
-					Kind:     "sut_mocked",
-					Line:     line,
-					Detail:   "SUT patched via " + callee,
-					Target:   firstStringArgAST(node, lang, src),
-					Severity: "blocker",
-				})
+				// Always inspect arg 0 directly (NEVER scan later args!) so `monkeypatch.setattr(requests, "get", fake)`
+				// extracts `requests` (external) while `patch.object(sut, "time")` extracts `sut` (SUT)!
+				var target string
+				if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
+					arg0 := args.NamedChild(0)
+					target = strings.Trim(strings.TrimSpace(arg0.Text(src)), `"'`)
+				}
+				if !isPythonExternalMockTarget(target) {
+					facts.Signals = append(facts.Signals, SecuritySignal{
+						Kind:     "sut_mocked",
+						Line:     line,
+						Detail:   "SUT patched via " + callee,
+						Target:   target,
+						Severity: "blocker",
+					})
+				}
 			}
 		} else {
 			argsNode := node.ChildByFieldName("arguments", lang)
 			if argsNode != nil {
 				aText := argsNode.Text(src)
-				if strings.Contains(aText, "verify=False") || strings.Contains(aText, "verify = False") || strings.Contains(aText, "verify_signature") && strings.Contains(aText, "False") {
+				hasVerifyFalse := strings.Contains(aText, "verify=False") || strings.Contains(aText, "verify = False")
+				hasVerifySigFalse := strings.Contains(aText, "verify_signature") && strings.Contains(aText, "False")
+				if hasVerifySigFalse || (hasVerifyFalse && isPythonHTTPClientCall(callee)) {
 					facts.Signals = append(facts.Signals, SecuritySignal{
 						Kind:     "auth_tls_downgrade",
 						Line:     line,
@@ -164,13 +187,14 @@ func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int,
 			dText := ch.Text(src)
 			compact := strings.ReplaceAll(strings.ReplaceAll(dText, " ", ""), "\t", "")
 			if (strings.Contains(compact, "mark.skip") && !strings.Contains(compact, "mark.skipif")) ||
-				strings.Contains(compact, "mark.xfail") ||
 				strings.Contains(compact, "unittest.skip(") ||
 				strings.HasSuffix(compact, "unittest.skip") ||
 				strings.Contains(compact, "skipif(True") ||
 				strings.Contains(compact, "skipIf(True") ||
 				strings.Contains(compact, "skipif(1==1") {
 				tc.HasUncondSkip = true
+			} else if strings.Contains(compact, "mark.xfail") {
+				tc.HasReasonedSkip = true
 			}
 			if strings.Contains(compact, "mark.parametrize") {
 				tc.SubcaseCount = countPyParametrizeCases(ch, lang)
@@ -194,11 +218,8 @@ func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int,
 		}
 		switch k {
 		case "assert_statement":
-			tc.AssertCount++
 			st := classifyPyAssertNode(n, lang, src)
-			if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
-				tc.MaxStrength = st
-			}
+			recordAssertStrength(&tc, st, false)
 			if !isEqTest && isPyEqualityCheatAST(n, lang, src) {
 				tc.HasEqualityCheat = true
 			}
@@ -212,29 +233,22 @@ func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int,
 				callSet[c] = struct{}{}
 				tc.Calls = append(tc.Calls, c)
 			}
-			if c == "pytest.skip" || c == "skip" {
+			if (c == "pytest.skip" || c == "skip") && !pyInsideConditionalGuard(n, fnNode, lang, src) {
 				tc.HasUncondSkip = true
 			}
 			if c == "pytest.raises" || strings.HasPrefix(c, "self.assert") {
-				tc.AssertCount++
 				st := StrengthL4
 				if c == "self.assertIsNotNone" || c == "self.assertIsNone" {
 					st = StrengthL2
 				} else if c == "self.assertTrue" || c == "self.assertFalse" || c == "self.assertIn" {
 					st = StrengthL3
 				}
-				if st > tc.MaxStrength && tc.MaxStrength != StrengthUnknown {
-					tc.MaxStrength = st
-				}
+				recordAssertStrength(&tc, st, false)
 				if !isEqTest && isPyUnittestEqualityCheat(n, c, lang, src) {
 					tc.HasEqualityCheat = true
 				}
 			} else if strings.Contains(c, "snapshot") || strings.Contains(c, "hypothesis") {
-				tc.AssertCount++
-				tc.HasUnknownAssert = true
-				if tc.MaxStrength == StrengthL0 {
-					tc.MaxStrength = StrengthUnknown
-				}
+				recordAssertStrength(&tc, StrengthUnknown, true)
 			}
 		case "except_clause":
 			if !pyExceptReraises(n, lang, src) {
@@ -358,6 +372,12 @@ func pyStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
 		if cons == nil || pySubtreeHasAssert(cons, lang, src) {
 			return false
 		}
+		if cond := stmt.ChildByFieldName("condition", lang); cond != nil {
+			ct := cond.Text(src)
+			if strings.Contains(ct, "os.getenv") || strings.Contains(ct, "os.environ") || strings.Contains(ct, "sys.platform") {
+				return false
+			}
+		}
 		if cons.NamedChildCount() > 0 && cons.NamedChild(cons.NamedChildCount()-1).Type(lang) == "return_statement" {
 			return true
 		}
@@ -433,8 +453,104 @@ func countPyParametrizeCases(decorator *gts.Node, lang *gts.Language) int {
 
 func pyDeclSignature(node *gts.Node, lang *gts.Language, src []byte) string {
 	txt := node.Text(src)
-	if idx := strings.IndexByte(txt, '\n'); idx > 0 {
+	// Extract complete multi-line def/class header up to the top-level `:` (ignoring `:` inside parens/brackets type annotations)!
+	depth := 0
+	inQuote := byte(0)
+	cut := -1
+	for i := 0; i < len(txt); i++ {
+		c := txt[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(txt) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '#' {
+			// Skip Python inline comments inside multi-line signatures so apostrophes (`# don't`) never corrupt quoting!
+			for i < len(txt) && txt[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 {
+				cut = i + 1
+			}
+		}
+		if cut > 0 {
+			break
+		}
+	}
+	if cut > 0 {
+		txt = txt[:cut]
+	} else if idx := strings.IndexByte(txt, '\n'); idx > 0 {
 		txt = txt[:idx]
 	}
-	return strings.TrimSpace(txt)
+	collapsed := strings.Join(strings.Fields(txt), " ")
+	if len(collapsed) > 240 {
+		collapsed = collapsed[:240]
+	}
+	return collapsed
+}
+
+func isPythonHTTPClientCall(callee string) bool {
+	lc := strings.ToLower(callee)
+	for _, tok := range []string{"requests.", "httpx.", "urllib", "aiohttp", "session.", "client.", "http.", "curl"} {
+		if strings.Contains(lc, tok) {
+			return true
+		}
+	}
+	return lc == "get" || lc == "post" || lc == "put" || lc == "delete" || lc == "patch" || lc == "head" || lc == "request"
+}
+
+func pyInsideConditionalGuard(node, stopNode *gts.Node, lang *gts.Language, src []byte) bool {
+	for cur := node.Parent(); cur != nil && cur != stopNode; cur = cur.Parent() {
+		switch cur.Type(lang) {
+		case "if_statement", "elif_clause":
+			if cond := cur.ChildByFieldName("condition", lang); cond != nil {
+				ct := strings.TrimSpace(strings.Trim(cond.Text(src), "()"))
+				if ct == "True" || ct == "1" || ct == "1 == 1" || ct == "1==1" {
+					continue // Reject constant-true bypass `if True: pytest.skip(...)`!
+				}
+			}
+			return true
+		case "try_statement", "except_clause":
+			return true
+		}
+	}
+	return false
+}
+
+func isPythonExternalMockTarget(target string) bool {
+	t := strings.ToLower(strings.Trim(strings.TrimSpace(target), `"'`))
+	if t == "" {
+		return false
+	}
+	// Check EVERY dotted segment so idiomatic `@patch("myapp.service.requests.get")` is recognized as external!
+	for seg := range strings.SplitSeq(t, ".") {
+		switch seg {
+		case "os", "sys", "time", "datetime", "builtins", "io", "json", "random", "uuid",
+			"logging", "pathlib", "shutil", "tempfile", "subprocess", "socket", "ssl", "urllib",
+			"http", "smtplib", "email", "mailer", "asyncio", "threading", "multiprocessing",
+			"requests", "httpx", "aiohttp", "urllib3", "boto3", "botocore", "stripe",
+			"redis", "psycopg", "psycopg2", "asyncpg", "pymongo", "sqlalchemy", "django",
+			"flask", "fastapi", "starlette", "celery", "kafka", "pika", "grpc", "db", "cache",
+			"openai", "anthropic", "google", "firebase", "twilio", "sendgrid", "sentry_sdk", "open":
+			return true
+		}
+	}
+	return false
 }

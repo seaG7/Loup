@@ -1,0 +1,268 @@
+package docs
+
+import (
+	"cmp"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/docindex"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+func loadDocsOnDemand(repoRoot string, workingFiles, kbDirs []string) ([]model.KBNote, []model.DocSection) {
+	var notes []model.KBNote
+	var sections []model.DocSection
+	for _, rel := range workingFiles {
+		if !docindex.IsRetrievableDoc(rel) {
+			continue
+		}
+		cleanRel := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(rel, `\`, "/")))
+		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		full := filepath.Join(repoRoot, cleanRel)
+		info, sErr := os.Lstat(full)
+		if sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 2*1024*1024 {
+			continue
+		}
+		raw, err := os.ReadFile(full)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if note, ok := docindex.ParseKBNote(rel, raw, kbDirs); ok {
+			notes = append(notes, note)
+		}
+		sections = append(sections, docindex.ParseMarkdown(rel, raw)...)
+	}
+	docindex.ComputeBacklinks(notes)
+	return notes, sections
+}
+
+func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []string, matchedFiles []*astcore.FileFacts, matchedPaths []string, bm25Hits []docindex.BM25Hit) []model.KBNote {
+	if len(notes) == 0 {
+		return nil
+	}
+	scores := make(map[string]float64)
+	byFile := make(map[string]model.KBNote, len(notes))
+	byID := make(map[string]model.KBNote, len(notes))
+	for _, n := range notes {
+		byFile[n.File] = n
+		byID[strings.ToLower(n.ID)] = n
+	}
+
+	// Graph-native EdgeDocuments lookup via g.DocsForFile on matched files AND 1-hop imported core contracts!
+	// Normalize `"kb:"` CanonicalID prefix emitted by graph.AttachDocs so lookup hits reliably!
+	lookupDocNote := func(docRef string) (model.KBNote, bool) {
+		if n, ok := byFile[docRef]; ok {
+			return n, true
+		}
+		trimmed := strings.TrimPrefix(docRef, "kb:")
+		if n, ok := byFile[trimmed]; ok {
+			return n, true
+		}
+		return model.KBNote{}, false
+	}
+	if g != nil && len(matchedPaths) > 0 {
+		for _, mp := range matchedPaths {
+			for _, docRef := range g.DocsForFile(mp) {
+				if n, ok := lookupDocNote(docRef); ok && n.Status != "deprecated" && n.Status != "superseded" {
+					scores[n.File] += 4.0
+				}
+			}
+		}
+		for _, dep := range collectUniqueDeps(g, matchedPaths) {
+			for _, docRef := range g.DocsForFile(dep) {
+				if n, ok := lookupDocNote(docRef); ok && n.Status == "active" {
+					scores[n.File] += 2.0 // 1-hop imported contract invariant!
+				}
+			}
+		}
+	}
+
+	for _, n := range notes {
+		if n.Status == "deprecated" || n.Status == "superseded" {
+			continue
+		}
+		var s float64
+		for _, t := range targets {
+			tl := strings.ToLower(t)
+			if strings.EqualFold(n.ID, t) || n.File == t {
+				s += 10.0
+			}
+			for _, tag := range n.Tags {
+				if tag == tl {
+					s += 4.0
+				}
+			}
+			for _, ap := range n.AppliesPaths {
+				if pathMatchesScope(t, ap) || strings.HasPrefix(ap, t+"/") {
+					s += 6.0
+				}
+			}
+			for _, as := range n.AppliesSyms {
+				_, sym, hasHash := strings.Cut(as, "#")
+				if as == t || (hasHash && (sym == t || strings.HasSuffix(sym, "."+t))) {
+					s += 8.0
+				}
+			}
+			for _, ar := range n.AppliesRoutes {
+				if strings.EqualFold(ar, t) || (strings.HasPrefix(t, "/") && strings.Contains(strings.ToLower(ar), tl)) {
+					s += 7.0
+				}
+			}
+			for _, at := range n.AppliesTables {
+				if strings.EqualFold(at, t) {
+					s += 7.0
+				}
+			}
+			for _, ae := range n.AppliesEnv {
+				if ae == t {
+					s += 7.0
+				}
+			}
+		}
+		bestPathScore := 0.0
+		bestSymScore := 0.0
+		bestAnchorScore := 0.0
+		for _, mp := range matchedPaths {
+			for _, ap := range n.AppliesPaths {
+				if pathMatchesScope(mp, ap) {
+					w := 5.0
+					if strings.Contains(ap, "**") {
+						w = 3.5
+					} else if ap == mp {
+						w = 7.0
+					}
+					if w > bestPathScore {
+						bestPathScore = w
+					}
+				}
+			}
+			for _, as := range n.AppliesSyms {
+				if fp, _, ok := strings.Cut(as, "#"); ok && fp == mp {
+					bestSymScore = 8.0
+				}
+			}
+		}
+		for _, mf := range matchedFiles {
+			if mf != nil && fileMatchesKBAnchors(mf, n) {
+				bestAnchorScore = 6.0
+				break
+			}
+		}
+		s += bestPathScore + bestSymScore + bestAnchorScore
+		if s > 0 {
+			if n.Status == "active" {
+				s *= 1.25
+			}
+			scores[n.File] += s
+		}
+	}
+
+	for _, hit := range bm25Hits {
+		if hit.IsNote && hit.Note.Status != "deprecated" && hit.Note.Status != "superseded" {
+			scores[hit.Note.File] += hit.Score
+			byFile[hit.Note.File] = hit.Note
+		}
+	}
+
+	// Expand 1-hop [[wikilink]] and backlink neighbors into related KB notes!
+	seedFiles := make([]string, 0, len(scores))
+	for f := range scores {
+		seedFiles = append(seedFiles, f)
+	}
+	for _, sf := range seedFiles {
+		n := byFile[sf]
+		for _, link := range append(append([]string(nil), n.Links...), n.Backlinks...) {
+			if linked, ok := byID[strings.ToLower(strings.TrimSpace(link))]; ok && linked.Status == "active" {
+				if scores[linked.File] == 0 {
+					scores[linked.File] = 1.5
+				}
+			}
+		}
+	}
+
+	out := make([]model.KBNote, 0, len(scores))
+	for f := range scores {
+		if n, ok := byFile[f]; ok && n.Status != "deprecated" && n.Status != "superseded" {
+			out = append(out, n)
+		}
+	}
+	slices.SortFunc(out, func(a, b model.KBNote) int {
+		if c := cmp.Compare(scores[b.File], scores[a.File]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.File, b.File)
+	})
+	return out
+}
+
+func fileMatchesKBAnchors(f *astcore.FileFacts, n model.KBNote) bool {
+	for _, r := range f.Routes {
+		for _, ar := range n.AppliesRoutes {
+			if strings.EqualFold(r.Path, ar) || strings.EqualFold(r.Method+" "+r.Path, ar) {
+				return true
+			}
+		}
+	}
+	for _, t := range f.Tables {
+		for _, at := range n.AppliesTables {
+			if strings.EqualFold(t.Name, at) {
+				return true
+			}
+		}
+	}
+	for _, e := range f.EnvKeys {
+		for _, ae := range n.AppliesEnv {
+			if e == ae {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectRelevantDocSections(sections []model.DocSection, targets, matchedPaths []string, bm25Hits []docindex.BM25Hit, skipFiles map[string]bool) []model.DocSection {
+	seen := make(map[string]bool)
+	var out []model.DocSection
+	add := func(sec model.DocSection) {
+		if skipFiles[sec.SourceFile] || seen[sec.ID] {
+			return
+		}
+		seen[sec.ID] = true
+		out = append(out, sec)
+	}
+	for _, hit := range bm25Hits {
+		if !hit.IsNote {
+			add(hit.Section)
+		}
+	}
+	for _, sec := range sections {
+		if skipFiles[sec.SourceFile] || seen[sec.ID] {
+			continue
+		}
+		matched := false
+		for _, t := range targets {
+			if sectionMatchesTarget(sec, t) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, mp := range matchedPaths {
+				if sectionMatchesTarget(sec, mp) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			add(sec)
+		}
+	}
+	return out
+}

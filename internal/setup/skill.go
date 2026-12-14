@@ -1,0 +1,181 @@
+package setup
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+const (
+	claudeSkillRelPath = ".claude/skills/loup/SKILL.md"
+	agentsSkillRelPath = ".agents/skills/loup/SKILL.md"
+	cursorRuleRelPath  = ".cursor/rules/loup.mdc"
+	mcpConfigRelPath   = ".mcp.json"
+)
+
+// InstallSkill writes concise (<250 tok), trigger-scoped Agent Skill files so AI coding agents
+// know exact Loup commands / MCP tools without upfront system-prompt token bloat.
+func InstallSkill(repoRoot string, dryRun bool) ([]string, error) {
+	return installSkillWithMode(repoRoot, true, dryRun)
+}
+
+// InstallSkillAuto writes ONLY the skill/rule files matching agent directories already present
+// in repoRoot (never pollutes a Cursor-only repo with `.claude/`!).
+func InstallSkillAuto(repoRoot string, dryRun bool) ([]string, error) {
+	return installSkillWithMode(repoRoot, false, dryRun)
+}
+
+func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]string, error) {
+	hasMCP := hasLoupMCPConfig(repoRoot)
+	var files []string
+	targets := []struct {
+		rel     string
+		content string
+		when    bool
+	}{
+		{claudeSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
+		{agentsSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".agents"))},
+		{cursorRuleRelPath, cursorRuleMDC(), dirExists(filepath.Join(repoRoot, ".cursor"))},
+	}
+	for _, t := range targets {
+		if !t.when {
+			continue
+		}
+		files = append(files, t.rel)
+		if dryRun {
+			continue
+		}
+		full := filepath.Join(repoRoot, filepath.FromSlash(t.rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return files, err
+		}
+		if err := os.WriteFile(full, []byte(t.content), 0o644); err != nil {
+			return files, err
+		}
+	}
+	return files, nil
+}
+
+// InstallMCPConfig non-destructively merges the read-only `loup mcp` server into `.mcp.json`.
+// NEVER clobbers existing user MCP servers; UninstallMCPConfig surgically removes ONLY `mcpServers.loup`!
+func InstallMCPConfig(repoRoot string, dryRun bool) (string, error) {
+	full := filepath.Join(repoRoot, mcpConfigRelPath)
+	if dryRun {
+		return mcpConfigRelPath, nil
+	}
+	root := make(map[string]any)
+	if raw, err := os.ReadFile(full); err == nil && len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &root); uErr != nil {
+			return "", uErr
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	servers, _ := root["mcpServers"].(map[string]any)
+	if servers == nil {
+		servers = make(map[string]any)
+	}
+	servers["loup"] = map[string]any{
+		"command": "loup",
+		"args":    []string{"mcp"},
+	}
+	root["mcpServers"] = servers
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(full, append(encoded, '\n'), 0o644); err != nil {
+		return "", err
+	}
+	return mcpConfigRelPath, nil
+}
+
+// UninstallSkillAndMCP cleanly removes Loup skill files and surgically deletes ONLY `mcpServers.loup`
+// from `.mcp.json` (preserving all other user MCP servers!).
+func UninstallSkillAndMCP(repoRoot string) []string {
+	var removed []string
+	for _, rel := range []string{claudeSkillRelPath, agentsSkillRelPath, cursorRuleRelPath} {
+		if err := os.Remove(filepath.Join(repoRoot, filepath.FromSlash(rel))); err == nil {
+			removed = append(removed, rel)
+		}
+	}
+	mcpPath := filepath.Join(repoRoot, mcpConfigRelPath)
+	if raw, err := os.ReadFile(mcpPath); err == nil && len(raw) > 0 {
+		var root map[string]any
+		if json.Unmarshal(raw, &root) == nil {
+			if servers, ok := root["mcpServers"].(map[string]any); ok {
+				if _, hasLoup := servers["loup"]; hasLoup {
+					delete(servers, "loup")
+					if len(servers) == 0 && len(root) == 1 {
+						_ = os.Remove(mcpPath)
+					} else {
+						root["mcpServers"] = servers
+						if encoded, mErr := json.MarshalIndent(root, "", "  "); mErr == nil {
+							_ = os.WriteFile(mcpPath, append(encoded, '\n'), 0o644)
+						}
+					}
+					removed = append(removed, mcpConfigRelPath+" (loup server)")
+				}
+			}
+		}
+	}
+	return removed
+}
+
+func hasLoupMCPConfig(repoRoot string) bool {
+	raw, err := os.ReadFile(filepath.Join(repoRoot, mcpConfigRelPath))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
+		return false
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, exists := servers["loup"]
+	return exists
+}
+
+func claudeSkillMD(hasMCP bool) string {
+	if hasMCP {
+		return `---
+name: loup
+description: Pull scoped architecture contracts, blast radius, invariants, paired tests, and compressed test logs before and after editing code.
+---
+# Loup Engineering Workflow
+
+- **Before editing:** call ` + "`loup_context`" + ` (or ` + "`loup ctx --task \"<goal>\"`" + ` / ` + "`loup ctx <file|symbol>`" + `) to inspect contracts, active rules, code invariants, reusable helpers, and paired tests.
+- **Check blast radius:** call ` + "`loup_impact`" + ` (or ` + "`loup changed --tests`" + `) before refactoring exported APIs.
+- **Run noisy tests cleanly:** wrap test/lint runners with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
+- **Before finishing:** call ` + "`loup_verify`" + ` (or ` + "`loup check`" + `) to confirm 0 integrity blockers.
+- **Record lasting decisions:** ` + "`loup remember \"<invariant>\" --for <path|glob>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
+`
+	}
+	return `---
+name: loup
+description: Pull scoped architecture contracts, blast radius, invariants, paired tests, and compressed test logs before and after editing code.
+---
+# Loup Engineering Workflow
+
+- **Before editing:** run ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <file|symbol>`" + ` (or ` + "`loup ctx --diff`" + ` to resume a branch) to inspect active rules, invariants, reusable helpers, and paired tests.
+- **Check blast radius:** run ` + "`loup changed --tests`" + ` before refactoring exported APIs.
+- **Run noisy tests cleanly:** wrap test/lint runners with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
+- **Before finishing:** run ` + "`loup check --format agent`" + ` to confirm 0 integrity blockers.
+- **Record lasting decisions:** ` + "`loup remember \"<invariant>\" --for <path|glob>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
+`
+}
+
+func cursorRuleMDC() string {
+	return `---
+description: Use Loup CLI/MCP for scoped architecture context, blast radius, paired test selection, and commit integrity checks before and after code changes.
+alwaysApply: false
+---
+- Pull scoped contracts, invariants, and reusable helpers before editing: ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <path>`" + `.
+- Run affected tests cleanly: ` + "`loup changed --tests`" + ` and ` + "`loup wrap -- <cmd>`" + `.
+- Verify integrity before finishing: ` + "`loup check`" + `.
+`
+}

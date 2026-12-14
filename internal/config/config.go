@@ -36,17 +36,24 @@ type GitConfig struct {
 type DocsConfig struct {
 	Sources            []string `toml:"sources"`
 	KBDirs             []string `toml:"kb_dirs"`
+	OutputMode         string   `toml:"output_mode,omitempty"` // "" (auto/migrate) | ephemeral | committed | ci-artifact
 	StartupTokenBudget int      `toml:"startup_token_budget"`
-	SyncAgentRules     string   `toml:"sync_agent_rules"` // none | claude | cursor | copilot | all
-	Tier2DocsMode      string   `toml:"tier2_docs_mode"`  // check-only | pr
+	SyncAgentRules     string   `toml:"sync_agent_rules,omitempty"` // legacy v1 field (accepted silently)
+	Tier2DocsMode      string   `toml:"tier2_docs_mode,omitempty"`  // legacy v1 field (accepted silently)
 }
 
 type VerifyConfig struct {
-	Blockers            string   `toml:"blockers"` // default | strict
-	PhantomPackageCheck bool     `toml:"phantom_package_check"`
-	DisabledRules       []string `toml:"disabled_rules"`
-	SQLDialect          string   `toml:"sql_dialect,omitempty"` // "" | "postgres" | "mysql" | "sqlite"
-	MutateCmd           string   `toml:"mutate_cmd,omitempty"`  // Optional custom test runner command for --mutate
+	Mode                 string   `toml:"mode,omitempty"`                    // auto | fast | balanced | strict
+	Profile              string   `toml:"profile,omitempty"`                 // auto | prototype | product | platform
+	Blockers             string   `toml:"blockers"`                          // legacy alias: default | strict
+	BaselinePath         string   `toml:"baseline_path,omitempty"`           // default: .loup/baseline.json
+	MutateOnRelease      bool     `toml:"mutate_on_release,omitempty"`       // opt-in diff-scoped --mutate on Stage 3 tags
+	AutoMutateHighRisk   bool     `toml:"auto_mutate_high_risk,omitempty"`   // opt-in budgeted (<=5 mutants, 20s) mutation on High-Risk diffs
+	ZeroWaiversOnRelease bool     `toml:"zero_waivers_on_release,omitempty"` // opt-in reject inline waivers on Stage 3 tags
+	PhantomPackageCheck  bool     `toml:"phantom_package_check"`
+	DisabledRules        []string `toml:"disabled_rules"`
+	SQLDialect           string   `toml:"sql_dialect,omitempty"` // "" | "postgres" | "mysql" | "sqlite"
+	MutateCmd            string   `toml:"mutate_cmd,omitempty"`  // Optional custom test runner command for --mutate
 }
 
 type ViewConfig struct {
@@ -57,12 +64,13 @@ type ViewConfig struct {
 
 type AnalyticsConfig struct {
 	Enabled bool   `toml:"enabled"`
-	Storage string `toml:"storage"` // local | artifact | orphan-branch
+	Storage string `toml:"storage"` // local | artifact
 }
 
 type HooksConfig struct {
-	AutoWrap   bool `toml:"auto_wrap"`   // Transparent PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
-	JITContext bool `toml:"jit_context"` // Just-in-time PreToolUse/PostToolUse additionalContext injection
+	AutoWrap      bool `toml:"auto_wrap"`                 // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
+	AutoWrapAllow bool `toml:"auto_wrap_allow,omitempty"` // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
+	JITContext    bool `toml:"jit_context"`               // Silent-by-default PreToolUse additionalContext injection when KB notes/rules match
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.
@@ -88,12 +96,16 @@ func Default() Config {
 		Docs: DocsConfig{
 			Sources:            []string{"AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"},
 			KBDirs:             []string{"docs/kb", "docs/adr"},
-			StartupTokenBudget: 1800,
+			OutputMode:         "",
+			StartupTokenBudget: 600,
 			SyncAgentRules:     "none",
 			Tier2DocsMode:      "check-only",
 		},
 		Verify: VerifyConfig{
+			Mode:                "auto",
+			Profile:             "auto",
 			Blockers:            "default",
+			BaselinePath:        ".loup/baseline.json",
 			PhantomPackageCheck: false,
 		},
 		View: ViewConfig{
@@ -106,8 +118,9 @@ func Default() Config {
 			Storage: "local",
 		},
 		Hooks: HooksConfig{
-			AutoWrap:   true,
-			JITContext: true,
+			AutoWrap:      false,
+			AutoWrapAllow: false,
+			JITContext:    true,
 		},
 	}
 }
@@ -158,7 +171,10 @@ func normalizeDefaults(cfg *Config) {
 	cfg.Docs.StartupTokenBudget = cmp.Or(cfg.Docs.StartupTokenBudget, def.Docs.StartupTokenBudget)
 	cfg.Docs.SyncAgentRules = cmp.Or(cfg.Docs.SyncAgentRules, def.Docs.SyncAgentRules)
 	cfg.Docs.Tier2DocsMode = cmp.Or(cfg.Docs.Tier2DocsMode, def.Docs.Tier2DocsMode)
+	cfg.Verify.Mode = cmp.Or(cfg.Verify.Mode, def.Verify.Mode)
+	cfg.Verify.Profile = cmp.Or(cfg.Verify.Profile, def.Verify.Profile)
 	cfg.Verify.Blockers = cmp.Or(cfg.Verify.Blockers, def.Verify.Blockers)
+	cfg.Verify.BaselinePath = cmp.Or(cfg.Verify.BaselinePath, def.Verify.BaselinePath)
 	cfg.View.OutputDir = cmp.Or(cfg.View.OutputDir, def.View.OutputDir)
 	cfg.View.MaxNodes = cmp.Or(cfg.View.MaxNodes, def.View.MaxNodes)
 	cfg.View.MaxEdges = cmp.Or(cfg.View.MaxEdges, def.View.MaxEdges)
@@ -190,14 +206,32 @@ func (c Config) Validate() error {
 		return fmt.Errorf("invalid docs.tier2_docs_mode %q", c.Docs.Tier2DocsMode)
 	}
 	switch c.Analytics.Storage {
-	case "local", "artifact", "orphan-branch":
+	case "local", "artifact":
 	default:
-		return fmt.Errorf("invalid analytics.storage %q", c.Analytics.Storage)
+		return fmt.Errorf("invalid analytics.storage %q (expected local | artifact)", c.Analytics.Storage)
+	}
+	switch c.Docs.OutputMode {
+	case "", "ephemeral", "committed", "ci-artifact":
+	default:
+		return fmt.Errorf("invalid docs.output_mode %q (expected ephemeral | committed | ci-artifact)", c.Docs.OutputMode)
+	}
+	switch c.Verify.Mode {
+	case "", "auto", "fast", "balanced", "strict":
+	default:
+		return fmt.Errorf("invalid verify.mode %q (expected auto | fast | balanced | strict)", c.Verify.Mode)
+	}
+	switch c.Verify.Profile {
+	case "", "auto", "prototype", "product", "platform":
+	default:
+		return fmt.Errorf("invalid verify.profile %q (expected auto | prototype | product | platform)", c.Verify.Profile)
 	}
 	switch c.Verify.Blockers {
 	case "default", "strict":
 	default:
 		return fmt.Errorf("invalid verify.blockers %q (expected default | strict)", c.Verify.Blockers)
+	}
+	if err := validateRepoRelDir("verify.baseline_path", c.Verify.BaselinePath); err != nil {
+		return err
 	}
 	for name, sc := range c.Scopes {
 		switch sc.Enforcement {
@@ -247,4 +281,65 @@ func validateRepoRelDir(field, raw string) error {
 // IsOffline reports whether network egress is disabled.
 func (c Config) IsOffline() bool {
 	return c.Offline
+}
+
+// ApplyLocalOverrides merges strict UX-only local preferences from `<cacheDir>/local.toml`
+// (written by `loup init --local`). Security/policy fields (`offline`, `git.*`, `verify.*`,
+// `scopes.*`, `hooks.auto_wrap_allow`, `docs.kb_dirs`/`sources`) are strictly ignored!
+func ApplyLocalOverrides(cfg *Config, cacheDir string) {
+	if cfg == nil || cacheDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, "local.toml"))
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var local struct {
+		Docs struct {
+			OutputMode string `toml:"output_mode"`
+		} `toml:"docs"`
+		View struct {
+			MaxNodes int `toml:"max_nodes"`
+			MaxEdges int `toml:"max_edges"`
+		} `toml:"view"`
+		Analytics struct {
+			Enabled *bool `toml:"enabled"`
+		} `toml:"analytics"`
+		Hooks struct {
+			AutoWrap   *bool `toml:"auto_wrap"`
+			JITContext *bool `toml:"jit_context"`
+		} `toml:"hooks"`
+		Domains map[string]DomainMeta `toml:"domains"`
+	}
+	if toml.Unmarshal(raw, &local) != nil {
+		return
+	}
+	if local.Docs.OutputMode == "ephemeral" || local.Docs.OutputMode == "committed" {
+		cfg.Docs.OutputMode = local.Docs.OutputMode
+	}
+	if local.View.MaxNodes > 0 {
+		cfg.View.MaxNodes = local.View.MaxNodes
+	}
+	if local.View.MaxEdges > 0 {
+		cfg.View.MaxEdges = local.View.MaxEdges
+	}
+	if local.Analytics.Enabled != nil {
+		cfg.Analytics.Enabled = *local.Analytics.Enabled
+	}
+	if local.Hooks.AutoWrap != nil {
+		cfg.Hooks.AutoWrap = *local.Hooks.AutoWrap
+	}
+	if local.Hooks.JITContext != nil {
+		cfg.Hooks.JITContext = *local.Hooks.JITContext
+	}
+	if len(local.Domains) > 0 {
+		if cfg.Domains == nil {
+			cfg.Domains = make(map[string]DomainMeta, len(local.Domains))
+		}
+		for k, v := range local.Domains {
+			if _, exists := cfg.Domains[k]; !exists {
+				cfg.Domains[k] = v
+			}
+		}
+	}
 }

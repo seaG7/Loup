@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,10 +17,11 @@ import (
 )
 
 const (
-	manifestRelPath  = ".loup/.manifest.json"
-	agentsMarkStart  = "<!-- loup:context-pointer -->"
-	agentsMarkEnd    = "<!-- /loup:context-pointer -->"
-	gitAttrLoupLine  = "docs/loup/** linguist-generated=true"
+	manifestRelPath    = ".loup/.manifest.json"
+	agentsMarkStart    = "<!-- loup:context-pointer -->"
+	agentsMarkEnd      = "<!-- /loup:context-pointer -->"
+	gitAttrLoupLine    = "docs/loup/** linguist-generated=true"
+	gitAttrContextLine = ".loup/context/REPO_MAP.md linguist-generated=true"
 )
 
 var tsStrictTrueRe = regexp.MustCompile(`"strict"\s*:\s*true\b`)
@@ -67,7 +69,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 
 	// 4. Context Hygiene: check root AI instruction size against startup_token_budget
-	budget := cmp.Or(cfg.Docs.StartupTokenBudget, 1800)
+	budget := cmp.Or(cfg.Docs.StartupTokenBudget, 600)
 	for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, doc)); err == nil {
 			toks := max(1, len(raw)/4)
@@ -119,13 +121,85 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 		items = append(items, DoctorItem{Status: "PASS", Check: "oversized_files", Message: "No oversized (>800 LOC) source files detected"})
 	}
 
+	// 6. Native AI agent hooks & PATH readiness (especially important on Windows GUI launchers!)
+	installedHooks, missingHooks := inspectAgentHooks(repoRoot)
+	_, onPathErr := exec.LookPath("loup")
+	if len(installedHooks) > 0 {
+		if onPathErr != nil {
+			items = append(items, DoctorItem{
+				Status:  "RISK",
+				Check:   "agent_hooks",
+				Message: fmt.Sprintf("Loup hooks configured for [%s], but `loup` binary was not found on PATH (hooks will fail-open)", strings.Join(installedHooks, ", ")),
+			})
+		} else {
+			items = append(items, DoctorItem{
+				Status:  "PASS",
+				Check:   "agent_hooks",
+				Message: fmt.Sprintf("Native Loup hooks installed for [%s] and `loup` is resolvable on PATH", strings.Join(installedHooks, ", ")),
+			})
+		}
+	}
+	if len(missingHooks) > 0 {
+		items = append(items, DoctorItem{
+			Status:  "GAP",
+			Check:   "agent_hooks",
+			Message: fmt.Sprintf("Agent config dir(s) detected [%s] without Loup hooks — run `loup hook install --agent all`", strings.Join(missingHooks, ", ")),
+		})
+	}
+
 	return items
+}
+
+// DetectAgentDirs returns AI agent dialects whose project config directories exist in repoRoot.
+func DetectAgentDirs(repoRoot string) []string {
+	candidates := []struct {
+		agent string
+		dir   string
+	}{
+		{"claude", ".claude"},
+		{"codex", ".codex"},
+		{"cursor", ".cursor"},
+		{"opencode", ".opencode"},
+	}
+	var found []string
+	for _, c := range candidates {
+		if info, err := os.Stat(filepath.Join(repoRoot, c.dir)); err == nil && info.IsDir() {
+			found = append(found, c.agent)
+		}
+	}
+	return found
+}
+
+func inspectAgentHooks(repoRoot string) (installed, missing []string) {
+	checks := []struct {
+		agent string
+		dir   string
+		file  string
+	}{
+		{"claude", ".claude", ".claude/settings.json"},
+		{"codex", ".codex", ".codex/hooks.json"},
+		{"cursor", ".cursor", ".cursor/hooks.json"},
+		{"opencode", ".opencode", ".opencode/plugins/loup-hook.js"},
+	}
+	for _, c := range checks {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(c.file)))
+		if err == nil && strings.Contains(string(raw), "loup hook") || (err == nil && c.agent == "opencode" && strings.Contains(string(raw), "LoupPlugin")) {
+			installed = append(installed, c.agent)
+			continue
+		}
+		if info, sErr := os.Stat(filepath.Join(repoRoot, c.dir)); sErr == nil && info.IsDir() {
+			missing = append(missing, c.agent)
+		}
+	}
+	return installed, missing
 }
 
 // InitOptions configures non-destructive `loup init`.
 type InitOptions struct {
-	CI     string // github | gitlab | none
-	DryRun bool
+	CI                 string // github | gitlab | none
+	DryRun             bool
+	StartupTokenBudget int  // optional adaptive startup budget (e.g. 400 for prototype, default 600)
+	SkipGitattributes  bool // true in prototype/ephemeral mode to avoid unnecessary .gitattributes churn
 }
 
 // InitPlan describes the exact files `loup init` will create or update.
@@ -146,11 +220,13 @@ type plannedWrite struct {
 
 // PlanAndApplyInit performs workspace-aware discovery and deterministic non-destructive setup.
 func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
-	ciMode := cmp.Or(opts.CI, "github")
+	ciMode := strings.ToLower(strings.TrimSpace(cmp.Or(opts.CI, "auto")))
 	switch ciMode {
+	case "auto":
+		ciMode = detectCIMode(repoRoot)
 	case "github", "gitlab", "none":
 	default:
-		return nil, fmt.Errorf("invalid --ci mode %q (expected github | gitlab | none)", opts.CI)
+		return nil, fmt.Errorf("invalid --ci mode %q (expected auto | github | gitlab | none)", opts.CI)
 	}
 
 	stack := detectWorkspaceStack(repoRoot)
@@ -169,7 +245,7 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 		*dst = append(*dst, v)
 	}
 
-	writes := []plannedWrite{{rel: config.DefaultFileName, content: defaultLoupTOML()}}
+	writes := []plannedWrite{{rel: config.DefaultFileName, content: defaultLoupTOML(opts.StartupTokenBudget)}}
 	switch ciMode {
 	case "github":
 		writes = append(writes, plannedWrite{rel: ".github/workflows/loup-check.yml", content: githubWorkflowYAML()})
@@ -180,7 +256,14 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	for _, w := range writes {
 		plan.Files = append(plan.Files, w.rel)
 	}
-	plan.Files = append(plan.Files, "AGENTS.md (2-line context pointer)", ".gitattributes (linguist-generated)")
+	plan.Files = append(plan.Files, "AGENTS.md (2-line context pointer)")
+	shouldPatchClaudeMD := fileExists(filepath.Join(repoRoot, "CLAUDE.md")) || dirExists(filepath.Join(repoRoot, ".claude"))
+	if shouldPatchClaudeMD {
+		plan.Files = append(plan.Files, "CLAUDE.md (2-line context pointer)")
+	}
+	if !opts.SkipGitattributes {
+		plan.Files = append(plan.Files, ".gitattributes (linguist-generated)")
+	}
 
 	if opts.DryRun {
 		return plan, nil
@@ -200,16 +283,25 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 		appendUnique(&manifest.CreatedFiles, w.rel)
 	}
 
-	if patched, err := ensureAgentsPointer(repoRoot); err != nil {
+	if patched, err := ensurePointerInFile(repoRoot, "AGENTS.md"); err != nil {
 		return nil, err
 	} else if patched {
 		appendUnique(&manifest.PatchedFiles, "AGENTS.md")
 	}
+	if shouldPatchClaudeMD {
+		if patched, err := ensurePointerInFile(repoRoot, "CLAUDE.md"); err != nil {
+			return nil, err
+		} else if patched {
+			appendUnique(&manifest.PatchedFiles, "CLAUDE.md")
+		}
+	}
 
-	if patched, err := ensureGitattributes(repoRoot); err != nil {
-		return nil, err
-	} else if patched {
-		appendUnique(&manifest.PatchedFiles, ".gitattributes")
+	if !opts.SkipGitattributes {
+		if patched, err := ensureGitattributes(repoRoot); err != nil {
+			return nil, err
+		} else if patched {
+			appendUnique(&manifest.PatchedFiles, ".gitattributes")
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(mPath), 0o755); err != nil {
@@ -237,7 +329,11 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 				if !purge && rel == config.DefaultFileName {
 					continue
 				}
-				full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+				cleanRel := filepath.Clean(filepath.FromSlash(rel))
+				if !filepath.IsLocal(cleanRel) || cleanRel == "." {
+					continue
+				}
+				full := filepath.Join(repoRoot, cleanRel)
 				if err := os.Remove(full); err == nil {
 					removed = append(removed, rel)
 				}
@@ -245,20 +341,43 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 		}
 	}
 
-	if ok, err := stripMarkedBlock(filepath.Join(repoRoot, "AGENTS.md"), agentsMarkStart, agentsMarkEnd); err != nil {
-		return removed, err
-	} else if ok {
-		removed = append(removed, "AGENTS.md (loup block)")
+	for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if ok, err := stripMarkedBlock(filepath.Join(repoRoot, doc), agentsMarkStart, agentsMarkEnd); err != nil {
+			return removed, err
+		} else if ok {
+			removed = append(removed, doc+" (loup block)")
+		}
 	}
-	if ok, err := stripLineFromFile(filepath.Join(repoRoot, ".gitattributes"), gitAttrLoupLine); err != nil {
-		return removed, err
-	} else if ok {
-		removed = append(removed, ".gitattributes (loup line)")
+	for _, line := range []string{gitAttrLoupLine, gitAttrContextLine} {
+		if ok, err := stripLineFromFile(filepath.Join(repoRoot, ".gitattributes"), line); err != nil {
+			return removed, err
+		} else if ok {
+			removed = append(removed, ".gitattributes (loup line)")
+		}
 	}
 
-	for _, f := range []string{"facts.cbor.zst", "graph.cbor.zst", "dashboard.html"} {
+	for _, f := range []string{
+		"facts.cbor.zst", "graph.cbor.zst", "docs.cbor.zst",
+		"dashboard.html", "map.html",
+		"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
+	} {
 		if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
 			removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
+		}
+	}
+	if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasPrefix(e.Name(), "hook-") {
+				if os.Remove(filepath.Join(cacheDir, e.Name())) == nil {
+					removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, e.Name())))
+				}
+			}
+		}
+	}
+	ephemDocs := filepath.Join(cacheDir, "docs")
+	if info, sErr := os.Stat(ephemDocs); sErr == nil && info.IsDir() {
+		if os.RemoveAll(ephemDocs) == nil {
+			removed = append(removed, filepath.ToSlash(ephemDocs))
 		}
 	}
 	if purge {
@@ -327,10 +446,67 @@ func detectWorkspaceStack(repoRoot string) []string {
 	return stack
 }
 
-func ensureAgentsPointer(repoRoot string) (bool, error) {
-	p := filepath.Join(repoRoot, "AGENTS.md")
+func detectCIMode(repoRoot string) string {
+	if dirExists(filepath.Join(repoRoot, ".github")) {
+		return "github"
+	}
+	if fileExists(filepath.Join(repoRoot, ".gitlab-ci.yml")) {
+		return "gitlab"
+	}
+	gitCfgPath := resolveGitConfigPath(repoRoot)
+	if raw, err := os.ReadFile(gitCfgPath); err == nil {
+		lower := strings.ToLower(string(raw))
+		if strings.Contains(lower, "github.com") {
+			return "github"
+		}
+		if strings.Contains(lower, "gitlab") {
+			return "gitlab"
+		}
+	}
+	return "none"
+}
+
+// resolveGitConfigPath resolves `.git/config` cleanly for both normal repos and linked git worktrees.
+func resolveGitConfigPath(repoRoot string) string {
+	dotGit := filepath.Join(repoRoot, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return filepath.Join(dotGit, "config")
+	}
+	if info.IsDir() {
+		return filepath.Join(dotGit, "config")
+	}
+	// Linked git worktree: `.git` is a file containing `gitdir: <path>`
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return filepath.Join(dotGit, "config")
+	}
+	if line, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:"); ok {
+		gd := strings.TrimSpace(line)
+		if !filepath.IsAbs(gd) {
+			gd = filepath.Join(repoRoot, gd)
+		}
+		if commonRaw, cErr := os.ReadFile(filepath.Join(gd, "commondir")); cErr == nil {
+			cd := strings.TrimSpace(string(commonRaw))
+			if !filepath.IsAbs(cd) {
+				cd = filepath.Join(gd, cd)
+			}
+			return filepath.Join(cd, "config")
+		}
+		return filepath.Join(gd, "config")
+	}
+	return filepath.Join(dotGit, "config")
+}
+
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+func ensurePointerInFile(repoRoot, fileName string) (bool, error) {
+	p := filepath.Join(repoRoot, fileName)
 	block := agentsMarkStart + "\n" +
-		"Auto-updated architecture & contract index: `.loup/context/REPO_MAP.md` (optional scoped lookup: `loup ctx <path>`).\n" +
+		"Before editing: `loup ctx --task \"<goal>\"` or `loup ctx <path>`. Before finishing: `loup check`. Visual map: `loup map --open`.\n" +
 		agentsMarkEnd + "\n"
 
 	raw, err := os.ReadFile(p)
@@ -356,14 +532,22 @@ func ensureGitattributes(repoRoot string) (bool, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if strings.Contains(string(raw), gitAttrLoupLine) {
+	s := string(raw)
+	changed := false
+	for _, line := range []string{gitAttrLoupLine, gitAttrContextLine} {
+		if strings.Contains(s, line) {
+			continue
+		}
+		if len(s) > 0 && !strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
+		s += line + "\n"
+		changed = true
+	}
+	if !changed {
 		return false, nil
 	}
-	s := string(raw)
-	if len(s) > 0 && !strings.HasSuffix(s, "\n") {
-		s += "\n"
-	}
-	return true, os.WriteFile(p, []byte(s+gitAttrLoupLine+"\n"), 0o644)
+	return true, os.WriteFile(p, []byte(s), 0o644)
 }
 
 func stripMarkedBlock(path, startMark, endMark string) (bool, error) {
@@ -498,8 +682,9 @@ func stripJSONCComments(s string) string {
 	return b.String()
 }
 
-func defaultLoupTOML() string {
-	return `version = 1
+func defaultLoupTOML(budget int) string {
+	budget = cmp.Or(budget, 600)
+	return fmt.Sprintf(`version = 1
 offline = false
 
 [git]
@@ -507,13 +692,21 @@ default_branch = "auto"
 
 [docs]
 sources = ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"]
-startup_token_budget = 1800
-sync_agent_rules = "none"
-tier2_docs_mode = "check-only"
+kb_dirs = ["docs/kb", "docs/adr"]
+output_mode = "ephemeral" # ephemeral (zero git churn) | committed | ci-artifact
+startup_token_budget = %d
 
 [verify]
+mode = "auto"    # auto | fast | balanced | strict
+profile = "auto" # auto | prototype | product | platform
 blockers = "default"
 phantom_package_check = false
+# sql_dialect = "postgres" # optional: postgres | mysql | sqlite
+
+[hooks]
+auto_wrap = false
+# auto_wrap_allow = true # optional: auto-approve allowlisted test/lint runners in Claude Code
+jit_context = true
 
 [view]
 output_dir = "docs/loup"
@@ -523,7 +716,7 @@ max_edges = 28
 [analytics]
 enabled = true
 storage = "local"
-`
+`, budget)
 }
 
 func githubWorkflowYAML() string {
@@ -549,9 +742,9 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - uses: seaG7/Loup/action@v0.3.0
+      - uses: seaG7/Loup/action@main
         with:
-          args: "check --ci --format text"
+          args: "ci"
 `
 }
 
@@ -560,7 +753,7 @@ func gitlabCIYAML() string {
   stage: test
   interruptible: true
   script:
-    - loup check --ci --format gitlab-codequality > gl-code-quality-report.json
+    - loup ci --format gitlab-codequality > gl-code-quality-report.json
   artifacts:
     when: always
     reports:

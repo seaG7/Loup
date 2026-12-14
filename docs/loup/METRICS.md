@@ -4,7 +4,7 @@
 | Metric | Value | Trend / Sparkline | Notes |
 | :--- | :---: | :---: | :--- |
 | 14-Day Rework Rate | **0.0%** | `▁▁▁` | insufficient_history (2 commits; need >=50) |
-| AST Clone Ratio (Type-2/3) | **15.4%** | — | 83/538 functions >=10 LOC |
+| AST Clone Ratio (Type-2/3) | **15.0%** | — | 90/600 functions >=10 LOC |
 | Hidden Co-Change Pairs | **0** | — | Non-import CodeScene pairs (lift > 2.0) |
 | CI First-Green Rate | **0.0%** | — | 0 recorded runs (avg 0.00 fail cycles) |
 | Digest 1-Shot Fix Rate | **0.0%** | — | 0/0 post-digest commits fixed |

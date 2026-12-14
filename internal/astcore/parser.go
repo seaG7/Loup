@@ -140,6 +140,9 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 		}
 		if ff != nil {
 			enrichSymbolMetrics(ff, src)
+			enrichRefsAndMeta(ff, src)
+			extractCodeInvariants(src, ff)
+			extractFrameworkRoutes(ff, src)
 		}
 		return ff, err
 	}
@@ -147,6 +150,9 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 		ff, err = parseCustomLanguageFile(path, cl, src)
 		if ff != nil {
 			enrichSymbolMetrics(ff, src)
+			enrichRefsAndMeta(ff, src)
+			extractCodeInvariants(src, ff)
+			extractFrameworkRoutes(ff, src)
 		}
 		return ff, err
 	}
@@ -158,6 +164,66 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 	ff, err = parseUniversalTreeSitterFile(path, entry, src, scm)
 	if ff != nil {
 		enrichSymbolMetrics(ff, src)
+		enrichRefsAndMeta(ff, src)
+		extractCodeInvariants(src, ff)
+		extractFrameworkRoutes(ff, src)
 	}
 	return ff, err
+}
+
+// extractLineDirectives extracts `loup:allow` directives strictly from language-appropriate comments
+// (`#` ONLY for hash-comment langs, `--` ONLY for SQL/Lua/Haskell, `//` for C-style) while skipping string literals!
+func extractLineDirectives(src string, facts *FileFacts) {
+	lineNum := 0
+	for line := range strings.SplitSeq(src, "\n") {
+		lineNum++
+		commentText := findLineCommentTail(facts.Lang, line)
+		if commentText == "" {
+			continue
+		}
+		if m := allowDirectiveRe.FindStringSubmatch(commentText); m != nil {
+			facts.Directives = append(facts.Directives, Directive{
+				Kind:   "allow",
+				RuleID: strings.ToUpper(m[1]),
+				Reason: strings.TrimSpace(m[2]),
+				Line:   lineNum,
+			})
+		}
+	}
+}
+
+func findLineCommentTail(lang Language, line string) string {
+	l := strings.ToLower(string(lang))
+	allowHash := l == "" || l == "python" || l == "ruby" || l == "bash" || l == "sh" || l == "yaml" || l == "toml" || l == "elixir" || l == "perl" || l == "r"
+	allowDash := l == "" || l == "sql" || l == "lua" || l == "haskell" || l == "elm"
+	allowSlash := l == "" || (!allowHash && !allowDash)
+
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(line) && inQuote != '`' {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '`' || (c == '\'' && !(l == "rust" && isRustLifetimePos(line, i))) {
+			inQuote = c
+			continue
+		}
+		if allowSlash && c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[i:]
+		}
+		if allowDash && c == '-' && i+1 < len(line) && line[i+1] == '-' {
+			return line[i:]
+		}
+		if allowHash && c == '#' {
+			return line[i:]
+		}
+	}
+	return ""
 }

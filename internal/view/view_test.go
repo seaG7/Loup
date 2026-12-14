@@ -41,7 +41,7 @@ func TestViewMermaidSanitizationHubDeclutteringAndScope(t *testing.T) {
 	if !strings.Contains(mermaidOut, `n1[`) {
 		t.Errorf("expected synthetic node IDs (n1, n2, ...), got:\n%s", mermaidOut)
 	}
-	if !strings.Contains(mermaidOut, "_Shared foundation (fan-in > 60%): `internal/model`_") {
+	if !strings.Contains(mermaidOut, "_Shared foundation (fan-in >= 55%): `internal/model`_") {
 		t.Errorf("expected internal/model to be Hub-decluttered, got:\n%s", mermaidOut)
 	}
 

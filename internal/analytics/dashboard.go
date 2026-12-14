@@ -1,22 +1,22 @@
 package analytics
 
 import (
+	"cmp"
 	"fmt"
-	"html"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// FullReport bundles all 5 ungameable analytics pillars for CLI, Markdown, and HTML rendering.
+// FullReport bundles all ungameable analytics pillars for CLI, Markdown, and unified Studio (map.html#metrics) rendering.
 type FullReport struct {
-	RepoName  string          `json:"repo_name"`
-	Survival  *SurvivalReport `json:"survival"`
-	Entropy   *EntropyReport  `json:"entropy"`
-	Runs      *RunMetrics     `json:"runs"`
+	RepoName  string                 `json:"repo_name"`
+	Survival  *SurvivalReport        `json:"survival"`
+	Entropy   *EntropyReport         `json:"entropy"`
+	Hotspots  *HotspotReport         `json:"hotspots,omitzero"`
+	Knowledge *KnowledgeReport       `json:"knowledge,omitzero"`
+	Runs      *RunMetrics            `json:"runs"`
 	Proposals []model.TuningProposal `json:"proposals,omitzero"`
 }
 
@@ -68,8 +68,17 @@ func (r *FullReport) FormatCLI() string {
 	if r.Entropy != nil {
 		fmt.Fprintf(&b, "\n[2. AST Slop & Structural Entropy] Clone Ratio: %.1f%% (%d/%d funcs >=10 LOC)\n",
 			r.Entropy.ASTCloneRatio*100, r.Entropy.ClonedFunctions, r.Entropy.TotalFunctions)
+		if len(r.Entropy.TopClonePairs) > 0 {
+			b.WriteString("  Top AST Clone Pairs (Day-1 structural diagnostic):\n")
+			for _, cp := range r.Entropy.TopClonePairs {
+				fmt.Fprintf(&b, "    • %s\n", cp)
+			}
+		}
 		if len(r.Entropy.ToxicFiles) > 0 {
 			fmt.Fprintf(&b, "  Context-Toxic (>800 LOC): %s\n", strings.Join(r.Entropy.ToxicFiles[:min(5, len(r.Entropy.ToxicFiles))], ", "))
+		}
+		if len(r.Entropy.HighFanInModules) > 0 {
+			fmt.Fprintf(&b, "  High-Fan-In Modules: %s\n", strings.Join(r.Entropy.HighFanInModules, ", "))
 		}
 		if len(r.Entropy.HiddenCoChanges) > 0 {
 			b.WriteString("  Hidden Co-Change Coupling (non-import pairs):\n")
@@ -79,11 +88,11 @@ func (r *FullReport) FormatCLI() string {
 		}
 	}
 
-	if r.Runs != nil && (r.Runs.TotalRuns > 0 || r.Runs.TotalTokensSaved > 0 || r.Runs.PreCICatches > 0 || r.Runs.DigestRuns > 0 || r.Runs.TotalIntegrityBlocks > 0) {
+	if r.Runs != nil && (r.Runs.TotalRuns > 0 || r.Runs.TotalTokensSaved > 0 || r.Runs.PreCICatches > 0 || r.Runs.DigestRuns > 0 || r.Runs.TotalIntegrityBlocks > 0 || r.Runs.LoopBreaks > 0) {
 		fmt.Fprintf(&b, "\n[3. CI Failure-to-Green & Self-Audit] Runs=%d | First-Green=%.1f%% | Avg Fail Cycles=%.2f | Infra-Flaky=%.1f%%\n",
 			r.Runs.TotalRuns, r.Runs.FirstGreenRate*100, r.Runs.AvgFailToGreenCycles, r.Runs.InfraFlakyRatio*100)
-		fmt.Fprintf(&b, "  Integrity Blocks Caught: %d | Pre-CI Catches: %d | Tokens Saved (wrap/digest): ~%d | Digest 1-Shot Fix Rate: %.1f%% (%d/%d)\n",
-			r.Runs.TotalIntegrityBlocks, r.Runs.PreCICatches, r.Runs.TotalTokensSaved, r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
+		fmt.Fprintf(&b, "  Integrity Blocks Caught: %d | Pre-CI Catches: %d | Loop-Breaks: %d | Tokens Saved (wrap/digest): ~%d | Digest 1-Shot Fix Rate: %.1f%% (%d/%d)\n",
+			r.Runs.TotalIntegrityBlocks, r.Runs.PreCICatches, r.Runs.LoopBreaks, r.Runs.TotalTokensSaved, r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
 		if len(r.Runs.WeeklyBuckets) >= 2 {
 			vals := make([]float64, len(r.Runs.WeeklyBuckets))
 			for i, wb := range r.Runs.WeeklyBuckets {
@@ -103,6 +112,79 @@ func (r *FullReport) FormatCLI() string {
 		b.WriteString("\n[3. CI Runs & Self-Audit] No recorded runs yet (run `loup check` / `loup stats --record`).\n")
 	}
 
+	if r.Hotspots != nil {
+		fmt.Fprintf(&b, "\n[4. Code Health & Maintenance Hotspots] Repo Health: %.1f/10 (%s)\n", r.Hotspots.RepoCodeHealth, r.Hotspots.RepoHealthTier)
+		for _, h := range r.Hotspots.TopHotspots[:min(5, len(r.Hotspots.TopHotspots))] {
+			fmt.Fprintf(&b, "  • %-36s health=%4.1f  churn90d=%-3d  hotspot=%.1f\n", h.Path, h.CodeHealth, h.Churn90d, h.HotspotScore)
+		}
+	}
+	if r.Knowledge != nil && r.Knowledge.BusFactor > 0 {
+		fmt.Fprintf(&b, "\n[5. Knowledge Distribution] Repo Bus Factor: %d | Islands: %d | Bottlenecks: %d\n",
+			r.Knowledge.BusFactor, len(r.Knowledge.KnowledgeIslands), len(r.Knowledge.Bottlenecks))
+		for _, isl := range r.Knowledge.KnowledgeIslands[:min(3, len(r.Knowledge.KnowledgeIslands))] {
+			fmt.Fprintf(&b, "  • Island: %s (owner=%s %.0f%%, hotspot=%.1f)\n", isl.Path, isl.PrimaryAuthor, isl.OwnerShare*100, isl.HotspotScore)
+		}
+		for _, bn := range r.Knowledge.Bottlenecks[:min(3, len(r.Knowledge.Bottlenecks))] {
+			fmt.Fprintf(&b, "  • Bottleneck: %s (%d authors / %d commits in 30d)\n", bn.Path, bn.DistinctAuthors30d, bn.Commits30d)
+		}
+	}
+
+	return b.String()
+}
+
+// FormatGainCLI renders `loup stats --gain` showing per-command-class token savings from `loup wrap` / `loup digest`.
+func FormatGainCLI(events []model.CommitRunEvent) string {
+	type agg struct {
+		cls         string
+		runs        int
+		rawLines    int
+		outLines    int
+		tokensSaved int
+	}
+	byCls := make(map[string]*agg)
+	totalSaved := 0
+	totalRuns := 0
+	for _, ev := range events {
+		if ev.Source != "wrap" && ev.Source != "digest" {
+			continue
+		}
+		cls := cmp.Or(ev.CmdClass, ev.Source)
+		a := byCls[cls]
+		if a == nil {
+			a = &agg{cls: cls}
+			byCls[cls] = a
+		}
+		a.runs++
+		a.rawLines += ev.DigestRawLines
+		a.outLines += ev.DigestOutLines
+		a.tokensSaved += ev.TokensSavedEst
+		totalSaved += ev.TokensSavedEst
+		totalRuns++
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== LOUP TOKEN GAIN SUMMARY (%d wrapped/digested runs, ~%d tokens saved) ===\n", totalRuns, totalSaved)
+	if len(byCls) == 0 {
+		b.WriteString("  (no wrap/digest telemetry recorded yet — run `loup wrap -- <cmd>`)\n")
+		return b.String()
+	}
+	list := make([]*agg, 0, len(byCls))
+	for _, a := range byCls {
+		list = append(list, a)
+	}
+	slices.SortFunc(list, func(a, b *agg) int {
+		if c := cmp.Compare(b.tokensSaved, a.tokensSaved); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.cls, b.cls)
+	})
+	for _, a := range list {
+		pct := 0.0
+		if a.rawLines > 0 {
+			pct = float64(max(0, a.rawLines-a.outLines)) / float64(a.rawLines) * 100
+		}
+		fmt.Fprintf(&b, "  %-20s runs=%-4d lines=%d->%d (%.0f%%)  saved~%d tok\n",
+			a.cls, a.runs, a.rawLines, a.outLines, pct, a.tokensSaved)
+	}
 	return b.String()
 }
 
@@ -152,6 +234,10 @@ func (r *FullReport) RenderMarkdown() string {
 			r.Runs.TotalTokensSaved)
 		fmt.Fprintf(&b, "| Pre-CI Blocker Catches | **%d** | — | Blocked locally by `loup hook` / `loup check` before push |\n",
 			r.Runs.PreCICatches)
+		if r.Runs.LoopBreaks > 0 {
+			fmt.Fprintf(&b, "| Hook Retry Loop-Breaks | **%d** | — | 3-strike retry escalations caught by hook loop-breaker |\n",
+				r.Runs.LoopBreaks)
+		}
 	}
 
 	if r.Survival != nil && len(r.Survival.Modules) > 0 {
@@ -166,117 +252,16 @@ func (r *FullReport) RenderMarkdown() string {
 			fmt.Fprintf(&b, "| `%s` | `%s` | %.0f%% | %.1fx | %d |\n", cc.FileA, cc.FileB, cc.ConditionalP*100, cc.Lift, cc.SharedCommits)
 		}
 	}
+	if r.Hotspots != nil && len(r.Hotspots.TopHotspots) > 0 {
+		fmt.Fprintf(&b, "\n## Code Health & Maintenance Hotspots (Repo Health: %.1f/10)\n\n| File | Code Health | 90d Churn | Hotspot Score |\n| :--- | :---: | :---: | :---: |\n", r.Hotspots.RepoCodeHealth)
+		for _, h := range r.Hotspots.TopHotspots[:min(8, len(r.Hotspots.TopHotspots))] {
+			fmt.Fprintf(&b, "| `%s` | **%.1f** | %d | %.1f |\n", h.Path, h.CodeHealth, h.Churn90d, h.HotspotScore)
+		}
+	}
+	if r.Knowledge != nil && r.Knowledge.BusFactor > 0 {
+		fmt.Fprintf(&b, "\n## Knowledge Distribution\n\n- **Repo Bus Factor:** %d\n- **Knowledge Islands (>=85%% single owner on hotspot):** %d\n- **Coordination Bottlenecks (>=4 authors / 30d):** %d\n",
+			r.Knowledge.BusFactor, len(r.Knowledge.KnowledgeIslands), len(r.Knowledge.Bottlenecks))
+	}
+
 	return b.String()
-}
-
-// WriteHTMLDashboard generates a self-contained ~10-40 KB pure-SVG HTML dashboard
-// (0 external CDNs, 0 local server, opens cleanly via file:// with textarea copy fallback!).
-func (r *FullReport) WriteHTMLDashboard(cacheDir string) (string, error) {
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return "", err
-	}
-	outPath := filepath.Join(cacheDir, "dashboard.html")
-
-	reworkPct := 0.0
-	if r.Survival != nil {
-		reworkPct = r.Survival.OverallReworkRate * 100
-	}
-	clonePct := 0.0
-	if r.Entropy != nil {
-		clonePct = r.Entropy.ASTCloneRatio * 100
-	}
-	firstGreenPct, digestRate := 0.0, 0.0
-	blocks, tokensSaved, preCICatches := 0, 0, 0
-	if r.Runs != nil {
-		firstGreenPct = r.Runs.FirstGreenRate * 100
-		digestRate = r.Runs.Digest1ShotFixRate * 100
-		blocks = r.Runs.TotalIntegrityBlocks
-		tokensSaved = r.Runs.TotalTokensSaved
-		preCICatches = r.Runs.PreCICatches
-	}
-
-	var barsSVG strings.Builder
-	barsSVG.WriteString(`<svg viewBox="0 0 640 220" width="100%" height="220" role="img" aria-label="14-Day Rework by Domain">`)
-	if r.Survival != nil && len(r.Survival.Modules) > 0 {
-		limit := min(6, len(r.Survival.Modules))
-		for i := range limit {
-			m := r.Survival.Modules[i]
-			y := 18 + i*32
-			rate := max(0.0, min(1.0, m.ReworkRate))
-			w := max(4, int(rate*360))
-			color := "#22c55e"
-			if rate >= 0.30 {
-				color = "#ef4444"
-			} else if rate >= 0.15 {
-				color = "#f59e0b"
-			}
-			label := m.Domain
-			if runes := []rune(label); len(runes) > 22 {
-				label = string(runes[:21]) + "…"
-			}
-			fmt.Fprintf(&barsSVG, `<text x="8" y="%d" fill="currentColor" font-size="12" font-family="monospace"><title>%s</title>%s</text>`, y+14, html.EscapeString(m.Domain), html.EscapeString(label))
-			fmt.Fprintf(&barsSVG, `<rect x="190" y="%d" width="%d" height="18" rx="4" fill="%s"/>`, y, w, color)
-			fmt.Fprintf(&barsSVG, `<text x="%d" y="%d" fill="currentColor" font-size="12" font-family="monospace">%.1f%%</text>`, 198+w, y+14, rate*100)
-		}
-	} else {
-		barsSVG.WriteString(`<text x="16" y="40" fill="#94a3b8" font-size="13">Not enough 14-day git history yet.</text>`)
-	}
-	barsSVG.WriteString(`</svg>`)
-
-	var propHTML strings.Builder
-	for _, p := range r.Proposals {
-		btnHTML := ""
-		if p.Applicable || p.RulePatch != nil {
-			cmd := fmt.Sprintf("loup tune --apply %s", p.ID)
-			escapedCmd := html.EscapeString(cmd)
-			btnHTML = fmt.Sprintf(`<button data-cmd="%s" onclick="copyCmd(this.dataset.cmd)">Copy: %s</button>`, escapedCmd, escapedCmd)
-		}
-		fmt.Fprintf(&propHTML, `<div class="card"><strong>%s</strong> <span class="tag">%s</span><p>%s</p><p class="muted">%s</p>%s</div>`,
-			html.EscapeString(p.Title), html.EscapeString(p.Kind), html.EscapeString(p.HumanAction),
-			html.EscapeString(p.Evidence.MetricsSummary), btnHTML)
-	}
-	if propHTML.Len() == 0 {
-		propHTML.WriteString(`<p class="muted">No active tuning proposals — codebase and Loup rules look clean.</p>`)
-	}
-
-	page := fmt.Sprintf(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Loup Analytics — %s</title>
-<style>
-:root{color-scheme:dark light;--bg:#0f172a;--card:#1e293b;--fg:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8}
-@media (prefers-color-scheme:light){:root{--bg:#f8fafc;--card:#ffffff;--fg:#0f172a;--muted:#64748b;--accent:#0284c7}}
-body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);max-width:960px;margin:2rem auto;padding:0 1rem}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1rem;margin:1.5rem 0}
-.card{background:var(--card);border-radius:12px;padding:1rem 1.2rem;box-shadow:0 1px 3px rgba(0,0,0,.15);margin-bottom:1rem}
-.kpi{font-size:1.8rem;font-weight:700;color:var(--accent)}.muted{color:var(--muted);font-size:.88rem}
-.tag{font-size:.75rem;padding:.15rem .5rem;border-radius:99px;background:rgba(56,189,248,.18);color:var(--accent)}
-button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:.35rem .7rem;cursor:pointer;font-family:monospace}
-</style></head><body>
-<h1>Loup Brutal Analytics — %s</h1>
-<p class="muted">100%% local, zero-cloud, ungameable repository metrics (file:// standalone dashboard).</p>
-<div class="grid">
-  <div class="card"><div class="muted">14-Day Rework</div><div class="kpi">%.1f%%</div></div>
-  <div class="card"><div class="muted">AST Clone Ratio</div><div class="kpi">%.1f%%</div></div>
-  <div class="card"><div class="muted">CI First-Green</div><div class="kpi">%.1f%%</div></div>
-  <div class="card"><div class="muted">Digest 1-Shot Fix</div><div class="kpi">%.1f%%</div></div>
-  <div class="card"><div class="muted">Integrity Catches</div><div class="kpi">%d</div></div>
-  <div class="card"><div class="muted">Pre-CI Catches</div><div class="kpi">%d</div></div>
-  <div class="card"><div class="muted">Tokens Saved</div><div class="kpi">~%d</div></div>
-</div>
-<div class="card"><h2>14-Day Code Rework Hotspots</h2>%s</div>
-<div class="card"><h2>Actionable Tuning Proposals (Zero-Rule Self-Tuning)</h2>%s</div>
-<script>
-function copyCmd(text){
-  if(navigator.clipboard && window.isSecureContext){navigator.clipboard.writeText(text);return;}
-  var ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
-  document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}finally{document.body.removeChild(ta);}
-}
-</script></body></html>`,
-		html.EscapeString(r.RepoName), html.EscapeString(r.RepoName),
-		reworkPct, clonePct, firstGreenPct, digestRate, blocks, preCICatches, tokensSaved,
-		barsSVG.String(), propHTML.String())
-
-	if err := os.WriteFile(outPath, []byte(page), 0o644); err != nil {
-		return "", err
-	}
-	return outPath, nil
 }

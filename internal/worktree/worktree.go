@@ -30,6 +30,15 @@ type Conflict struct {
 // defaultBranch should be the repository default branch ref (e.g. "main" or "origin/main") so
 // committed branch changes in sibling worktrees are always included alongside uncommitted edits.
 func CheckConflicts(ctx context.Context, currentRepo *gitrepo.Repo, defaultBranch string, currentChanges []gitrepo.FileChange, g *graph.Graph, customRules []model.RuleSpec) ([]Conflict, error) {
+	return CheckConflictsWithExports(ctx, currentRepo, defaultBranch, currentChanges, nil, g, customRules)
+}
+
+// CheckConflictsWithExports refines worktree conflict precision:
+//   - Direct overlaps against ONLY committed edits on a stale sibling branch are downgraded to advisory
+//     (uncommitted active edits remain blocker).
+//   - When changedExports is non-nil, forward contract_consumer_collision only triggers for files with
+//     actual exported-signature changes (plus 2-hop traversal across re-export barrels like index.ts/mod.rs).
+func CheckConflictsWithExports(ctx context.Context, currentRepo *gitrepo.Repo, defaultBranch string, currentChanges []gitrepo.FileChange, changedExports map[string]bool, g *graph.Graph, customRules []model.RuleSpec) ([]Conflict, error) {
 	wts, err := currentRepo.ListWorktrees(ctx)
 	if err != nil || len(wts) <= 1 {
 		return nil, err
@@ -45,12 +54,18 @@ func CheckConflicts(ctx context.Context, currentRepo *gitrepo.Repo, defaultBranc
 		return nil, nil
 	}
 
-	var curBlast map[string]bool
-	if g != nil {
-		curBlast = make(map[string]bool)
-		for _, imp := range g.BlastRadius(curFiles, 1) {
-			curBlast[imp] = true
+	curProviders := curFiles
+	if changedExports != nil {
+		curProviders = nil
+		for _, f := range curFiles {
+			if changedExports[f] {
+				curProviders = append(curProviders, f)
+			}
 		}
+	}
+	var curBlast map[string]bool
+	if g != nil && len(curProviders) > 0 {
+		curBlast = blastWithBarrels(g, curProviders)
 	}
 
 	var conflicts []Conflict
@@ -67,6 +82,16 @@ func CheckConflicts(ctx context.Context, currentRepo *gitrepo.Repo, defaultBranc
 		if err != nil || len(otherChanges) == 0 {
 			continue
 		}
+		otherDirtySet := make(map[string]bool)
+		if otherBase == "HEAD" {
+			for _, oc := range otherChanges {
+				otherDirtySet[oc.Path] = true
+			}
+		} else if dirty, dErr := otherRepo.DiffWorkingTree(ctx, "HEAD"); dErr == nil {
+			for _, dc := range dirty {
+				otherDirtySet[dc.Path] = true
+			}
+		}
 
 		otherFiles := make([]string, 0, len(otherChanges))
 		otherSet := make(map[string]bool, len(otherChanges))
@@ -75,34 +100,39 @@ func CheckConflicts(ctx context.Context, currentRepo *gitrepo.Repo, defaultBranc
 			otherSet[oc.Path] = true
 		}
 
-		// 1. Direct File Overlap (guaranteed textual merge conflict!)
+		// 1. Direct File Overlap (blocker for live uncommitted edits; advisory for stale committed-only branch overlap)
 		var direct []string
+		hasActiveDirtyOverlap := false
 		for _, of := range otherFiles {
 			if curSet[of] {
 				direct = append(direct, of)
+				if otherDirtySet[of] {
+					hasActiveDirtyOverlap = true
+				}
 			}
 		}
 		if len(direct) > 0 {
 			slices.Sort(direct)
+			sev := "blocker"
+			msg := fmt.Sprintf("Direct file overlap with worktree %q (%s): %s", wt.Branch, wt.Path, strings.Join(direct, ", "))
+			if !hasActiveDirtyOverlap {
+				sev = "advisory"
+				msg = fmt.Sprintf("Branch overlap with committed changes in worktree %q (%s, no active uncommitted edits): %s", wt.Branch, wt.Path, strings.Join(direct, ", "))
+			}
 			conflicts = append(conflicts, Conflict{
 				Kind:          "direct_file_overlap",
-				Severity:      "blocker",
+				Severity:      sev,
 				CurrentFiles:  direct,
 				OtherWorktree: wt.Path,
 				OtherBranch:   wt.Branch,
 				OtherFiles:    direct,
-				Message:       fmt.Sprintf("Direct file overlap with worktree %q (%s): %s", wt.Branch, wt.Path, strings.Join(direct, ", ")),
+				Message:       msg,
 			})
 		}
 
 		// 2. Bidirectional Semantic Contract-Consumer Collision (Git merges cleanly, code breaks!)
-		//    - Forward:  current worktree modifies provider -> other worktree modifies consumer (curBlast[of]).
-		//    - Reverse:  other worktree modifies provider   -> current worktree modifies consumer (otherBlast[cf]).
 		if g != nil {
-			otherBlast := make(map[string]bool)
-			for _, imp := range g.BlastRadius(otherFiles, 1) {
-				otherBlast[imp] = true
-			}
+			otherBlast := blastWithBarrels(g, otherFiles)
 			var forwardHits []string
 			for _, of := range otherFiles {
 				if !curSet[of] && curBlast[of] {
@@ -196,6 +226,33 @@ func anyMatches(globs, paths []string) bool {
 		if rules.MatchAnyGlob(globs, p) {
 			return true
 		}
+	}
+	return false
+}
+
+// blastWithBarrels collects 1-hop dependents plus 2-hop dependents strictly through re-export
+// barrel files (index.ts/tsx/js, mod.rs, __init__.py) so barrel re-exports never hide collisions.
+func blastWithBarrels(g *graph.Graph, seeds []string) map[string]bool {
+	out := make(map[string]bool)
+	var barrels []string
+	for _, dep := range g.BlastRadius(seeds, 1) {
+		out[dep] = true
+		if isBarrelFile(dep) {
+			barrels = append(barrels, dep)
+		}
+	}
+	if len(barrels) > 0 {
+		for _, dep2 := range g.BlastRadius(barrels, 1) {
+			out[dep2] = true
+		}
+	}
+	return out
+}
+
+func isBarrelFile(p string) bool {
+	switch strings.ToLower(filepath.Base(p)) {
+	case "index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "mod.rs", "lib.rs", "__init__.py":
+		return true
 	}
 	return false
 }

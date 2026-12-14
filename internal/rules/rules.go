@@ -12,6 +12,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -25,9 +26,11 @@ type ruleFile struct {
 // EvalContext holds commit/diff inputs needed to evaluate declarative project rules.
 type EvalContext struct {
 	Graph          *graph.Graph
+	RepoFiles      []*astcore.FileFacts
 	ChangedFiles   []string
-	ChangedExports map[string]bool // file path -> true if exported signatures changed
-	SchemaChanged  map[string]bool // file path -> true if SQL/OpenAPI/Proto/GraphQL changed
+	ChangedExports map[string]bool   // file path -> true if exported signatures changed
+	SchemaChanged  map[string]bool   // file path -> true if SQL/OpenAPI/Proto/GraphQL changed
+	RawByPath      map[string][]byte // head source bytes for native ast_pattern rules
 }
 
 // ParseBytes parses and validates a single TOML rule file buffer.
@@ -76,32 +79,83 @@ func LoadDir(repoRoot string) ([]model.RuleSpec, error) {
 	return all, nil
 }
 
-// Validate checks rule schema invariants.
+// Validate checks rule schema invariants (including fail-closed CST compilation for ast_pattern rules!).
 func Validate(r model.RuleSpec) error {
 	if r.ID == "" {
 		return errors.New("rule id is required")
 	}
-	if len(r.Scope) == 0 {
-		return errors.New("scope globs are required")
-	}
 	switch r.Kind {
 	case model.RuleBoundaryDeny:
+		if len(r.Scope) == 0 {
+			return errors.New("scope globs are required")
+		}
 		if len(r.DenyTargets) == 0 {
 			return errors.New("boundary_deny requires deny_targets")
 		}
+	case model.RuleBoundaryAllow:
+		if len(r.Scope) == 0 {
+			return errors.New("boundary_allow requires scope")
+		}
+		if len(r.AllowTargets) == 0 {
+			return errors.New("boundary_allow requires allow_targets")
+		}
+	case model.RuleLayers:
+		if len(r.Layers) < 2 {
+			return errors.New("layers requires at least 2 layer tiers")
+		}
+	case model.RuleIndependence:
+		if len(r.Modules) < 2 {
+			return errors.New("independence requires at least 2 modules")
+		}
+	case model.RulePublicInterface:
+		if len(r.Scope) == 0 || len(r.Entrypoints) == 0 {
+			return errors.New("public_interface requires scope and entrypoints")
+		}
 	case model.RuleCoChangeGuard:
+		if len(r.Scope) == 0 {
+			return errors.New("scope globs are required")
+		}
 		if len(r.Target) == 0 {
 			return errors.New("co_change_guard requires target")
 		}
 	case model.RulePathGuard:
-		// scope alone is sufficient
+		if len(r.Scope) == 0 {
+			return errors.New("scope globs are required")
+		}
+	case model.RuleASTPattern:
+		if r.Lang == "" {
+			return errors.New("ast_pattern requires lang")
+		}
+		if r.Pattern == "" && len(r.All) == 0 && len(r.Any) == 0 {
+			return errors.New("ast_pattern requires pattern, all, or any")
+		}
+		// Fail closed: every structural pattern MUST parse cleanly without CST errors!
+		for _, p := range collectRulePatterns(r) {
+			cp, err := CompileStructuralPattern(r.Lang, p)
+			if err != nil {
+				return fmt.Errorf("ast_pattern compile error: %w", err)
+			}
+			cp.Close()
+		}
 	default:
-		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, co_change_guard, path_guard)", r.Kind)
+		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, boundary_allow, layers, independence, public_interface, co_change_guard, path_guard, ast_pattern)", r.Kind)
 	}
 	if r.Severity != model.SevBlocker && r.Severity != model.SevAdvisory {
 		return fmt.Errorf("invalid severity %q", r.Severity)
 	}
 	return nil
+}
+
+func collectRulePatterns(r model.RuleSpec) []string {
+	var pats []string
+	for _, p := range []string{r.Pattern, r.Not, r.Inside, r.Has, r.Follows, r.Precedes} {
+		if strings.TrimSpace(p) != "" {
+			pats = append(pats, p)
+		}
+	}
+	pats = append(pats, r.All...)
+	pats = append(pats, r.Any...)
+	return pats
 }
 
 // Evaluate runs declarative rules against a commit/working-tree diff context.
@@ -112,19 +166,26 @@ func Evaluate(specs []model.RuleSpec, ctx EvalContext) []model.Finding {
 		changedSet[filepath.ToSlash(f)] = true
 	}
 
+	var allAllowScopes []string
+	for _, r := range specs {
+		if r.Kind == model.RuleBoundaryAllow {
+			allAllowScopes = append(allAllowScopes, r.Scope...)
+		}
+	}
+
 	for _, r := range specs {
 		switch r.Kind {
 		case model.RulePathGuard:
 			for _, f := range ctx.ChangedFiles {
 				if MatchAnyGlob(r.Scope, f) {
 					findings = append(findings, model.Finding{
-						RuleID:      "CUSTOM:" + r.ID,
-						Category:    "custom-rule",
-						Severity:    r.Severity,
-						HardBlocker: r.Severity == model.SevBlocker,
-						File:        f,
-						Line:        1,
-						Message:     cmp.Or(r.Message, r.Description),
+						RuleID:         "CUSTOM:" + r.ID,
+						Category:       "custom-rule",
+						Severity:       r.Severity,
+						NoInlineWaiver: r.Severity == model.SevBlocker,
+						File:           f,
+						Line:           1,
+						Message:        cmp.Or(r.Message, r.Description),
 					})
 				}
 			}
@@ -151,41 +212,34 @@ func Evaluate(specs []model.RuleSpec, ctx EvalContext) []model.Finding {
 				}
 				if !targetTouched {
 					findings = append(findings, model.Finding{
-						RuleID:      "CUSTOM:" + r.ID,
-						Category:    "custom-rule",
-						Severity:    r.Severity,
-						HardBlocker: r.Severity == model.SevBlocker,
-						File:        f,
-						Line:        1,
-						Message:     cmp.Or(r.Message, fmt.Sprintf("Changed %s without updating co-change target %v", f, r.Target)),
+						RuleID:         "CUSTOM:" + r.ID,
+						Category:       "custom-rule",
+						Severity:       r.Severity,
+						NoInlineWaiver: r.Severity == model.SevBlocker,
+						File:           f,
+						Line:           1,
+						Message:        cmp.Or(r.Message, fmt.Sprintf("Changed %s without updating co-change target %v", f, r.Target)),
 					})
 				}
 			}
 
 		case model.RuleBoundaryDeny:
-			if ctx.Graph == nil {
-				continue
-			}
-			hops := cmp.Or(r.MaxHops, 1)
-			for _, f := range ctx.ChangedFiles {
-				if !MatchAnyGlob(r.Scope, f) {
-					continue
-				}
-				if hit, ok := ctx.Graph.ReachesTarget(f, hops, func(t string) bool {
-					return MatchAnyGlob(r.DenyTargets, t)
-				}); ok {
-					findings = append(findings, model.Finding{
-						RuleID:      "CUSTOM:" + r.ID,
-						Category:    "custom-rule",
-						Severity:    r.Severity,
-						HardBlocker: r.Severity == model.SevBlocker,
-						File:        f,
-						Line:        1,
-						Message:     cmp.Or(r.Message, fmt.Sprintf("Forbidden dependency %s -> %s", f, hit)),
-						Evidence:    f + " -> " + hit,
-					})
-				}
-			}
+			findings = append(findings, evalBoundaryDeny(r, ctx)...)
+
+		case model.RuleBoundaryAllow:
+			findings = append(findings, evalBoundaryAllow(r, ctx, allAllowScopes)...)
+
+		case model.RuleLayers:
+			findings = append(findings, evalLayers(r, ctx)...)
+
+		case model.RuleIndependence:
+			findings = append(findings, evalIndependence(r, ctx)...)
+
+		case model.RulePublicInterface:
+			findings = append(findings, evalPublicInterface(r, ctx)...)
+
+		case model.RuleASTPattern:
+			findings = append(findings, EvaluateStructuralRules([]model.RuleSpec{r}, ctx)...)
 		}
 	}
 	return findings
@@ -247,6 +301,68 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 			}
 		}
 		return false
+	case model.RuleBoundaryAllow:
+		if !MatchAnyGlob(r.Scope, tc.FromFile) {
+			return strings.EqualFold(r.UnclaimedModules, "forbid") && !MatchAnyGlob(r.AllowTargets, tc.FromFile)
+		}
+		for _, imp := range tc.Imports {
+			if !MatchAnyGlob(r.Scope, imp) && !MatchAnyGlob(r.AllowTargets, imp) {
+				return true
+			}
+		}
+		return false
+	case model.RuleLayers:
+		layerOf := func(f string) int {
+			for i, globs := range r.Layers {
+				if MatchAnyGlob(globs, f) {
+					return i
+				}
+			}
+			return -1
+		}
+		sl := layerOf(tc.FromFile)
+		if sl <= 0 {
+			return false
+		}
+		for _, imp := range tc.Imports {
+			if tl := layerOf(imp); tl >= 0 && tl < sl {
+				return true
+			}
+		}
+		return false
+	case model.RuleIndependence:
+		modOf := func(f string) int {
+			for i, g := range r.Modules {
+				if matchGlob(filepath.ToSlash(g), f) {
+					return i
+				}
+			}
+			return -1
+		}
+		sm := modOf(tc.FromFile)
+		if sm < 0 {
+			return false
+		}
+		for _, imp := range tc.Imports {
+			if tm := modOf(imp); tm >= 0 && tm != sm {
+				return true
+			}
+		}
+		return false
+	case model.RulePublicInterface:
+		if MatchAnyGlob(r.Scope, tc.FromFile) {
+			return false
+		}
+		for _, imp := range tc.Imports {
+			if MatchAnyGlob(r.Scope, imp) && !MatchAnyGlob(r.Entrypoints, imp) {
+				return true
+			}
+		}
+		return false
+	case model.RuleASTPattern:
+		rel := cmp.Or(tc.FromFile, "fixture."+cmp.Or(r.Lang, "go"))
+		ms, err := MatchStructuralSource(r, rel, []byte(tc.Code))
+		return err == nil && len(ms) > 0
 	}
 	return false
 }

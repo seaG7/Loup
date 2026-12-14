@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -179,31 +179,51 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 		}
 	}
 
-	// 2b. Downgrade noisy non-HardBlocker custom rules (>=5 fires & >=50% override rate!)
+	// 2b. Downgrade noisy non-HardBlocker rules (both custom AND built-in, >=5 fires & >=50% override rate!)
 	if rep.Runs != nil {
 		for _, rh := range rep.Runs.RuleHealth {
-			if !strings.HasPrefix(rh.RuleID, "CUSTOM:") || rh.FiredCount < 5 || rh.OverriddenCount*2 < rh.FiredCount {
+			if rh.FiredCount < 5 || rh.OverriddenCount*2 < rh.FiredCount {
 				continue
 			}
-			ruleName := strings.TrimPrefix(rh.RuleID, "CUSTOM:")
-			spec, ok := ruleByID[ruleName]
-			if !ok || spec.Severity != model.SevBlocker {
+			if strings.HasPrefix(rh.RuleID, "CUSTOM:") {
+				ruleName := strings.TrimPrefix(rh.RuleID, "CUSTOM:")
+				spec, ok := ruleByID[ruleName]
+				if !ok || spec.Severity != model.SevBlocker {
+					continue
+				}
+				isAuto := strings.HasPrefix(spec.Origin, "analytics:")
+				add(model.TuningProposal{
+					ID:         "downgrade-noisy-" + slug(ruleName),
+					Kind:       "downgrade_noisy_rule",
+					Title:      fmt.Sprintf("Downgrade noisy rule %q to advisory (%d/%d overridden)", ruleName, rh.OverriddenCount, rh.FiredCount),
+					RuleTarget: ruleName,
+					Applicable: isAuto,
+					Evidence: model.Evidence{
+						SampleSize:      rh.FiredCount,
+						RecurrenceCount: rh.OverriddenCount,
+						WindowDays:      90,
+						MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, rh.FiredCount),
+					},
+					HumanAction: fmt.Sprintf("Change severity = \"advisory\" for rule %q in .loup/rules/.", ruleName),
+				})
 				continue
 			}
-			isAuto := strings.HasPrefix(spec.Origin, "analytics:")
+			if isHardBlockerBuiltin(rh.RuleID) {
+				continue // Never suggest weakening security/anti-cheat hard blockers!
+			}
 			add(model.TuningProposal{
-				ID:         "downgrade-noisy-" + slug(ruleName),
+				ID:         "downgrade-noisy-" + slug(rh.RuleID),
 				Kind:       "downgrade_noisy_rule",
-				Title:      fmt.Sprintf("Downgrade noisy rule %q to advisory (%d/%d overridden)", ruleName, rh.OverriddenCount, rh.FiredCount),
-				RuleTarget: ruleName,
-				Applicable: isAuto,
+				Title:      fmt.Sprintf("High override rate on built-in check %q (%d/%d overridden)", rh.RuleID, rh.OverriddenCount, rh.FiredCount),
+				RuleTarget: rh.RuleID,
+				Applicable: false,
 				Evidence: model.Evidence{
 					SampleSize:      rh.FiredCount,
 					RecurrenceCount: rh.OverriddenCount,
 					WindowDays:      90,
 					MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, rh.FiredCount),
 				},
-				HumanAction: fmt.Sprintf("Change severity = \"advisory\" for rule %q in .loup/rules/.", ruleName),
+				HumanAction: fmt.Sprintf("Review loup.toml thresholds/ignores for %s or tune project conventions.", rh.RuleID),
 			})
 		}
 	}
@@ -293,6 +313,9 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 		}
 	}
 
+	// 4b. Day-1 structural (Code Health hotspots, domain cycles) & wired telemetry proposals!
+	appendDay1AndTelemetryProposals(rep, g, add)
+
 	// 5. Prune Redundant Prose in AGENTS.md / CLAUDE.md (fewer rules for AI!)
 	if repoRoot != "" {
 		for _, p := range DetectRedundantProse(repoRoot, activeRules) {
@@ -307,175 +330,251 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 }
 
 // DetectRedundantProse deterministically finds sections in AGENTS.md/CLAUDE.md that duplicate
-// already-enforced .loup/rules/* IDs or active linter configs (100% deterministic, zero NLP!).
+// already-enforced .loup/rules/* IDs or active linter configs (delegating to Layer 4 docindex.FindRedundantProse!).
 func DetectRedundantProse(repoRoot string, activeRules []model.RuleSpec) []model.TuningProposal {
 	var proposals []model.TuningProposal
-	seenID := make(map[string]bool)
-	linterTokens := detectConfiguredLinterTokens(repoRoot)
-
-	for _, docName := range []string{"AGENTS.md", "CLAUDE.md"} {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, docName))
-		if err != nil {
+	for _, h := range docindex.FindRedundantProse(repoRoot, activeRules) {
+		if h.Kind == "rule" {
+			proposals = append(proposals, model.TuningProposal{
+				ID:    "prune-prose-" + slug(h.DocFile+"-"+h.MatchedID),
+				Kind:  "prune_redundant_prose",
+				Title: fmt.Sprintf("Redundant prose in %s#L%d duplicates active rule %q", h.DocFile, h.StartLine, h.MatchedID),
+				Evidence: model.Evidence{
+					SampleSize:      1,
+					RecurrenceCount: 1,
+					MetricsSummary:  fmt.Sprintf("Section %q (~%d tok) repeats enforced rule %s", h.Heading, h.TokenCount, h.MatchedID),
+				},
+				HumanAction: fmt.Sprintf("Delete redundant instruction in %s#L%d-L%d — already enforced deterministically by .loup/rules/.", h.DocFile, h.StartLine, h.EndLine),
+				TargetFiles: []string{h.DocFile},
+				DiffPatch:   buildSectionDeleteDiff(h.DocFile, h.RawFileText, h.StartLine, h.EndLine),
+			})
 			continue
 		}
-		sections := docindex.ParseMarkdown(docName, raw)
-		for _, sec := range sections {
-			if sec.Kind == model.SectionAutoFact {
-				continue
-			}
-			for _, r := range activeRules {
-				if containsIdentifier(sec.Body, r.ID) {
-					pid := "prune-prose-" + slug(docName+"-"+r.ID)
-					if seenID[pid] {
-						continue
-					}
-					seenID[pid] = true
-					proposals = append(proposals, model.TuningProposal{
-						ID:    pid,
-						Kind:  "prune_redundant_prose",
-						Title: fmt.Sprintf("Redundant prose in %s#L%d duplicates active rule %q", docName, sec.StartLine, r.ID),
-						Evidence: model.Evidence{
-							SampleSize:      1,
-							RecurrenceCount: 1,
-							MetricsSummary:  fmt.Sprintf("Section %q (~%d tok) repeats enforced rule %s", sec.Heading, sec.TokenCount, r.ID),
-						},
-						HumanAction: fmt.Sprintf("Delete redundant instruction in %s#L%d-L%d — already enforced deterministically by .loup/rules/.", docName, sec.StartLine, sec.EndLine),
-						TargetFiles: []string{docName},
-						DiffPatch:   buildSectionDeleteDiff(docName, string(raw), sec.StartLine, sec.EndLine),
-					})
-				}
-			}
-			// Also flag verbose sections (>20 tokens) repeating specific enabled linter rule names!
-			if sec.TokenCount > 20 {
-				for _, lt := range linterTokens {
-					if containsIdentifier(sec.Body, lt.rule) {
-						pid := "prune-prose-linter-" + slug(docName+"-"+lt.rule)
-						if seenID[pid] {
-							continue
-						}
-						seenID[pid] = true
-						proposals = append(proposals, model.TuningProposal{
-							ID:    pid,
-							Kind:  "prune_redundant_prose",
-							Title: fmt.Sprintf("Redundant prose in %s#L%d duplicates %s linter rule %q", docName, sec.StartLine, lt.config, lt.rule),
-							Evidence: model.Evidence{
-								SampleSize:      1,
-								RecurrenceCount: 1,
-								MetricsSummary:  fmt.Sprintf("Section %q (~%d tok) repeats rule %s already configured in %s", sec.Heading, sec.TokenCount, lt.rule, lt.config),
-							},
-							HumanAction: fmt.Sprintf("Remove prose duplicating %s in %s#L%d-L%d — linter enforces it deterministically.", lt.rule, docName, sec.StartLine, sec.EndLine),
-							TargetFiles: []string{docName},
-							DiffPatch:   buildSectionDeleteDiff(docName, string(raw), sec.StartLine, sec.EndLine),
-						})
-					}
-				}
-			}
-		}
+		proposals = append(proposals, model.TuningProposal{
+			ID:    "prune-prose-linter-" + slug(h.DocFile+"-"+h.MatchedID),
+			Kind:  "prune_redundant_prose",
+			Title: fmt.Sprintf("Redundant prose in %s#L%d duplicates %s linter rule %q", h.DocFile, h.StartLine, h.Source, h.MatchedID),
+			Evidence: model.Evidence{
+				SampleSize:      1,
+				RecurrenceCount: 1,
+				MetricsSummary:  fmt.Sprintf("Section %q (~%d tok) repeats rule %s already configured in %s", h.Heading, h.TokenCount, h.MatchedID, h.Source),
+			},
+			HumanAction: fmt.Sprintf("Remove prose duplicating %s in %s#L%d-L%d — linter enforces it deterministically.", h.MatchedID, h.DocFile, h.StartLine, h.EndLine),
+			TargetFiles: []string{h.DocFile},
+			DiffPatch:   buildSectionDeleteDiff(h.DocFile, h.RawFileText, h.StartLine, h.EndLine),
+		})
 	}
 	return proposals
 }
 
-type linterRuleToken struct {
-	config string
-	rule   string
-}
-
-func detectConfiguredLinterTokens(repoRoot string) []linterRuleToken {
-	type probe struct {
-		file   string
-		tokens []string
-	}
-	// Only unambiguous, tool-qualified linter rule IDs (NO generic English words like `unused`, `UP`, `SIM`!)
-	probes := []probe{
-		{file: ".golangci.yml", tokens: []string{"errcheck", "gosec", "staticcheck", "gocritic", "govet", "ineffassign"}},
-		{file: ".golangci.yaml", tokens: []string{"errcheck", "gosec", "staticcheck", "gocritic", "govet", "ineffassign"}},
-		{file: "ruff.toml", tokens: []string{"E501", "F401", "B006", "S101", "I001"}},
-		{file: "biome.json", tokens: []string{"noExplicitAny", "noUnusedVariables", "noConsoleLog", "useConst"}},
-	}
-	var out []linterRuleToken
-	for _, pr := range probes {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, pr.file))
-		if err != nil {
-			continue
-		}
-		text := string(raw)
-		for _, tok := range pr.tokens {
-			if containsIdentifier(text, tok) {
-				out = append(out, linterRuleToken{config: pr.file, rule: tok})
-			}
-		}
-	}
-	return out
-}
-
-// BacktestRule replays a candidate RuleSpec in diff-scoped mode across the last N first-parent commits.
+// BacktestRule replays a single candidate RuleSpec in diff-scoped mode across the last N first-parent commits.
 func BacktestRule(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, r model.RuleSpec, lastN int) (*BacktestResult, error) {
-	if err := rules.Validate(r); err != nil {
+	results, err := BacktestRules(ctx, repo, g, []model.RuleSpec{r}, lastN)
+	if err != nil {
 		return nil, err
 	}
+	if len(results) == 0 {
+		return &BacktestResult{RuleID: r.ID}, nil
+	}
+	return results[0], nil
+}
+
+// BacktestRules replays many RuleSpecs in a SINGLE shared pass over RecentCommits + DiffRange +
+// BatchShowFiles, evaluating boundary_deny against each commit's ACTUAL historical imports!
+func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, ruleSpecs []model.RuleSpec, lastN int) ([]*BacktestResult, error) {
+	if len(ruleSpecs) == 0 {
+		return nil, nil
+	}
+	needExports := false
+	needBoundary := false
+	results := make([]*BacktestResult, len(ruleSpecs))
+	for i, r := range ruleSpecs {
+		if err := rules.Validate(r); err != nil {
+			return nil, fmt.Errorf("rule %q: %w", r.ID, err)
+		}
+		results[i] = &BacktestResult{RuleID: r.ID}
+		if r.Kind == model.RuleCoChangeGuard {
+			needExports = true
+		}
+		switch r.Kind {
+		case model.RuleBoundaryDeny, model.RuleBoundaryAllow, model.RuleLayers, model.RuleIndependence, model.RulePublicInterface:
+			needBoundary = true
+		}
+	}
+
 	lastN = cmp.Or(lastN, 50)
 	commits, err := repo.RecentCommits(ctx, lastN)
 	if err != nil {
 		return nil, err
 	}
-	res := &BacktestResult{RuleID: r.ID}
-	parser := astcore.NewParser()
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	var overlayBuilder *graph.HistoricalOverlayBuilder
+	if needBoundary {
+		overlayBuilder = graph.NewHistoricalOverlayBuilder(repo.TopLevel, g, parser)
+	}
 
-	for _, c := range commits {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if c.ParentSHA == "" {
-			continue
-		}
-		changes, err := repo.DiffRange(ctx, c.ParentSHA, c.SHA)
-		if err != nil {
-			continue
-		}
-		res.CommitsChecked++
-		changedFiles := make([]string, 0, len(changes))
-		changedExports := make(map[string]bool)
-		schemaChanged := make(map[string]bool)
+	// Parallel bounded worker pool (up to 4 workers) with deterministic commit ordering!
+	type commitOutcome struct {
+		checked bool
+		hitRule []bool
+		sha     string
+	}
+	outcomes := make([]commitOutcome, len(commits))
+	jobs := make(chan int, len(commits))
+	for idx := range commits {
+		jobs <- idx
+	}
+	close(jobs)
 
-		for _, ch := range changes {
-			changedFiles = append(changedFiles, ch.Path)
-			l := strings.ToLower(ch.Path)
-			if strings.HasSuffix(l, ".sql") || strings.HasSuffix(l, ".proto") || strings.Contains(l, "openapi.") {
-				schemaChanged[ch.Path] = true
-			}
-			if _, ok := parser.Supports(ch.Path); ok && r.Kind == model.RuleCoChangeGuard {
-				if ch.Kind == gitrepo.ChangeAdded {
-					if headB, err2 := repo.ShowFile(ctx, c.SHA, ch.Path); err2 == nil {
-						if hf, _ := parser.ParseFile(ch.Path, headB); hasAnyExport(hf) {
-							changedExports[ch.Path] = true
-						}
-					}
+	workers := min(4, max(1, len(commits)))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			localParser := astcore.NewParserWithRepo(repo.TopLevel)
+			for ci := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				c := commits[ci]
+				if c.ParentSHA == "" {
 					continue
 				}
-				if baseB, err1 := repo.ShowFile(ctx, c.ParentSHA, cmp.Or(ch.OldPath, ch.Path)); err1 == nil {
-					if headB, err2 := repo.ShowFile(ctx, c.SHA, ch.Path); err2 == nil {
-						bf, _ := parser.ParseFile(ch.Path, baseB)
-						hf, _ := parser.ParseFile(ch.Path, headB)
+				changes, err := repo.DiffRange(ctx, c.ParentSHA, c.SHA)
+				if err != nil {
+					continue
+				}
+
+				changedFiles := make([]string, 0, len(changes))
+				var deletedPaths []string
+				schemaChanged := make(map[string]bool)
+				var batchSpecs []string
+				specSeen := make(map[string]bool)
+				addSpec := func(spec string) {
+					if !specSeen[spec] {
+						specSeen[spec] = true
+						batchSpecs = append(batchSpecs, spec)
+					}
+				}
+
+				for _, ch := range changes {
+					changedFiles = append(changedFiles, ch.Path)
+					l := strings.ToLower(ch.Path)
+					if strings.HasSuffix(l, ".sql") || strings.HasSuffix(l, ".proto") || strings.Contains(l, "openapi.") {
+						schemaChanged[ch.Path] = true
+					}
+					if ch.Kind == gitrepo.ChangeDeleted {
+						deletedPaths = append(deletedPaths, ch.Path)
+						continue
+					}
+					if _, ok := localParser.Supports(ch.Path); !ok {
+						continue
+					}
+					if needExports || needBoundary {
+						addSpec(c.SHA + ":" + ch.Path)
+					}
+					if needExports && ch.Kind != gitrepo.ChangeAdded {
+						addSpec(c.ParentSHA + ":" + cmp.Or(ch.OldPath, ch.Path))
+					}
+				}
+
+				blobs := make(map[string][]byte)
+				if len(batchSpecs) > 0 {
+					if b, bErr := repo.BatchShowFiles(ctx, batchSpecs); bErr == nil {
+						blobs = b
+					}
+				}
+
+				changedExports := make(map[string]bool)
+				var parsedHead []*astcore.FileFacts
+				for _, ch := range changes {
+					if ch.Kind == gitrepo.ChangeDeleted {
+						continue
+					}
+					if _, ok := localParser.Supports(ch.Path); !ok {
+						continue
+					}
+					headB, hasHead := blobs[c.SHA+":"+ch.Path]
+					if !hasHead {
+						continue
+					}
+					hf, _ := localParser.ParseFile(ch.Path, headB)
+					if hf != nil && needBoundary {
+						parsedHead = append(parsedHead, hf)
+					}
+					if !needExports {
+						continue
+					}
+					if ch.Kind == gitrepo.ChangeAdded {
+						if hasAnyExport(hf) {
+							changedExports[ch.Path] = true
+						}
+						continue
+					}
+					if baseB, ok := blobs[c.ParentSHA+":"+cmp.Or(ch.OldPath, ch.Path)]; ok {
+						bf, _ := localParser.ParseFile(cmp.Or(ch.OldPath, ch.Path), baseB)
 						if exportsChanged(bf, hf) {
 							changedExports[ch.Path] = true
 						}
 					}
 				}
+
+				evalGraph := g
+				if needBoundary && overlayBuilder != nil && (len(parsedHead) > 0 || len(deletedPaths) > 0) {
+					evalGraph = overlayBuilder.OverlayWithDeletes(parsedHead, deletedPaths)
+				}
+
+				evalCtx := rules.EvalContext{
+					Graph:          evalGraph,
+					ChangedFiles:   changedFiles,
+					ChangedExports: changedExports,
+					SchemaChanged:  schemaChanged,
+				}
+				hits := make([]bool, len(ruleSpecs))
+				for i, r := range ruleSpecs {
+					if fs := rules.Evaluate([]model.RuleSpec{r}, evalCtx); len(fs) > 0 {
+						hits[i] = true
+					}
+				}
+				outcomes[ci] = commitOutcome{
+					checked: true,
+					hitRule: hits,
+					sha:     c.SHA[:min(8, len(c.SHA))],
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, oc := range outcomes {
+		if !oc.checked {
+			continue
+		}
+		for i := range ruleSpecs {
+			results[i].CommitsChecked++
+			if oc.hitRule[i] {
+				results[i].Hits++
+				results[i].HitCommits = append(results[i].HitCommits, oc.sha)
 			}
 		}
-
-		fs := rules.Evaluate([]model.RuleSpec{r}, rules.EvalContext{
-			Graph:          g,
-			ChangedFiles:   changedFiles,
-			ChangedExports: changedExports,
-			SchemaChanged:  schemaChanged,
-		})
-		if len(fs) > 0 {
-			res.Hits++
-			res.HitCommits = append(res.HitCommits, c.SHA[:min(8, len(c.SHA))])
-		}
 	}
-	return res, nil
+	return results, nil
+}
+
+func isHardBlockerBuiltin(ruleID string) bool {
+	switch ruleID {
+	// Tier A (HardBlocker) + Tier B (NoInlineWaiver): never propose downgrading security or test anti-cheat rules!
+	case "RAW_SECRET_IN_CODE", "RULES_FILE_BACKDOOR", "TEST_ONLY_ADDED", "EQUALITY_CHEAT",
+		"TEST_HELPER_SABOTAGED", "RULE_TAMPERING_IN_CODE_COMMIT", "LOCKFILE_HASH_TAMPERING",
+		"TEST_DELETED", "ASSERTION_WEAKENED", "TEST_SKIP_ADDED", "ASSERTION_SWALLOWED",
+		"EARLY_RETURN_BEFORE_ASSERT", "NEW_TEST_ZERO_ASSERTIONS", "NEW_TEST_NO_SUT_CALL",
+		"SUT_MOCKED", "AUTH_OR_TLS_DOWNGRADED", "ENV_SECRET_EXPOSED_TO_CLIENT", "PARSE_DEGRADATION":
+		return true
+	}
+	return false
 }
 
 // ApplyRuleProposal appends a proposal's RulePatch into .loup/rules/tuned.toml after strict validation.
@@ -542,57 +641,36 @@ func hasAnyExport(hf *astcore.FileFacts) bool {
 	return false
 }
 
+// exportsChanged compares multisets of (Kind, Name, Signature) so same-file types/classes
+// sharing a method name never collide!
 func exportsChanged(bf, hf *astcore.FileFacts) bool {
 	if bf == nil || hf == nil {
 		return true
 	}
-	baseExp := make(map[string]string)
+	sigKey := func(s astcore.SymbolDecl) string {
+		return s.Kind + "\x00" + s.Name + "\x00" + s.Signature
+	}
+	baseCounts := make(map[string]int)
 	for _, s := range bf.Symbols {
 		if s.Exported {
-			baseExp[s.Kind+":"+s.Name] = s.Signature
+			baseCounts[sigKey(s)]++
 		}
 	}
-	headExp := make(map[string]string)
+	headCounts := make(map[string]int)
 	for _, s := range hf.Symbols {
 		if s.Exported {
-			headExp[s.Kind+":"+s.Name] = s.Signature
+			headCounts[sigKey(s)]++
 		}
 	}
-	if len(baseExp) != len(headExp) {
+	if len(baseCounts) != len(headCounts) {
 		return true
 	}
-	for k, v := range baseExp {
-		if headExp[k] != v {
+	for k, v := range baseCounts {
+		if headCounts[k] != v {
 			return true
 		}
 	}
 	return false
-}
-
-// containsIdentifier checks whether needle appears in text on non-identifier boundaries
-// (so "auth" does NOT match "author" or "reauth").
-func containsIdentifier(text, needle string) bool {
-	if needle == "" {
-		return false
-	}
-	isIdentChar := func(r rune) bool {
-		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
-	}
-	start := 0
-	for {
-		idx := strings.Index(text[start:], needle)
-		if idx < 0 {
-			return false
-		}
-		abs := start + idx
-		leftOK := abs == 0 || !isIdentChar(rune(text[abs-1]))
-		rightPos := abs + len(needle)
-		rightOK := rightPos >= len(text) || !isIdentChar(rune(text[rightPos]))
-		if leftOK && rightOK {
-			return true
-		}
-		start = abs + len(needle)
-	}
 }
 
 func slug(s string) string {

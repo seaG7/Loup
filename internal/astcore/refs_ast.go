@@ -1,0 +1,716 @@
+package astcore
+
+import (
+	"go/ast"
+	"go/token"
+	"path"
+	"regexp"
+	"strings"
+
+	gts "github.com/odvcencio/gotreesitter"
+)
+
+const maxCachedRefsPerFile = 256
+
+var (
+	tsNamedImportRe = regexp.MustCompile(`(?s)\{([^}]*)\}`)
+	tsStarAsRe      = regexp.MustCompile(`\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	tsDefaultImpRe  = regexp.MustCompile(`^import\s+(?:type\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|from\b)`)
+	pyFromImportRe  = regexp.MustCompile(`^from\s+\S+\s+import\s+(.+)$`)
+	pyDirectImpRe   = regexp.MustCompile(`^import\s+(.+)$`)
+)
+
+// extractGoASTRefsAndMeta performs a single-pass go/ast walk over an already-parsed Go file to populate:
+// - ImportSpec.Bindings (package alias/default basename)
+// - Compact AST SymbolRef list (calls, qualified selectors, type refs, embedded structs, callback values)
+// - SymbolDecl metadata (ParentSym for methods, DocSummary for exports, Deprecated, ParamCount, BranchCount).
+func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFacts) {
+	if file == nil || facts == nil {
+		return
+	}
+	// 1. Populate ImportSpec.Bindings for Go imports
+	for i := range facts.Imports {
+		imp := &facts.Imports[i]
+		local := imp.Alias
+		if local == "" {
+			local = path.Base(imp.Target)
+		}
+		if local != "" && local != "_" && local != "." {
+			imp.Bindings = []ImportBinding{{
+				LocalName:    local,
+				ImportedName: path.Base(imp.Target),
+				IsNamespace:  true,
+			}}
+		}
+	}
+
+	// Build line-range lookup for EnclosingSymIdx + attach DocSummary/Deprecated/ParentSym/ParamCount/BranchCount
+	symByStart := make(map[int]int, len(facts.Symbols))
+	for i, s := range facts.Symbols {
+		symByStart[s.StartLine] = i
+		if dot := strings.IndexByte(s.Name, '.'); dot > 0 && s.Kind == "method" {
+			facts.Symbols[i].ParentSym = s.Name[:dot]
+		}
+	}
+
+	var rawRefs []SymbolRef
+	appendRef := func(ref SymbolRef) {
+		if ref.Name == "" || isGoBuiltinOrTrivial(ref.Name) {
+			return
+		}
+		rawRefs = append(rawRefs, ref)
+	}
+
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			sl := fset.Position(d.Pos()).Line
+			symIdx := int16(-1)
+			if idx, ok := symByStart[sl]; ok {
+				symIdx = int16(idx)
+				if d.Doc != nil {
+					docTxt := d.Doc.Text()
+					if facts.Symbols[idx].Exported {
+						facts.Symbols[idx].DocSummary = firstDocSentence(docTxt, 120)
+					}
+					if strings.Contains(docTxt, "Deprecated:") {
+						facts.Symbols[idx].Deprecated = true
+					}
+				}
+				if d.Type != nil && d.Type.Params != nil {
+					facts.Symbols[idx].ParamCount = countGoFieldList(d.Type.Params)
+				}
+				if d.Body != nil {
+					facts.Symbols[idx].BranchCount = countGoBranches(d.Body)
+				}
+			}
+			// Extract signature type refs (params & results)
+			if d.Type != nil {
+				collectGoTypeRefs(fset, d.Type, symIdx, appendRef)
+			}
+			if d.Body != nil {
+				collectGoBodyRefs(fset, d.Body, symIdx, appendRef)
+			}
+
+		case *ast.GenDecl:
+			genDoc := ""
+			if d.Doc != nil {
+				genDoc = d.Doc.Text()
+			}
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					sl := fset.Position(s.Pos()).Line
+					symIdx := int16(-1)
+					if idx, ok := symByStart[sl]; ok {
+						symIdx = int16(idx)
+						docTxt := genDoc
+						if s.Doc != nil {
+							docTxt = s.Doc.Text()
+						}
+						if docTxt != "" {
+							if facts.Symbols[idx].Exported {
+								facts.Symbols[idx].DocSummary = firstDocSentence(docTxt, 120)
+							}
+							if strings.Contains(docTxt, "Deprecated:") {
+								facts.Symbols[idx].Deprecated = true
+							}
+						}
+					}
+					// Embedded struct / interface composition -> `extends`
+					switch t := s.Type.(type) {
+					case *ast.StructType:
+						if t.Fields != nil {
+							for _, fld := range t.Fields.List {
+								if len(fld.Names) == 0 {
+									q, n := goExprQualName(fld.Type)
+									if n != "" {
+										appendRef(SymbolRef{Name: n, Qualifier: q, Kind: "extends", EnclosingSymIdx: symIdx, Line: fset.Position(fld.Pos()).Line})
+									}
+								} else {
+									collectGoTypeRefs(fset, fld.Type, symIdx, appendRef)
+								}
+							}
+						}
+					case *ast.InterfaceType:
+						if t.Methods != nil {
+							for _, m := range t.Methods.List {
+								if len(m.Names) == 0 {
+									q, n := goExprQualName(m.Type)
+									if n != "" {
+										appendRef(SymbolRef{Name: n, Qualifier: q, Kind: "extends", EnclosingSymIdx: symIdx, Line: fset.Position(m.Pos()).Line})
+									}
+								}
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					for _, v := range s.Values {
+						collectGoBodyRefs(fset, v, -1, appendRef)
+					}
+				}
+			}
+		}
+	}
+
+	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func collectGoTypeRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit func(SymbolRef)) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok && x.Sel != nil {
+				emit(SymbolRef{Name: x.Sel.Name, Qualifier: id.Name, Kind: "type", EnclosingSymIdx: symIdx, Line: fset.Position(x.Pos()).Line})
+				return false
+			}
+		case *ast.Ident:
+			if len(x.Name) >= 2 && x.Name[0] >= 'A' && x.Name[0] <= 'Z' {
+				emit(SymbolRef{Name: x.Name, Kind: "type", EnclosingSymIdx: symIdx, Line: fset.Position(x.Pos()).Line})
+			}
+		}
+		return true
+	})
+}
+
+func collectGoBodyRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit func(SymbolRef)) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			ln := fset.Position(x.Pos()).Line
+			hasSpread := x.Ellipsis.IsValid()
+			argCount := len(x.Args)
+			switch fn := x.Fun.(type) {
+			case *ast.SelectorExpr:
+				q := ""
+				if id, ok := fn.X.(*ast.Ident); ok {
+					q = id.Name
+				}
+				emit(SymbolRef{Name: fn.Sel.Name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
+			case *ast.Ident:
+				emit(SymbolRef{Name: fn.Name, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
+			case *ast.IndexExpr:
+				q, name := goExprQualName(fn.X)
+				if name != "" {
+					emit(SymbolRef{Name: name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
+				}
+			case *ast.IndexListExpr:
+				q, name := goExprQualName(fn.X)
+				if name != "" {
+					emit(SymbolRef{Name: name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
+				}
+			}
+			// Also capture callback function values passed as arguments (e.g. `router.Get("/x", myHandler)`)!
+			for _, arg := range x.Args {
+				switch a := arg.(type) {
+				case *ast.SelectorExpr:
+					if id, ok := a.X.(*ast.Ident); ok && a.Sel != nil && ast.IsExported(a.Sel.Name) {
+						emit(SymbolRef{Name: a.Sel.Name, Qualifier: id.Name, Kind: "value", EnclosingSymIdx: symIdx, Line: fset.Position(a.Pos()).Line})
+					}
+				case *ast.Ident:
+					if len(a.Name) >= 3 && ast.IsExported(a.Name) {
+						emit(SymbolRef{Name: a.Name, Kind: "value", EnclosingSymIdx: symIdx, Line: fset.Position(a.Pos()).Line})
+					}
+				}
+			}
+		case *ast.CompositeLit:
+			if x.Type != nil {
+				q, name := goExprQualName(x.Type)
+				if name != "" {
+					emit(SymbolRef{Name: name, Qualifier: q, Kind: "type", EnclosingSymIdx: symIdx, Line: fset.Position(x.Pos()).Line})
+				}
+			}
+		}
+		return true
+	})
+}
+
+func goExprQualName(expr ast.Expr) (qual, name string) {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return goExprQualName(t.X)
+	case *ast.SelectorExpr:
+		if id, ok := t.X.(*ast.Ident); ok && t.Sel != nil {
+			return id.Name, t.Sel.Name
+		}
+	case *ast.Ident:
+		return "", t.Name
+	}
+	return "", ""
+}
+
+func countGoFieldList(fl *ast.FieldList) int {
+	if fl == nil {
+		return 0
+	}
+	total := 0
+	for _, f := range fl.List {
+		if len(f.Names) == 0 {
+			total++
+		} else {
+			total += len(f.Names)
+		}
+	}
+	return total
+}
+
+func countGoBranches(body *ast.BlockStmt) int {
+	branches := 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.CaseClause, *ast.CommClause:
+			branches++
+		}
+		return true
+	})
+	return branches
+}
+
+// extractTSASTRefs walks a TS/JS/TSX gotreesitter CST once to capture call/new/extends/implements refs
+// and ParentSym class containment without relying on line regexes.
+func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
+	if root == nil || lang == nil || facts == nil {
+		return
+	}
+	var rawRefs []SymbolRef
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		k := node.Type(lang)
+		ln := int(node.StartPoint().Row) + 1
+		switch k {
+		case "call_expression", "new_expression":
+			fnNode := node.ChildByFieldName("function", lang)
+			if fnNode == nil && k == "new_expression" {
+				fnNode = node.ChildByFieldName("constructor", lang)
+			}
+			if fnNode == nil {
+				return gts.WalkContinue
+			}
+			q, name := tsCalleeQualName(fnNode, lang, src)
+			if name != "" {
+				argCount, hasSpread := tsArgsInfo(node.ChildByFieldName("arguments", lang), lang)
+				rawRefs = append(rawRefs, SymbolRef{
+					Name:            name,
+					Qualifier:       q,
+					Kind:            "call",
+					EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+					Line:            ln,
+					ArgCount:        argCount,
+					HasSpread:       hasSpread,
+				})
+			}
+		case "extends_clause", "implements_clause":
+			refKind := "extends"
+			if k == "implements_clause" {
+				refKind = "implements"
+			}
+			symIdx := findEnclosingSymIdx(facts.Symbols, ln)
+			for _, ch := range node.Children() {
+				ck := ch.Type(lang)
+				if ck == "identifier" || ck == "type_identifier" {
+					rawRefs = append(rawRefs, SymbolRef{Name: ch.Text(src), Kind: refKind, EnclosingSymIdx: symIdx, Line: ln})
+				}
+			}
+		case "method_definition":
+			if parent := findAncestorClass(node, lang, src); parent != "" {
+				for i := range facts.Symbols {
+					if facts.Symbols[i].StartLine == ln && facts.Symbols[i].ParentSym == "" {
+						facts.Symbols[i].ParentSym = parent
+						break
+					}
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func tsCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, name string) {
+	switch fnNode.Type(lang) {
+	case "identifier":
+		return "", fnNode.Text(src)
+	case "member_expression":
+		obj := fnNode.ChildByFieldName("object", lang)
+		prop := fnNode.ChildByFieldName("property", lang)
+		if prop != nil {
+			if obj != nil && obj.Type(lang) == "identifier" {
+				return obj.Text(src), prop.Text(src)
+			}
+			return "", prop.Text(src)
+		}
+	}
+	return "", ""
+}
+
+func tsArgsInfo(argsNode *gts.Node, lang *gts.Language) (count int, hasSpread bool) {
+	if argsNode == nil {
+		return 0, false
+	}
+	for _, ch := range argsNode.Children() {
+		if !ch.IsNamed() {
+			continue
+		}
+		if ch.Type(lang) == "spread_element" {
+			hasSpread = true
+		}
+		count++
+	}
+	return count, hasSpread
+}
+
+func findAncestorClass(node *gts.Node, lang *gts.Language, src []byte) string {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "class_declaration" || cur.Type(lang) == "class" {
+			if nm := cur.ChildByFieldName("name", lang); nm != nil {
+				return nm.Text(src)
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// parseTSImportBindings extracts named, default, namespace, and re-export bindings from a TS/JS import/export statement.
+func parseTSImportBindings(stmt string) []ImportBinding {
+	t := strings.TrimSpace(stmt)
+	isReExport := strings.HasPrefix(t, "export ")
+	var out []ImportBinding
+	if m := tsStarAsRe.FindStringSubmatch(t); m != nil {
+		out = append(out, ImportBinding{LocalName: m[1], ImportedName: "*", IsNamespace: true, IsReExport: isReExport})
+	} else if isReExport && strings.HasPrefix(t, "export *") {
+		out = append(out, ImportBinding{ImportedName: "*", IsNamespace: true, IsReExport: true})
+	}
+	if !isReExport {
+		if m := tsDefaultImpRe.FindStringSubmatch(t); m != nil && m[1] != "type" {
+			out = append(out, ImportBinding{LocalName: m[1], ImportedName: "default", IsDefault: true})
+		}
+	}
+	if m := tsNamedImportRe.FindStringSubmatch(t); m != nil {
+		for part := range strings.SplitSeq(m[1], ",") {
+			p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "type "))
+			if p == "" {
+				continue
+			}
+			if lhs, rhs, ok := strings.Cut(p, " as "); ok {
+				out = append(out, ImportBinding{
+					LocalName:    strings.TrimSpace(rhs),
+					ImportedName: strings.TrimSpace(lhs),
+					IsReExport:   isReExport,
+				})
+			} else {
+				out = append(out, ImportBinding{LocalName: p, ImportedName: p, IsReExport: isReExport})
+			}
+		}
+	}
+	return out
+}
+
+// parsePyImportBindings parses `from mod import a as b, c` and `import mod as m`.
+func parsePyImportBindings(stmt string) []ImportBinding {
+	t := strings.TrimSpace(strings.ReplaceAll(stmt, "\n", " "))
+	var out []ImportBinding
+	if m := pyFromImportRe.FindStringSubmatch(t); m != nil {
+		rhs := strings.Trim(strings.TrimSpace(m[1]), "()")
+		for part := range strings.SplitSeq(rhs, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if p == "*" {
+				out = append(out, ImportBinding{ImportedName: "*", IsNamespace: true})
+				continue
+			}
+			if orig, alias, ok := strings.Cut(p, " as "); ok {
+				out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig)})
+			} else {
+				out = append(out, ImportBinding{LocalName: p, ImportedName: p})
+			}
+		}
+		return out
+	}
+	if m := pyDirectImpRe.FindStringSubmatch(t); m != nil {
+		for part := range strings.SplitSeq(m[1], ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if orig, alias, ok := strings.Cut(p, " as "); ok {
+				out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig), IsNamespace: true})
+			} else {
+				base := p
+				if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
+					base = base[dot+1:]
+				}
+				out = append(out, ImportBinding{LocalName: base, ImportedName: p, IsNamespace: true})
+			}
+		}
+	}
+	return out
+}
+
+// parseRustImportBindings parses `use a::b::{c as d, e};` and `pub use ...;`.
+func parseRustImportBindings(stmt string) []ImportBinding {
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
+	isReExport := strings.HasPrefix(t, "pub ")
+	idx := strings.Index(t, "use ")
+	if idx < 0 {
+		return nil
+	}
+	body := strings.TrimSpace(t[idx+4:])
+	var out []ImportBinding
+	if open := strings.IndexByte(body, '{'); open >= 0 {
+		if closeIdx := strings.IndexByte(body[open+1:], '}'); closeIdx >= 0 {
+			for part := range strings.SplitSeq(body[open+1:open+1+closeIdx], ",") {
+				p := strings.TrimSpace(part)
+				if p == "" || p == "self" {
+					continue
+				}
+				if orig, alias, ok := strings.Cut(p, " as "); ok {
+					out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig), IsReExport: isReExport})
+				} else {
+					out = append(out, ImportBinding{LocalName: p, ImportedName: p, IsReExport: isReExport})
+				}
+			}
+			return out
+		}
+	}
+	if orig, alias, ok := strings.Cut(body, " as "); ok {
+		seg := orig
+		if col := strings.LastIndex(seg, "::"); col >= 0 {
+			seg = seg[col+2:]
+		}
+		out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(seg), IsReExport: isReExport})
+	} else if col := strings.LastIndex(body, "::"); col >= 0 {
+		seg := strings.TrimSpace(body[col+2:])
+		if seg != "" {
+			out = append(out, ImportBinding{LocalName: seg, ImportedName: seg, IsNamespace: seg == "*", IsReExport: isReExport})
+		}
+	}
+	return out
+}
+
+func rustBindingFromExpanded(expanded string, isReExport bool) (ImportBinding, bool) {
+	item := strings.TrimSpace(expanded)
+	if item == "" {
+		return ImportBinding{}, false
+	}
+	if left, alias, hasAs := strings.Cut(item, " as "); hasAs {
+		imp := strings.TrimSpace(left)
+		if idx := strings.LastIndex(imp, "::"); idx >= 0 {
+			imp = imp[idx+2:]
+		}
+		al := strings.TrimSpace(alias)
+		if al != "" && al != "_" {
+			return ImportBinding{LocalName: al, ImportedName: imp, IsReExport: isReExport}, true
+		}
+		return ImportBinding{}, false
+	}
+	seg := item
+	if idx := strings.LastIndex(seg, "::"); idx >= 0 {
+		seg = seg[idx+2:]
+	}
+	seg = strings.TrimSpace(seg)
+	if seg == "" || seg == "self" || strings.ContainsAny(seg, "{}") {
+		return ImportBinding{}, false
+	}
+	return ImportBinding{LocalName: seg, ImportedName: seg, IsNamespace: seg == "*", IsReExport: isReExport}, true
+}
+
+// enrichRefsAndMeta finalizes FileFacts for ALL languages:
+// - populates Python/Rust import bindings when absent
+// - bridges SymbolDecl.CallSites into compact FileFacts.Refs for languages without dedicated AST ref walkers
+// - extracts leading DocSummary / Deprecated / ParamCount / BranchCount fallback from source lines.
+func enrichRefsAndMeta(facts *FileFacts, src []byte) {
+	if facts == nil || len(src) == 0 {
+		return
+	}
+	lines := strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n")
+
+	// 1. Populate Python/Rust bindings if not yet populated (fallback for custom/legacy inputs)
+	if facts.Lang == LangPython || facts.Lang == LangRust {
+		for i := range facts.Imports {
+			if len(facts.Imports[i].Bindings) > 0 {
+				continue
+			}
+			if facts.Lang == LangPython {
+				facts.Imports[i].Bindings = parsePyImportBindings(facts.Imports[i].Target)
+			} else if b, ok := rustBindingFromExpanded(facts.Imports[i].Target, false); ok {
+				facts.Imports[i].Bindings = []ImportBinding{b}
+			}
+		}
+	}
+
+	// 2. Enrich symbol DocSummary, Deprecated, ParamCount, BranchCount when not already set by Go AST
+	for i := range facts.Symbols {
+		s := &facts.Symbols[i]
+		// Go AST already computes exact ParamCount (including 0-arg methods where receiver would confuse regex!)
+		if facts.Lang != LangGo && s.ParamCount == 0 && IsFuncOrMethodKind(s.Kind) && s.Signature != "" {
+			s.ParamCount = inferParamCountFromSig(s.Signature)
+		}
+		if s.BranchCount == 0 && s.CognitiveComplexity > 0 {
+			s.BranchCount = max(1, s.CognitiveComplexity/2)
+		}
+		if s.StartLine > 1 && s.StartLine <= len(lines) && (s.DocSummary == "" || !s.Deprecated) {
+			doc := extractLeadingCommentBlock(lines, s.StartLine-1)
+			if doc != "" {
+				if s.Exported && s.DocSummary == "" {
+					s.DocSummary = firstDocSentence(doc, 120)
+				}
+				low := strings.ToLower(doc)
+				if strings.Contains(low, "@deprecated") || strings.Contains(low, "deprecated:") || strings.Contains(low, "#[deprecated") {
+					s.Deprecated = true
+				}
+			}
+		}
+	}
+
+	// 3. Bridge CallSites into compact SymbolRef when AST refs weren't populated (e.g. Python/Rust/custom)
+	if len(facts.Refs) == 0 {
+		var bridged []SymbolRef
+		for idx, s := range facts.Symbols {
+			for _, cs := range s.CallSites {
+				if cs.Callee == "" {
+					continue
+				}
+				bridged = append(bridged, SymbolRef{
+					Name:            cs.Callee,
+					Qualifier:       cs.Qualifier,
+					Kind:            "call",
+					EnclosingSymIdx: int16(idx),
+					Line:            cs.Line,
+					ArgCount:        cs.ArgCount,
+					HasSpread:       cs.HasSpread,
+				})
+			}
+		}
+		if len(bridged) > 0 {
+			facts.Refs = compactSymbolRefs(bridged)
+		}
+	} else {
+		facts.Refs = compactSymbolRefs(facts.Refs)
+	}
+}
+
+func findEnclosingSymIdx(syms []SymbolDecl, line int) int16 {
+	bestIdx := int16(-1)
+	bestSpan := int(1e9)
+	for i, s := range syms {
+		if line >= s.StartLine && line <= s.EndLine {
+			span := s.EndLine - s.StartLine
+			if span < bestSpan {
+				bestSpan = span
+				bestIdx = int16(i)
+			}
+		}
+	}
+	return bestIdx
+}
+
+func compactSymbolRefs(refs []SymbolRef) []SymbolRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	type refKey struct {
+		name string
+		qual string
+		kind string
+		enc  int16
+	}
+	seen := make(map[refKey]bool, min(len(refs), maxCachedRefsPerFile))
+	out := make([]SymbolRef, 0, min(len(refs), maxCachedRefsPerFile))
+	for _, r := range refs {
+		if r.Name == "" || len(r.Name) > 96 {
+			continue
+		}
+		k := refKey{name: r.Name, qual: r.Qualifier, kind: r.Kind, enc: r.EnclosingSymIdx}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, r)
+		if len(out) >= maxCachedRefsPerFile {
+			break
+		}
+	}
+	return out
+}
+
+func extractLeadingCommentBlock(lines []string, idx int) string {
+	var collected []string
+	for j := idx - 1; j >= 0 && idx-j <= 6; j-- {
+		t := strings.TrimSpace(lines[j])
+		if t == "" {
+			if len(collected) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*/") {
+			c := strings.TrimSpace(strings.TrimLeft(t, "/*# "))
+			c = strings.TrimSpace(strings.TrimSuffix(c, "*/"))
+			if c != "" && !strings.HasPrefix(strings.ToLower(c), "loup:") {
+				collected = append([]string{c}, collected...)
+			}
+			continue
+		}
+		break
+	}
+	return strings.Join(collected, " ")
+}
+
+func firstDocSentence(doc string, maxRunes int) string {
+	s := strings.Join(strings.Fields(doc), " ")
+	if s == "" {
+		return ""
+	}
+	if dot := strings.Index(s, ". "); dot > 8 && dot < maxRunes {
+		s = s[:dot+1]
+	}
+	runes := []rune(s)
+	if len(runes) > maxRunes && maxRunes > 3 {
+		return string(runes[:maxRunes-3]) + "..."
+	}
+	return s
+}
+
+func inferParamCountFromSig(sig string) int {
+	open := strings.IndexByte(sig, '(')
+	if open < 0 {
+		return 0
+	}
+	closeIdx := strings.IndexByte(sig[open+1:], ')')
+	if closeIdx <= 0 {
+		return 0
+	}
+	inner := strings.TrimSpace(sig[open+1 : open+1+closeIdx])
+	if inner == "" || inner == "self" || inner == "&self" || inner == "&mut self" {
+		return 0
+	}
+	depth := 0
+	commas := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '(', '[', '<', '{':
+			depth++
+		case ')', ']', '>', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				commas++
+			}
+		}
+	}
+	return commas + 1
+}
+
+func isGoBuiltinOrTrivial(name string) bool {
+	switch name {
+	case "len", "cap", "make", "new", "append", "copy", "delete", "close", "panic", "recover",
+		"min", "max", "clear", "print", "println", "error", "string", "int", "int64", "uint32",
+		"float64", "bool", "byte", "rune", "any", "true", "false", "nil":
+		return true
+	}
+	return false
+}

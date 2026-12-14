@@ -2,15 +2,9 @@ package graph
 
 import (
 	"cmp"
-	"encoding/json"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/pelletier/go-toml/v2"
-	"golang.org/x/mod/modfile"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -22,8 +16,17 @@ type goModuleEntry struct {
 }
 
 type tsPathRule struct {
-	prefix  string
-	targets []string
+	prefix     string
+	suffix     string
+	scopeDir   string // POSIX dir of files this tsconfig governs ("" for root)
+	resolveDir string // POSIX dir relative to which targets resolve (defining tsconfig dir + baseUrl)
+	targets    []string
+}
+
+type tsWorkspacePkg struct {
+	dir     string            // POSIX relative package dir (e.g. "packages/auth")
+	entry   string            // optional explicit main/module/exports["."] entry relative to dir
+	exports map[string]string // optional package.json "exports" subpath map (e.g. "./auth" -> "src/auth.ts")
 }
 
 type langDirKey struct {
@@ -59,19 +62,22 @@ type depResolver struct {
 	pkgByLang  map[langDirKey][]uint32
 	bySuffix   map[langSuffixKey][]uint32
 	byDirSuf   map[langSuffixKey][]uint32
-	goModules  []goModuleEntry
-	tsBaseURL  string
-	tsPaths    []tsPathRule
-	rustCrates map[string]string // crate_name -> src dir (POSIX)
+	goModules       []goModuleEntry
+	tsBaseURL       string
+	tsPaths         []tsPathRule
+	tsWorkspaces    map[string]tsWorkspacePkg // npm workspace pkg name -> package dir/entry
+	tsWorkspaceKeys []string                  // sorted longest-first for deterministic prefix resolution
+	rustCrates      map[string]string         // crate_name -> src dir (POSIX)
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
 	r := &depResolver{
-		byFile:     byFile,
-		pkgByLang:  make(map[langDirKey][]uint32, len(files)),
-		bySuffix:   make(map[langSuffixKey][]uint32, len(files)*4),
-		byDirSuf:   make(map[langSuffixKey][]uint32, len(files)*2),
-		rustCrates: make(map[string]string),
+		byFile:       byFile,
+		pkgByLang:    make(map[langDirKey][]uint32, len(files)),
+		bySuffix:     make(map[langSuffixKey][]uint32, len(files)*4),
+		byDirSuf:     make(map[langSuffixKey][]uint32, len(files)*2),
+		tsWorkspaces: make(map[string]tsWorkspacePkg),
+		rustCrates:   make(map[string]string),
 	}
 
 	for _, f := range files {
@@ -100,6 +106,16 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 	if repoRoot != "" {
 		r.goModules = discoverGoModules(repoRoot)
 		r.tsBaseURL, r.tsPaths = readTSConfigPaths(repoRoot)
+		r.tsWorkspaces = discoverJSWorkspaces(repoRoot)
+		for k := range r.tsWorkspaces {
+			r.tsWorkspaceKeys = append(r.tsWorkspaceKeys, k)
+		}
+		slices.SortFunc(r.tsWorkspaceKeys, func(a, b string) int {
+			if c := cmp.Compare(len(b), len(a)); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
 		r.rustCrates = discoverRustCrates(repoRoot)
 	}
 	return r
@@ -200,16 +216,76 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 	if strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") {
 		return tryBase(path.Join(path.Dir(fromFile), target))
 	}
-	for _, rule := range r.tsPaths {
-		if after, ok := strings.CutPrefix(target, rule.prefix); ok {
-			for _, mapped := range rule.targets {
-				cand := mapped + after
-				if r.tsBaseURL != "" && r.tsBaseURL != "." {
-					cand = path.Join(r.tsBaseURL, cand)
+	// Monorepo workspace packages (`@acme/auth`, `@acme/auth/tokens`): exact match first, then deterministic longest-prefix!
+	if ws, exact := r.tsWorkspaces[target]; exact {
+		if ws.entry != "" {
+			if ids, found := tryBase(path.Join(ws.dir, ws.entry)); found {
+				return ids, true
+			}
+		}
+		for _, cand := range []string{"src/index", "index", "src/main", "lib/index"} {
+			if ids, found := tryBase(path.Join(ws.dir, cand)); found {
+				return ids, true
+			}
+		}
+	}
+	for _, pkgName := range r.tsWorkspaceKeys {
+		ws := r.tsWorkspaces[pkgName]
+		if sub, ok := strings.CutPrefix(target, pkgName+"/"); ok && sub != "" {
+			if expTarget, ok := ws.exports["./"+sub]; ok && expTarget != "" {
+				if ids, found := tryBase(path.Join(ws.dir, expTarget)); found {
+					return ids, true
 				}
+			}
+			for expKey, expVal := range ws.exports {
+				if pre, suf, hasWild := strings.Cut(expKey, "*"); hasWild {
+					subKey := "./" + sub
+					if strings.HasPrefix(subKey, pre) && strings.HasSuffix(subKey, suf) {
+						mid := strings.TrimSuffix(strings.TrimPrefix(subKey, pre), suf)
+						mapped := strings.Replace(expVal, "*", mid, 1)
+						if ids, found := tryBase(path.Join(ws.dir, mapped)); found {
+							return ids, true
+						}
+					}
+				}
+			}
+			for _, cand := range []string{path.Join(ws.dir, "src", sub), path.Join(ws.dir, sub)} {
 				if ids, found := tryBase(cand); found {
 					return ids, true
 				}
+			}
+		}
+	}
+	// tsconfig paths (supports root, extends, per-app/package tsconfigs, and mid-path wildcards like `@app/*/utils`!)
+	for _, rule := range r.tsPaths {
+		if rule.scopeDir != "" && !strings.HasPrefix(fromFile, rule.scopeDir+"/") {
+			continue
+		}
+		after, ok := strings.CutPrefix(target, rule.prefix)
+		if !ok {
+			continue
+		}
+		if rule.suffix != "" {
+			mid, sOk := strings.CutSuffix(after, rule.suffix)
+			if !sOk {
+				continue
+			}
+			after = mid
+		}
+		for _, mapped := range rule.targets {
+			var cand string
+			if strings.ContainsRune(mapped, '*') {
+				cand = strings.Replace(mapped, "*", after, 1)
+			} else {
+				cand = mapped + after
+			}
+			if rule.resolveDir != "" {
+				cand = path.Join(rule.resolveDir, cand)
+			} else if r.tsBaseURL != "" && r.tsBaseURL != "." {
+				cand = path.Join(r.tsBaseURL, cand)
+			}
+			if ids, found := tryBase(cand); found {
+				return ids, true
 			}
 		}
 	}
@@ -222,22 +298,55 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 }
 
 func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
-	fields := strings.Fields(target)
-	if len(fields) == 0 {
+	// Strip inline `#` comments per line FIRST so `# import x` never hijacks `importIdx`!
+	var noComments strings.Builder
+	for line := range strings.SplitSeq(target, "\n") {
+		if hash := strings.IndexByte(line, '#'); hash >= 0 {
+			line = line[:hash]
+		}
+		noComments.WriteString(line)
+		noComments.WriteByte(' ')
+	}
+	cleaned := strings.NewReplacer("(", " ", ")", " ", "\r", " ", "\t", " ").Replace(noComments.String())
+	rawFields := strings.Fields(cleaned)
+	if len(rawFields) == 0 {
 		return nil, false
+	}
+	// Normalize valid Python syntax `from ..import foo` (no space between dots and `import`)!
+	fields := make([]string, 0, len(rawFields)+1)
+	for _, rf := range rawFields {
+		if strings.HasPrefix(rf, ".") && strings.HasSuffix(rf, "import") && isAllDots(strings.TrimSuffix(rf, "import")) {
+			fields = append(fields, strings.TrimSuffix(rf, "import"), "import")
+		} else {
+			fields = append(fields, rf)
+		}
 	}
 	pyPkg := func(dir string) []uint32 {
 		return r.pkgByLang[langDirKey{family: "python", dir: dir}]
 	}
 
-	if fields[0] == "." && len(fields) >= 3 && fields[1] == "import" {
-		dir := path.Dir(fromFile)
-		var out []uint32
-		for _, tok := range fields[2:] {
-			name := strings.TrimRight(tok, ",")
-			if name == "" || name == "as" {
-				break
+	// Extract `from <mod> import <names...>` parts cleanly
+	importIdx := slices.Index(fields, "import")
+	var importedNames []string
+	if importIdx >= 0 && importIdx+1 < len(fields) {
+		for i := importIdx + 1; i < len(fields); i++ {
+			tok := strings.TrimRight(fields[i], ",")
+			if tok == "" || tok == "*" {
+				continue
 			}
+			if tok == "as" {
+				i++ // skip alias identifier
+				continue
+			}
+			importedNames = append(importedNames, tok)
+		}
+	}
+
+	// Relative bare-dot imports: `from . import foo, bar` / `from .. import baz` / `from . import CONST`
+	if importIdx == 1 && isAllDots(fields[0]) && len(importedNames) > 0 {
+		dir := stepUpDir(path.Dir(fromFile), len(fields[0])-1)
+		var out []uint32
+		for _, name := range importedNames {
 			cand := path.Clean(path.Join(dir, name))
 			if id, ok := r.byFile[cand+".py"]; ok {
 				out = append(out, id)
@@ -245,13 +354,25 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				out = append(out, ids...)
 			}
 		}
+		if len(out) == 0 {
+			if id, ok := r.byFile[path.Clean(path.Join(dir, "__init__.py"))]; ok {
+				out = append(out, id)
+			}
+		}
 		return out, len(out) > 0
 	}
 
+	modTokens := fields
+	if importIdx > 0 {
+		modTokens = fields[:importIdx]
+	}
+
 	var out []uint32
-	for _, rawTok := range fields {
-		if rawTok == "import" || rawTok == "as" {
-			break
+	for i := 0; i < len(modTokens); i++ {
+		rawTok := modTokens[i]
+		if rawTok == "as" {
+			i++ // skip alias in `import a as x, b` instead of dropping `b`!
+			continue
 		}
 		tok := strings.TrimRight(rawTok, ",")
 		if tok == "" {
@@ -262,12 +383,22 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 			for dots < len(tok) && tok[dots] == '.' {
 				dots++
 			}
-			dir := path.Dir(fromFile)
-			for range dots - 1 {
-				dir = path.Dir(dir)
-			}
+			dir := stepUpDir(path.Dir(fromFile), dots-1)
 			rest := strings.ReplaceAll(tok[dots:], ".", "/")
 			cand := path.Clean(path.Join(dir, rest))
+			// Prefer exact submodule files (`from .sub import mod_b` -> `<dir>/sub/mod_b.py`) before whole package!
+			if len(importedNames) > 0 && rest != "" {
+				matchedSub := false
+				for _, nm := range importedNames {
+					if id, ok := r.byFile[path.Join(cand, nm)+".py"]; ok {
+						out = append(out, id)
+						matchedSub = true
+					}
+				}
+				if matchedSub {
+					continue
+				}
+			}
 			if id, ok := r.byFile[cand+".py"]; ok {
 				out = append(out, id)
 				continue
@@ -276,9 +407,22 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				out = append(out, ids...)
 				continue
 			}
+			continue
 		}
 		clean := strings.ReplaceAll(tok, ".", "/")
 		for _, prefix := range []string{"", "src/"} {
+			if len(importedNames) > 0 {
+				matchedSub := false
+				for _, nm := range importedNames {
+					if id, ok := r.byFile[prefix+clean+"/"+nm+".py"]; ok {
+						out = append(out, id)
+						matchedSub = true
+					}
+				}
+				if matchedSub {
+					break
+				}
+			}
 			if id, ok := r.byFile[prefix+clean+".py"]; ok {
 				out = append(out, id)
 				break
@@ -290,6 +434,31 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 		}
 	}
 	return out, len(out) > 0
+}
+
+func isAllDots(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func stepUpDir(dir string, levels int) string {
+	for range levels {
+		if dir == "." || dir == "" {
+			return ""
+		}
+		dir = path.Dir(dir)
+	}
+	if dir == "." {
+		return ""
+	}
+	return dir
 }
 
 func (r *depResolver) resolveRust(fromFile, target string) ([]uint32, bool) {
@@ -425,205 +594,154 @@ func findNearestRustSrcDir(relFile string) string {
 	return "src"
 }
 
-func discoverGoModules(repoRoot string) []goModuleEntry {
-	seen := make(map[string]bool)
-	var out []goModuleEntry
-	addMod := func(dir string) {
-		dir = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(dir)), "./")
-		if dir == "." {
-			dir = ""
-		}
-		if seen[dir] {
-			return
-		}
-		p := filepath.Join(repoRoot, filepath.FromSlash(dir), "go.mod")
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return
-		}
-		if mp := modfile.ModulePath(raw); mp != "" {
-			seen[dir] = true
-			out = append(out, goModuleEntry{modPath: mp, dir: dir})
+// HistoricalOverlayBuilder caches manifest/path resolution once so rule backtesting can
+// evaluate historical commits against each commit's ACTUAL parsed imports (not HEAD's graph!).
+type HistoricalOverlayBuilder struct {
+	base     *Graph
+	resolver *depResolver
+}
+
+// NewHistoricalOverlayBuilder prepares a reusable overlay builder from a base Graph.
+func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Parser) *HistoricalOverlayBuilder {
+	if base == nil {
+		base = &Graph{
+			SchemaVersion: model.CacheSchemaVersion,
+			byCanonical:   make(map[string]uint32),
+			byFile:        make(map[string]uint32),
 		}
 	}
-	addMod("")
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, "go.work")); err == nil {
-		if wf, err := modfile.ParseWork("go.work", raw, nil); err == nil {
-			for _, u := range wf.Use {
-				addMod(u.Path)
+	stubs := make([]*astcore.FileFacts, 0, len(base.byFile))
+	for fp := range base.byFile {
+		lang := astcore.LangGo
+		if parser != nil {
+			if l, ok := parser.Supports(fp); ok {
+				lang = l
 			}
 		}
+		stubs = append(stubs, &astcore.FileFacts{Path: fp, Lang: lang})
 	}
-	// Also discover depth-1/2 nested go.mod modules without go.work!
-	if entries, err := os.ReadDir(repoRoot); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == "vendor" || e.Name() == "node_modules" {
-				continue
-			}
-			addMod(e.Name())
-			if subs, sErr := os.ReadDir(filepath.Join(repoRoot, e.Name())); sErr == nil {
-				for _, se := range subs {
-					if se.IsDir() && !strings.HasPrefix(se.Name(), ".") {
-						addMod(e.Name() + "/" + se.Name())
-					}
+	return &HistoricalOverlayBuilder{
+		base:     base,
+		resolver: newDepResolver(repoRoot, stubs, base.byFile),
+	}
+}
+
+// Overlay returns a lightweight Graph copy where files in overrides replace their outgoing
+// EdgeImports with imports resolved from each file's historical FileFacts.
+func (hb *HistoricalOverlayBuilder) Overlay(overrides []*astcore.FileFacts) *Graph {
+	return hb.OverlayWithDeletes(overrides, nil)
+}
+
+// OverlayWithDeletes replaces outgoing EdgeImports for overridden files AND strips outgoing
+// EdgeImports for files deleted in the historical commit so HEAD edges never cause false hits.
+func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.FileFacts, deletedPaths []string) *Graph {
+	if hb == nil || hb.base == nil || (len(overrides) == 0 && len(deletedPaths) == 0) {
+		if hb != nil {
+			return hb.base
+		}
+		return nil
+	}
+	g := &Graph{
+		SchemaVersion: hb.base.SchemaVersion,
+		ModulePath:    hb.base.ModulePath,
+		Nodes:         slices.Clone(hb.base.Nodes),
+		byCanonical:   make(map[string]uint32, len(hb.base.byCanonical)+len(overrides)*2),
+		byFile:        make(map[string]uint32, len(hb.base.byFile)+len(overrides)*2),
+	}
+	for k, v := range hb.base.byCanonical {
+		g.byCanonical[k] = v
+	}
+	for k, v := range hb.base.byFile {
+		g.byFile[k] = v
+	}
+	ensureFileNode := func(fp string) uint32 {
+		if id, ok := g.byFile[fp]; ok {
+			return id
+		}
+		id := g.addNode(model.Node{
+			CanonicalID: "file:" + fp,
+			Kind:        model.NodeFile,
+			Name:        path.Base(fp),
+			File:        fp,
+			Domain:      InferDomain(fp),
+		})
+		g.byFile[fp] = id
+		return id
+	}
+
+	overrideFrom := make(map[uint32]bool, len(overrides)+len(deletedPaths))
+	for _, hf := range overrides {
+		if hf == nil {
+			continue
+		}
+		overrideFrom[ensureFileNode(hf.Path)] = true
+	}
+	for _, dp := range deletedPaths {
+		if id, ok := g.byFile[dp]; ok {
+			overrideFrom[id] = true
+		}
+	}
+
+	g.Edges = make([]model.Edge, 0, len(hb.base.Edges)+len(overrides)*4)
+	seen := make(map[edgeKey]bool, len(hb.base.Edges))
+	for _, e := range hb.base.Edges {
+		if e.Kind == model.EdgeImports && overrideFrom[e.From] {
+			continue
+		}
+		g.Edges = append(g.Edges, e)
+		seen[edgeKey{from: e.From, to: e.To, kind: e.Kind}] = true
+	}
+
+	for _, hf := range overrides {
+		if hf == nil {
+			continue
+		}
+		fromID := ensureFileNode(hf.Path)
+		for _, imp := range hf.Imports {
+			targets, conf := hb.resolver.resolve(hf.Path, hf.Lang, imp.Target)
+			if len(targets) == 0 {
+				if synth := hb.syntheticHistoricalTarget(hf.Path, hf.Lang, imp.Target); synth != "" {
+					targets = []uint32{ensureFileNode(synth)}
+					conf = model.ConfAST
 				}
 			}
+			for _, toID := range targets {
+				if toID == fromID {
+					continue
+				}
+				ek := edgeKey{from: fromID, to: toID, kind: model.EdgeImports}
+				if seen[ek] {
+					continue
+				}
+				seen[ek] = true
+				g.Edges = append(g.Edges, model.Edge{From: fromID, To: toID, Kind: model.EdgeImports, Confidence: conf})
+			}
 		}
 	}
-	// Longest module path first so nested modules win over root module prefix!
-	slices.SortFunc(out, func(a, b goModuleEntry) int {
-		if c := cmp.Compare(len(b.modPath), len(a.modPath)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.modPath, b.modPath)
-	})
-	return out
+	g.buildCSR()
+	return g
 }
 
-func discoverRustCrates(repoRoot string) map[string]string {
-	crates := make(map[string]string)
-	readCrate := func(dir string) {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(dir), "Cargo.toml"))
-		if err != nil {
-			return
-		}
-		var cargo struct {
-			Package struct {
-				Name string `toml:"name"`
-			} `toml:"package"`
-			Workspace struct {
-				Members []string `toml:"members"`
-			} `toml:"workspace"`
-		}
-		if err := toml.Unmarshal(raw, &cargo); err != nil {
-			return
-		}
-		if cargo.Package.Name != "" {
-			name := strings.ReplaceAll(cargo.Package.Name, "-", "_")
-			srcDir := "src"
-			if dir != "" {
-				srcDir = path.Join(dir, "src")
-			}
-			crates[name] = srcDir
-		}
+func (hb *HistoricalOverlayBuilder) syntheticHistoricalTarget(fromFile string, lang astcore.Language, target string) string {
+	if target == "" {
+		return ""
 	}
-	readCrate("")
-	for _, parent := range []string{"crates", "packages", "services", "libs"} {
-		entries, err := os.ReadDir(filepath.Join(repoRoot, parent))
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				readCrate(parent + "/" + e.Name())
+	if lang == astcore.LangGo {
+		for _, m := range hb.resolver.goModules {
+			if after, ok := strings.CutPrefix(target, m.modPath+"/"); ok {
+				relDir := after
+				if m.dir != "" {
+					relDir = path.Join(m.dir, after)
+				}
+				return path.Clean(relDir) + "/historical.go"
 			}
 		}
 	}
-	return crates
-}
-
-func readTSConfigPaths(repoRoot string) (string, []tsPathRule) {
-	raw, err := os.ReadFile(filepath.Join(repoRoot, "tsconfig.json"))
-	if err != nil {
-		return "", nil
+	if strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") {
+		rel := path.Clean(path.Join(path.Dir(fromFile), target))
+		if !strings.HasPrefix(rel, "..") && rel != "." {
+			return rel
+		}
 	}
-	clean := stripJSONCToValidJSON(string(raw))
-	var cfg struct {
-		CompilerOptions struct {
-			BaseURL string              `json:"baseUrl"`
-			Paths   map[string][]string `json:"paths"`
-		} `json:"compilerOptions"`
-	}
-	if err := json.Unmarshal([]byte(clean), &cfg); err != nil {
-		return "", nil
-	}
-	var rules []tsPathRule
-	for k, vals := range cfg.CompilerOptions.Paths {
-		prefix := strings.TrimSuffix(k, "*")
-		targets := make([]string, 0, len(vals))
-		for _, v := range vals {
-			targets = append(targets, strings.TrimSuffix(strings.TrimPrefix(v, "./"), "*"))
-		}
-		rules = append(rules, tsPathRule{prefix: prefix, targets: targets})
-	}
-	baseURL := strings.TrimPrefix(filepath.ToSlash(cfg.CompilerOptions.BaseURL), "./")
-	return baseURL, rules
-}
-
-// stripJSONCToValidJSON removes UTF-8 BOM, // and /* */ comments, AND trailing commas before } or ]!
-func stripJSONCToValidJSON(s string) string {
-	s = strings.TrimPrefix(s, "\xef\xbb\xbf")
-	var b strings.Builder
-	b.Grow(len(s))
-	inStr := false
-	for i := 0; i < len(s); i++ {
-		if inStr {
-			b.WriteByte(s[i])
-			if s[i] == '\\' && i+1 < len(s) {
-				i++
-				b.WriteByte(s[i])
-			} else if s[i] == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if s[i] == '"' {
-			inStr = true
-			b.WriteByte(s[i])
-			continue
-		}
-		if s[i] == '/' && i+1 < len(s) && s[i+1] == '/' {
-			for i < len(s) && s[i] != '\n' {
-				i++
-			}
-			if i < len(s) {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-		if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
-			i += 2
-			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
-				i++
-			}
-			i++
-			continue
-		}
-		b.WriteByte(s[i])
-	}
-	noComments := b.String()
-
-	// Second pass: strip trailing commas `,` followed only by whitespace and `}` or `]` (outside strings).
-	var out strings.Builder
-	out.Grow(len(noComments))
-	inStr = false
-	for i := 0; i < len(noComments); i++ {
-		c := noComments[i]
-		if inStr {
-			out.WriteByte(c)
-			if c == '\\' && i+1 < len(noComments) {
-				i++
-				out.WriteByte(noComments[i])
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			out.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(noComments) && (noComments[j] == ' ' || noComments[j] == '\t' || noComments[j] == '\r' || noComments[j] == '\n') {
-				j++
-			}
-			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') {
-				continue
-			}
-		}
-		out.WriteByte(c)
-	}
-	return out.String()
+	return ""
 }

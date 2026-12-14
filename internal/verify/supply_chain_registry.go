@@ -1,0 +1,275 @@
+package verify
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+	"golang.org/x/mod/module"
+
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+// PrivateRegistryConfig stores trusted BaseRef/HEAD private registry overrides so
+// PHANTOM_PACKAGE_404 never false-positives on private npm scopes or Cargo mirrors.
+type PrivateRegistryConfig struct {
+	NPMGlobalCustom     bool
+	NPMCustomScopes     map[string]bool // lower-case "@scope" -> true
+	CargoReplaceCratesIO bool
+}
+
+// LoadTrustedPrivateRegistries reads `.npmrc` and `.cargo/config.toml` / `.cargo/config`
+// STRICTLY from baseRef (never working tree or HeadRef!) to prevent same-PR bypasses!
+func LoadTrustedPrivateRegistries(ctx context.Context, repo *gitrepo.Repo, baseRef, manifestPath string) PrivateRegistryConfig {
+	var cfg PrivateRegistryConfig
+	if repo == nil || baseRef == "" {
+		return cfg
+	}
+	// Check nearest ancestor `.npmrc` from manifestPath up to repo root.
+	dir := path.Dir(filepath.ToSlash(manifestPath))
+	for {
+		cand := ".npmrc"
+		if dir != "" && dir != "." {
+			cand = dir + "/.npmrc"
+		}
+		if raw, err := repo.ShowFile(ctx, baseRef, cand); err == nil && len(raw) > 0 {
+			mergeNPMRC(&cfg, raw)
+		}
+		if dir == "" || dir == "." {
+			break
+		}
+		next := path.Dir(dir)
+		if next == dir {
+			break
+		}
+		dir = next
+	}
+
+	for _, cargoCfg := range []string{".cargo/config.toml", ".cargo/config"} {
+		if raw, err := repo.ShowFile(ctx, baseRef, cargoCfg); err == nil && len(raw) > 0 {
+			mergeCargoConfig(&cfg, raw)
+			break
+		}
+	}
+	return cfg
+}
+
+func mergeNPMRC(cfg *PrivateRegistryConfig, raw []byte) {
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
+			continue
+		}
+		// Strip inline `#` / `;` comments outside URLs if preceded by whitespace
+		if idx := strings.Index(t, " #"); idx > 0 {
+			t = strings.TrimSpace(t[:idx])
+		}
+		if idx := strings.Index(t, " ;"); idx > 0 {
+			t = strings.TrimSpace(t[:idx])
+		}
+		k, v, ok := strings.Cut(t, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimRight(strings.Trim(strings.TrimSpace(v), `"'`), "/")
+		if v == "" || isDefaultNPMRegistry(v) {
+			continue
+		}
+		if k == "registry" {
+			cfg.NPMGlobalCustom = true
+		} else if strings.HasPrefix(k, "@") && strings.HasSuffix(k, ":registry") {
+			scope := strings.TrimSuffix(k, ":registry")
+			if cfg.NPMCustomScopes == nil {
+				cfg.NPMCustomScopes = make(map[string]bool)
+			}
+			cfg.NPMCustomScopes[scope] = true
+		}
+	}
+}
+
+func isDefaultNPMRegistry(u string) bool {
+	lu := strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	return lu == "https://registry.npmjs.org" || lu == "http://registry.npmjs.org" || lu == "https://registry.yarnpkg.com"
+}
+
+func mergeCargoConfig(cfg *PrivateRegistryConfig, raw []byte) {
+	var parsed struct {
+		Source map[string]struct {
+			ReplaceWith string `toml:"replace-with"`
+		} `toml:"source"`
+	}
+	if toml.Unmarshal(raw, &parsed) == nil {
+		if cratesIO, ok := parsed.Source["crates-io"]; ok && strings.TrimSpace(cratesIO.ReplaceWith) != "" {
+			cfg.CargoReplaceCratesIO = true
+		}
+	}
+}
+
+func (c PrivateRegistryConfig) skipsPackage(ecosystem, pkg string) bool {
+	switch ecosystem {
+	case "npm":
+		if c.NPMGlobalCustom {
+			return true
+		}
+		if strings.HasPrefix(pkg, "@") {
+			if scope, _, ok := strings.Cut(strings.ToLower(pkg), "/"); ok && c.NPMCustomScopes[scope] {
+				return true
+			}
+		}
+	case "crates":
+		return c.CargoReplaceCratesIO
+	}
+	return false
+}
+
+// CheckPhantomPackages checks ONLY newly added manifest dependencies against official package registries
+// to stop AI slopsquatting (hallucinated non-existent packages -> HTTP 404).
+// STRICTLY OPT-IN (only called when verify.phantom_package_check = true) and FAIL-CLOSED when offline / LOUP_OFFLINE=1!
+func CheckPhantomPackages(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, client *http.Client, endpoints RegistryEndpoints) []model.Finding {
+	return CheckPhantomPackagesWithPrivate(ctx, path, baseSrc, headSrc, offline, client, endpoints, PrivateRegistryConfig{})
+}
+
+// CheckPhantomPackagesWithPrivate honors trusted BaseRef `.npmrc` and `.cargo/config.toml` private registry overrides.
+func CheckPhantomPackagesWithPrivate(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, client *http.Client, endpoints RegistryEndpoints, priv PrivateRegistryConfig) []model.Finding {
+	if offline || isOfflineEnv() || len(headSrc) == 0 {
+		return nil
+	}
+	ecosystem, addedPkgs := extractAddedManifestPackages(path, baseSrc, headSrc)
+	if ecosystem == "" || len(addedPkgs) == 0 {
+		return nil
+	}
+	endpoints = fillEndpoints(endpoints)
+	if client == nil {
+		client = &http.Client{Timeout: 4 * time.Second}
+	}
+
+	if len(addedPkgs) > 25 {
+		addedPkgs = addedPkgs[:25]
+	}
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	found404 := make([]bool, len(addedPkgs))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, pkg := range addedPkgs {
+		if priv.skipsPackage(ecosystem, pkg) {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			found404[idx] = probePackageNotFound(pctx, client, endpoints, ecosystem, name)
+		}(i, pkg)
+	}
+	wg.Wait()
+
+	var findings []model.Finding
+	for i, pkg := range addedPkgs {
+		if found404[i] {
+			findings = append(findings, model.Finding{
+				RuleID:   "PHANTOM_PACKAGE_404",
+				Category: "agent-sec",
+				Severity: model.SevBlocker,
+				File:     filepath.ToSlash(path),
+				Line:     findLineContaining(string(headSrc), pkg),
+				Message:  fmt.Sprintf("Slopsquatting risk: newly added %s package %q returned HTTP 404 from official registry", ecosystem, pkg),
+				FixHint:  "Verify the exact package name exists on the official registry; remove hallucinated or typosquatted package names.",
+			})
+		}
+	}
+	return findings
+}
+
+// ProbeSinglePackage404 checks a single package name (used by `loup hook pre` on install commands when opt-in enabled).
+func ProbeSinglePackage404(ctx context.Context, ecosystem, pkg string, offline bool, client *http.Client, endpoints RegistryEndpoints) bool {
+	return ProbeSinglePackage404WithPrivate(ctx, ecosystem, pkg, offline, client, endpoints, PrivateRegistryConfig{})
+}
+
+// ProbeSinglePackage404WithPrivate checks a single package while honoring HEAD-trusted private registry configs.
+func ProbeSinglePackage404WithPrivate(ctx context.Context, ecosystem, pkg string, offline bool, client *http.Client, endpoints RegistryEndpoints, priv PrivateRegistryConfig) bool {
+	if offline || isOfflineEnv() || pkg == "" || priv.skipsPackage(ecosystem, pkg) {
+		return false
+	}
+	endpoints = fillEndpoints(endpoints)
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Second}
+	}
+	return probePackageNotFound(ctx, client, endpoints, ecosystem, pkg)
+}
+
+func probePackageNotFound(ctx context.Context, client *http.Client, ep RegistryEndpoints, ecosystem, pkg string) bool {
+	var targetURL string
+	switch ecosystem {
+	case "npm":
+		if !npmPkgValidRe.MatchString(pkg) {
+			return false
+		}
+		targetURL = strings.TrimRight(ep.NPM, "/") + "/" + url.PathEscape(pkg)
+	case "pypi":
+		if !pypiPkgValidRe.MatchString(pkg) {
+			return false
+		}
+		targetURL = strings.TrimRight(ep.PyPI, "/") + "/pypi/" + url.PathEscape(pkg) + "/json"
+	case "crates":
+		if !cratePkgValidRe.MatchString(pkg) {
+			return false
+		}
+		targetURL = strings.TrimRight(ep.Crates, "/") + "/api/v1/crates/" + url.PathEscape(pkg)
+	case "go":
+		// SECURITY P0-7: Strictly validate & escape Go module path via golang.org/x/mod/module (blocks SSRF/path traversal!).
+		if err := module.CheckPath(pkg); err != nil || isGoPrivateMod(pkg) {
+			return false
+		}
+		escaped, err := module.EscapePath(pkg)
+		if err != nil {
+			return false
+		}
+		targetURL = strings.TrimRight(ep.GoProxy, "/") + "/" + escaped + "/@v/list"
+	default:
+		return false
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "loup-slopsquat-check/0.3")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusNotFound
+}
+
+func isGoPrivateMod(modPath string) bool {
+	gp := cmp.Or(os.Getenv("GOPRIVATE"), os.Getenv("GONOPROXY"))
+	if gp == "" {
+		return false
+	}
+	for pat := range strings.SplitSeq(gp, ",") {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		prefix := strings.TrimSuffix(strings.TrimSuffix(pat, "*"), "/")
+		if modPath == pat || (prefix != "" && (modPath == prefix || strings.HasPrefix(modPath, prefix+"/"))) {
+			return true
+		}
+	}
+	return false
+}

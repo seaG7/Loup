@@ -5,9 +5,8 @@ package mapgen
 
 import (
 	"cmp"
-	"encoding/json"
-	"fmt"
 	"html"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,18 +25,74 @@ import (
 // so `internal/mapgen` stays strictly isolated from analytics/review/verify!
 type Input struct {
 	RepoName       string
+	RepoRoot       string
+	NoAbsPaths     bool
+	IDE            string // vscode | cursor | zed | idea
 	Scope          string
 	MaxDomains     int
 	Graph          *graph.Graph
+	BaseGraph      *graph.Graph // Optional base-ref graph for +NEW/-REMOVED diff edges
 	Files          []*astcore.FileFacts
 	Notes          []model.KBNote
 	Rules          []model.RuleSpec
 	Config         config.Config
 	Codeowners     *gitrepo.Codeowners
 	ChangedFiles   []string
+	ImpactedTests  []string
 	SigDeltas      map[string][]string // file -> ["BEFORE -> AFTER", ...]
 	ReworkByDomain map[string]float64  // domain -> 14d rework ratio [0..1]
+	BusFactorByDom map[string]int      // domain -> bus factor (>=1)
 	HiddenCoChange []CoChangeArc
+	Health         *StudioHealth // Optional unified Studio KPIs + tuning proposals (populated by Layer 8)
+}
+
+// StudioProposal is a plain serializable tuning proposal card for Lens 3 of map.html.
+type StudioProposal struct {
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Title    string `json:"title"`
+	Evidence string `json:"evidence,omitempty"`
+	ApplyCmd string `json:"apply_cmd,omitempty"`
+}
+
+// StudioWeekPoint is one weekly ROI bucket for the 8-week sparkline in map.html#metrics.
+type StudioWeekPoint struct {
+	Week           string  `json:"week"`
+	FirstGreenRate float64 `json:"first_green_rate"`
+	Sessions       int     `json:"sessions"`
+}
+
+// StudioCountItem is a labeled count row (failure taxonomy or suppression pressure).
+type StudioCountItem struct {
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+// StudioRuleHealth is one rule telemetry row in map.html#metrics.
+type StudioRuleHealth struct {
+	RuleID     string `json:"rule_id"`
+	Fired      int    `json:"fired"`
+	Fixed      int    `json:"fixed"`
+	Overridden int    `json:"overridden"`
+	Status     string `json:"status,omitempty"`
+}
+
+// StudioHealth carries unified offline Studio KPIs and proposals into Layer-5 mapgen without DAG violations.
+type StudioHealth struct {
+	FirstGreenRate      float64            `json:"first_green_rate,omitempty"`
+	TotalSessions       int                `json:"total_sessions,omitempty"`
+	MeanTriesToGreen    float64            `json:"mean_tries_to_green,omitempty"`
+	OverallReworkRate   float64            `json:"overall_rework_rate,omitempty"`
+	ASTCloneRatio       float64            `json:"ast_clone_ratio,omitempty"`
+	LoopBreaks          int                `json:"loop_breaks,omitempty"`
+	PreCICatches        int                `json:"pre_ci_catches,omitempty"`
+	TokensSaved         int                `json:"tokens_saved,omitempty"`
+	Digest1ShotRate     float64            `json:"digest_1shot_rate,omitempty"`
+	WeeklyTrend         []StudioWeekPoint  `json:"weekly_trend,omitempty"`
+	FailureTaxonomy     []StudioCountItem  `json:"failure_taxonomy,omitempty"`
+	SuppressionPressure []StudioCountItem  `json:"suppression_pressure,omitempty"`
+	RuleHealth          []StudioRuleHealth `json:"rule_health,omitempty"`
+	Proposals           []StudioProposal   `json:"proposals,omitempty"`
 }
 
 // CoChangeArc is a non-import temporal coupling pair shown on the Health & Hotspots lens.
@@ -52,47 +107,62 @@ type CoChangeArc struct {
 
 // MapIR is the compact JSON payload embedded inside map.html (strictly json.Marshal-escaped).
 type MapIR struct {
-	RepoName          string               `json:"repo_name"`
-	Scope             string               `json:"scope,omitempty"`
-	Width             float64              `json:"width"`
-	Height            float64              `json:"height"`
-	CollapsedCount    int                  `json:"collapsed_count,omitempty"`
-	Nodes             []DomainCard         `json:"nodes"`
-	CompositionRoots  []DomainCard         `json:"composition_roots,omitempty"`
-	SharedFoundations []DomainCard         `json:"shared_foundations,omitempty"`
-	Edges             []layout.LayoutEdge  `json:"edges"`
-	AllEdges          []layout.LayoutEdge  `json:"all_edges"`
-	Cycles            [][]string           `json:"cycles,omitempty"`
-	CoChanges         []CoChangeArc        `json:"co_changes,omitempty"`
-	Flows             []FlowTrace          `json:"flows,omitempty"`
-	HasDiff           bool                 `json:"has_diff,omitempty"`
+	RepoName          string              `json:"repo_name"`
+	RepoRoot          string              `json:"repo_root,omitempty"`
+	IDE               string              `json:"ide,omitempty"`
+	Scope             string              `json:"scope,omitempty"`
+	Width             float64             `json:"width"`
+	Height            float64             `json:"height"`
+	CollapsedCount    int                 `json:"collapsed_count,omitempty"`
+	Nodes             []DomainCard        `json:"nodes"`
+	CompositionRoots  []DomainCard        `json:"composition_roots,omitempty"`
+	SharedFoundations []DomainCard        `json:"shared_foundations,omitempty"`
+	Subsystems        []SubsystemFrame    `json:"subsystems,omitempty"`
+	Edges             []layout.LayoutEdge `json:"edges"`
+	AllEdges          []layout.LayoutEdge `json:"all_edges"`
+	DiffAddedEdges    [][2]string         `json:"diff_added_edges,omitempty"`
+	DiffRemovedEdges  [][2]string         `json:"diff_removed_edges,omitempty"`
+	ImpactedTests     []string            `json:"impacted_tests,omitempty"`
+	Cycles            [][]string          `json:"cycles,omitempty"`
+	CoChanges         []CoChangeArc       `json:"co_changes,omitempty"`
+	Flows             []FlowTrace         `json:"flows,omitempty"`
+	HasDiff           bool                `json:"has_diff,omitempty"`
+	Health            *StudioHealth       `json:"health,omitempty"`
 }
 
 // DomainCard merges deterministic Sugiyama geometry with drill-down metadata, KB notes, diff status, and health.
 type DomainCard struct {
-	ID            string         `json:"id"`
-	Label         string         `json:"label"`
-	Role          string         `json:"role"`
-	Layer         int            `json:"layer"`
-	X             float64        `json:"x"`
-	Y             float64        `json:"y"`
-	W             float64        `json:"w"`
-	H             float64        `json:"h"`
-	InDegree      int            `json:"in_degree"`
-	OutDegree     int            `json:"out_degree"`
-	InCycle       bool           `json:"in_cycle,omitempty"`
-	FileCount     int            `json:"file_count"`
-	TotalLOC      int            `json:"total_loc"`
-	ToxicFiles    []string       `json:"toxic_files,omitempty"`
-	ReworkRate    float64        `json:"rework_rate,omitempty"`
-	Summary       string         `json:"summary,omitempty"`
-	Owner         string         `json:"owner,omitempty"`
-	DiffStatus    string         `json:"diff_status,omitempty"` // "" | "changed" | "hop1" | "hop2"
-	SigDeltas     []string       `json:"sig_deltas,omitempty"`
-	Rules         []string       `json:"rules,omitempty"`
-	KBNotes       []KBNoteRef    `json:"kb_notes,omitempty"`
-	Files         []FileCard     `json:"files,omitempty"`
-	InternalEdges [][2]string    `json:"internal_edges,omitempty"`
+	ID             string         `json:"id"`
+	Label          string         `json:"label"`
+	Role           string         `json:"role"`
+	Layer          int            `json:"layer"`
+	X              float64        `json:"x"`
+	Y              float64        `json:"y"`
+	W              float64        `json:"w"`
+	H              float64        `json:"h"`
+	InDegree       int            `json:"in_degree"`
+	OutDegree      int            `json:"out_degree"`
+	InCycle        bool           `json:"in_cycle,omitempty"`
+	FileCount      int            `json:"file_count"`
+	TestCount      int            `json:"test_count,omitempty"`
+	TotalLOC       int            `json:"total_loc"`
+	MaxComplexity  int            `json:"max_complexity,omitempty"`
+	MaxNesting     int            `json:"max_nesting,omitempty"`
+	CodeHealth     float64        `json:"code_health,omitempty"`
+	HealthTier     string         `json:"health_tier,omitempty"`
+	BusFactor      int            `json:"bus_factor,omitempty"`
+	TruncatedFiles int            `json:"truncated_files,omitempty"`
+	ToxicFiles     []string       `json:"toxic_files,omitempty"`
+	ReworkRate     float64        `json:"rework_rate,omitempty"`
+	Summary        string         `json:"summary,omitempty"`
+	Owner          string         `json:"owner,omitempty"`
+	DiffStatus     string         `json:"diff_status,omitempty"` // "" | "changed" | "hop1" | "hop2"
+	SigDeltas      []string       `json:"sig_deltas,omitempty"`
+	Rules          []string       `json:"rules,omitempty"`
+	KBNotes        []KBNoteRef    `json:"kb_notes,omitempty"`
+	Files          []FileCard     `json:"files,omitempty"`
+	InternalEdges  [][2]string    `json:"internal_edges,omitempty"`
+	SymbolEdges    []SymbolEdgeIR `json:"symbol_edges,omitempty"`
 }
 
 type KBNoteRef struct {
@@ -104,27 +174,34 @@ type KBNoteRef struct {
 }
 
 type FileCard struct {
-	Path      string   `json:"path"`
-	Lang      string   `json:"lang"`
-	LOC       int      `json:"loc"`
-	Exports   int      `json:"exports"`
-	Routes    []string `json:"routes,omitempty"`
-	Tables    []string `json:"tables,omitempty"`
-	Changed   bool     `json:"changed,omitempty"`
-	Oversized bool     `json:"oversized,omitempty"`
+	Path       string   `json:"path"`
+	Lang       string   `json:"lang"`
+	LOC        int      `json:"loc"`
+	Exports    int      `json:"exports"`
+	Complexity int      `json:"complexity,omitempty"`
+	Nesting    int      `json:"nesting,omitempty"`
+	CodeHealth float64  `json:"code_health,omitempty"`
+	HealthTier string   `json:"health_tier,omitempty"`
+	Dependents int      `json:"dependents,omitempty"`
+	TopSymbols []string `json:"top_symbols,omitempty"`
+	Routes     []string `json:"routes,omitempty"`
+	Tables     []string `json:"tables,omitempty"`
+	Changed    bool     `json:"changed,omitempty"`
+	Oversized  bool     `json:"oversized,omitempty"`
 }
 
 type FlowTrace struct {
-	ID      string   `json:"id"`
-	Label   string   `json:"label"`
-	Domains []string `json:"domains"`
-	Tables  []string `json:"tables,omitempty"`
+	ID      string         `json:"id"`
+	Label   string         `json:"label"`
+	Domains []string       `json:"domains"`
+	Steps   []FlowStepEdge `json:"steps,omitempty"`
+	Tables  []string       `json:"tables,omitempty"`
 }
 
 // BuildIR constructs the complete Sugiyama-laid-out MapIR from indexed graph + repository signals.
 func BuildIR(in Input) MapIR {
 	if in.Graph == nil {
-		return MapIR{RepoName: in.RepoName}
+		return MapIR{RepoName: in.RepoName, Health: in.Health}
 	}
 	maxDomains := cmp.Or(in.MaxDomains, 40)
 	domains, domEdges := in.Graph.DomainEdges()
@@ -132,7 +209,7 @@ func BuildIR(in Input) MapIR {
 		domains, domEdges = filterScopeDomains(domains, domEdges, in.Scope)
 	}
 	if len(domains) == 0 {
-		return MapIR{RepoName: in.RepoName, Scope: in.Scope}
+		return MapIR{RepoName: in.RepoName, Scope: in.Scope, Health: in.Health}
 	}
 
 	domCent := in.Graph.DomainCentrality()
@@ -174,21 +251,62 @@ func BuildIR(in Input) MapIR {
 		}
 	}
 
-	// Group files by domain for Level-1 Drill-Down
+	// Group files by domain for Level-1 Drill-Down + compute Layer-2 Code Health & ranked top-12 exports.
 	filesByDom := make(map[string][]FileCard)
+	testCountByDom := make(map[string]int)
 	locByDom := make(map[string]int)
+	healthWeightedSum := make(map[string]float64)
+	healthWeight := make(map[string]float64)
+	maxCompByDom := make(map[string]int)
+	maxNestByDom := make(map[string]int)
 	toxicByDom := make(map[string][]string)
 	sigByDom := make(map[string][]string)
 	for _, f := range in.Files {
-		if f == nil || astcore.IsTestFile(f.Path) {
+		if f == nil {
 			continue
 		}
 		d := graph.InferDomain(f.Path)
-		expCount := 0
+		if astcore.IsTestFile(f.Path) {
+			testCountByDom[d]++
+			continue
+		}
+		fh := astcore.ComputeFileHealth(f)
+		type rankedSym struct {
+			name    string
+			callers int
+			line    int
+		}
+		var expSyms []rankedSym
 		for _, s := range f.Symbols {
 			if s.Exported {
-				expCount++
+				callers := len(in.Graph.CallersOfSymbol(f.Path, s.Name))
+				expSyms = append(expSyms, rankedSym{name: s.Name, callers: callers, line: s.StartLine})
 			}
+		}
+		slices.SortFunc(expSyms, func(a, b rankedSym) int {
+			if c := cmp.Compare(b.callers, a.callers); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.line, b.line); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.name, b.name)
+		})
+		expCount := len(expSyms)
+		topN := min(expCount, 12)
+		topSyms := make([]string, 0, topN)
+		for i := range topN {
+			topSyms = append(topSyms, expSyms[i].name)
+		}
+		if fh.MaxComplexity > maxCompByDom[d] {
+			maxCompByDom[d] = fh.MaxComplexity
+		}
+		if fh.MaxNesting > maxNestByDom[d] {
+			maxNestByDom[d] = fh.MaxNesting
+		}
+		deps := 0
+		if fid, ok := in.Graph.FileNodeID(f.Path); ok {
+			deps = len(in.Graph.InEdges(fid, model.EdgeImports))
 		}
 		var rts, tbls []string
 		for _, r := range f.Routes {
@@ -202,20 +320,30 @@ func BuildIR(in Input) MapIR {
 			toxicByDom[d] = append(toxicByDom[d], f.Path)
 		}
 		locByDom[d] += f.LineCount
+		w := float64(max(1, f.LineCount))
+		healthWeightedSum[d] += fh.Score * w
+		healthWeight[d] += w
 		filesByDom[d] = append(filesByDom[d], FileCard{
-			Path:      f.Path,
-			Lang:      string(f.Lang),
-			LOC:       f.LineCount,
-			Exports:   expCount,
-			Routes:    rts,
-			Tables:    tbls,
-			Changed:   changedFileSet[f.Path],
-			Oversized: oversized,
+			Path:       f.Path,
+			Lang:       string(f.Lang),
+			LOC:        f.LineCount,
+			Exports:    expCount,
+			Complexity: fh.MaxComplexity,
+			Nesting:    fh.MaxNesting,
+			CodeHealth: fh.Score,
+			HealthTier: fh.Tier,
+			Dependents: deps,
+			TopSymbols: topSyms,
+			Routes:     rts,
+			Tables:     tbls,
+			Changed:    changedFileSet[f.Path],
+			Oversized:  oversized,
 		})
 		if deltas := in.SigDeltas[f.Path]; len(deltas) > 0 {
 			sigByDom[d] = append(sigByDom[d], deltas...)
 		}
 	}
+	symEdgesByDom := buildSymbolEdgesByDomain(in.Graph, in.Scope, changedDomSet, domCent)
 	for d := range filesByDom {
 		slices.SortFunc(filesByDom[d], func(a, b FileCard) int {
 			if c := cmp.Compare(b.LOC, a.LOC); c != 0 {
@@ -252,14 +380,25 @@ func BuildIR(in Input) MapIR {
 	}
 
 	// Rules & KB notes mapped to domains
+	domainFromPattern := func(raw string) string {
+		norm := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./")
+		isDirGlob := strings.HasSuffix(norm, "/") || strings.HasSuffix(norm, "/**") || strings.HasSuffix(norm, "/*")
+		pre := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(norm, "**"), "*"), "/")
+		if pre == "" {
+			return ""
+		}
+		if isDirGlob {
+			return graph.InferDomain(pre + "/x")
+		}
+		return graph.InferDomain(pre)
+	}
 	rulesByDom := make(map[string][]string)
 	for _, r := range in.Rules {
 		for _, sc := range r.Scope {
-			pre := strings.TrimSuffix(strings.TrimSuffix(strings.ReplaceAll(sc, `\`, "/"), "**"), "/")
-			if pre == "" {
+			d := domainFromPattern(sc)
+			if d == "" {
 				continue
 			}
-			d := graph.InferDomain(pre + "/x")
 			if !slices.Contains(rulesByDom[d], r.ID) {
 				rulesByDom[d] = append(rulesByDom[d], r.ID)
 			}
@@ -270,9 +409,7 @@ func BuildIR(in Input) MapIR {
 		ref := KBNoteRef{ID: n.ID, Title: n.Title, File: n.File, Status: n.Status, Summary: n.Summary}
 		seenD := make(map[string]bool)
 		for _, ap := range n.AppliesPaths {
-			pre := strings.TrimSuffix(strings.TrimSuffix(strings.ReplaceAll(ap, `\`, "/"), "**"), "/")
-			if pre != "" {
-				d := graph.InferDomain(pre + "/x")
+			if d := domainFromPattern(ap); d != "" {
 				if !seenD[d] {
 					seenD[d] = true
 					kbByDom[d] = append(kbByDom[d], ref)
@@ -313,58 +450,101 @@ func BuildIR(in Input) MapIR {
 			}
 		}
 		fcs := filesByDom[d]
+		truncated := 0
 		if len(fcs) > 40 {
+			truncated = len(fcs) - 40
 			fcs = fcs[:40]
 		}
 		ie := intEdgesByDom[d]
+		// Deterministic sort by target centrality/dependents descending, then lexicographic before capping at 60!
+		fileCent := in.Graph.FileCentrality()
+		slices.SortFunc(ie, func(a, b [2]string) int {
+			if c := cmp.Compare(fileCent[b[1]], fileCent[a[1]]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a[0], b[0]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a[1], b[1])
+		})
 		if len(ie) > 60 {
 			ie = ie[:60]
 		}
+		domHealth := 10.0
+		if healthWeight[d] > 0 {
+			domHealth = math.Round((healthWeightedSum[d]/healthWeight[d])*10) / 10
+		}
+		healthTier := "green"
+		if domHealth < 5.0 {
+			healthTier = "red"
+		} else if domHealth < 8.0 {
+			healthTier = "yellow"
+		}
 		return DomainCard{
-			ID:            ln.ID,
-			Label:         ln.Label,
-			Role:          string(ln.Role),
-			Layer:         ln.Layer,
-			X:             ln.X,
-			Y:             ln.Y,
-			W:             ln.W,
-			H:             ln.H,
-			InDegree:      ln.InDegree,
-			OutDegree:     ln.OutDegree,
-			InCycle:       ln.InCycle,
-			FileCount:     len(filesByDom[d]),
-			TotalLOC:      locByDom[d],
-			ToxicFiles:    toxicByDom[d],
-			ReworkRate:    in.ReworkByDomain[d],
-			Summary:       summary,
-			Owner:         owner,
-			DiffStatus:    diffStatus,
-			SigDeltas:     sigByDom[d],
-			Rules:         rulesByDom[d],
-			KBNotes:       kbByDom[d],
-			Files:         fcs,
-			InternalEdges: ie,
+			ID:             ln.ID,
+			Label:          ln.Label,
+			Role:           string(ln.Role),
+			Layer:          ln.Layer,
+			X:              ln.X,
+			Y:              ln.Y,
+			W:              ln.W,
+			H:              ln.H,
+			InDegree:       ln.InDegree,
+			OutDegree:      ln.OutDegree,
+			InCycle:        ln.InCycle,
+			FileCount:      len(filesByDom[d]),
+			TestCount:      testCountByDom[d],
+			TotalLOC:       locByDom[d],
+			MaxComplexity:  maxCompByDom[d],
+			MaxNesting:     maxNestByDom[d],
+			CodeHealth:     domHealth,
+			HealthTier:     healthTier,
+			BusFactor:      in.BusFactorByDom[d],
+			TruncatedFiles: truncated,
+			ToxicFiles:     toxicByDom[d],
+			ReworkRate:     in.ReworkByDomain[d],
+			Summary:        summary,
+			Owner:          owner,
+			DiffStatus:     diffStatus,
+			SigDeltas:      sigByDom[d],
+			Rules:          rulesByDom[d],
+			KBNotes:        kbByDom[d],
+			Files:          fcs,
+			InternalEdges:  ie,
+			SymbolEdges:    symEdgesByDom[d],
 		}
 	}
 
 	cards := make([]DomainCard, len(res.Nodes))
+	visibleDoms := make(map[string]bool, len(res.Nodes)+len(res.CompositionRoots)+len(res.SharedFoundations))
 	for i, n := range res.Nodes {
 		cards[i] = buildCard(n)
+		visibleDoms[n.ID] = true
 	}
 	roots := make([]DomainCard, len(res.CompositionRoots))
 	for i, n := range res.CompositionRoots {
 		roots[i] = buildCard(n)
+		visibleDoms[n.ID] = true
 	}
 	foundations := make([]DomainCard, len(res.SharedFoundations))
 	for i, n := range res.SharedFoundations {
 		foundations[i] = buildCard(n)
+		visibleDoms[n.ID] = true
 	}
 
-	// Build Flow Tracer entries from indexed HTTP/CLI routes (capped at <= 25 flows)
-	flows := buildFlowsForMap(in.Graph, 25)
+	// Build Flow Tracer entries with ordered FlowStepEdge hops.
+	flows := buildFlowsForMap(in.Graph, res, 25)
+	subsystems := buildSubsystems(in.Graph, res)
+	diffAdded, diffRemoved := computeDiffEdges(in.BaseGraph, in.Graph, visibleDoms)
+	repoRoot := ""
+	if !in.NoAbsPaths && strings.TrimSpace(in.RepoRoot) != "" {
+		repoRoot = filepath.ToSlash(strings.TrimSpace(in.RepoRoot))
+	}
 
 	return MapIR{
 		RepoName:          in.RepoName,
+		RepoRoot:          repoRoot,
+		IDE:               normalizeIDEScheme(in.IDE),
 		Scope:             in.Scope,
 		Width:             res.Width,
 		Height:            res.Height,
@@ -372,128 +552,25 @@ func BuildIR(in Input) MapIR {
 		Nodes:             cards,
 		CompositionRoots:  roots,
 		SharedFoundations: foundations,
+		Subsystems:        subsystems,
 		Edges:             res.Edges,
 		AllEdges:          res.AllEdges,
+		DiffAddedEdges:    diffAdded,
+		DiffRemovedEdges:  diffRemoved,
+		ImpactedTests:     in.ImpactedTests,
 		Cycles:            res.Cycles,
 		CoChanges:         in.HiddenCoChange,
 		Flows:             flows,
 		HasDiff:           len(in.ChangedFiles) > 0,
+		Health:            in.Health,
 	}
-}
-
-func buildFlowsForMap(g *graph.Graph, limit int) []FlowTrace {
-	var routes []model.Node
-	for _, n := range g.Nodes {
-		if n.Kind == model.NodeRoute {
-			routes = append(routes, n)
-		}
-	}
-	slices.SortFunc(routes, func(a, b model.Node) int { return cmp.Compare(a.Name, b.Name) })
-	if len(routes) > limit {
-		routes = routes[:limit]
-	}
-
-	var out []FlowTrace
-	for _, rn := range routes {
-		doms := make(map[string]bool)
-		tbls := make(map[string]bool)
-		var q []uint32
-		visited := make(map[uint32]bool)
-		if rn.File != "" {
-			if fid, ok := g.FileNodeID(rn.File); ok {
-				visited[fid] = true
-				q = append(q, fid)
-			}
-		}
-		for _, e := range g.OutEdges(rn.ID, model.EdgeHandles) {
-			if g.Nodes[e.To].Kind == model.NodeFile && !visited[e.To] {
-				visited[e.To] = true
-				q = append(q, e.To)
-			}
-		}
-		hops := 0
-		for len(q) > 0 && hops < 3 {
-			var next []uint32
-			for _, u := range q {
-				un := g.Nodes[u]
-				if un.Domain != "" {
-					doms[un.Domain] = true
-				}
-				for _, e := range g.OutEdges(u, model.EdgeQueries) {
-					if g.Nodes[e.To].Kind == model.NodeTable {
-						tbls[g.Nodes[e.To].Name] = true
-					}
-				}
-				for _, e := range g.OutEdges(u, model.EdgeImports) {
-					if g.Nodes[e.To].Kind == model.NodeFile && !visited[e.To] {
-						visited[e.To] = true
-						next = append(next, e.To)
-					}
-				}
-			}
-			q = next
-			hops++
-		}
-		domList := make([]string, 0, len(doms))
-		for d := range doms {
-			domList = append(domList, d)
-		}
-		slices.Sort(domList)
-		tblList := make([]string, 0, len(tbls))
-		for tb := range tbls {
-			tblList = append(tblList, tb)
-		}
-		slices.Sort(tblList)
-		if len(domList) > 0 {
-			out = append(out, FlowTrace{
-				ID:      rn.CanonicalID,
-				Label:   rn.Name,
-				Domains: domList,
-				Tables:  tblList,
-			})
-		}
-	}
-	return out
-}
-
-func filterScopeDomains(domains []string, edges map[[2]string]int, scope string) ([]string, map[[2]string]int) {
-	scope = strings.Trim(strings.TrimSpace(scope), "/")
-	inScope := make(map[string]bool)
-	keep := make(map[string]bool)
-	for _, d := range domains {
-		if d == scope || strings.HasPrefix(d, scope+"/") {
-			inScope[d] = true
-			keep[d] = true
-		}
-	}
-	for pair := range edges {
-		if inScope[pair[0]] {
-			keep[pair[1]] = true
-		}
-		if inScope[pair[1]] {
-			keep[pair[0]] = true
-		}
-	}
-	var outD []string
-	for _, d := range domains {
-		if keep[d] {
-			outD = append(outD, d)
-		}
-	}
-	outE := make(map[[2]string]int)
-	for pair, w := range edges {
-		if keep[pair[0]] && keep[pair[1]] {
-			outE[pair] = w
-		}
-	}
-	return outD, outE
 }
 
 // RenderHTML embeds the JSON IR into the self-contained, CSP-hardened, zero-XSS, zero-CDN map.html template.
 func RenderHTML(ir MapIR) (string, error) {
-	rawJSON, err := json.Marshal(ir)
+	rawJSON, err := capMapIRSize(ir, maxMapIRBytes)
 	if err != nil {
-		return "", fmt.Errorf("marshal map IR: %w", err)
+		return "", err
 	}
 	// Go's json.Marshal already escapes <, >, & to \u003c, \u003e, \u0026;
 	// additionally escape JS line-separator runes U+2028/U+2029 for strict script-block safety!
@@ -504,7 +581,9 @@ func RenderHTML(ir MapIR) (string, error) {
 	// Single-pass replacement prevents RepoName containing `__LOUP_MAP_JSON__` from hijacking JSON substitution!
 	repl := strings.NewReplacer(
 		"__LOUP_TITLE__", title,
+		"__LOUP_STYLE_CSS__", embeddedStyleCSS,
 		"__LOUP_MAP_JSON__", safeJSON,
+		"__LOUP_APP_JS__", buildCombinedAppJS(),
 	)
 	return repl.Replace(mapHTMLTemplate), nil
 }

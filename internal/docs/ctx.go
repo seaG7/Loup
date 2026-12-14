@@ -3,7 +3,6 @@ package docs
 import (
 	"cmp"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +25,13 @@ type ContextOptions struct {
 	Notes         []model.KBNote     // Pre-indexed KB notes (from docs.cbor.zst cache when available)
 	Sections      []model.DocSection // Pre-indexed doc sections (from docs.cbor.zst cache when available)
 	DocsPreloaded bool               // True when caller already ran indexDocs (avoids re-scanning disk on 0-doc repos)
+	ActiveRules   []model.RuleSpec          // Shift-Left: `.loup/rules/*.toml` matching target scopes
+	MemoryNotes   []MemoryEntry             // Legacy `.loup/memory.md` entries (backwards-compat)
+	MemoryRecords []model.MemoryRecord      // Canonical `.loup/memory.jsonl` + `.loup/memory.md` records
+	SearchIndex   *docindex.CodeSearchIndex // Optional persistent BM25F + Trigram index (`search.cbor.zst`)
+	Hotspots      []string                  // Shift-Left: cached 14d rework / hidden co-change partners
+	TaskQuery     string                    // Shift-Left: `--task "<intent>"` natural-language pre-flight query
+	BranchHandoff []string                  // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
 }
 
 // ContextSlice returns sterile, targeted graph+doc context for a file, module, symbol, route, or SQL table.
@@ -46,19 +52,26 @@ func ContextSliceWithOptions(repoRoot string, g *graph.Graph, files []*astcore.F
 // direct dependents, paired tests + runnable test commands, top 1-2 inline KB notes (<=25% budget),
 // backlinks, and remaining retrievable doc/ADR pointers — strictly bounded within BudgetTokens.
 func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFacts, workingFiles []string, opts ContextOptions) string {
-	targets := make([]string, 0, len(opts.Targets))
+	targets := make([]string, 0, len(opts.Targets)+1)
 	for _, t := range opts.Targets {
 		nt := normalizeCtxTarget(t)
 		if nt != "" {
 			targets = append(targets, nt)
 		}
 	}
+	if q := strings.TrimSpace(opts.TaskQuery); q != "" && len(targets) == 0 {
+		targets = append(targets, q)
+	}
 	budgetTokens := max(200, cmp.Or(opts.BudgetTokens, 2000))
 	budgetChars := budgetTokens * 4
 
-	headerLabel := strings.Join(targets, ", ")
-	if headerLabel == "" {
-		headerLabel = "(empty)"
+	headerLabel := "(empty)"
+	if len(targets) > 0 {
+		if len(targets) > 5 {
+			headerLabel = strings.Join(targets[:5], ", ") + fmt.Sprintf(" (+%d more)", len(targets)-5)
+		} else {
+			headerLabel = strings.Join(targets, ", ")
+		}
 	}
 
 	var b strings.Builder
@@ -107,32 +120,44 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		}
 	}
 
-	// If no code files matched (e.g., concept query like `loup ctx "token rotation"`), use pure-Go BM25
-	// over KB notes & doc sections and pull in any code files anchored by the top BM25 KB hits!
+	// Run pure-Go BM25 over KB notes & doc sections on EVERY non-empty query!
+	// When no code files matched (concept query like `loup ctx "token rotation"`), pull in code files anchored
+	// by top BM25 KB hits (paths, symbols, routes, tables, AND env keys!).
 	var bm25Hits []docindex.BM25Hit
-	if len(matchedFiles) == 0 && len(targets) > 0 {
+	if len(targets) > 0 && (len(notes) > 0 || len(sections) > 0) {
 		bm25Hits = docindex.SearchBM25(strings.Join(targets, " "), notes, sections, 8)
-		byFile := make(map[string]*astcore.FileFacts, len(files))
-		for _, f := range files {
-			if f != nil {
-				byFile[f.Path] = f
-			}
-		}
-		for _, hit := range bm25Hits {
-			if !hit.IsNote {
-				continue
-			}
-			for _, ap := range hit.Note.AppliesPaths {
-				for _, f := range files {
-					if f != nil && !astcore.IsTestFile(f.Path) && !matchedSeen[f.Path] && pathMatchesScope(f.Path, ap) {
-						matchedSeen[f.Path] = true
-						matchedFiles = append(matchedFiles, f)
-					}
+		if len(matchedFiles) == 0 {
+			byFile := make(map[string]*astcore.FileFacts, len(files))
+			for _, f := range files {
+				if f != nil {
+					byFile[f.Path] = f
 				}
 			}
-			for _, as := range hit.Note.AppliesSyms {
-				if fp, _, ok := strings.Cut(as, "#"); ok {
-					if f, exists := byFile[fp]; exists && !matchedSeen[f.Path] {
+			for _, hit := range bm25Hits {
+				if !hit.IsNote {
+					continue
+				}
+				for _, ap := range hit.Note.AppliesPaths {
+					for _, f := range files {
+						if f != nil && !astcore.IsTestFile(f.Path) && !matchedSeen[f.Path] && pathMatchesScope(f.Path, ap) {
+							matchedSeen[f.Path] = true
+							matchedFiles = append(matchedFiles, f)
+						}
+					}
+				}
+				for _, as := range hit.Note.AppliesSyms {
+					if fp, _, ok := strings.Cut(as, "#"); ok {
+						if f, exists := byFile[fp]; exists && !matchedSeen[f.Path] {
+							matchedSeen[f.Path] = true
+							matchedFiles = append(matchedFiles, f)
+						}
+					}
+				}
+				for _, f := range files {
+					if f == nil || astcore.IsTestFile(f.Path) || matchedSeen[f.Path] {
+						continue
+					}
+					if fileMatchesKBAnchors(f, hit.Note) {
 						matchedSeen[f.Path] = true
 						matchedFiles = append(matchedFiles, f)
 					}
@@ -141,7 +166,47 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		}
 	}
 
-	// Query-Personalized PageRank (PPR) seeded on matched files + explicit seeds!
+	// Fielded BM25F + ASCII Trigram code & memory search (with RRF!) so concept / `--task` / error-string
+	// queries work cleanly even in repos with 0 Markdown/KB docs!
+	bm25List := make([]string, 0, 8)
+	queryText := cmp.Or(strings.TrimSpace(opts.TaskQuery), strings.Join(targets, " "))
+	byFileMap := make(map[string]*astcore.FileFacts, len(files))
+	for _, f := range files {
+		if f != nil {
+			byFileMap[f.Path] = f
+		}
+	}
+	if (len(matchedFiles) == 0 || opts.TaskQuery != "") && queryText != "" {
+		searchIdx := opts.SearchIndex
+		if searchIdx == nil {
+			allMems := mergeMemoryRecords(opts.MemoryRecords, opts.MemoryNotes)
+			searchIdx = docindex.BuildCodeSearchIndex(repoRoot, files, allMems, false)
+		}
+		for _, hit := range searchIdx.Search(queryText, 8) {
+			bm25List = append(bm25List, hit.Path)
+			if cf, ok := byFileMap[hit.Path]; ok && !matchedSeen[cf.Path] {
+				matchedSeen[cf.Path] = true
+				matchedFiles = append(matchedFiles, cf)
+			}
+		}
+		// Pull in code files anchored by scoped BM25-matched institutional memories (skip global `*` wildcards so unrelated files don't pollute PPR seeds)!
+		for _, mhit := range searchIdx.SearchMemories(queryText, 3) {
+			if docindex.MemoryScopeSpecificity(mhit.Scope) == 0 {
+				continue
+			}
+			for _, f := range files {
+				if f != nil && !astcore.IsTestFile(f.Path) && !matchedSeen[f.Path] && docindex.MemoryScopeMatchesPath(f.Path, mhit.Scope) {
+					matchedSeen[f.Path] = true
+					matchedFiles = append(matchedFiles, f)
+					if len(matchedFiles) >= 12 {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Query-Personalized PageRank (Aider-weighted symbol-ref PPR) + Reciprocal Rank Fusion (RRF, k=60)!
 	var ppr map[string]float64
 	if g != nil {
 		seeds := make([]string, 0, len(matchedFiles)+len(opts.Seeds))
@@ -151,6 +216,17 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		seeds = append(seeds, opts.Seeds...)
 		ppr = g.PersonalizedCentrality(seeds)
 	}
+	pprRanked := make([]string, 0, len(matchedFiles))
+	for _, f := range matchedFiles {
+		pprRanked = append(pprRanked, f.Path)
+	}
+	slices.SortFunc(pprRanked, func(a, b string) int {
+		if c := cmp.Compare(ppr[b], ppr[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	rrfScores := docindex.ReciprocalRankFusion(60.0, bm25List, pprRanked)
 
 	slices.SortFunc(matchedFiles, func(a, b *astcore.FileFacts) int {
 		aExact := exactSet[a.Path]
@@ -161,88 +237,57 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 			}
 			return 1
 		}
-		if c := cmp.Compare(ppr[b.Path], ppr[a.Path]); c != 0 {
+		if c := cmp.Compare(rrfScores[b.Path], rrfScores[a.Path]); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Path, b.Path)
 	})
 
-	// Reserve budget slices: <=58% code, <=25% inline KB notes, remainder for graph edges, tests & doc pointers!
-	kbInlineCap := budgetChars * 25 / 100
-	filesCharCap := max(budgetChars*58/100, 380)
-	if opts.NoInlineKB {
-		filesCharCap = max(budgetChars*68/100, 420)
+	// Focus subset for Shift-Left constraints, blast radius, and tests (avoid dragging noise from low-ranked files).
+	focusLimit := min(len(matchedFiles), 6)
+	if len(exactSet) > focusLimit {
+		focusLimit = min(len(matchedFiles), len(exactSet))
+	}
+	focusFiles := matchedFiles[:focusLimit]
+	focusPaths := make([]string, 0, len(focusFiles))
+	for _, f := range focusFiles {
+		focusPaths = append(focusPaths, f.Path)
 	}
 
-	var matchedPaths []string
+	// Reserve guaranteed floor for `[File]` contracts + tail reserve so Constraints/KB/Blast never starve code signatures.
+	tailReserve := 0
+	if len(matchedFiles) > 0 && (g != nil || len(notes) > 0 || len(sections) > 0) {
+		tailReserve = 180
+	}
+	minFileChars := 0
 	if len(matchedFiles) > 0 {
-		for _, f := range matchedFiles {
-			matchedPaths = append(matchedPaths, f.Path)
+		minFileChars = max(budgetChars*38/100, 320)
+		if opts.NoInlineKB {
+			minFileChars = max(budgetChars*45/100, 360)
 		}
-		truncatedFiles := 0
-		primaryTarget := ""
-		if len(targets) == 1 {
-			primaryTarget = targets[0]
-		}
-		for i, f := range matchedFiles {
-			if i > 0 && b.Len() >= filesCharCap {
-				truncatedFiles = len(matchedFiles) - i
-				break
-			}
-			writeFileContextBlock(&b, f, primaryTarget, filesCharCap)
-		}
-		if truncatedFiles > 0 {
-			fmt.Fprintf(&b, "... (+%d more files truncated to fit --budget %d; narrow target path)\n", truncatedFiles, budgetTokens)
-		}
-
-		// Outgoing internal imports
-		if g != nil && b.Len() < budgetChars-200 {
-			outDeps := collectUniqueDeps(g, matchedPaths)
-			if len(outDeps) > 0 {
-				if len(outDeps) > 12 {
-					outDeps = append(outDeps[:12], fmt.Sprintf("+%d more", len(outDeps)-12))
-				}
-				fmt.Fprintf(&b, "[Outgoing Imports] %s\n", strings.Join(outDeps, ", "))
-			}
-		}
-
-		// Direct dependents (ranked by centrality!)
-		if g != nil && b.Len() < budgetChars-200 {
-			br := g.RankedBlastRadius(matchedPaths, 1)
-			if len(br) > 0 {
-				if len(br) > 12 {
-					br = append(br[:12], fmt.Sprintf("+%d more", len(br)-12))
-				}
-				fmt.Fprintf(&b, "[Direct Dependents (1-hop)] %s\n", strings.Join(br, ", "))
-			}
-		}
-
-		// Paired test files + runnable test command (via Layer 3 graph.FindPairedTests!)
-		if !anyTargetIsTest && b.Len() < budgetChars-180 {
-			paired := graph.FindPairedTests(g, files, workingFiles, matchedPaths)
-			if len(paired) > 0 {
-				testCmds := graph.InferTestCommands(repoRoot, paired)
-				shown := paired
-				if len(shown) > 10 {
-					shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
-				}
-				fmt.Fprintf(&b, "[Paired Tests] %s\n", strings.Join(shown, ", "))
-				if len(testCmds) > 0 && b.Len() < budgetChars-140 {
-					fmt.Fprintf(&b, "[Run Tests] %s\n", strings.Join(testCmds, " ; "))
-				}
-			}
+		if minFileChars+tailReserve > budgetChars-120 {
+			minFileChars = max(0, budgetChars-tailReserve-120)
 		}
 	}
+	preFileCeiling := max(b.Len(), budgetChars-minFileChars-tailReserve)
 
-	// Collect matching KB notes (structural applies_to match + BM25 concept match)
-	matchedNotes := selectRelevantKBNotes(notes, targets, matchedPaths, bm25Hits)
+	// 1. Constraints FIRST: Active Rules + Code Invariants + `.loup/memory.md` (<=25% budget, respecting file floor).
+	constraintsCap := min(b.Len()+max(budgetChars*25/100, 260), preFileCeiling)
+	renderConstraintsSections(&b, constraintsCap, g, files, focusFiles, focusPaths, opts)
+
+	// 2. Top 1-2 inline active KB notes (<=22% budget) BEFORE file contracts so architectural constraints are read first.
+	matchedNotes := selectRelevantKBNotes(g, notes, targets, focusFiles, focusPaths, bm25Hits)
 	inlinedNoteFiles := make(map[string]bool)
-	if len(matchedNotes) > 0 && b.Len() < budgetChars-120 {
+	var remainingNotes []model.KBNote
+	if len(matchedNotes) > 0 {
+		kbInlineCap := budgetChars * 22 / 100
+		if len(matchedFiles) == 0 {
+			kbInlineCap = budgetChars * 60 / 100
+		}
 		inlineUsed := 0
 		inlinedCount := 0
-		var remainingNotes []model.KBNote
 		for _, n := range matchedNotes {
-			if !opts.NoInlineKB && inlinedCount < 2 && inlineUsed < kbInlineCap && b.Len() < budgetChars-140 {
+			if !opts.NoInlineKB && inlinedCount < 2 && inlineUsed < kbInlineCap && b.Len() < preFileCeiling-100 {
 				tag := ""
 				if n.Status == "archival" || docindex.IsArchivalKBPath(n.File) {
 					tag = " [ADR]"
@@ -257,15 +302,17 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 				if len(n.Backlinks) > 0 {
 					fmt.Fprintf(&noteBuf, "  Backlinks: [[%s]]\n", strings.Join(n.Backlinks, "]], [["))
 				}
-				remForBody := min(kbInlineCap-inlineUsed-noteBuf.Len(), budgetChars-b.Len()-noteBuf.Len()-120)
+				remForBody := min(kbInlineCap-inlineUsed-noteBuf.Len(), preFileCeiling-b.Len()-noteBuf.Len()-80)
 				if remForBody > 60 && n.Body != "" {
-					bodyPreview := compactKBBody(n.Body, remForBody)
+					// Account for 2-space indent added per line so noteBuf never exceeds remTotal after indenting!
+					bodyCap := max(40, remForBody*85/100)
+					bodyPreview := compactKBBodyHeadingAware(n.Body, queryText, bodyCap)
 					if bodyPreview != "" {
-						fmt.Fprintf(&noteBuf, "  %s\n", bodyPreview)
+						fmt.Fprintf(&noteBuf, "  %s\n", strings.ReplaceAll(bodyPreview, "\n", "\n  "))
 					}
 				}
 				noteStr := noteBuf.String()
-				remTotal := min(kbInlineCap-inlineUsed, budgetChars-b.Len()-100)
+				remTotal := min(kbInlineCap-inlineUsed, preFileCeiling-b.Len()-60)
 				if remTotal > 0 {
 					if len(noteStr) > remTotal {
 						noteStr = truncateUTF8Doc(noteStr, max(0, remTotal-4)) + "...\n"
@@ -279,26 +326,116 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 			}
 			remainingNotes = append(remainingNotes, n)
 		}
-		if len(remainingNotes) > 0 && b.Len() < budgetChars-100 {
-			b.WriteString("[Related KB Notes]\n")
-			for i, n := range remainingNotes {
-				if b.Len() >= budgetChars-80 {
-					fmt.Fprintf(&b, "- ...(+%d more KB notes)\n", len(remainingNotes)-i)
-					break
+	}
+
+	// 3. 1-Shot Branch Handoff (when `--diff` / MCP `diff: true` supplies branch summary + sig deltas, <=150 tok).
+	if len(opts.BranchHandoff) > 0 {
+		handoffCap := min(b.Len()+600, preFileCeiling)
+		renderBranchHandoff(&b, handoffCap, opts.BranchHandoff)
+	}
+
+	// 4. Blast Radius, Paired Tests, & Hotspots (<=20% budget, respecting file floor).
+	blastCap := min(b.Len()+max(budgetChars*20/100, 260), preFileCeiling)
+	if len(focusPaths) > 0 {
+		if g != nil && b.Len() < blastCap-60 {
+			br := g.RankedBlastRadius(focusPaths, 1)
+			if len(br) > 0 {
+				if len(br) > 12 {
+					br = append(br[:12], fmt.Sprintf("+%d more", len(br)-12))
 				}
-				tag := ""
-				if n.Status == "archival" || docindex.IsArchivalKBPath(n.File) {
-					tag = "[ADR] "
+				fmt.Fprintf(&b, "[Direct Dependents (1-hop)] %s\n", strings.Join(br, ", "))
+			}
+		}
+		if !anyTargetIsTest && b.Len() < blastCap-60 {
+			paired := graph.FindPairedTests(g, files, workingFiles, focusPaths)
+			if len(paired) > 0 {
+				testCmds := graph.InferTestCommands(repoRoot, paired)
+				shown := paired
+				if len(shown) > 10 {
+					shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
 				}
-				fmt.Fprintf(&b, "- %s%s (%s, ~%d tok)\n", tag, n.Title, n.File, n.TokenCount)
+				fmt.Fprintf(&b, "[Paired Tests] %s\n", strings.Join(shown, ", "))
+				if len(testCmds) > 0 && b.Len() < blastCap-40 {
+					fmt.Fprintf(&b, "[Run Tests] %s\n", strings.Join(testCmds, " ; "))
+				}
+			}
+		}
+	}
+	renderHotspotsSection(&b, blastCap, opts.Hotspots)
+
+	// 5. BM25-Ranked Reusable Domain Helpers (<=15% budget, respecting file floor).
+	helpersCap := min(b.Len()+max(budgetChars*15/100, 220), preFileCeiling)
+	renderReusableHelpers(&b, helpersCap, files, focusFiles, focusPaths, queryText)
+
+	// 6. File Contracts (uses ALL remaining budget minus compact tail reserve for imports & doc pointers!).
+	var shownPaths []string
+	if len(matchedFiles) > 0 {
+		tailReserve := 180
+		if g == nil && len(remainingNotes) == 0 && len(sections) == 0 {
+			tailReserve = 0
+		}
+		filesCharCap := max(b.Len()+minFileChars, budgetChars-tailReserve)
+		if filesCharCap > budgetChars-tailReserve && b.Len() < budgetChars-tailReserve {
+			filesCharCap = budgetChars - tailReserve
+		}
+		truncatedFiles := 0
+		primaryTarget := ""
+		if len(targets) == 1 {
+			primaryTarget = targets[0]
+		}
+		maxSymsPerFile := 0
+		if len(matchedFiles) > 6 {
+			maxSymsPerFile = 6
+		} else if len(matchedFiles) > 3 {
+			maxSymsPerFile = 8
+		}
+		for i, f := range matchedFiles {
+			if i > 0 && b.Len() >= filesCharCap {
+				truncatedFiles = len(matchedFiles) - i
+				break
+			}
+			shownPaths = append(shownPaths, f.Path)
+			writeFileSkeletonBlock(&b, f, primaryTarget, filesCharCap, maxSymsPerFile)
+		}
+		if truncatedFiles > 0 {
+			fmt.Fprintf(&b, "... (+%d more files truncated to fit --budget %d; narrow target path)\n", truncatedFiles, budgetTokens)
+		}
+
+		// 7. Outgoing internal imports ONLY for actually-shown files, with Go package fan-out collapsing!
+		if g != nil && len(shownPaths) > 0 && b.Len() < budgetChars-120 {
+			outDeps := collapseGoPackageDeps(collectUniqueDeps(g, shownPaths))
+			if len(outDeps) > 0 {
+				if len(outDeps) > 12 {
+					outDeps = append(outDeps[:12], fmt.Sprintf("+%d more", len(outDeps)-12))
+				}
+				fmt.Fprintf(&b, "[Outgoing Imports] %s\n", strings.Join(outDeps, ", "))
 			}
 		}
 	}
 
-	// Remaining relevant Markdown sections (retrievable docs including docs/adr/, skipping already-inlined KB notes)
+	// 8. Remaining un-inlined KB Note pointers & Doc Sections
+	if len(remainingNotes) > 0 && b.Len() < budgetChars-100 {
+		b.WriteString("[Related KB Notes]\n")
+		for i, n := range remainingNotes {
+			if b.Len() >= budgetChars-80 {
+				fmt.Fprintf(&b, "- ...(+%d more KB notes)\n", len(remainingNotes)-i)
+				break
+			}
+			tag := ""
+			if n.Status == "archival" || docindex.IsArchivalKBPath(n.File) {
+				tag = "[ADR] "
+			}
+			fmt.Fprintf(&b, "- %s%s (%s, ~%d tok)\n", tag, n.Title, n.File, n.TokenCount)
+		}
+	}
+
+	docPaths := shownPaths
+	if len(docPaths) == 0 {
+		docPaths = focusPaths
+	}
 	hasDocHits := false
 	if b.Len() < budgetChars-100 {
-		docHits := selectRelevantDocSections(sections, targets, matchedPaths, bm25Hits, inlinedNoteFiles)
+		docHits := selectRelevantDocSections(sections, targets, docPaths, bm25Hits, inlinedNoteFiles)
 		if len(docHits) > 0 {
 			hasDocHits = true
 			b.WriteString("[Relevant Doc Sections]\n")
@@ -335,177 +472,6 @@ func normalizeCtxTarget(target string) string {
 		t = strings.TrimSuffix(t, "/")
 	}
 	return t
-}
-
-func loadDocsOnDemand(repoRoot string, workingFiles, kbDirs []string) ([]model.KBNote, []model.DocSection) {
-	var notes []model.KBNote
-	var sections []model.DocSection
-	for _, rel := range workingFiles {
-		if !docindex.IsRetrievableDoc(rel) {
-			continue
-		}
-		cleanRel := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(rel, `\`, "/")))
-		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		full := filepath.Join(repoRoot, cleanRel)
-		info, sErr := os.Lstat(full)
-		if sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 2*1024*1024 {
-			continue
-		}
-		raw, err := os.ReadFile(full)
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		if note, ok := docindex.ParseKBNote(rel, raw, kbDirs); ok {
-			notes = append(notes, note)
-		}
-		sections = append(sections, docindex.ParseMarkdown(rel, raw)...)
-	}
-	docindex.ComputeBacklinks(notes)
-	return notes, sections
-}
-
-func selectRelevantKBNotes(notes []model.KBNote, targets, matchedPaths []string, bm25Hits []docindex.BM25Hit) []model.KBNote {
-	if len(notes) == 0 {
-		return nil
-	}
-	scores := make(map[string]float64)
-	byFile := make(map[string]model.KBNote, len(notes))
-	for _, n := range notes {
-		byFile[n.File] = n
-	}
-
-	for _, n := range notes {
-		var s float64
-		for _, t := range targets {
-			tl := strings.ToLower(t)
-			if strings.EqualFold(n.ID, t) || n.File == t {
-				s += 10.0
-			}
-			for _, tag := range n.Tags {
-				if tag == tl {
-					s += 4.0
-				}
-			}
-			for _, ap := range n.AppliesPaths {
-				if pathMatchesScope(t, ap) || strings.HasPrefix(ap, t+"/") {
-					s += 6.0
-				}
-			}
-			for _, as := range n.AppliesSyms {
-				_, sym, hasHash := strings.Cut(as, "#")
-				if as == t || (hasHash && (sym == t || strings.HasSuffix(sym, "."+t))) {
-					s += 8.0
-				}
-			}
-			for _, ar := range n.AppliesRoutes {
-				if strings.EqualFold(ar, t) || (strings.HasPrefix(t, "/") && strings.Contains(strings.ToLower(ar), tl)) {
-					s += 7.0
-				}
-			}
-			for _, at := range n.AppliesTables {
-				if strings.EqualFold(at, t) {
-					s += 7.0
-				}
-			}
-			for _, ae := range n.AppliesEnv {
-				if ae == t {
-					s += 7.0
-				}
-			}
-		}
-		// Score matchedPaths ONCE per note (weighted by specificity so broad `internal/**` never evicts specific notes!)
-		bestPathScore := 0.0
-		bestSymScore := 0.0
-		for _, mp := range matchedPaths {
-			for _, ap := range n.AppliesPaths {
-				if pathMatchesScope(mp, ap) {
-					w := 5.0
-					if strings.Contains(ap, "**") {
-						w = 3.5
-					} else if ap == mp {
-						w = 7.0
-					}
-					if w > bestPathScore {
-						bestPathScore = w
-					}
-				}
-			}
-			for _, as := range n.AppliesSyms {
-				if fp, _, ok := strings.Cut(as, "#"); ok && fp == mp {
-					bestSymScore = 8.0
-				}
-			}
-		}
-		s += bestPathScore + bestSymScore
-		if s > 0 {
-			if n.Status == "active" {
-				s *= 1.25
-			}
-			scores[n.File] = s
-		}
-	}
-
-	for _, hit := range bm25Hits {
-		if hit.IsNote {
-			scores[hit.Note.File] += hit.Score
-			byFile[hit.Note.File] = hit.Note
-		}
-	}
-
-	out := make([]model.KBNote, 0, len(scores))
-	for f := range scores {
-		out = append(out, byFile[f])
-	}
-	slices.SortFunc(out, func(a, b model.KBNote) int {
-		if c := cmp.Compare(scores[b.File], scores[a.File]); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.File, b.File)
-	})
-	return out
-}
-
-func selectRelevantDocSections(sections []model.DocSection, targets, matchedPaths []string, bm25Hits []docindex.BM25Hit, skipFiles map[string]bool) []model.DocSection {
-	seen := make(map[string]bool)
-	var out []model.DocSection
-	add := func(sec model.DocSection) {
-		if skipFiles[sec.SourceFile] || seen[sec.ID] {
-			return
-		}
-		seen[sec.ID] = true
-		out = append(out, sec)
-	}
-	for _, hit := range bm25Hits {
-		if !hit.IsNote {
-			add(hit.Section)
-		}
-	}
-	for _, sec := range sections {
-		if skipFiles[sec.SourceFile] || seen[sec.ID] {
-			continue
-		}
-		matched := false
-		for _, t := range targets {
-			if sectionMatchesTarget(sec, t) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			for _, mp := range matchedPaths {
-				if sectionMatchesTarget(sec, mp) {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			add(sec)
-		}
-	}
-	return out
 }
 
 func pathMatchesScope(relPath, scope string) bool {
@@ -567,7 +533,7 @@ func fileMatchesCtxTarget(f *astcore.FileFacts, target, targetLower string) bool
 		return true
 	}
 	for _, s := range f.Symbols {
-		if s.Name == target {
+		if s.Name == target || strings.HasSuffix(s.Name, "."+target) {
 			return true
 		}
 	}
@@ -589,7 +555,7 @@ func fileMatchesCtxTarget(f *astcore.FileFacts, target, targetLower string) bool
 	return false
 }
 
-func writeFileContextBlock(b *strings.Builder, f *astcore.FileFacts, target string, charCap int) {
+func writeFileContextBlock(b *strings.Builder, f *astcore.FileFacts, target string, charCap int, maxSyms int) {
 	fmt.Fprintf(b, "[File] %s (%d LOC, %s)\n", f.Path, f.LineCount, f.Lang)
 
 	var exported, internal, exactInternal []astcore.SymbolDecl
@@ -598,7 +564,7 @@ func writeFileContextBlock(b *strings.Builder, f *astcore.FileFacts, target stri
 			exported = append(exported, s)
 		} else {
 			internal = append(internal, s)
-			if s.Name == target {
+			if s.Name == target || strings.HasSuffix(s.Name, "."+target) {
 				exactInternal = append(exactInternal, s)
 			}
 		}
@@ -620,7 +586,7 @@ func writeFileContextBlock(b *strings.Builder, f *astcore.FileFacts, target stri
 		label = "internal"
 	}
 	for i, s := range shown {
-		if b.Len() >= charCap {
+		if b.Len() >= charCap || (maxSyms > 0 && i >= maxSyms) {
 			fmt.Fprintf(b, "  ...(+%d more %s symbols)\n", len(shown)-i, label)
 			break
 		}
@@ -690,6 +656,35 @@ func collectUniqueDeps(g *graph.Graph, paths []string) []string {
 	out := make([]string, 0, len(depSet))
 	for d := range depSet {
 		out = append(out, d)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// collapseGoPackageDeps collapses Go package fan-out in `[Outgoing Imports]`:
+// when >= 3 `.go` files come from the same package directory, emit `<dir>/ (N files)` as 1 entry
+// so one imported Go package does not crowd out all other dependencies.
+func collapseGoPackageDeps(deps []string) []string {
+	goByDir := make(map[string][]string)
+	var other []string
+	for _, d := range deps {
+		if strings.HasSuffix(d, ".go") {
+			dir := filepath.ToSlash(filepath.Dir(d))
+			if dir != "." && dir != "" {
+				goByDir[dir] = append(goByDir[dir], d)
+				continue
+			}
+		}
+		other = append(other, d)
+	}
+	out := make([]string, 0, len(deps))
+	out = append(out, other...)
+	for dir, files := range goByDir {
+		if len(files) >= 3 {
+			out = append(out, fmt.Sprintf("%s/ (%d files)", dir, len(files)))
+		} else {
+			out = append(out, files...)
+		}
 	}
 	slices.Sort(out)
 	return out

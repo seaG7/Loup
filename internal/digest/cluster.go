@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,20 +17,20 @@ import (
 )
 
 var (
-	integrityBlockRe = regexp.MustCompile(`\b(TEST_DELETED|ASSERTION_WEAKENED|ASSERTION_SWALLOWED|NEW_TEST_ZERO_ASSERTIONS|NEW_TEST_NO_SUT_CALL|RULE_TAMPERING_IN_CODE_COMMIT|BOUNDARY_VIOLATION|TEST_SKIP_ADDED|UNCONDITIONAL_TEST_SKIP|TRIVIAL_EQUALITY_ASSERTION|TEST_ENV_BRANCH_IN_PROD|LOCKFILE_HASH_TAMPERING|PHANTOM_PACKAGE_404|HARDCODED_SECRET|CO_CHANGE_VIOLATION)\b`)
+	integrityBlockRe = regexp.MustCompile(`\b(TEST_DELETED|ASSERTION_WEAKENED|ASSERTION_SWALLOWED|NEW_TEST_ZERO_ASSERTIONS|NEW_TEST_NO_SUT_CALL|RULE_TAMPERING_IN_CODE_COMMIT|BOUNDARY_VIOLATION|TEST_SKIP_ADDED|UNCONDITIONAL_TEST_SKIP|TRIVIAL_EQUALITY_ASSERTION|TEST_ENV_BRANCH_IN_PROD|LOCKFILE_HASH_TAMPERING|PHANTOM_PACKAGE_404|HARDCODED_SECRET|RAW_SECRET_IN_CODE|CO_CHANGE_VIOLATION)\b`)
 	contractBreakRe  = regexp.MustCompile(`(?i)(oasdiff:|breaking (api|schema|contract) change|incompatible schema|migration lock|protobuf breaking|openapi breaking|column .* does not exist|schema drift|squawk:)`)
-	lintStyleRe      = regexp.MustCompile(`(?i)(\beslint\b|\bbiome:|\bruff\b|golangci-lint|clippy::|\bflake8\b|\bprettier\b|\bgofmt\b|format check failed|lint/\w+)`)
+	lintStyleRe      = regexp.MustCompile(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b[A-Z]\d{3}\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:[A-Z]\d+\s|error\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$))`)
 
-	// Normalization regexes for failure clustering (strip volatile numbers, hex, timestamps, durations, file:line).
-	// Require a file extension before :line so `status:404` vs `status:500` and ports `:5432` vs `:6379` are NEVER conflated!
+	// Normalization regexes for failure clustering (strip volatile numbers, hex, timestamps, durations, file:line, file(line,col)).
+	// Require a file extension before :line or (line,col) so `status:404` vs `status:500` and ports `:5432` vs `:6379` are NEVER conflated!
 	normHexRe      = regexp.MustCompile(`0x[0-9a-fA-F]+`)
 	normUUIDRe     = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	normDurationRe = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
-	normFileLineRe = regexp.MustCompile(`(\.[a-zA-Z0-9]{1,8}):\d+(?::\d+)?`)
+	normFileLineRe = regexp.MustCompile(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
 	normDigitsRe   = regexp.MustCompile(`\b\d{5,}\b`)
 
-	// Source file:line extraction for 5-line snippets (supports POSIX, relative, and Windows `C:\...` paths).
-	fileLineRe = regexp.MustCompile(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|py|rs|java|kt|cs|cpp|cc|c|h|php|rb|swift|dart|ex|exs|scala|sql)):(\d+))`)
+	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Python `File "...", line N`, and `tsc` `file.ts(line,col)`).
+	fileLineRe = regexp.MustCompile(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|php|rb|swift|dart|ex|exs|scala|sql))(?::(\d+)|\((\d+),\d+\)))`)
 )
 
 func classifyText(text string) model.FailureClass {
@@ -88,7 +89,7 @@ func failureFingerprint(f FailureItem) string {
 		lt := strings.ToLower(t)
 		if t == "" || strings.HasPrefix(t, "--- FAIL:") || strings.HasPrefix(t, "=== RUN") ||
 			strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ") ||
-			strings.HasPrefix(t, "● ") || strings.HasPrefix(t, "____") ||
+			strings.HasPrefix(t, "● ") || strings.HasPrefix(t, "× ") || strings.HasPrefix(t, "____") ||
 			strings.HasPrefix(t, "---- ") || strings.HasPrefix(t, "[... framework") ||
 			lt == "- expected" || lt == "+ received" || lt == "object {" || lt == "array [" ||
 			lt == "}" || lt == "]" || strings.HasPrefix(lt, "expect(received).") ||
@@ -130,11 +131,12 @@ func (b *Brief) EnrichWithSourceSnippets(repoRoot string) {
 	}
 	defer root.Close()
 
+	var baseIdx *repoBasenameIndex
 	for i := range b.Failures {
 		if b.Failures[i].Snippet != "" {
 			continue
 		}
-		file, line, ok := extractFirstSourceLoc(b.Failures[i].Details, b.Failures[i].Title, absRoot, root)
+		file, line, ok := extractFirstSourceLoc(b.Failures[i].Details, b.Failures[i].Title, absRoot, root, &baseIdx)
 		if !ok {
 			continue
 		}
@@ -144,14 +146,60 @@ func (b *Brief) EnrichWithSourceSnippets(repoRoot string) {
 	}
 }
 
-func extractFirstSourceLoc(details, title, absRoot string, root *os.Root) (string, int, bool) {
+type repoBasenameIndex struct {
+	unique    map[string]string // basename -> relPath ("" if ambiguous duplicate)
+	truncated bool
+}
+
+func (idx *repoBasenameIndex) lookup(baseName string) (string, bool) {
+	if idx == nil || idx.truncated {
+		return "", false
+	}
+	rel, ok := idx.unique[baseName]
+	return rel, ok && rel != ""
+}
+
+func buildRepoBasenameIndex(absRoot string) *repoBasenameIndex {
+	idx := &repoBasenameIndex{unique: make(map[string]string, 256)}
+	visited := 0
+	const maxEntries = 50000
+	_ = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		visited++
+		if visited > maxEntries {
+			idx.truncated = true
+			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "vendor", "dist", "build", "target", ".venv", "__pycache__":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if _, exists := idx.unique[name]; exists {
+			idx.unique[name] = "" // Ambiguous across multiple directories
+			return nil
+		}
+		if rel, rErr := filepath.Rel(absRoot, p); rErr == nil {
+			idx.unique[name] = filepath.ToSlash(rel)
+		}
+		return nil
+	})
+	return idx
+}
+
+func extractFirstSourceLoc(details, title, absRoot string, root *os.Root, baseIdx **repoBasenameIndex) (string, int, bool) {
 	pkgHint := ""
 	if pkg, _, ok := strings.Cut(title, "::"); ok {
 		pkgHint = strings.TrimSpace(pkg)
 	}
 	for _, m := range fileLineRe.FindAllStringSubmatch(details, -1) {
 		rawFile := cmp.Or(m[1], m[3])
-		rawLine := cmp.Or(m[2], m[4])
+		rawLine := cmp.Or(m[2], m[4], m[5])
 		ln, err := strconv.Atoi(rawLine)
 		if err != nil || ln <= 0 || rawFile == "" {
 			continue
@@ -159,11 +207,22 @@ func extractFirstSourceLoc(details, title, absRoot string, root *os.Root) (strin
 		if rel, ok := resolveConfinedPath(absRoot, root, rawFile); ok {
 			return rel, ln, true
 		}
-		// Go `testing` prints basenames (`calc_test.go:42`); probe suffix paths from `pkg::TestName`!
-		if !strings.ContainsAny(rawFile, `/\`) && pkgHint != "" {
-			parts := strings.Split(filepath.ToSlash(pkgHint), "/")
-			for start := range parts {
-				cand := path.Join(append(parts[start:], rawFile)...)
+		// Go `testing` prints basenames (`calc_test.go:42`); probe suffix paths from `pkg::TestName` first!
+		if !strings.ContainsAny(rawFile, `/\`) {
+			if pkgHint != "" {
+				parts := strings.Split(filepath.ToSlash(pkgHint), "/")
+				for start := range parts {
+					cand := path.Join(append(parts[start:], rawFile)...)
+					if rel, ok := resolveConfinedPath(absRoot, root, cand); ok {
+						return rel, ln, true
+					}
+				}
+			}
+			// Lazy memoized basename index (built at most once per Brief, fails closed if >5000 entries!)
+			if *baseIdx == nil {
+				*baseIdx = buildRepoBasenameIndex(absRoot)
+			}
+			if cand, ok := (*baseIdx).lookup(rawFile); ok {
 				if rel, ok := resolveConfinedPath(absRoot, root, cand); ok {
 					return rel, ln, true
 				}

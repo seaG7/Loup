@@ -26,12 +26,14 @@ type CoChangePair struct {
 	Lift          float64 `json:"lift"`          // > 2.0 (filters always-changing files like go.mod)
 }
 
-// EntropyReport summarizes AST Slop & Structural Entropy (Metric #3).
+// EntropyReport summarizes AST Slop & Structural Entropy (Metric #3) plus Day-1 structural diagnostics.
 type EntropyReport struct {
 	TotalFunctions   int            `json:"total_functions"`
 	ClonedFunctions  int            `json:"cloned_functions"`
 	ASTCloneRatio    float64        `json:"ast_clone_ratio"` // Type-2/3 MinHash >= 0.80
+	TopClonePairs    []string       `json:"top_clone_pairs,omitzero"`
 	ToxicFiles       []string       `json:"toxic_files,omitzero"`
+	HighFanInModules []string       `json:"high_fan_in_modules,omitzero"`
 	HiddenCoChanges  []CoChangePair `json:"hidden_co_changes,omitzero"`
 	CommitsAnalyzed  int            `json:"commits_analyzed"`
 	InsufficientHist bool           `json:"insufficient_history,omitzero"`
@@ -64,6 +66,29 @@ func DefaultCoChangeOptions() CoChangeOptions {
 // ComputeStructuralEntropy computes AST Clone Ratio (Type-2/3 MinHash >= 0.80 via exact 4x4 LSH banding),
 // Context-Toxic files (>800 LOC), and CodeScene-filtered Hidden Co-Change Coupling.
 func ComputeStructuralEntropy(ctx context.Context, repoRoot string, files []*astcore.FileFacts, g *graph.Graph, opts CoChangeOptions) (*EntropyReport, error) {
+	rep := computeASTEntropyOnly(files, g)
+	if repoRoot != "" {
+		changesets, err := fetchGitChangesets(ctx, repoRoot, cmp.Or(opts.MaxCommits, 300))
+		if err != nil {
+			if isEmptyRepoErr(err) {
+				rep.InsufficientHist = true
+				return rep, nil
+			}
+			return rep, err
+		}
+		pairs, analyzed, insuff := MineHiddenCoChanges(changesets, g, opts)
+		rep.HiddenCoChanges = pairs
+		rep.CommitsAnalyzed = analyzed
+		rep.InsufficientHist = insuff
+	}
+	return rep, nil
+}
+
+func isEmptyRepoErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "does not have any commits yet")
+}
+
+func computeASTEntropyOnly(files []*astcore.FileFacts, g *graph.Graph) *EntropyReport {
 	rep := &EntropyReport{}
 
 	// 1. AST Clone Ratio across all non-test functions >= 10 LOC using exact 4x4 LSH banding!
@@ -90,28 +115,38 @@ func ComputeStructuralEntropy(ctx context.Context, repoRoot string, files []*ast
 		}
 	}
 	rep.TotalFunctions = len(funcs)
-	rep.ClonedFunctions = countClonedFunctionsLSH(funcs)
+	rep.ClonedFunctions, rep.TopClonePairs = countClonedFunctionsLSH(funcs)
 	if rep.TotalFunctions > 0 {
 		rep.ASTCloneRatio = float64(rep.ClonedFunctions) / float64(rep.TotalFunctions)
 	}
-	slices.Sort(rep.ToxicFiles)
-
-	// 2. Hidden Co-Change Mining from Git history
-	if repoRoot != "" {
-		changesets, err := fetchGitChangesets(ctx, repoRoot, cmp.Or(opts.MaxCommits, 300))
-		if err != nil {
-			if strings.Contains(err.Error(), "does not have any commits yet") {
-				rep.InsufficientHist = true
-				return rep, nil
-			}
-			return rep, err
+	if g != nil {
+		domains, domEdges := g.DomainEdges()
+		inDeg := make(map[string]int, len(domains))
+		for pair := range domEdges {
+			inDeg[pair[1]]++
 		}
-		pairs, analyzed, insuff := MineHiddenCoChanges(changesets, g, opts)
-		rep.HiddenCoChanges = pairs
-		rep.CommitsAnalyzed = analyzed
-		rep.InsufficientHist = insuff
+		type fanMod struct {
+			dom string
+			in  int
+		}
+		var mods []fanMod
+		for _, d := range domains {
+			if inDeg[d] >= 3 && d != "." && d != "root" {
+				mods = append(mods, fanMod{dom: d, in: inDeg[d]})
+			}
+		}
+		slices.SortFunc(mods, func(a, b fanMod) int {
+			if c := cmp.Compare(b.in, a.in); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.dom, b.dom)
+		})
+		for _, fm := range mods[:min(len(mods), 5)] {
+			rep.HighFanInModules = append(rep.HighFanInModules, fmt.Sprintf("%s (fan-in %d)", fm.dom, fm.in))
+		}
 	}
-	return rep, nil
+	slices.Sort(rep.ToxicFiles)
+	return rep
 }
 
 type lshFuncEntry struct {
@@ -120,9 +155,9 @@ type lshFuncEntry struct {
 	sig  astcore.MinHashSig
 }
 
-func countClonedFunctionsLSH(funcs []lshFuncEntry) int {
+func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 	if len(funcs) < 2 {
-		return 0
+		return 0, nil
 	}
 	// Group identical 16-lane signatures first so exact duplicates resolve in O(1).
 	type sigGroup struct {
@@ -141,6 +176,26 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) int {
 	}
 
 	cloned := make([]bool, len(funcs))
+	var topPairs []string
+	seenPair := make(map[string]bool)
+	recordPair := func(a, b lshFuncEntry, sim float64) {
+		if len(topPairs) >= 5 {
+			return
+		}
+		la := a.file + "#" + a.name
+		lb := b.file + "#" + b.name
+		if la == lb {
+			return
+		}
+		if la > lb {
+			la, lb = lb, la
+		}
+		key := la + "<->" + lb
+		if !seenPair[key] {
+			seenPair[key] = true
+			topPairs = append(topPairs, fmt.Sprintf("%s <-> %s (%.0f%%)", la, lb, sim*100))
+		}
+	}
 	// Any signature group containing >=2 distinct (file, name) entries is an immediate clone!
 	for _, gr := range groups {
 		if len(gr.members) < 2 {
@@ -151,6 +206,7 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) int {
 		for _, idx := range gr.members[1:] {
 			if funcs[idx].file != first.file || funcs[idx].name != first.name {
 				hasDistinct = true
+				recordPair(first, funcs[idx], 1.0)
 				break
 			}
 		}
@@ -189,7 +245,8 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) int {
 						continue
 					}
 					checked[pair] = true
-					if astcore.Jaccard(groups[gA].sig, groups[gB].sig) >= 0.80 {
+					if sim := astcore.Jaccard(groups[gA].sig, groups[gB].sig); sim >= 0.80 {
+						recordPair(funcs[groups[gA].members[0]], funcs[groups[gB].members[0]], sim)
 						for _, idx := range groups[gA].members {
 							cloned[idx] = true
 						}
@@ -208,7 +265,7 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) int {
 			count++
 		}
 	}
-	return count
+	return count, topPairs
 }
 
 // Changeset is one first-parent commit's author + touched file list.
@@ -314,7 +371,7 @@ func fetchGitChangesets(ctx context.Context, repoRoot string, maxCommits int) ([
 	cmd := exec.CommandContext(ctx, "git",
 		"-c", "core.quotepath=false",
 		"log", "-m", "--first-parent", "-M40%", fmt.Sprintf("-n%d", maxCommits),
-		"--name-only", "--format=LOUP_CS\x1f%an",
+		"--name-status", "--format=LOUP_CS\x1f%an",
 	)
 	cmd.Dir = repoRoot
 	var stdout, stderr bytes.Buffer
@@ -323,11 +380,23 @@ func fetchGitChangesets(ctx context.Context, repoRoot string, maxCommits int) ([
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("git log changesets: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
+	// Resolve historical renames (newest -> oldest) onto their current canonical path!
+	alias := make(map[string]string)
+	resolve := func(p string) string {
+		for range 8 {
+			nxt, ok := alias[p]
+			if !ok || nxt == p {
+				break
+			}
+			p = nxt
+		}
+		return p
+	}
 	var out []Changeset
 	var cur *Changeset
 	for line := range strings.SplitSeq(stdout.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		if author, ok := strings.CutPrefix(line, "LOUP_CS\x1f"); ok {
@@ -338,7 +407,20 @@ func fetchGitChangesets(ctx context.Context, repoRoot string, maxCommits int) ([
 			continue
 		}
 		if cur != nil {
-			cur.Files = append(cur.Files, filepath.ToSlash(line))
+			fields := strings.Split(line, "\t")
+			if len(fields) >= 3 && (strings.HasPrefix(fields[0], "R") || strings.HasPrefix(fields[0], "C")) {
+				oldP := filepath.ToSlash(strings.TrimSpace(fields[1]))
+				newP := filepath.ToSlash(strings.TrimSpace(fields[2]))
+				canon := resolve(newP)
+				if strings.HasPrefix(fields[0], "R") && oldP != newP {
+					alias[oldP] = canon
+				}
+				cur.Files = append(cur.Files, canon)
+			} else if len(fields) >= 2 {
+				cur.Files = append(cur.Files, resolve(filepath.ToSlash(strings.TrimSpace(fields[1]))))
+			} else {
+				cur.Files = append(cur.Files, resolve(filepath.ToSlash(strings.TrimSpace(line))))
+			}
 		}
 	}
 	if cur != nil {
@@ -354,7 +436,8 @@ func isTrivialCoChangePair(a, b string) bool {
 		base := filepath.Base(p)
 		switch base {
 		case "go.sum", "go.mod", "package-lock.json", "pnpm-lock.yaml",
-			"yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "cargo.lock":
+			"yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "cargo.lock",
+			"gemfile.lock", "composer.lock", "packages.lock.json", "gradle.lockfile":
 			return true
 		}
 		return false
@@ -362,9 +445,20 @@ func isTrivialCoChangePair(a, b string) bool {
 	if isLock(la) || isLock(lb) {
 		return true
 	}
-	// Exclude src <-> matching test pair (foo.go <-> foo_test.go, foo.py <-> test_foo.py, src/foo.tsx <-> src/__tests__/foo.test.tsx)
+	// Exclude src <-> matching test pair across Go, JS/TS, Python, Rust, Java, Kotlin, C#, Ruby, PHP.
 	stripTest := func(p string) string {
 		p = strings.ReplaceAll(p, "/__tests__/", "/")
+		p = strings.TrimPrefix(p, "__tests__/")
+		p = strings.ReplaceAll(p, "/src/test/", "/src/main/")
+		if strings.HasPrefix(p, "src/test/") {
+			p = "src/main/" + strings.TrimPrefix(p, "src/test/")
+		}
+		if strings.HasPrefix(p, "spec/") {
+			p = "lib/" + strings.TrimPrefix(p, "spec/")
+		}
+		if strings.HasPrefix(p, "tests/") {
+			p = "src/" + strings.TrimPrefix(p, "tests/")
+		}
 		dir := filepath.ToSlash(filepath.Dir(p))
 		base := filepath.Base(p)
 		base = strings.TrimPrefix(base, "test_")
@@ -376,6 +470,11 @@ func isTrivialCoChangePair(a, b string) bool {
 			".test.js", ".spec.js", ".js",
 			"_test.py", ".py",
 			"_test.rs", ".rs",
+			"tests.java", "test.java", "it.java", ".java",
+			"tests.kt", "test.kt", ".kt",
+			"tests.cs", "test.cs", ".cs",
+			"_spec.rb", "_test.rb", ".rb",
+			"test.php", ".php",
 		} {
 			if strings.HasSuffix(base, suf) {
 				base = strings.TrimSuffix(base, suf)

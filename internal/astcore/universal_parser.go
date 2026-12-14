@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -64,11 +65,28 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	isTest := IsTestFile(path)
 	root := tree.RootNode()
 
-	// 1. Symbol extraction via gotreesitter's built-in ResolveTagsQuery (84+ languages out of the box!).
+	// 1. Symbol & Reference extraction via gotreesitter's built-in ResolveTagsQuery (84+ languages out of the box!).
 	seenSym := make(map[string]bool)
+	var tagRefs []SymbolRef
 	tagsQ := grammars.ResolveTagsQuery(*entry)
 	for _, tag := range tagTreePooled(entry.Name, tsLang, tagsQ, tree) {
-		if !strings.HasPrefix(tag.Kind, "definition.") || tag.Name == "" {
+		if tag.Name == "" {
+			continue
+		}
+		if strings.HasPrefix(tag.Kind, "reference.") {
+			refKind := "call"
+			if strings.Contains(tag.Kind, "type") || strings.Contains(tag.Kind, "class") {
+				refKind = "type"
+			}
+			tagRefs = append(tagRefs, SymbolRef{
+				Name:            tag.Name,
+				Kind:            refKind,
+				EnclosingSymIdx: -1,
+				Line:            int(tag.Range.StartPoint.Row) + 1,
+			})
+			continue
+		}
+		if !strings.HasPrefix(tag.Kind, "definition.") {
 			continue
 		}
 		startLine := int(tag.Range.StartPoint.Row) + 1
@@ -99,9 +117,9 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		facts.Symbols = append(facts.Symbols, sym)
 	}
 
-	// 2. Optional user `.loup/languages/<lang>.scm` overlay (zero-recompile custom queries!).
+	// 2. Optional user `.loup/languages/<lang>.scm` overlay (zero-recompile custom queries, sync.Map cached!).
 	if scmOverlay != "" {
-		applyUserSCMOverlay(scmOverlay, tsLang, root, src, facts, seenSym)
+		applyUserSCMOverlay(entry.Name, scmOverlay, tsLang, root, src, facts, seenSym)
 	}
 
 	// 3. ONE unified semantic AST-family walker across ALL 202 languages:
@@ -139,7 +157,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 				checkUniversalProdSignal(node, line, src, facts)
 			}
 		}
-		if !isTest && (kind == "assignment_expression" || kind == "assignment" || kind == "init_declarator") {
+		if !isTest && (kind == "assignment_expression" || kind == "assignment" || kind == "init_declarator" || kind == "array_element_initializer" || kind == "object_creation_expression" || kind == "class_declaration") {
 			checkUniversalProdSignal(node, line, src, facts)
 		}
 
@@ -191,16 +209,35 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		return gts.WalkContinue
 	})
 
+	if len(tagRefs) > 0 {
+		for i := range tagRefs {
+			tagRefs[i].EnclosingSymIdx = findEnclosingSymIdx(facts.Symbols, tagRefs[i].Line)
+		}
+		facts.Refs = compactSymbolRefs(append(facts.Refs, tagRefs...))
+	}
 	if !isTest {
-		facts.EnvKeys = extractEnvKeys(src)
+		facts.EnvKeys = extractEnvKeysForLang(facts.Lang, src)
 	}
 
 	return facts, nil
 }
 
-func applyUserSCMOverlay(scm string, tsLang *gts.Language, root *gts.Node, src []byte, facts *FileFacts, seenSym map[string]bool) {
-	q, err := gts.NewQuery(scm, tsLang)
-	if err != nil {
+var scmQueryCache sync.Map // key: langName+"\x00"+scm -> *gts.Query
+
+func applyUserSCMOverlay(langName, scm string, tsLang *gts.Language, root *gts.Node, src []byte, facts *FileFacts, seenSym map[string]bool) {
+	cacheKey := langName + "\x00" + scm
+	var q *gts.Query
+	if cached, ok := scmQueryCache.Load(cacheKey); ok {
+		q, _ = cached.(*gts.Query)
+	} else {
+		compiled, err := gts.NewQuery(scm, tsLang)
+		if err != nil {
+			return
+		}
+		q = compiled
+		scmQueryCache.Store(cacheKey, q)
+	}
+	if q == nil {
 		return
 	}
 	for _, m := range q.ExecuteNode(root, tsLang, src) {

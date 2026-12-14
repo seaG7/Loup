@@ -6,11 +6,13 @@ default_branch = "auto"
 
 [docs]
 sources = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/**/*.md"]
-startup_token_budget = 1800
-sync_agent_rules = "none"
-tier2_docs_mode = "check-only"
+kb_dirs = ["docs/kb", "docs/adr"]
+output_mode = "committed"
+startup_token_budget = 600
 
 [verify]
+mode = "auto"
+profile = "auto"
 blockers = "default"
 phantom_package_check = false
 

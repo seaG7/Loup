@@ -9,20 +9,26 @@ _No static HTTP routes detected._
 
 | Key | Referenced In |
 | :--- | :--- |
+| `CI` | `cmd/loup/main.go` |
 | `CI_DEFAULT_BRANCH` | `internal/gitrepo/gitrepo.go` |
 | `CI_MERGE_REQUEST_TARGET_BRANCH_NAME` | `cmd/loup/main.go`, `internal/gitrepo/gitrepo.go` |
-| `GH_TOKEN` | `cmd/loup/cmd_docs.go` |
+| `COLUMNS` | `cmd/loup/cmd_map.go` |
+| `GH_TOKEN` | `cmd/loup/cmd_wrap.go` |
+| `GITHUB_ACTIONS` | `cmd/loup/cmd_ci.go` |
 | `GITHUB_BASE_REF` | `cmd/loup/main.go`, `internal/gitrepo/gitrepo.go` |
 | `GITHUB_EVENT_REPOSITORY_DEFAULT_BRANCH` | `internal/gitrepo/gitrepo.go` |
-| `GITHUB_TOKEN` | `cmd/loup/cmd_docs.go` |
-| `GONOPROXY` | `internal/verify/supply_chain.go` |
-| `GOPRIVATE` | `internal/verify/supply_chain.go` |
+| `GITHUB_STEP_SUMMARY` | `cmd/loup/cmd_ci.go` |
+| `GITHUB_TOKEN` | `cmd/loup/cmd_wrap.go` |
+| `GONOPROXY` | `internal/verify/supply_chain_registry.go` |
+| `GOPRIVATE` | `internal/verify/supply_chain_registry.go` |
+| `LOUP_ALLOW_ONCE` | `internal/hooks/hooks.go` |
 | `LOUP_IN_WRAP` | `internal/hooks/autowrap_jit.go` |
 | `LOUP_OFFLINE` | `internal/config/config.go`, `internal/verify/supply_chain.go` |
+| `NO_COLOR` | `cmd/loup/cmd_map.go`, `internal/view/ascii2d.go` |
 
 ## Summary
 
-- Exported symbols indexed: **377**
+- Exported symbols indexed: **607**
 - Static routes indexed: **0**
 - SQL tables indexed: **0**
-- Environment keys indexed: **10**
+- Environment keys indexed: **16**

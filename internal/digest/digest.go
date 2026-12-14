@@ -20,15 +20,21 @@ import (
 )
 
 var (
-	ansiRe      = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	ghTsRe      = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+`)
-	infraRe      = regexp.MustCompile(`(?i)(ETIMEDOUT|ECONNRESET|502 Bad Gateway|503 Service Unavailable|rate limit exceeded|TLS handshake timeout|Killed\s*$|exit (code|status) 137|OOMKilled|signal: killed|out of memory|connection refused|context deadline exceeded)`)
-	compileRe    = regexp.MustCompile(`(?i)(syntax error|undefined:|cannot use .* as|TS\d{4}:|error\[E\d{4}\]|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types)`)
-	failStartRe  = regexp.MustCompile(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|AssertionError|Expected:|Received:|got .* want|panic:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----)`)
-	blockSplitRe = regexp.MustCompile(`^(--- FAIL:|●\s+\S|FAILED\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----)`)
-	noiseLineRe = regexp.MustCompile(`(?i)^(\s*--- PASS:|\s*PASS\b|go: downloading |Downloading |npm warn |added \d+ packages|##\[endgroup\]|\s*ok\s+\S+\s+\d)`)
-	ownerRepoRe = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
-	runIDRe     = regexp.MustCompile(`^\d+$`)
+	ansiRe         = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	ghTsRe         = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+`)
+	infraRe        = regexp.MustCompile(`(?i)(ETIMEDOUT|ECONNRESET|502 Bad Gateway|503 Service Unavailable|rate limit exceeded|TLS handshake timeout|Killed\s*$|exit (code|status) 137|OOMKilled|signal: killed|out of memory|connection refused|context deadline exceeded)`)
+	compileRe      = regexp.MustCompile(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types)`)
+	failStartRe     = regexp.MustCompile(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*×\s+\S|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+\(\d+,\d+\):\s*error\s+TS\d+|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:[A-Z]\d+\s|.*\([a-z0-9_-]+\)$))`)
+	blockSplitRe    = regexp.MustCompile(`^(--- FAIL:|WARNING:\s+DATA RACE|Failure/Error:|●\s+\S|FAIL\s{2,}\S|×\s+\S|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+\(\d+,\d+\):\s*error\s+TS\d+|\d+:\d+\s+error\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+\S)`)
+	noiseLineRe     = regexp.MustCompile(`(?i)^(\s*--- PASS:|\s*PASS(?:\s+\S|$)|go: downloading |Downloading |npm warn |added \d+ packages|##\[endgroup\]|\s*ok\s+\S+\s+\d|\s*[✓✔√]\s+|\S+::\S+\s+PASSED\b|.*?\bPASSED\s+\[\s*\d+%\]|error:\s+(?:could not compile|aborting due to)\b)`)
+	goFailPkgRe     = regexp.MustCompile(`^FAIL\t(\S+)\s+`)
+	eslintFileRe    = regexp.MustCompile(`^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|svelte)$`)
+	eslintDiagRe    = regexp.MustCompile(`^\s*(\d+):(\d+)\s+error\s+`)
+	prefixedLintRe  = regexp.MustCompile(`:\d+:\d+:\s+(?:error\b|warning\b|[A-Z]\d+\b|.*\([a-z0-9_-]+\)$)`)
+	failHeaderRe    = regexp.MustCompile(`^FAIL\s+\S+`)
+	pytestSummaryRe = regexp.MustCompile(`^=+\s*short test summary info\s*=+$`)
+	ownerRepoRe    = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
+	runIDRe        = regexp.MustCompile(`^\d+$`)
 )
 
 // FailureItem is a single structured failure preserving full assertion diffs and project stack frames.
@@ -66,9 +72,13 @@ func ParseRawLog(raw []byte) *Brief {
 	tailCount := 0
 	var lastRunCmd string
 	var currentBlock []string
+	var lastLintFile string
 	inFailure := false
 	truncated := false
 	blankStreak := 0
+	sawPytestDetail := false
+	inPytestSummary := false
+	goBlockStartIdx := 0
 
 	flushBlock := func() {
 		if len(currentBlock) == 0 {
@@ -106,10 +116,19 @@ func ParseRawLog(raw []byte) *Brief {
 		if strings.HasPrefix(line, "=== JOB: ") {
 			flushBlock()
 			lastRunCmd = ""
+			lastLintFile = ""
+			sawPytestDetail = false
+			inPytestSummary = false
+			goBlockStartIdx = len(brief.Failures)
 			continue
 		}
 
 		if cmd, ok := strings.CutPrefix(strings.TrimSpace(line), "##[group]Run "); ok {
+			flushBlock()
+			lastLintFile = ""
+			sawPytestDetail = false
+			inPytestSummary = false
+			goBlockStartIdx = len(brief.Failures)
 			cmd = strings.TrimSpace(cmd)
 			// Skip GitHub Actions meta-steps (e.g. actions/checkout@v4) from ReproCmd!
 			if !strings.Contains(cmd, "@v") && !strings.HasPrefix(cmd, "actions/") {
@@ -117,6 +136,64 @@ func ParseRawLog(raw []byte) *Brief {
 			}
 			continue
 		}
+
+		trimmed := strings.TrimSpace(line)
+
+		// Track ESLint stylish file headers (`src/app.ts` followed by `  12:5  error  ...`) across multiple files!
+		if eslintFileRe.MatchString(trimmed) && (!inFailure || lastLintFile != "" || blankStreak >= 1) {
+			if inFailure {
+				flushBlock()
+			}
+			lastLintFile = trimmed
+			tailRing[tailCount%tailCap] = line
+			tailCount++
+			continue
+		}
+
+		// Go package failure trailer (`FAIL\tgithub.com/acme/pkg\t0.02s` or `FAIL\tpkg [build failed]`):
+		// Backfill package hint onto preceding `--- FAIL:` items so EnrichWithSourceSnippets resolves Go basenames,
+		// AND emit a package failure if no `--- FAIL:` item was captured (e.g. build failure or TestMain os.Exit(1))!
+		if m := goFailPkgRe.FindStringSubmatch(line); len(m) >= 2 {
+			flushBlock()
+			pkg := strings.TrimSpace(m[1])
+			if len(brief.Failures) == goBlockStartIdx {
+				fc := classifyText(line)
+				brief.FailureClasses[fc]++
+				brief.Failures = append(brief.Failures, FailureItem{
+					Source:       "raw-log",
+					FailureClass: fc,
+					Title:        strings.TrimSpace(line),
+					Details:      line,
+					ReproCmd:     lastRunCmd,
+				})
+				brief.OutLines++
+			} else if pkg != "" {
+				for i := goBlockStartIdx; i < len(brief.Failures); i++ {
+					if strings.HasPrefix(brief.Failures[i].Title, "--- FAIL:") && !strings.Contains(brief.Failures[i].Title, "::") {
+						testName := strings.TrimSpace(strings.TrimPrefix(brief.Failures[i].Title, "--- FAIL:"))
+						if sp := strings.IndexByte(testName, ' '); sp > 0 {
+							testName = testName[:sp]
+						}
+						brief.Failures[i].Title = pkg + "::" + testName
+					}
+				}
+			}
+			goBlockStartIdx = len(brief.Failures)
+			continue
+		}
+
+		// Pytest `=== short test summary info ===`: skip duplicate `FAILED path::test` lines when full `____ test ____` blocks were already captured!
+		if pytestSummaryRe.MatchString(trimmed) {
+			flushBlock()
+			inPytestSummary = true
+			continue
+		}
+		if inPytestSummary && sawPytestDetail {
+			if strings.HasPrefix(trimmed, "FAILED ") || strings.HasPrefix(trimmed, "ERROR ") {
+				continue
+			}
+		}
+
 		if noiseLineRe.MatchString(line) {
 			if inFailure {
 				flushBlock()
@@ -132,24 +209,56 @@ func ParseRawLog(raw []byte) *Brief {
 		tailRing[tailCount%tailCap] = line
 		tailCount++
 
+		if strings.HasPrefix(trimmed, "____") && strings.HasSuffix(trimmed, "____") {
+			sawPytestDetail = true
+		}
+
+		// Attach file path prefix to ESLint stylish diagnostic lines (`  12:5  error  ...`) for clustering & snippets!
+		diagLine := line
+		if lastLintFile != "" && eslintDiagRe.MatchString(line) {
+			if m := eslintDiagRe.FindStringSubmatch(line); len(m) >= 3 {
+				rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), m[1]+":"+m[2]))
+				diagLine = fmt.Sprintf("%s:%s:%s: %s", lastLintFile, m[1], m[2], rest)
+			}
+		}
+
 		if failStartRe.MatchString(line) || compileRe.MatchString(line) || infraRe.MatchString(line) ||
 			integrityBlockRe.MatchString(line) || contractBreakRe.MatchString(line) || lintStyleRe.MatchString(line) {
-			if inFailure && blockSplitRe.MatchString(strings.TrimSpace(line)) {
+			if inFailure && blockSplitRe.MatchString(trimmed) {
+				// 1. Do NOT flush a 1-line Jest/Vitest `FAIL  src/a.test.ts` file banner as an orphan failure
+				//    when followed immediately by `● Suite > test` or `× test`!
+				if len(currentBlock) == 1 && failHeaderRe.MatchString(strings.TrimSpace(currentBlock[0])) &&
+					(strings.HasPrefix(trimmed, "● ") || strings.HasPrefix(trimmed, "× ")) {
+					currentBlock[0] = diagLine
+					blankStreak = 0
+					continue
+				}
+				// 2. Do NOT let a generic `error: ...` stdout line split an active test failure block in half!
+				if strings.HasPrefix(trimmed, "error:") && isActiveTestBlock(currentBlock) {
+					if len(currentBlock) < 120 {
+						currentBlock = append(currentBlock, diagLine)
+					} else {
+						truncated = true
+					}
+					blankStreak = 0
+					continue
+				}
 				flushBlock()
 			}
 			inFailure = true
 			blankStreak = 0
 			if len(currentBlock) < 120 {
-				currentBlock = append(currentBlock, line)
+				currentBlock = append(currentBlock, diagLine)
 			} else {
 				truncated = true
 			}
 			continue
 		}
 		if inFailure {
-			if strings.TrimSpace(line) == "" {
+			if trimmed == "" {
 				blankStreak++
-				if blankStreak >= 2 {
+				// Single blank line ends single-line compiler/linter blocks (rustc, tsc, ruff, eslint) cleanly!
+				if blankStreak >= 2 || (blankStreak >= 1 && isSingleBlankTerminatedBlock(currentBlock)) {
 					flushBlock()
 					continue
 				}
@@ -157,7 +266,7 @@ func ParseRawLog(raw []byte) *Brief {
 				blankStreak = 0
 			}
 			if len(currentBlock) < 120 {
-				currentBlock = append(currentBlock, line)
+				currentBlock = append(currentBlock, diagLine)
 			} else {
 				truncated = true
 			}
@@ -496,9 +605,32 @@ func (b *Brief) FormatText() string {
 	return b.FormatTextWithBudget(3000)
 }
 
+func isActiveTestBlock(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	first := strings.TrimSpace(lines[0])
+	return strings.HasPrefix(first, "--- FAIL:") || strings.HasPrefix(first, "● ") ||
+		strings.HasPrefix(first, "× ") || strings.HasPrefix(first, "____") ||
+		strings.HasPrefix(first, "---- ")
+}
+
+func isSingleBlankTerminatedBlock(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	first := strings.TrimSpace(lines[0])
+	return strings.HasPrefix(first, "error[E") || strings.HasPrefix(first, "error:") ||
+		eslintDiagRe.MatchString(first) || prefixedLintRe.MatchString(first) ||
+		strings.Contains(first, "): error TS")
+}
+
 func isFrameworkNoiseFrame(line string) bool {
 	l := strings.ToLower(line)
 	return strings.Contains(l, "/node_modules/") || strings.Contains(l, `\node_modules\`) ||
-		strings.Contains(l, "/site-packages/") || strings.Contains(l, "runtime/panic.go:") ||
+		strings.Contains(l, "/site-packages/") || strings.Contains(l, `\site-packages\`) ||
+		strings.Contains(l, "/_pytest/") || strings.Contains(l, `\_pytest\`) ||
+		strings.Contains(l, "/pluggy/") || strings.Contains(l, `\pluggy\`) ||
+		strings.Contains(l, "runtime/panic.go:") ||
 		strings.Contains(l, "testing/testing.go:")
 }

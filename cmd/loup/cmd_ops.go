@@ -12,11 +12,17 @@ import (
 
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/setup"
 	"github.com/seaG7/Loup/internal/tune"
+	"github.com/seaG7/Loup/internal/verify"
+	"github.com/seaG7/Loup/internal/view"
 )
 
 func cmdStats(ctx context.Context, args []string) int {
@@ -30,19 +36,21 @@ func cmdStats(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup stats merge: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		added, err := analytics.MergeRunFiles(repo.CacheDir(), args[1:])
+		added, err := analytics.MergeRunFiles(sharedRunsDir(repo), args[1:])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup stats merge: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup stats merge: imported %d new event(s) into %s\n", added, filepath.Join(repo.CacheDir(), analytics.RunsFileName))
+		fmt.Printf("loup stats merge: imported %d new event(s) into %s\n", added, filepath.Join(sharedRunsDir(repo), analytics.RunsFileName))
 		return model.ExitOK
 	}
 
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	days := fs.Int("days", 104, "Git history lookback window in days")
+	gainOnly := fs.Bool("gain", false, "Show per-command-class token savings from loup wrap/digest")
 	openHTML := fs.Bool("open", false, "Generate and open standalone SVG HTML dashboard")
 	record := fs.Bool("record", false, "Append a repository snapshot CommitRunEvent to local runs.jsonl")
+	exportOut := fs.String("export", "", "Export local runs.jsonl artifact to path (or auto when analytics.storage = \"artifact\")")
 	format := fs.String("format", "text", "Output format: text | json | markdown")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -57,7 +65,16 @@ func cmdStats(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup stats: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	fullRep := buildFullAnalyticsReport(ctx, repo, *days)
+	if *gainOnly {
+		events, lErr := loadRepoRunEvents(repo)
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", lErr)
+			return model.ExitRuntimeError
+		}
+		fmt.Print(analytics.FormatGainCLI(events))
+		return model.ExitOK
+	}
+	fullRep, files, g, workingFiles := buildFullAnalyticsReport(ctx, repo, *days)
 
 	if *record && cfg.Analytics.Enabled {
 		headSHA, _ := repo.HeadSHA(ctx)
@@ -65,7 +82,7 @@ func cmdStats(ctx context.Context, args []string) int {
 		if fullRep.Entropy != nil {
 			cloneRatio = fullRep.Entropy.ASTCloneRatio
 		}
-		if wErr := analytics.AppendRunEvent(repo.CacheDir(), model.CommitRunEvent{
+		if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 			SchemaVersion: 1,
 			Timestamp:     time.Now().UTC(),
 			Branch:        repo.CurrentBranch(ctx),
@@ -78,14 +95,30 @@ func cmdStats(ctx context.Context, args []string) int {
 		}
 	}
 
+	if *exportOut != "" || (cfg.Analytics.Storage == "artifact" && *record) {
+		dst := strings.TrimSpace(*exportOut)
+		if dst == "" {
+			dst = filepath.Join(repo.TopLevel, ".loup", "analytics-artifact.jsonl")
+		}
+		if srcRaw, rErr := os.ReadFile(filepath.Join(sharedRunsDir(repo), analytics.RunsFileName)); rErr == nil {
+			if mErr := os.MkdirAll(filepath.Dir(dst), 0o755); mErr == nil {
+				if wErr := os.WriteFile(dst, srcRaw, 0o644); wErr != nil {
+					fmt.Fprintf(os.Stderr, "loup stats export: %v\n", wErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "loup stats: exported analytics artifact -> %s\n", dst)
+				}
+			}
+		}
+	}
+
 	if *openHTML {
-		p, err := fullRep.WriteHTMLDashboard(repo.CacheDir())
+		p, err := writeStudioMapFromAnalytics(ctx, repo, cfg, files, g, workingFiles, fullRep)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup stats --open: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup stats: wrote standalone HTML dashboard -> %s\n", p)
-		openBrowser(p)
+		fmt.Printf("loup stats: wrote unified Studio -> %s#metrics\n", p)
+		openBrowserWithHash(p, "metrics")
 		return model.ExitOK
 	}
 
@@ -110,6 +143,8 @@ func cmdTune(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("tune", flag.ContinueOnError)
 	_ = fs.Bool("proposals", false, "List active deterministic tuning proposals (default)")
 	applyID := fs.String("apply", "", "Apply proposal ID into .loup/rules/tuned.toml")
+	dryRun := fs.Bool("dry-run", false, "Preview --apply diff/TOML without writing")
+	forceApply := fs.Bool("force", false, "Override auto-backtest safety gate (>20% historical hit rate) when using --apply")
 	dismissID := fs.String("dismiss", "", "Dismiss proposal ID into .loup/tuning-state.toml")
 	reason := fs.String("reason", "declined by maintainer", "Reason when using --dismiss")
 	format := fs.String("format", "text", "Output format: text | json")
@@ -140,10 +175,30 @@ func cmdTune(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	fullRep := buildFullAnalyticsReport(ctx, repo, 104)
+	fullRep, _, g, _ := buildFullAnalyticsReport(ctx, repo, 104)
 	if *applyID != "" {
 		for _, p := range fullRep.Proposals {
 			if p.ID == *applyID {
+				if *dryRun {
+					preview, pErr := tune.PreviewApplyProposal(p)
+					if pErr != nil {
+						fmt.Fprintf(os.Stderr, "loup tune --apply --dry-run: %v\n", pErr)
+						return model.ExitRuntimeError
+					}
+					fmt.Print(preview)
+					return model.ExitOK
+				}
+				// Auto-backtest gate (C3): replay proposed rule over last 30 commits; refuse if >20% hit rate unless --force!
+				if p.RulePatch != nil && !*forceApply {
+					if bt, bErr := tune.BacktestRules(ctx, repo, g, []model.RuleSpec{*p.RulePatch}, 30); bErr == nil && len(bt) > 0 && bt[0].CommitsChecked >= 5 {
+						hitRate := float64(bt[0].Hits) / float64(bt[0].CommitsChecked)
+						if hitRate > 0.20 {
+							fmt.Fprintf(os.Stderr, "loup tune --apply: refused %q — backtest hit %.0f%% (%d/%d commits > 20%% noise threshold). Re-run with --force to override.\n",
+								p.ID, hitRate*100, bt[0].Hits, bt[0].CommitsChecked)
+							return model.ExitBlocker
+						}
+					}
+				}
 				target, err := tune.ApplyProposal(repo.TopLevel, p)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "loup tune --apply: %v\n", err)
@@ -199,12 +254,12 @@ func cmdTuneRule(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 		_, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-		for _, r := range specs {
-			res, err := tune.BacktestRule(ctx, repo, g, r, *lastN)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "backtest %s: %v\n", r.ID, err)
-				continue
-			}
+		results, err := tune.BacktestRules(ctx, repo, g, specs, *lastN)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup tune rule backtest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		for _, res := range results {
 			fmt.Printf("  %-32s hits=%d/%d commits\n", res.RuleID, res.Hits, res.CommitsChecked)
 		}
 		return model.ExitOK
@@ -214,7 +269,7 @@ func cmdTuneRule(ctx context.Context, args []string) int {
 	}
 }
 
-func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) *analytics.FullReport {
+func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
 	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	activeRules, rErr := rules.LoadDir(repo.TopLevel)
 	if rErr != nil {
@@ -225,28 +280,33 @@ func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int)
 		customIDs = append(customIDs, r.ID)
 	}
 
-	surv, sErr := analytics.ComputeCodeSurvival(ctx, repo.TopLevel, days, 50)
+	headSHA, _ := repo.HeadSHA(ctx)
+	surv, sErr := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, days, 50)
 	if sErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: code survival: %v\n", sErr)
 	}
-	ent, eErr := analytics.ComputeStructuralEntropy(ctx, repo.TopLevel, files, g, analytics.DefaultCoChangeOptions())
+	ent, eErr := analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
 	if eErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: structural entropy: %v\n", eErr)
 	}
-	events, lErr := analytics.LoadRunEvents(repo.CacheDir())
+	events, lErr := loadRepoRunEvents(repo)
 	if lErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: load runs.jsonl: %v\n", lErr)
 	}
 	runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
+	hotspots := analytics.ComputeHotspots(ctx, repo.TopLevel, files)
+	knowledge := analytics.ComputeKnowledgeDistribution(ctx, repo.TopLevel, hotspots)
 
 	rep := &analytics.FullReport{
-		RepoName: filepath.Base(repo.TopLevel),
-		Survival: surv,
-		Entropy:  ent,
-		Runs:     runM,
+		RepoName:  filepath.Base(repo.TopLevel),
+		Survival:  surv,
+		Entropy:   ent,
+		Hotspots:  hotspots,
+		Knowledge: knowledge,
+		Runs:      runM,
 	}
 	rep.Proposals = tune.GenerateProposalsWithGraph(repo.TopLevel, rep, activeRules, g, workingFiles, time.Now().UTC())
-	return rep
+	return rep, files, g, workingFiles
 }
 
 func cmdDoctor(ctx context.Context, args []string) int {
@@ -265,8 +325,39 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	files, _, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	files, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	items := setup.RunDoctor(repo.TopLevel, cfg, files)
+	// Warn when working-tree loup.toml diverges from committed HEAD:loup.toml (hooks & CI trust HEAD/BaseRef!).
+	if headRaw, hErr := repo.ShowFile(ctx, "HEAD", config.DefaultFileName); hErr == nil && len(headRaw) > 0 {
+		if diskRaw, dErr := os.ReadFile(filepath.Join(repo.TopLevel, config.DefaultFileName)); dErr == nil {
+			if string(gitrepo.NormalizeLF(headRaw)) != string(gitrepo.NormalizeLF(diskRaw)) {
+				items = append(items, setup.DoctorItem{
+					Status:  "RISK",
+					Check:   "config_drift",
+					Message: "Working-tree loup.toml diverges from HEAD:loup.toml — commit loup.toml so hooks/CI enforce your updated policy",
+				})
+			}
+		}
+	}
+	activeRules, _ := rules.LoadDir(repo.TopLevel)
+	auditRep := docs.AuditContextFiles(repo.TopLevel, g, activeRules)
+	if auditRep.Passed {
+		items = append(items, setup.DoctorItem{
+			Status:  "PASS",
+			Check:   "context_audit",
+			Message: fmt.Sprintf("Root AI context files clean (~%d tokens across %d file(s))", auditRep.TotalTokens, len(auditRep.Files)),
+		})
+	} else {
+		firstMsg := ""
+		if len(auditRep.Issues) > 0 {
+			firstMsg = ": " + auditRep.Issues[0].Message
+		}
+		items = append(items, setup.DoctorItem{
+			Status:  "RISK",
+			Check:   "context_audit",
+			Message: fmt.Sprintf("%d context hygiene issue(s) found (~%d tokens; run `loup docs audit` for details)%s", len(auditRep.Issues), auditRep.TotalTokens, firstMsg),
+		})
+	}
 
 	if *format == "json" {
 		if err := writeJSON(items); err != nil {
@@ -284,14 +375,31 @@ func cmdDoctor(ctx context.Context, args []string) int {
 func cmdInit(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	dryRun := fs.Bool("dry-run", false, "Preview changes without writing")
-	ciType := fs.String("ci", "github", "CI template: github | gitlab | none")
+	localOnly := fs.Bool("local", false, "Zero-footprint local init (0 tracked files: <cacheDir>/local.toml + .claude/settings.local.json + ephemeral docs)")
+	ciType := fs.String("ci", "auto", "CI template: auto | github | gitlab | none")
+	hooksMode := fs.String("hooks", "auto", "Install native AI hooks: auto | all | none")
+	installSkill := fs.Bool("skill", false, "Install concise (<250 tok) trigger-scoped Agent Skill (auto-enabled when .claude/.cursor detected)")
+	installMCP := fs.Bool("mcp", false, "Merge read-only 3-tool `loup mcp` server into .mcp.json")
+	noDocs := fs.Bool("no-docs", false, "Skip initial living-docs generation (`loup docs update`)")
 	uninstall := fs.Bool("uninstall", false, "Remove Loup CI/setup artifacts")
 	purge := fs.Bool("purge", false, "With --uninstall, also remove loup.toml, .loup/, docs/loup/, and local runs")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
+	skillExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "skill" {
+			skillExplicit = true
+		}
+	})
 
-	repo, _, err := openRepoAndConfig(ctx)
+	// Open git repo directly (WITHOUT parsing loup.toml) so `--uninstall` still works if loup.toml is malformed!
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	repo, err := gitrepo.Open(ctx, cwd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
 		return model.ExitRuntimeError
@@ -302,6 +410,13 @@ func cmdInit(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup init --uninstall: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		if hRes, hErr := hooks.Uninstall(repo.TopLevel, "all"); hErr == nil && hRes != nil {
+			removed = append(removed, hRes.Files...)
+		}
+		if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "all", "local"); hErr == nil && hRes != nil {
+			removed = append(removed, hRes.Files...)
+		}
+		removed = append(removed, setup.UninstallSkillAndMCP(repo.TopLevel)...)
 		fmt.Printf("loup uninstall: removed %d item(s)\n", len(removed))
 		for _, r := range removed {
 			fmt.Printf("  - %s\n", r)
@@ -309,10 +424,98 @@ func cmdInit(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	plan, err := setup.PlanAndApplyInit(repo.TopLevel, setup.InitOptions{CI: *ciType, DryRun: *dryRun})
+	// Validate --hooks upfront BEFORE mutating any repository files!
+	hMode := strings.ToLower(strings.TrimSpace(*hooksMode))
+	switch hMode {
+	case "auto", "", "all", "none":
+	default:
+		fmt.Fprintf(os.Stderr, "loup init: unknown --hooks mode %q (expected auto | all | none)\n", *hooksMode)
+		return model.ExitRuntimeError
+	}
+
+	// Single indexRepo pass shared across profile detection, Day-0 docs generation, and readiness summary!
+	cfg := config.Default()
+	if loaded, cErr := config.Load(repo.TopLevel); cErr == nil {
+		cfg = loaded
+	}
+	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	profile := verify.DetectProfile(repo.TopLevel, files, cfg)
+	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
+
+	if *localOnly {
+		localFiles, lErr := setup.InitLocal(repo.CacheDir(), *dryRun)
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init --local: %v\n", lErr)
+			return model.ExitRuntimeError
+		}
+		var installed []string
+		installed = append(installed, localFiles...)
+		if hMode != "none" {
+			agents := setup.DetectAgentDirs(repo.TopLevel)
+			if len(agents) == 0 {
+				agents = setup.DetectGlobalAgents()
+			}
+			if len(agents) == 0 {
+				agents = []string{"claude"}
+			}
+			for _, ag := range agents {
+				if res, hErr := hooks.InstallWithScope(repo.TopLevel, ag, "local", *dryRun); hErr == nil && res != nil {
+					installed = append(installed, res.Files...)
+				}
+			}
+		}
+		if !*dryRun && !*noDocs {
+			co := gitrepo.LoadCodeowners(repo.TopLevel)
+			mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
+			enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
+			_, _ = docs.UpdateToDir(filepath.Join(repo.CacheDir(), "docs"), repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
+			installed = append(installed, filepath.Join(repo.CacheDir(), "docs"))
+		}
+		if !*dryRun {
+			_ = setup.WriteCacheManifest(repo.CacheDir(), "local", installed)
+		}
+		mode := "applied"
+		if *dryRun {
+			mode = "dry-run"
+		}
+		fmt.Printf("loup init --local (%s) — zero tracked files touched (%d local item(s))\n", mode, len(installed))
+		for _, f := range installed {
+			fmt.Printf("  - %s\n", f)
+		}
+		return model.ExitOK
+	}
+
+	detectedAgents := setup.DetectAgentDirs(repo.TopLevel)
+	if len(detectedAgents) == 0 {
+		detectedAgents = setup.DetectGlobalAgents()
+	}
+	wantSkill := *installSkill
+	if !skillExplicit {
+		for _, ag := range detectedAgents {
+			if ag == "claude" || ag == "cursor" {
+				wantSkill = true
+				break
+			}
+		}
+	}
+
+	// Skip .gitattributes churn whenever docs are ephemeral (default) or prototype!
+	initOpts := setup.InitOptions{
+		CI:                *ciType,
+		DryRun:            *dryRun,
+		SkipGitattributes: outMode != "committed" || profile == verify.ProfilePrototype,
+	}
+	if profile == verify.ProfilePrototype {
+		initOpts.StartupTokenBudget = 400
+	}
+
+	plan, err := setup.PlanAndApplyInit(repo.TopLevel, initOpts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	if !*dryRun {
+		invalidateRepoSnapshot()
 	}
 	mode := "applied"
 	if *dryRun {
@@ -322,5 +525,133 @@ func cmdInit(ctx context.Context, args []string) int {
 	for _, f := range plan.Files {
 		fmt.Printf("  - %s\n", f)
 	}
+
+	if *dryRun {
+		switch hMode {
+		case "all":
+			if res, hErr := hooks.Install(repo.TopLevel, "all", true); hErr == nil {
+				for _, f := range res.Files {
+					fmt.Printf("  - %s (hook)\n", f)
+				}
+			}
+		case "auto", "":
+			for _, ag := range detectedAgents {
+				if res, hErr := hooks.Install(repo.TopLevel, ag, true); hErr == nil {
+					for _, f := range res.Files {
+						fmt.Printf("  - %s (hook)\n", f)
+					}
+				}
+			}
+		}
+		if *installMCP {
+			fmt.Println("  - .mcp.json (loup mcp server)")
+		}
+		if wantSkill {
+			var sFiles []string
+			var sErr error
+			if skillExplicit {
+				sFiles, sErr = setup.InstallSkill(repo.TopLevel, true)
+			} else {
+				sFiles, sErr = setup.InstallSkillAuto(repo.TopLevel, true)
+			}
+			if sErr == nil {
+				for _, f := range sFiles {
+					fmt.Printf("  - %s (skill)\n", f)
+				}
+			}
+		}
+		return model.ExitOK
+	}
+
+	// Wire MCP BEFORE skill so claudeSkillMD() adapts automatically to CLI-first vs MCP-first!
+	if *installMCP {
+		if mcpFile, mErr := setup.InstallMCPConfig(repo.TopLevel, false); mErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: install mcp config: %v\n", mErr)
+		} else if mcpFile != "" {
+			fmt.Printf("loup init: wired read-only 3-tool MCP server in %s\n", mcpFile)
+		}
+	}
+	if wantSkill {
+		var sFiles []string
+		var sErr error
+		if skillExplicit {
+			sFiles, sErr = setup.InstallSkill(repo.TopLevel, false)
+		} else {
+			sFiles, sErr = setup.InstallSkillAuto(repo.TopLevel, false)
+		}
+		if sErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: install skill: %v\n", sErr)
+		} else if len(sFiles) > 0 {
+			fmt.Printf("loup init: installed agent skill (%s)\n", strings.Join(sFiles, ", "))
+		}
+	}
+
+	// Fast Day-0 docs generation reusing already-indexed files/graph (skips cold 90d survival git-log!).
+	if !*noDocs {
+		if reloaded, cErr := config.Load(repo.TopLevel); cErr == nil {
+			cfg = reloaded
+		}
+		co := gitrepo.LoadCodeowners(repo.TopLevel)
+		mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
+		enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
+		var wErr error
+		if outMode != "committed" {
+			_, wErr = docs.UpdateToDir(filepath.Join(repo.CacheDir(), "docs"), repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
+		} else {
+			_, wErr = docs.UpdateAllWithEnrichment(repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
+		}
+		if wErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: initial docs update failed: %v\n", wErr)
+		}
+	}
+
+	// Wire native hooks automatically for detected agent dirs (or all when `--hooks all`)
+	var installedHooks []string
+	switch hMode {
+	case "all":
+		res, hErr := hooks.Install(repo.TopLevel, "all", false)
+		if hErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: failed to install hooks: %v\n", hErr)
+		} else if len(res.Files) > 0 {
+			installedHooks = append(installedHooks, res.Files...)
+			fmt.Printf("loup init: installed native hooks (%s)\n", strings.Join(res.Files, ", "))
+		}
+	case "auto", "":
+		if len(detectedAgents) > 0 {
+			for _, ag := range detectedAgents {
+				res, hErr := hooks.Install(repo.TopLevel, ag, false)
+				if hErr != nil {
+					fmt.Fprintf(os.Stderr, "loup init: warning: failed to install %s hook: %v\n", ag, hErr)
+					continue
+				}
+				installedHooks = append(installedHooks, res.Files...)
+			}
+			if len(installedHooks) > 0 {
+				fmt.Printf("loup init: auto-installed native hooks (%s)\n", strings.Join(installedHooks, ", "))
+			}
+		}
+	}
+
+	// Concise 4-line Day-0 readiness summary
+	totalExports := 0
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		for _, s := range f.Symbols {
+			if s.Exported {
+				totalExports++
+			}
+		}
+	}
+	hooksLabel := "none (run `loup hook install --agent all`)"
+	if len(installedHooks) > 0 {
+		hooksLabel = fmt.Sprintf("%d file(s)", len(installedHooks))
+	}
+	fmt.Printf("\nReady: profile=%s | %d files, %d exports | docs=%s | hooks=%s\n",
+		profile, len(files), totalExports, outMode, hooksLabel)
+	fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
+	fmt.Println("       loup check                 (fast integrity gate before finishing)")
+	fmt.Println("       loup map --open            (interactive architecture & metrics studio)")
 	return model.ExitOK
 }

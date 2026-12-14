@@ -56,8 +56,15 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 	}
 	kbDirs := cfg.Docs.KBDirs
 	cache := docindex.LoadDocsCache(repo.CacheDir(), kbDirs)
-	blobOIDs, _ := repo.ListBlobOIDs(ctx)
-	dirtyMap, dirtyErr := repo.DirtyPaths(ctx)
+	var blobOIDs map[string]string
+	var dirtyMap map[string]bool
+	var dirtyErr error
+	if snap, ok := getCachedRepoSnapshot(repo.TopLevel); ok {
+		blobOIDs, dirtyMap, dirtyErr = snap.blobOIDs, snap.dirtyMap, snap.dirtyErr
+	} else {
+		blobOIDs, _ = repo.ListBlobOIDs(ctx)
+		dirtyMap, dirtyErr = repo.DirtyPaths(ctx)
+	}
 	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
 
 	activeKeys := make(map[string]bool)

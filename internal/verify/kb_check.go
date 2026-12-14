@@ -5,30 +5,123 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
-	"github.com/seaG7/Loup/internal/rules"
-)
-
-var (
-	// Explicit `--flag-name` inside quotes (Python argparse, JS commander/yargs, CLI switch cases, etc.)
-	explicitDashFlagRe = regexp.MustCompile(`"(--[a-z][a-z0-9-]{2,32})"`)
-	// Go stdlib flag registrations: flag.Bool("name", ...), fs.StringVar(&x, "name", ...)
-	goFlagRegRe = regexp.MustCompile(`\b(?:flag|fs)\.(?:Bool|String|Int|Int64|Uint|Uint64|Float64|Duration|Var)(?:Var)?\(\s*(?:[^,"]+,\s*)?"([a-z][a-z0-9-]{2,32})"`)
-	// Rust clap attribute: #[arg(long = "name")]
-	rustClapLongRe = regexp.MustCompile(`\blong\s*=\s*"([a-z][a-z0-9-]{2,32})"`)
 )
 
 // CheckKBIntegrity validates active KB notes (status: active) against the working tree & diff.
 func CheckKBIntegrity(notes []model.KBNote, files []*astcore.FileFacts, workingFiles []string, pairs []FilePair) []model.Finding {
-	return checkKBIntegritySnapshot(context.Background(), nil, "", nil, notes, files, workingFiles, pairs)
+	return checkKBIntegritySnapshot(context.Background(), nil, "", nil, notes, notes, files, workingFiles, pairs)
+}
+
+// filterDiffRelevantKBNotes scopes PR-time KB verification to notes modified in the diff
+// OR anchored to files/symbols/routes/tables/env touched in the diff so 1 stale note never blocks unrelated PRs.
+func filterDiffRelevantKBNotes(notes []model.KBNote, changedPaths []string, pairs []FilePair) []model.KBNote {
+	if len(notes) == 0 || len(changedPaths) == 0 {
+		return nil
+	}
+	changedSet := make(map[string]bool, len(changedPaths))
+	for _, cp := range changedPaths {
+		changedSet[strings.ReplaceAll(filepath.ToSlash(cp), `\`, "/")] = true
+	}
+	touchedRoutes := make(map[string]bool)
+	touchedTables := make(map[string]bool)
+	touchedEnv := make(map[string]bool)
+	for _, p := range pairs {
+		for _, ff := range []*astcore.FileFacts{p.Base, p.Head} {
+			if ff == nil {
+				continue
+			}
+			for _, rt := range ff.Routes {
+				touchedRoutes[strings.ToLower(strings.TrimSpace(rt.Path))] = true
+				touchedRoutes[strings.ToLower(strings.TrimSpace(rt.Method+" "+rt.Path))] = true
+			}
+			for _, tb := range ff.Tables {
+				touchedTables[strings.ToLower(strings.TrimSpace(tb.Name))] = true
+			}
+			for _, ev := range ff.EnvKeys {
+				touchedEnv[ev] = true
+			}
+		}
+	}
+	var out []model.KBNote
+	for _, n := range notes {
+		nf := strings.ReplaceAll(filepath.ToSlash(n.File), `\`, "/")
+		if changedSet[nf] {
+			out = append(out, n)
+			continue
+		}
+		matched := false
+		for _, bl := range n.Backlinks {
+			blLow := strings.ToLower(strings.TrimSuffix(strings.ReplaceAll(bl, `\`, "/"), ".md"))
+			for cp := range changedSet {
+				cpLow := strings.ToLower(strings.TrimSuffix(cp, ".md"))
+				if cpLow == blLow || path.Base(cpLow) == blLow {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		for _, ap := range n.AppliesPaths {
+			pat := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(ap)), `\`, "/"), "./")
+			for cp := range changedSet {
+				if cp == pat || strings.HasPrefix(cp, strings.TrimSuffix(pat, "/")+"/") || (strings.ContainsAny(pat, "*?[") && graph.MatchGlobPath(pat, cp)) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			for _, sym := range n.AppliesSyms {
+				if fp, _, ok := strings.Cut(sym, "#"); ok {
+					cleanFP := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(fp), `\`, "/"), "./")
+					if changedSet[cleanFP] {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			for _, rt := range n.AppliesRoutes {
+				if touchedRoutes[strings.ToLower(strings.TrimSpace(rt))] {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, tb := range n.AppliesTables {
+				if touchedTables[strings.ToLower(strings.TrimSpace(tb))] {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, ev := range n.AppliesEnv {
+				if touchedEnv[strings.TrimSpace(ev)] {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func checkKBIntegritySnapshot(
@@ -37,12 +130,16 @@ func checkKBIntegritySnapshot(
 	headRef string,
 	parser astcore.Parser,
 	notes []model.KBNote,
+	allNotes []model.KBNote,
 	files []*astcore.FileFacts,
 	snapshotFiles []string,
 	pairs []FilePair,
 ) []model.Finding {
 	if len(notes) == 0 {
 		return nil
+	}
+	if len(allNotes) == 0 {
+		allNotes = notes
 	}
 
 	// Build fast indexes of existing snapshot files & markdown targets.
@@ -74,7 +171,7 @@ func checkKBIntegritySnapshot(
 			}
 		}
 	}
-	for _, n := range notes {
+	for _, n := range allNotes {
 		if n.ID != "" {
 			mdTargets[strings.ToLower(n.ID)] = true
 		}
@@ -114,8 +211,96 @@ func checkKBIntegritySnapshot(
 		return nil
 	}
 
+	// Build fast repo-wide anchor indexes (routes, SQL tables, env vars) + wikilink candidates for suggestions.
+	// SECURITY/PRECISION: In --ci/A..B mode (`headRef != ""`), overlay snapshot files with `pairs` (filtered to `fileSet`)
+	// so untouched routes/tables/env vars are preserved; if repo-wide `files` wasn't supplied, skip anchor checks
+	// rather than firing false positives against a partial PR-only index!
+	indexedRoutes := make(map[string]bool)
+	indexedTables := make(map[string]bool)
+	indexedEnv := make(map[string]bool)
+	var routeList, tableList, envList, mdCandList []string
+	haveCompleteRepoFacts := len(files) > 0 || headRef == ""
+	if haveCompleteRepoFacts {
+		anchorFiles, _ := overlaySnapshotFiles(pairs, files)
+		if len(anchorFiles) == 0 && headRef == "" {
+			for _, ff := range factsByFile {
+				if ff != nil {
+					anchorFiles = append(anchorFiles, ff)
+				}
+			}
+		}
+		for _, ff := range anchorFiles {
+			if ff == nil || (len(fileSet) > 0 && !fileSet[ff.Path]) {
+				continue
+			}
+			for _, rt := range ff.Routes {
+				k := strings.ToLower(strings.TrimSpace(rt.Path))
+				if k != "" && !indexedRoutes[k] {
+					indexedRoutes[k] = true
+					routeList = append(routeList, rt.Path)
+				}
+				full := strings.TrimSpace(rt.Method + " " + rt.Path)
+				fullLower := strings.ToLower(full)
+				if fullLower != "" && !indexedRoutes[fullLower] {
+					indexedRoutes[fullLower] = true
+					if rt.Method != "" {
+						routeList = append(routeList, full)
+					}
+				}
+			}
+			for _, tb := range ff.Tables {
+				k := strings.ToLower(strings.TrimSpace(tb.Name))
+				if k != "" && !indexedTables[k] {
+					indexedTables[k] = true
+					tableList = append(tableList, tb.Name)
+				}
+			}
+			for _, ev := range ff.EnvKeys {
+				if ev != "" && !indexedEnv[ev] {
+					indexedEnv[ev] = true
+					envList = append(envList, ev)
+				}
+			}
+		}
+	}
+	for _, n := range allNotes {
+		if n.ID != "" {
+			mdCandList = append(mdCandList, n.ID)
+		}
+	}
+	slices.Sort(allFiles)
+	slices.Sort(routeList)
+	slices.Sort(tableList)
+	slices.Sort(envList)
+	slices.Sort(mdCandList)
+
+	noteSource := func(n model.KBNote) string {
+		if repo != nil && n.File != "" {
+			if headRef != "" {
+				if raw, err := repo.ShowFile(ctx, headRef, n.File); err == nil && len(raw) > 0 {
+					return string(raw)
+				}
+			} else if raw, err := repo.ReadWorkingFile(n.File); err == nil && len(raw) > 0 {
+				return string(raw)
+			}
+		}
+		return n.Body
+	}
+
 	var findings []model.Finding
 	seenActiveIDs := make(map[string]string)
+	checkedFiles := make(map[string]bool, len(notes))
+	for _, n := range notes {
+		checkedFiles[n.File] = true
+	}
+	for _, n := range allNotes {
+		if !checkedFiles[n.File] && n.Status == "active" && n.ID != "" && n.ParseError == "" {
+			idKey := strings.ToLower(n.ID)
+			if _, exists := seenActiveIDs[idKey]; !exists {
+				seenActiveIDs[idKey] = n.File
+			}
+		}
+	}
 
 	for _, n := range notes {
 		// Surface malformed YAML frontmatter in kbDirs immediately (never silently drop `status: deprecated`!).
@@ -134,6 +319,7 @@ func checkKBIntegritySnapshot(
 		if strings.ToLower(n.Status) != "active" {
 			continue // Archival (docs/adr/), deprecated, superseded notes never fail CI!
 		}
+		rawNote := noteSource(n)
 
 		// Duplicate ID check across active KB notes
 		idKey := strings.ToLower(n.ID)
@@ -145,7 +331,7 @@ func checkKBIntegritySnapshot(
 					Severity:     model.SevAdvisory,
 					AdvisoryOnly: true,
 					File:         n.File,
-					Line:         1,
+					Line:         findKBFrontmatterLine(rawNote, n.ID),
 					Message:      fmt.Sprintf("Duplicate KB note id %q (also defined in %s)", n.ID, firstFile),
 					FixHint:      "Assign a unique `id:` in YAML frontmatter or rename the note file.",
 				})
@@ -162,14 +348,18 @@ func checkKBIntegritySnapshot(
 					continue
 				}
 				if !kbPathExists(clean, fileSet, allFiles) {
+					hint := "Update `applies_to.paths` or mark note `status: deprecated`."
+					if sug := closestKBSuggestion(clean, allFiles, true); sug != "" {
+						hint = fmt.Sprintf("Did you mean %q? Update `applies_to.paths` or mark note `status: deprecated`.", sug)
+					}
 					findings = append(findings, model.Finding{
 						RuleID:   "KB_BROKEN_PATH_LINK",
 						Category: "doc-integrity",
 						Severity: model.SevBlocker,
 						File:     n.File,
-						Line:     1,
+						Line:     findKBFrontmatterLine(rawNote, pat),
 						Message:  fmt.Sprintf("Active KB note %q references missing path/glob %q", n.ID, pat),
-						FixHint:  "Update `applies_to.paths` or mark note `status: deprecated`.",
+						FixHint:  hint,
 					})
 				}
 			}
@@ -188,14 +378,27 @@ func checkKBIntegritySnapshot(
 			}
 			ff := lookupFacts(filePart)
 			if ff == nil || !symbolExistsInFacts(ff, symPart) {
+				hint := "Update `applies_to.symbols` to the renamed symbol or mark note `status: deprecated`."
+				if ff != nil {
+					symNames := make([]string, 0, len(ff.Symbols))
+					for _, s := range ff.Symbols {
+						symNames = append(symNames, s.Name)
+					}
+					slices.Sort(symNames)
+					if sug := closestKBSuggestion(symPart, symNames, false); sug != "" {
+						hint = fmt.Sprintf("Did you mean `%s#%s`? Update `applies_to.symbols` or mark note `status: deprecated`.", filePart, sug)
+					}
+				} else if sug := closestKBSuggestion(filePart, allFiles, true); sug != "" {
+					hint = fmt.Sprintf("File %q not found — did you mean %q?", filePart, sug)
+				}
 				findings = append(findings, model.Finding{
 					RuleID:   "KB_BROKEN_SYMBOL_LINK",
 					Category: "doc-integrity",
 					Severity: model.SevBlocker,
 					File:     n.File,
-					Line:     1,
+					Line:     findKBFrontmatterLine(rawNote, symRef),
 					Message:  fmt.Sprintf("Active KB note %q references missing symbol %q", n.ID, symRef),
-					FixHint:  "Update `applies_to.symbols` to the renamed symbol or mark note `status: deprecated`.",
+					FixHint:  hint,
 				})
 				continue
 			}
@@ -208,9 +411,89 @@ func checkKBIntegritySnapshot(
 						Severity:     model.SevAdvisory,
 						AdvisoryOnly: true,
 						File:         n.File,
-						Line:         1,
+						Line:         findKBFrontmatterLine(rawNote, symRef),
 						Message:      fmt.Sprintf("Linked symbol %q changed signature — review KB note %q for accuracy", symRef, n.ID),
 						FixHint:      "Verify the invariant in this KB note still matches the updated signature.",
+					})
+				}
+			}
+		}
+
+		// 3b. Validate explicit applies_to.routes, applies_to.tables, and applies_to.env (advisory, zero false breaks!)
+		if n.ExplicitApplies {
+			if len(indexedRoutes) > 0 {
+				for _, rt := range n.AppliesRoutes {
+					clean := strings.ToLower(strings.TrimSpace(rt))
+					if clean == "" {
+						continue
+					}
+					_, pathOnly, hasSpace := strings.Cut(clean, " ")
+					if !indexedRoutes[clean] && (!hasSpace || !indexedRoutes[strings.TrimSpace(pathOnly)]) {
+						hint := "Update `applies_to.routes` or mark note `status: deprecated`."
+						sugTarget := rt
+						if hasSpace {
+							if s := closestKBSuggestion(rt, routeList, false); s != "" {
+								hint = fmt.Sprintf("Did you mean %q? %s", s, hint)
+							} else if s := closestKBSuggestion(strings.TrimSpace(pathOnly), routeList, false); s != "" {
+								hint = fmt.Sprintf("Did you mean %q? %s", s, hint)
+							}
+						} else if sug := closestKBSuggestion(sugTarget, routeList, false); sug != "" {
+							hint = fmt.Sprintf("Did you mean %q? %s", sug, hint)
+						}
+						findings = append(findings, model.Finding{
+							RuleID:       "KB_BROKEN_ROUTE_LINK",
+							Category:     "doc-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         n.File,
+							Line:         findKBFrontmatterLine(rawNote, rt),
+							Message:      fmt.Sprintf("Active KB note %q references unindexed route %q", n.ID, rt),
+							FixHint:      hint,
+						})
+					}
+				}
+			}
+			if len(indexedTables) > 0 {
+				for _, tb := range n.AppliesTables {
+					clean := strings.ToLower(strings.TrimSpace(tb))
+					if clean == "" || indexedTables[clean] {
+						continue
+					}
+					hint := "Update `applies_to.tables` or mark note `status: deprecated`."
+					if sug := closestKBSuggestion(tb, tableList, false); sug != "" {
+						hint = fmt.Sprintf("Did you mean %q? %s", sug, hint)
+					}
+					findings = append(findings, model.Finding{
+						RuleID:       "KB_BROKEN_TABLE_LINK",
+						Category:     "doc-integrity",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         n.File,
+						Line:         findKBFrontmatterLine(rawNote, tb),
+						Message:      fmt.Sprintf("Active KB note %q references unindexed SQL table %q", n.ID, tb),
+						FixHint:      hint,
+					})
+				}
+			}
+			if len(indexedEnv) > 0 {
+				for _, ev := range n.AppliesEnv {
+					clean := strings.TrimSpace(ev)
+					if clean == "" || indexedEnv[clean] {
+						continue
+					}
+					hint := "Update `applies_to.env` or mark note `status: deprecated`."
+					if sug := closestKBSuggestion(clean, envList, false); sug != "" {
+						hint = fmt.Sprintf("Did you mean %q? %s", sug, hint)
+					}
+					findings = append(findings, model.Finding{
+						RuleID:       "KB_BROKEN_ENV_LINK",
+						Category:     "doc-integrity",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         n.File,
+						Line:         findKBFrontmatterLine(rawNote, ev),
+						Message:      fmt.Sprintf("Active KB note %q references unindexed env var %q", n.ID, ev),
+						FixHint:      hint,
 					})
 				}
 			}
@@ -223,14 +506,18 @@ func checkKBIntegritySnapshot(
 				continue
 			}
 			if !mdTargets[lk] && !mdTargets[slugifyKB(lk)] {
+				hint := "Fix the wikilink target or create the referenced note via `loup kb new`."
+				if sug := closestKBSuggestion(wl, mdCandList, false); sug != "" {
+					hint = fmt.Sprintf("Did you mean [[%s]]? %s", sug, hint)
+				}
 				findings = append(findings, model.Finding{
 					RuleID:   "KB_BROKEN_WIKILINK",
 					Category: "doc-integrity",
 					Severity: model.SevBlocker,
 					File:     n.File,
-					Line:     1,
+					Line:     findKBWikilinkLine(rawNote, wl),
 					Message:  fmt.Sprintf("Active KB note %q contains broken wikilink [[%s]]", n.ID, wl),
-					FixHint:  "Fix the wikilink target or create the referenced note via `loup kb new`.",
+					FixHint:  hint,
 				})
 			}
 		}
@@ -263,6 +550,187 @@ func kbPathExists(pat string, fileSet map[string]bool, allFiles []string) bool {
 		}
 	}
 	return false
+}
+
+// findKBFrontmatterLine locates a YAML frontmatter entry line with value-boundary matching
+// so short tokens like `DB` or `id` never match unrelated keys like `id: db-pool`.
+func findKBFrontmatterLine(raw, needle string) int {
+	if raw == "" || needle == "" {
+		return 1
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	start, end := 0, len(lines)
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		start = 1
+		for i := 1; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "---" {
+				end = i
+				break
+			}
+		}
+	}
+	trimmedNeedle := strings.TrimSpace(needle)
+	lowerNeedle := strings.ToLower(trimmedNeedle)
+	// Pass 1: exact YAML list/scalar value match (e.g. `- DB`, `id: foo`, `["DB"]`).
+	for i := start; i < end; i++ {
+		if yamlLineContainsToken(lines[i], trimmedNeedle) {
+			return i + 1
+		}
+	}
+	// Pass 2: case-insensitive token boundary fallback inside frontmatter.
+	for i := start; i < end; i++ {
+		if yamlLineContainsToken(strings.ToLower(lines[i]), lowerNeedle) {
+			return i + 1
+		}
+	}
+	return 1
+}
+
+func yamlLineContainsToken(line, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	// Strip YAML key prefix if present (e.g. `id: billing-inv` -> inspect `billing-inv`, `- DB` -> `DB`).
+	val := strings.TrimSpace(line)
+	if strings.HasPrefix(val, "-") {
+		val = strings.TrimSpace(strings.TrimPrefix(val, "-"))
+	} else if _, after, ok := strings.Cut(val, ":"); ok && !strings.HasPrefix(val, `"`) && !strings.HasPrefix(val, `'`) {
+		val = strings.TrimSpace(after)
+	}
+	isWord := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	}
+	pos := 0
+	for {
+		idx := strings.Index(val[pos:], tok)
+		if idx < 0 {
+			return false
+		}
+		abs := pos + idx
+		leftOK := abs == 0 || !isWord(val[abs-1])
+		rightPos := abs + len(tok)
+		rightOK := rightPos >= len(val) || !isWord(val[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		pos = abs + 1
+	}
+}
+
+// findKBWikilinkLine locates `[[wl]]` in the markdown body outside YAML frontmatter and fenced code blocks.
+func findKBWikilinkLine(raw, wl string) int {
+	if raw == "" || wl == "" {
+		return 1
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	start := 0
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		for i := 1; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "---" {
+				start = i + 1
+				break
+			}
+		}
+	}
+	needle := strings.ToLower("[[" + strings.TrimSpace(wl))
+	inFence := false
+	for i := start; i < len(lines); i++ {
+		tr := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(tr, "```") || strings.HasPrefix(tr, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if !inFence && strings.Contains(strings.ToLower(lines[i]), needle) {
+			return i + 1
+		}
+	}
+	return 1
+}
+
+// closestKBSuggestion returns the closest candidate deterministically by bounded Levenshtein distance
+// (plus best-distance basename match for moved files when pathMode is true).
+func closestKBSuggestion(target string, candidates []string, pathMode bool) string {
+	if target == "" || len(candidates) == 0 {
+		return ""
+	}
+	lt := strings.ToLower(strings.TrimSpace(target))
+	tBase := strings.ToLower(path.Base(lt))
+	maxDist := max(2, len(lt)/3)
+	best := ""
+	bestScore := maxDist + 1
+
+	var bestBaseCand string
+	bestBaseDist := 1 << 30
+	checkBase := pathMode && strings.ContainsRune(lt, '/') && tBase != "" && tBase != "index.ts" && tBase != "index.js" && tBase != "main.go" && tBase != "__init__.py"
+
+	for _, c := range candidates {
+		lc := strings.ToLower(strings.TrimSpace(c))
+		if lc == "" || lc == lt {
+			continue
+		}
+		if checkBase && strings.ToLower(path.Base(lc)) == tBase {
+			d := boundedLevenshtein(lt, lc, bestBaseDist-1)
+			if d < 0 {
+				d = absInt(len(lc)-len(lt)) + len(lt)
+			}
+			if bestBaseCand == "" || d < bestBaseDist || (d == bestBaseDist && c < bestBaseCand) {
+				bestBaseDist = d
+				bestBaseCand = c
+			}
+		}
+		if absInt(len(lc)-len(lt)) > maxDist {
+			continue
+		}
+		d := boundedLevenshtein(lt, lc, bestScore)
+		if d >= 0 && (d < bestScore || (d == bestScore && (best == "" || c < best))) {
+			bestScore = d
+			best = c
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return bestBaseCand
+}
+
+func boundedLevenshtein(a, b string, limit int) int {
+	if limit < 0 || absInt(len(a)-len(b)) > limit {
+		return -1
+	}
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur[0] = i
+		rowMin := cur[0]
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, min(cur[j-1]+1, prev[j-1]+cost))
+			if cur[j] < rowMin {
+				rowMin = cur[j]
+			}
+		}
+		if rowMin > limit {
+			return -1
+		}
+		prev, cur = cur, prev
+	}
+	if prev[len(b)] > limit {
+		return -1
+	}
+	return prev[len(b)]
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // symbolMatchesTarget implements strict symbol matching without substring false negatives:
@@ -319,237 +787,4 @@ func slugifyKB(s string) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "-")
-}
-
-// extractRemovedCLIFlags returns CLI flags (e.g. `--old-flag`) that appeared in baseBytes
-// of a CLI/code file and were completely removed in headBytes (diff-delta -> 0 FP on external CLI flags!).
-func extractRemovedCLIFlags(baseBytes, headBytes []byte) []string {
-	if len(baseBytes) == 0 {
-		return nil
-	}
-	baseFlags := collectCLIFlagsInCode(baseBytes)
-	if len(baseFlags) == 0 {
-		return nil
-	}
-	headFlags := collectCLIFlagsInCode(headBytes)
-	var removed []string
-	for fl := range baseFlags {
-		if !headFlags[fl] {
-			removed = append(removed, fl)
-		}
-	}
-	slices.Sort(removed)
-	return removed
-}
-
-func collectCLIFlagsInCode(raw []byte) map[string]bool {
-	s := string(raw)
-	out := make(map[string]bool)
-	for _, m := range explicitDashFlagRe.FindAllStringSubmatch(s, -1) {
-		if len(m) >= 2 {
-			out[m[1]] = true
-		}
-	}
-	for _, m := range goFlagRegRe.FindAllStringSubmatch(s, -1) {
-		if len(m) >= 2 {
-			out["--"+m[1]] = true
-		}
-	}
-	for _, m := range rustClapLongRe.FindAllStringSubmatch(s, -1) {
-		if len(m) >= 2 {
-			out["--"+m[1]] = true
-		}
-	}
-	return out
-}
-
-type docDriftDelta struct {
-	deletedFiles  map[string]bool
-	deletedSyms   map[string]bool
-	deletedCLIs   map[string]bool
-	deletedRoutes map[string]bool
-	deletedTables map[string]bool
-}
-
-func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docSources []string, g *graph.Graph, delta docDriftDelta) []model.Finding {
-	survivingSyms := make(map[string]bool)
-	survivingRoutes := make(map[string]bool)
-	survivingTables := make(map[string]bool)
-	// Only consult working-tree graph when checking working tree (headRef == ""); avoids historical contamination!
-	if g != nil && headRef == "" {
-		for _, n := range g.Nodes {
-			switch n.Kind {
-			case model.NodeExportedSymbol:
-				survivingSyms[n.Name] = true
-			case model.NodeRoute:
-				survivingRoutes[strings.ToLower(n.Name)] = true
-			case model.NodeTable:
-				survivingTables[strings.ToLower(n.Name)] = true
-			}
-		}
-	}
-
-	inspectDoc := func(rel string, raw []byte) []model.Finding {
-		var out []model.Finding
-		raw = gitrepo.NormalizeLF(raw)
-		for _, sec := range docindex.ParseMarkdown(rel, raw) {
-			for _, refPath := range sec.ReferencedPath {
-				if delta.deletedFiles[refPath] {
-					out = append(out, model.Finding{
-						RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-						Category:    "doc-integrity",
-						Severity:    model.SevBlocker,
-						HardBlocker: true,
-						File:        rel,
-						Line:        sec.StartLine,
-						Message:     fmt.Sprintf("Documentation references deleted/renamed file %q (section %q)", refPath, sec.Heading),
-						FixHint:     "Update or remove the stale path reference in the documentation.",
-					})
-				}
-			}
-			for _, sym := range sec.ReferencedSyms {
-				clean := strings.TrimSuffix(sym, "()")
-				if delta.deletedSyms[clean] && !survivingSyms[clean] {
-					out = append(out, model.Finding{
-						RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-						Category:    "doc-integrity",
-						Severity:    model.SevBlocker,
-						HardBlocker: true,
-						File:        rel,
-						Line:        sec.StartLine,
-						Message:     fmt.Sprintf("Documentation references deleted symbol %q (section %q)", clean, sec.Heading),
-						FixHint:     "Update or remove the stale symbol reference in the documentation.",
-					})
-				}
-			}
-			for _, cliFlag := range sec.ReferencedCLIs {
-				if delta.deletedCLIs[cliFlag] {
-					out = append(out, model.Finding{
-						RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-						Category:    "doc-integrity",
-						Severity:    model.SevBlocker,
-						HardBlocker: true,
-						File:        rel,
-						Line:        sec.StartLine,
-						Message:     fmt.Sprintf("Documentation references removed CLI flag %q (section %q)", cliFlag, sec.Heading),
-						FixHint:     "Update or remove the removed CLI flag from documentation.",
-					})
-				}
-			}
-			if len(delta.deletedRoutes) > 0 || len(delta.deletedTables) > 0 {
-				// Filter out fenced code blocks AND negative-assertion lines (`removed`, `deprecated`, etc.)!
-				activeBody := stripFencesAndNegativeLines(sec.Body)
-				for rt := range delta.deletedRoutes {
-					if !survivingRoutes[rt] && mentionsBacktickRoute(activeBody, rt) {
-						out = append(out, model.Finding{
-							RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-							Category:    "doc-integrity",
-							Severity:    model.SevBlocker,
-							HardBlocker: true,
-							File:        rel,
-							Line:        sec.StartLine,
-							Message:     fmt.Sprintf("Documentation references removed route %q (section %q)", rt, sec.Heading),
-							FixHint:     "Update or remove the stale route from documentation.",
-						})
-					}
-				}
-				for tb := range delta.deletedTables {
-					if !survivingTables[tb] && strings.Contains(activeBody, "`"+tb+"`") {
-						out = append(out, model.Finding{
-							RuleID:      "DOC_SYMBOL_OR_PATH_DRIFT",
-							Category:    "doc-integrity",
-							Severity:    model.SevBlocker,
-							HardBlocker: true,
-							File:        rel,
-							Line:        sec.StartLine,
-							Message:     fmt.Sprintf("Documentation references removed SQL table %q (section %q)", tb, sec.Heading),
-							FixHint:     "Update or remove the stale SQL table from documentation.",
-						})
-					}
-				}
-			}
-		}
-		return out
-	}
-
-	var findings []model.Finding
-	if repo != nil && headRef != "" {
-		treeFiles, err := repo.ListTreeFiles(ctx, headRef, "")
-		if err != nil {
-			return nil
-		}
-		var mdPaths, specs []string
-		for _, rel := range treeFiles {
-			if !strings.HasSuffix(strings.ToLower(rel), ".md") || docindex.IsExcludedDocPath(rel) {
-				continue
-			}
-			if len(docSources) > 0 && !rules.MatchAnyGlob(docSources, rel) {
-				continue
-			}
-			mdPaths = append(mdPaths, rel)
-			specs = append(specs, headRef+":"+rel)
-		}
-		blobs, bErr := repo.BatchShowFiles(ctx, specs)
-		for _, rel := range mdPaths {
-			var raw []byte
-			if bErr == nil && blobs != nil {
-				raw = blobs[headRef+":"+rel]
-			} else {
-				raw, _ = repo.ShowFile(ctx, headRef, rel)
-			}
-			if len(raw) > 0 {
-				findings = append(findings, inspectDoc(rel, raw)...)
-			}
-		}
-		return findings
-	}
-
-	if repo == nil {
-		return nil
-	}
-	workingFiles, err := repo.ListWorkingFiles(ctx)
-	if err == nil {
-		for _, rel := range workingFiles {
-			if !strings.HasSuffix(strings.ToLower(rel), ".md") || docindex.IsExcludedDocPath(rel) {
-				continue
-			}
-			if len(docSources) > 0 && !rules.MatchAnyGlob(docSources, rel) {
-				continue
-			}
-			if raw, rErr := repo.ReadWorkingFile(rel); rErr == nil {
-				findings = append(findings, inspectDoc(rel, raw)...)
-			}
-		}
-	}
-	return findings
-}
-
-func stripFencesAndNegativeLines(body string) string {
-	var b strings.Builder
-	inFence := false
-	for line := range strings.SplitSeq(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-			continue
-		}
-		if inFence || docindex.HasNegativeAssertion(line) {
-			continue
-		}
-		b.WriteString(strings.ToLower(line))
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func mentionsBacktickRoute(activeLower, routeLower string) bool {
-	if strings.Contains(activeLower, "`"+routeLower+"`") {
-		return true
-	}
-	for _, m := range []string{"get ", "post ", "put ", "delete ", "patch "} {
-		if strings.Contains(activeLower, "`"+m+routeLower+"`") {
-			return true
-		}
-	}
-	return false
 }

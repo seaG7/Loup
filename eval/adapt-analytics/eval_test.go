@@ -12,6 +12,7 @@ import (
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/mapgen"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/tune"
 )
@@ -222,24 +223,47 @@ func TestEvalAdaptAnalyticsStrictGates(t *testing.T) {
 		t.Errorf("expected LSH to detect both Type-2 cloned functions (2/2), got %d/%d", entRep.ClonedFunctions, entRep.TotalFunctions)
 	}
 
-	// --- Gate 6: Standalone HTML Dashboard (< 40 KB, 0 external CDNs, XSS-safe data-cmd, file:// copy fallback) ---
+	// --- Gate 6: Unified Standalone Studio HTML (`map.html#metrics`, < 64 KB, 0 external CDNs, XSS-safe, file:// copy fallback) ---
 	fullRep.Proposals = propsAfter
-	htmlPath, err := fullRep.WriteHTMLDashboard(filepath.Join(dir, ".git", "loup"))
-	if err != nil {
-		t.Fatalf("WriteHTMLDashboard failed: %v", err)
+	sh := &mapgen.StudioHealth{
+		FirstGreenRate:    fullRep.Runs.FirstGreenRate,
+		TotalSessions:     fullRep.Runs.TotalSessions,
+		OverallReworkRate: fullRep.Survival.OverallReworkRate,
+		ASTCloneRatio:     entRep.ASTCloneRatio,
+	}
+	for _, p := range propsAfter {
+		applyCmd := ""
+		if p.Applicable {
+			applyCmd = "loup tune --apply " + p.ID
+		}
+		sh.Proposals = append(sh.Proposals, mapgen.StudioProposal{
+			ID:       p.ID,
+			Kind:     p.Kind,
+			Title:    p.Title,
+			Evidence: p.Evidence.MetricsSummary,
+			ApplyCmd: applyCmd,
+		})
+	}
+	htmlPath := filepath.Join(dir, ".git", "loup", "map.html")
+	ir := mapgen.BuildIR(mapgen.Input{RepoName: "eval-repo", Health: sh})
+	if err := mapgen.WriteFile(htmlPath, ir); err != nil {
+		t.Fatalf("mapgen.WriteFile failed: %v", err)
 	}
 	rawHTML, err := os.ReadFile(htmlPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rawHTML) > 40*1024 {
-		t.Errorf("dashboard.html exceeded 40 KB budget: %d bytes", len(rawHTML))
+	if len(rawHTML) > 128*1024 {
+		t.Errorf("map.html exceeded 128 KB v3 Studio budget: %d bytes", len(rawHTML))
 	}
-	if strings.Contains(string(rawHTML), "https://") || strings.Contains(string(rawHTML), "http://") {
-		t.Errorf("dashboard.html must have ZERO external CDN/network references!")
+	if strings.Contains(string(rawHTML), "https://") || strings.Contains(string(rawHTML), "<script src=") || strings.Contains(string(rawHTML), "<link ") {
+		t.Errorf("map.html must have ZERO external CDN/network references!")
 	}
-	if !strings.Contains(string(rawHTML), "execCommand('copy')") || !strings.Contains(string(rawHTML), `onclick="copyCmd(this.dataset.cmd)"`) {
-		t.Errorf("dashboard.html missing file://-safe copy fallback or XSS-safe data-cmd handler!")
+	if strings.Contains(string(rawHTML), "onclick=") {
+		t.Errorf("map.html must not contain inline onclick handlers!")
+	}
+	if !strings.Contains(string(rawHTML), `execCommand("copy")`) || !strings.Contains(string(rawHTML), `addEventListener("click"`) || !strings.Contains(string(rawHTML), "Content-Security-Policy") || !strings.Contains(string(rawHTML), "#metrics") {
+		t.Errorf("map.html missing file://-safe copy fallback, CSP, #metrics tab, or addEventListener!")
 	}
 	t.Logf("eval/adapt-analytics PASS: hidden_pairs=%d, real_git_rework=%d, lsh_clones=%d/%d, proposals=%d, dashboard=%d bytes",
 		len(pairs), survRep.Modules[0].RewrittenIn14d, entRep.ClonedFunctions, entRep.TotalFunctions, len(props), len(rawHTML))

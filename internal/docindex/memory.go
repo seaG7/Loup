@@ -1,0 +1,461 @@
+package docindex
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+const (
+	MemoryJSONLRelPath = ".loup/memory.jsonl"
+	MemoryMDRelPath    = ".loup/memory.md"
+	MaxMemoryRecords   = 500
+	MaxMemoryRunes     = 240
+)
+
+var (
+	legacyAddedDateRe = regexp.MustCompile(`\s*\*\(added \d{4}-\d{2}-\d{2}\)\*\s*$`)
+	memoryWriteMu     sync.Mutex
+)
+
+// LoadMemoryRecords loads active records from `.loup/memory.jsonl` merged with legacy `.loup/memory.md`.
+func LoadMemoryRecords(repoRoot string) []model.MemoryRecord {
+	if repoRoot == "" {
+		return nil
+	}
+	var all []model.MemoryRecord
+	if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))); err == nil && len(raw) > 0 {
+		all = append(all, ParseMemoryJSONL(raw)...)
+	}
+	if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(MemoryMDRelPath))); err == nil && len(raw) > 0 {
+		all = append(all, ParseMemoryMD(raw)...)
+	}
+	return DeduplicateActiveMemories(all)
+}
+
+// ParseMemoryJSONL parses newline-delimited JSON memory records (ignoring corrupt/unsafe lines).
+func ParseMemoryJSONL(raw []byte) []model.MemoryRecord {
+	var out []model.MemoryRecord
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || HasUnsafePromptRunes([]byte(t)) {
+			continue
+		}
+		var rec model.MemoryRecord
+		if err := json.Unmarshal([]byte(t), &rec); err != nil {
+			continue
+		}
+		rec.Scope = NormalizeMemoryScope(rec.Scope)
+		rec.Text = SanitizeMemoryText(rec.Text)
+		if rec.Scope == "" || rec.Text == "" {
+			continue
+		}
+		rec.Kind = NormalizeMemoryKind(rec.Kind)
+		if rec.Status == "" {
+			rec.Status = "active"
+		}
+		if rec.ID == "" {
+			rec.ID = MemoryRecordID(rec.Scope, rec.Text)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// ParseMemoryMD parses legacy `- [<scope>] <text>` bullets from `.loup/memory.md`.
+func ParseMemoryMD(raw []byte) []model.MemoryRecord {
+	var out []model.MemoryRecord
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "- [") || HasUnsafePromptRunes([]byte(t)) {
+			continue
+		}
+		closeIdx := strings.IndexByte(t, ']')
+		if closeIdx <= 3 {
+			continue
+		}
+		scope := NormalizeMemoryScope(t[3:closeIdx])
+		text := SanitizeMemoryText(t[closeIdx+1:])
+		if scope == "" || text == "" {
+			continue
+		}
+		out = append(out, model.MemoryRecord{
+			ID:     MemoryRecordID(scope, text),
+			Kind:   "invariant",
+			Scope:  scope,
+			Text:   text,
+			Status: "active",
+		})
+	}
+	return out
+}
+
+// DeduplicateActiveMemories filters out superseded/decayed records and collapses duplicates,
+// preferring `.loup/memory.jsonl` entries when both formats contain the same (scope, text).
+func DeduplicateActiveMemories(records []model.MemoryRecord) []model.MemoryRecord {
+	superseded := make(map[string]bool)
+	for _, r := range records {
+		if r.Supersedes != "" {
+			superseded[r.Supersedes] = true
+		}
+	}
+	seen := make(map[string]bool, len(records))
+	var out []model.MemoryRecord
+	for _, r := range records {
+		if r.Status == "superseded" || r.Status == "decayed" || superseded[r.ID] {
+			continue
+		}
+		normKey := strings.ToLower(r.Scope) + "\x00" + strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(r.Text, "")))
+		if seen[normKey] {
+			continue
+		}
+		seen[normKey] = true
+		out = append(out, r)
+	}
+	return out
+}
+
+// AppendMemoryRecord safely appends one merge-safe JSONL record into `.loup/memory.jsonl`
+// using os.OpenRoot confinement (rejects symlinks, control/Bidi runes, and exceeding MaxMemoryRecords).
+// Returns (savedRecord, isDuplicate, err).
+func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRecord, bool, error) {
+	if HasUnsafePromptRunes([]byte(rec.Text)) || HasUnsafePromptRunes([]byte(rec.Scope)) || HasUnsafePromptRunes([]byte(rec.Supersedes)) {
+		return model.MemoryRecord{}, false, errors.New("rejected unsafe control/unicode runes in memory text or scope")
+	}
+	for i, tag := range rec.Tags {
+		if HasUnsafePromptRunes([]byte(tag)) {
+			return model.MemoryRecord{}, false, errors.New("rejected unsafe control/unicode runes in memory tags")
+		}
+		rec.Tags[i] = SanitizeMemoryText(tag)
+	}
+	rec.Scope = NormalizeMemoryScope(rec.Scope)
+	rec.Text = SanitizeMemoryText(rec.Text)
+	if rec.Scope == "" || rec.Text == "" {
+		return model.MemoryRecord{}, false, errors.New("scope and text are required")
+	}
+	if runes := []rune(rec.Text); len(runes) > MaxMemoryRunes {
+		rec.Text = string(runes[:MaxMemoryRunes-3]) + "..."
+	}
+	rec.Kind = NormalizeMemoryKind(rec.Kind)
+	rec.Status = "active"
+	if rec.CreatedAt == "" {
+		rec.CreatedAt = time.Now().UTC().Format("2006-01-02")
+	}
+	rec.ID = MemoryRecordID(rec.Scope, rec.Text)
+
+	memoryWriteMu.Lock()
+	defer memoryWriteMu.Unlock()
+
+	existing := LoadMemoryRecords(repoRoot)
+	normNew := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(rec.Text, "")))
+	for _, e := range existing {
+		baseText := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(e.Text, "")))
+		if strings.EqualFold(e.Scope, rec.Scope) && baseText == normNew {
+			return e, true, nil
+		}
+	}
+	if len(existing) >= MaxMemoryRecords {
+		return model.MemoryRecord{}, false, fmt.Errorf("memory cap reached (%d records); run `loup remember --prune` first", MaxMemoryRecords)
+	}
+
+	// Reject symlinks on `.loup` or `.loup/memory.jsonl` and confine write strictly to repoRoot!
+	loupDir := filepath.Join(repoRoot, ".loup")
+	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return model.MemoryRecord{}, false, errors.New("refused symlink at .loup")
+	}
+	if err := os.MkdirAll(loupDir, 0o755); err != nil {
+		return model.MemoryRecord{}, false, err
+	}
+	fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+	if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return model.MemoryRecord{}, false, errors.New("refused symlink at .loup/memory.jsonl")
+	}
+
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return model.MemoryRecord{}, false, err
+	}
+	defer root.Close()
+
+	// Ensure a missing trailing newline on a hand-edited JSONL file never concatenates two JSON objects!
+	needLeadingNL := false
+	if existingFile, rErr := root.Open(MemoryJSONLRelPath); rErr == nil {
+		if st, sErr := existingFile.Stat(); sErr == nil && st.Size() > 0 {
+			var last [1]byte
+			if n, _ := existingFile.ReadAt(last[:], st.Size()-1); n == 1 && last[0] != '\n' {
+				needLeadingNL = true
+			}
+		}
+		_ = existingFile.Close()
+	}
+
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		return model.MemoryRecord{}, false, err
+	}
+	payload := make([]byte, 0, len(encoded)+2)
+	if needLeadingNL {
+		payload = append(payload, '\n')
+	}
+	payload = append(payload, encoded...)
+	payload = append(payload, '\n')
+
+	f, err := root.OpenFile(MemoryJSONLRelPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return model.MemoryRecord{}, false, err
+	}
+	_, wErr := f.Write(payload)
+	cErr := f.Close()
+	if wErr != nil {
+		return model.MemoryRecord{}, false, wErr
+	}
+	return rec, false, cErr
+}
+
+// WriteMemoryJSONL atomically replaces `.loup/memory.jsonl` using os.OpenRoot confinement & symlink rejection.
+func WriteMemoryJSONL(repoRoot string, records []model.MemoryRecord) error {
+	memoryWriteMu.Lock()
+	defer memoryWriteMu.Unlock()
+
+	loupDir := filepath.Join(repoRoot, ".loup")
+	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refused symlink at .loup")
+	}
+	if err := os.MkdirAll(loupDir, 0o755); err != nil {
+		return err
+	}
+	fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+	if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refused symlink at .loup/memory.jsonl")
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	var b strings.Builder
+	for _, r := range records {
+		enc, err := json.Marshal(r)
+		if err != nil {
+			continue
+		}
+		b.Write(enc)
+		b.WriteByte('\n')
+	}
+	tmpRel := fmt.Sprintf(".loup/.memory.jsonl.tmp.%d", time.Now().UnixNano())
+	tf, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, wErr := tf.WriteString(b.String())
+	cErr := tf.Close()
+	if wErr != nil {
+		_ = root.Remove(tmpRel)
+		return wErr
+	}
+	if cErr != nil {
+		_ = root.Remove(tmpRel)
+		return cErr
+	}
+	if err := root.Rename(tmpRel, MemoryJSONLRelPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
+
+// PruneLegacyMemoryMD atomically removes stale scope entries from `.loup/memory.md` (if present),
+// preserving untouched human comments/dates and rejecting symlinks via os.OpenRoot.
+func PruneLegacyMemoryMD(repoRoot string, keepScope func(scope string) bool) error {
+	memoryWriteMu.Lock()
+	defer memoryWriteMu.Unlock()
+
+	loupDir := filepath.Join(repoRoot, ".loup")
+	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refused symlink at .loup")
+	}
+	legacyFull := filepath.Join(repoRoot, filepath.FromSlash(MemoryMDRelPath))
+	if info, err := os.Lstat(legacyFull); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refused symlink at .loup/memory.md")
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	raw, err := root.ReadFile(MemoryMDRelPath)
+	if err != nil || len(raw) == 0 {
+		return err
+	}
+	var keptLines []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "- [") {
+			if closeIdx := strings.IndexByte(t, ']'); closeIdx > 3 {
+				sc := NormalizeMemoryScope(t[3:closeIdx])
+				if !keepScope(sc) {
+					continue
+				}
+			}
+		}
+		keptLines = append(keptLines, line)
+	}
+	out := strings.TrimRight(strings.Join(keptLines, "\n"), "\n") + "\n"
+	tmpRel := fmt.Sprintf(".loup/.memory.md.tmp.%d", time.Now().UnixNano())
+	tf, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, wErr := tf.WriteString(out)
+	cErr := tf.Close()
+	if wErr != nil || cErr != nil {
+		_ = root.Remove(tmpRel)
+		return cmp.Or(wErr, cErr)
+	}
+	if err := root.Rename(tmpRel, MemoryMDRelPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	return nil
+}
+
+// SortMemoriesBySpecificity sorts memories most-specific scope first (exact file > dir > glob > global `*`)
+// so global rules never starve file-specific invariants!
+func SortMemoriesBySpecificity(records []model.MemoryRecord) []model.MemoryRecord {
+	out := slices.Clone(records)
+	slices.SortFunc(out, func(a, b model.MemoryRecord) int {
+		if c := cmp.Compare(MemoryScopeSpecificity(b.Scope), MemoryScopeSpecificity(a.Scope)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+// MemoryScopeSpecificity returns 4 (exact file), 3 (subpath/dir), 2 (scoped glob), 0 (global wildcard).
+func MemoryScopeSpecificity(scope string) int {
+	sc := NormalizeMemoryScope(scope)
+	if sc == "" || sc == "*" || sc == "**" || sc == "." {
+		return 0
+	}
+	if strings.ContainsAny(sc, "*?[") {
+		if strings.Contains(sc, "/") {
+			return 2
+		}
+		return 1
+	}
+	if strings.Contains(filepath.Base(sc), ".") {
+		return 4
+	}
+	return 3
+}
+
+// MemoryScopeMatchesPath checks if a memory scope applies to relPath or its domain.
+func MemoryScopeMatchesPath(relPath, scope string) bool {
+	p := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
+	sc := NormalizeMemoryScope(scope)
+	if p == "" || sc == "" {
+		return false
+	}
+	if sc == "*" || sc == "**" || sc == "." {
+		return true
+	}
+	if p == sc || graph.InferDomain(p) == sc {
+		return true
+	}
+	if strings.ContainsAny(sc, "*?[") {
+		return graph.MatchGlobPath(sc, p)
+	}
+	prefix := strings.TrimSuffix(sc, "/")
+	return prefix != "" && (p == prefix || strings.HasPrefix(p, prefix+"/"))
+}
+
+func MemoryRecordID(scope, text string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(scope) + "\x00" + strings.ToLower(text)))
+	return "m-" + hex.EncodeToString(sum[:3])
+}
+
+func NormalizeMemoryKind(k string) string {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "decision", "pitfall", "convention", "invariant":
+		return strings.ToLower(strings.TrimSpace(k))
+	default:
+		return "invariant"
+	}
+}
+
+func NormalizeMemoryScope(s string) string {
+	s = strings.NewReplacer("[", "", "]", "").Replace(SanitizeMemoryText(s))
+	s = strings.ReplaceAll(s, `\`, "/")
+	s = strings.TrimPrefix(s, "./")
+	if s != "/" {
+		s = strings.TrimSuffix(s, "/")
+	}
+	return strings.TrimSpace(s)
+}
+
+func isUnsafePromptRune(r rune) bool {
+	if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+		return true // Unicode Bidi overrides/isolates
+	}
+	if r >= 0xE0000 && r <= 0xE007F {
+		return true // Unicode Tags block
+	}
+	if (r >= 0xE0100 && r <= 0xE01EF) || (r >= 0xFE00 && r <= 0xFE0E) {
+		return true // GlassWorm Variation Selectors Supplement + VS1-VS15
+	}
+	switch r {
+	case 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0x00AD, 0xFEFF:
+		return true // Zero-width / invisible spoof runes
+	}
+	return false
+}
+
+func SanitizeMemoryText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' || r < 0x20 || isUnsafePromptRune(r) || r == 0xFE0F {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// HasUnsafePromptRunes detects invisible Unicode Bidi, Tags, GlassWorm Variation Selectors,
+// and zero-width spoof codepoints (aligned with verify/security_text.go; strips valid leading UTF-8 BOM).
+func HasUnsafePromptRunes(raw []byte) bool {
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		raw = raw[3:]
+	}
+	var prev rune
+	for _, r := range string(raw) {
+		if isUnsafePromptRune(r) {
+			return true
+		}
+		// Reject stray or consecutive U+FE0F (GlassWorm payload packing while allowing single emoji VS16 after symbol)
+		if r == 0xFE0F && (prev == 0 || prev == 0xFE0F || prev < 0x2000) {
+			return true
+		}
+		prev = r
+	}
+	return false
+}

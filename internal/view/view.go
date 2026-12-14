@@ -14,7 +14,11 @@ import (
 // Options controls architecture diagram rendering.
 type Options struct {
 	Scope    string // optional domain prefix zoom (with file-level drill-down in ASCII!)
-	Format   string // ascii | mermaid
+	Format   string // ascii | mermaid | d2
+	Compact  bool   // true => dense <=80-col stratified ASCII (ideal for LLM chat/docs); false => 2D Unicode boxes when TTY/requested
+	Width    int    // optional terminal width for 2D ASCII wrapping (default 92)
+	Color    bool   // optional NO_COLOR-aware ANSI highlight for 2D ASCII
+	Box2D    bool   // true => render 2D Unicode box-and-arrow diagram
 	MaxNodes int
 	MaxEdges int
 }
@@ -33,14 +37,19 @@ func Render(g *graph.Graph, opts Options) string {
 		return "(no modules indexed)\n"
 	}
 
-	// Build layout inputs weighted by DomainCentrality
+	// Build layout inputs weighted by DomainCentrality.
+	// Boost entrypoint domains (cmd/*, apps/*) so they NEVER collapse into `other (+N)`!
 	domCent := g.DomainCentrality()
 	inNodes := make([]layout.InputNode, 0, len(domains))
 	for _, d := range domains {
+		w := domCent[d]
+		if strings.HasPrefix(d, "cmd/") || d == "cmd" || strings.HasPrefix(d, "apps/") {
+			w += 1.5
+		}
 		inNodes = append(inNodes, layout.InputNode{
 			ID:     d,
 			Label:  d,
-			Weight: domCent[d],
+			Weight: w,
 		})
 	}
 	inEdges := make([]layout.InputEdge, 0, len(edges))
@@ -74,15 +83,27 @@ func Render(g *graph.Graph, opts Options) string {
 		primaryEdges = primaryEdges[:maxEdges]
 	}
 
-	if opts.Format == "mermaid" {
+	switch opts.Format {
+	case "mermaid":
 		return renderMermaid(res, primaryEdges)
+	case "d2":
+		return renderD2(res, primaryEdges)
+	default:
+		if opts.Box2D && !opts.Compact {
+			return renderBox2DASCII(g, res, primaryEdges, opts)
+		}
+		return renderStratifiedASCII(g, res, primaryEdges, opts.Scope)
 	}
-	return renderStratifiedASCII(g, res, primaryEdges, opts.Scope)
 }
 
 func renderMermaid(res layout.Result, edges []layout.LayoutEdge) string {
 	var b strings.Builder
-	b.WriteString("```mermaid\nflowchart TD\n")
+	b.WriteString("```mermaid\n")
+	// Mermaid v11 ELK layered layout automatically kicks in on larger graphs (>= 12 nodes) for crisp orthogonal edges!
+	if len(res.Nodes)+len(res.CompositionRoots) >= 12 {
+		b.WriteString("---\nconfig:\n  layout: elk\n---\n")
+	}
+	b.WriteString("flowchart TD\n")
 
 	idMap := make(map[string]string, len(res.Nodes)+len(res.CompositionRoots))
 	nextID := 1
@@ -143,16 +164,59 @@ func renderMermaid(res layout.Result, edges []layout.LayoutEdge) string {
 		}
 	}
 
+	emitted := make(map[[2]string]bool, len(edges))
 	for _, e := range edges {
 		u, okU := idMap[e.From]
 		v, okV := idMap[e.To]
 		if !okU || !okV {
 			continue
 		}
+		emitted[[2]string{e.From, e.To}] = true
 		if e.IsCycle {
 			fmt.Fprintf(&b, "    %s -.->|cycle| %s\n", u, v)
 		} else {
 			fmt.Fprintf(&b, "    %s --> %s\n", u, v)
+		}
+	}
+
+	// Connect Composition Roots to their top-layer core targets (capped to prevent visual hairball).
+	if len(res.CompositionRoots) > 0 {
+		rootSet := make(map[string]bool, len(res.CompositionRoots))
+		for _, r := range res.CompositionRoots {
+			rootSet[r.ID] = true
+		}
+		layerByID := make(map[string]int, len(res.Nodes))
+		for _, n := range res.Nodes {
+			layerByID[n.ID] = n.Layer
+		}
+		var rootEdges []layout.LayoutEdge
+		for _, e := range res.AllEdges {
+			if !rootSet[e.From] || emitted[[2]string{e.From, e.To}] {
+				continue
+			}
+			if _, ok := idMap[e.To]; !ok {
+				continue
+			}
+			rootEdges = append(rootEdges, e)
+		}
+		slices.SortFunc(rootEdges, func(a, b layout.LayoutEdge) int {
+			if c := cmp.Compare(layerByID[a.To], layerByID[b.To]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.From, b.From); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.To, b.To)
+		})
+		const maxRootEdges = 12
+		if len(rootEdges) > maxRootEdges {
+			rootEdges = rootEdges[:maxRootEdges]
+		}
+		for _, e := range rootEdges {
+			fmt.Fprintf(&b, "    %s --> %s\n", idMap[e.From], idMap[e.To])
 		}
 	}
 
@@ -170,7 +234,7 @@ func renderMermaid(res layout.Result, edges []layout.LayoutEdge) string {
 		for i, n := range res.SharedFoundations {
 			names[i] = n.ID
 		}
-		fmt.Fprintf(&b, "_Shared foundation (fan-in > 60%%): `%s`_\n", strings.Join(names, "`, `"))
+		fmt.Fprintf(&b, "_Shared foundation (fan-in >= 55%%): `%s`_\n", strings.Join(names, "`, `"))
 	}
 	if len(res.Cycles) > 0 {
 		var cycStrs []string
@@ -351,6 +415,8 @@ func sanitizeMermaidLabel(s string) string {
 	r := strings.NewReplacer(
 		"\r", " ",
 		"\n", " ",
+		`\`, "&#92;",
+		"`", "&#96;",
 		`"`, "#quot;",
 		`[`, "&#91;",
 		`]`, "&#93;",

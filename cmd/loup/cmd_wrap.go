@@ -1,0 +1,635 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/seaG7/Loup/internal/analytics"
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/digest"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+func cmdDigest(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("digest", flag.ContinueOnError)
+	sarifPath := fs.String("sarif", "", "Path to SARIF 2.1.0 file")
+	junitPath := fs.String("junit", "", "Path to JUnit XML file")
+	goJSONPath := fs.String("go-test-json", "", "Path to go test -json output")
+	squawkPath := fs.String("squawk", "", "Path to squawk --reporter=json output")
+	oasPath := fs.String("oasdiff", "", "Path to oasdiff breaking --format json output")
+	astGrepPath := fs.String("ast-grep", "", "Path to ast-grep scan --json=compact output")
+	trufflePath := fs.String("trufflehog", "", "Path to trufflehog --json output")
+	biomePath := fs.String("biome", "", "Path to biome check --reporter=json output")
+	fromGH := fs.String("from-gh", "", "Fetch failed GitHub Actions run logs: owner/repo:run_id (opt-in network)")
+	_ = fs.Bool("stdin", false, "Read raw log from stdin")
+	budget := fs.Int("budget", 3000, "Max output token budget (~4 chars/token)")
+	record := fs.Bool("record", true, "Append digest telemetry to local <git-dir>/loup/runs.jsonl (default true)")
+	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
+	format := fs.String("format", "text", "Output format: text | json")
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	if err := validateFormat(*format, "text", "json"); err != nil {
+		fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+		return model.ExitRuntimeError
+	}
+
+	var brief *digest.Brief
+	var rawBytes int
+	switch {
+	case *fromGH != "":
+		ownerRepo, runID, ok := strings.Cut(*fromGH, ":")
+		if !ok {
+			fmt.Fprintln(os.Stderr, "loup digest: --from-gh requires owner/repo:run_id")
+			return model.ExitRuntimeError
+		}
+		offlineCfg := config.Default()
+		config.NormalizeAndApplyEnv(&offlineCfg)
+		if offlineCfg.IsOffline() {
+			fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by LOUP_OFFLINE=1")
+			return model.ExitRuntimeError
+		}
+		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+			if repo, gErr := gitrepo.Open(ctx, cwd); gErr == nil {
+				repoCfg, cErr := config.Load(repo.TopLevel)
+				if cErr != nil {
+					fmt.Fprintf(os.Stderr, "loup digest --from-gh: refusing network call with unreadable %s: %v\n", config.DefaultFileName, cErr)
+					return model.ExitRuntimeError
+				}
+				if repoCfg.IsOffline() {
+					fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by offline = true in loup.toml")
+					return model.ExitRuntimeError
+				}
+			} else if _, statErr := os.Stat(filepath.Join(cwd, config.DefaultFileName)); statErr == nil {
+				repoCfg, cErr := config.Load(cwd)
+				if cErr != nil || repoCfg.IsOffline() {
+					fmt.Fprintf(os.Stderr, "loup digest --from-gh: blocked by %s\n", config.DefaultFileName)
+					return model.ExitRuntimeError
+				}
+			}
+		}
+		raw, err := digest.FetchFailedGitHubRunLogs(ctx, ownerRepo, runID, cmp.Or(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")), false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest --from-gh: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		rawBytes += len(raw)
+		brief = digest.ParseRawLog(raw)
+	case *junitPath != "":
+		raw, err := os.ReadFile(*junitPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		rawBytes += len(raw)
+		brief, err = digest.ParseJUnitXML(raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+	case *goJSONPath != "":
+		raw, err := os.ReadFile(*goJSONPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		rawBytes += len(raw)
+		brief = digest.ParseGoTestJSON(raw)
+	default:
+		brief = &digest.Brief{FailureClasses: make(map[model.FailureClass]int)}
+		if *sarifPath == "" && *squawkPath == "" && *oasPath == "" && *astGrepPath == "" && *trufflePath == "" && *biomePath == "" {
+			raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024*1024))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			rawBytes += len(raw)
+			brief = digest.ParseRawLog(raw)
+		}
+	}
+
+	for _, pair := range []struct {
+		p     string
+		fn    func([]byte) ([]model.Finding, error)
+		class model.FailureClass
+	}{
+		{*sarifPath, digest.ParseSARIF, model.FailLintStyle},
+		{*squawkPath, digest.ParseSquawkJSON, model.FailContractBreak},
+		{*oasPath, digest.ParseOASDiffJSON, model.FailContractBreak},
+		{*astGrepPath, digest.ParseAstGrepJSON, model.FailIntegrityBlock},
+		{*trufflePath, digest.ParseTrufflehogJSON, model.FailIntegrityBlock},
+		{*biomePath, digest.ParseBiomeJSON, model.FailLintStyle},
+	} {
+		if pair.p == "" {
+			continue
+		}
+		raw, err := os.ReadFile(pair.p)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		rawBytes += len(raw)
+		fs, err := pair.fn(raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		brief.ToolFindings = append(brief.ToolFindings, fs...)
+		if len(fs) > 0 {
+			if brief.FailureClasses == nil {
+				brief.FailureClasses = make(map[model.FailureClass]int)
+			}
+			brief.FailureClasses[pair.class] += len(fs)
+		}
+	}
+
+	// Best-effort 5-line source snippet enrichment when running inside a repository.
+	if cwd, err := os.Getwd(); err == nil {
+		if repo, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
+			brief.EnrichWithSourceSnippets(repo.TopLevel)
+		} else {
+			brief.EnrichWithSourceSnippets(cwd)
+		}
+	}
+
+	explicitRecord := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "record" {
+			explicitRecord = true
+		}
+	})
+	if *format == "json" {
+		jsonBytes, err := json.MarshalIndent(brief, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		if *record && !*noRecord {
+			recordDigestEvent(ctx, "digest", "", brief, rawBytes, string(jsonBytes), explicitRecord)
+		}
+		fmt.Println(string(jsonBytes))
+		return model.ExitOK
+	}
+	rendered := brief.FormatTextWithBudget(*budget)
+	if *record && !*noRecord {
+		recordDigestEvent(ctx, "digest", "", brief, rawBytes, rendered, explicitRecord)
+	}
+	fmt.Print(rendered)
+	return model.ExitOK
+}
+
+// isExplicitWrapDigestMode checks whether `loup wrap` was invoked with explicit digest flags or `-` (stdin)
+// BEFORE any positional command token (so `loup wrap pytest --junit=out.xml` or `loup wrap cat -` NEVER misroutes!).
+func isExplicitWrapDigestMode(args []string) ([]string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return nil, false
+		}
+		if a == "-" {
+			out := make([]string, 0, len(args)-1)
+			out = append(out, args[:i]...)
+			out = append(out, args[i+1:]...)
+			return out, true
+		}
+		for _, pref := range []string{"--sarif", "--junit", "--go-test-json", "--squawk", "--oasdiff", "--ast-grep", "--trufflehog", "--biome", "--from-gh", "--stdin"} {
+			if a == pref || strings.HasPrefix(a, pref+"=") {
+				return args, true
+			}
+		}
+		if strings.HasPrefix(a, "-") {
+			// Skip values of wrap's own value flags (e.g. `--budget 2000`) before the command token!
+			if a == "--budget" || a == "-budget" || a == "--format" || a == "-format" {
+				i++
+			}
+			continue
+		}
+		// First positional non-flag token is the child command executable -> stop scanning!
+		return nil, false
+	}
+	return nil, false
+}
+
+// cmdWrap executes a command and distills its output for AI/CI loops (60-90% token savings, $0 LLM).
+// Also routes explicit digest flags (`--sarif`, `--junit`, `--from-gh`, `--stdin`, or `-`) to `cmdDigest`.
+// Emits 10s stderr heartbeats on long runs and flushes partial briefs on SIGINT/SIGTERM!
+func cmdWrap(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "recall" {
+		return cmdWrapRecall(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "discover" {
+		return cmdWrapDiscover(ctx, args[1:])
+	}
+	if dArgs, ok := isExplicitWrapDigestMode(args); ok {
+		return cmdDigest(ctx, dArgs)
+	}
+	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
+	budget := fs.Int("budget", 3000, "Max failure output token budget (~4 chars/token)")
+	record := fs.Bool("record", true, "Record run outcome to local <git-dir>/loup/runs.jsonl (default true)")
+	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	explicitRecord := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "record" {
+			explicitRecord = true
+		}
+	})
+	childArgs := fs.Args()
+	if len(childArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: loup wrap [--budget N] [--no-record] -- <command> [args...]  (or `loup wrap --stdin` / `--from-gh` / `--sarif`)")
+		return model.ExitRuntimeError
+	}
+
+	// Resolve binary via PATH (handles Windows `.cmd`/`.bat` shims like npm/pnpm/yarn/npx cleanly!).
+	exePath := childArgs[0]
+	if resolved, lpErr := exec.LookPath(exePath); lpErr == nil {
+		exePath = resolved
+	}
+
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, exePath, childArgs[1:]...)
+	cmd.Env = append(os.Environ(), "LOUP_IN_WRAP=1")
+	cmd.WaitDelay = 3 * time.Second
+	capBuf := newHeadTailBuffer(16*1024*1024, 16*1024*1024)
+	cmd.Stdout = capBuf
+	cmd.Stderr = capBuf
+
+	// Liveness heartbeat on stderr for commands running >10s so agents/CI don't assume a hang!
+	doneCh := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-ticker.C:
+				fmt.Fprintf(os.Stderr, "loup wrap: running %s (%s elapsed, %d lines captured)...\n",
+					childArgs[0], time.Since(start).Round(time.Second), capBuf.TotalLines())
+			}
+		}
+	}()
+
+	err := cmd.Run()
+	close(doneCh)
+	elapsed := time.Since(start).Round(time.Millisecond)
+	raw := capBuf.Bytes()
+	rawLines := capBuf.TotalLines()
+
+	cmdStr := strings.Join(childArgs, " ")
+	mode, cmdClass := digest.ClassifyCommand(childArgs)
+
+	// Best-effort resolve repo cacheDir & HEAD-trusted `.loup/filters.toml` + user `~/.config/loup/filters.toml`.
+	// Parse repo and user filter files independently so a malformed user file never drops repo filters!
+	var cacheDir string
+	var wrapFilters []digest.WrapFilter
+	if cwd, cErr := os.Getwd(); cErr == nil {
+		if repo, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
+			cacheDir = repo.CacheDir()
+			if headFilterBytes, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml"); len(headFilterBytes) > 0 {
+				if rf, fErr := digest.ParseWrapFilters(headFilterBytes); fErr == nil {
+					wrapFilters = append(wrapFilters, rf...)
+				}
+			}
+			if home, hErr := os.UserHomeDir(); hErr == nil {
+				if userFilterBytes, _ := os.ReadFile(filepath.Join(home, ".config", "loup", "filters.toml")); len(userFilterBytes) > 0 {
+					if uf, fErr := digest.ParseWrapFilters(userFilterBytes); fErr == nil {
+						wrapFilters = append(wrapFilters, uf...)
+					}
+				}
+			}
+		}
+	}
+
+	if err == nil {
+		// Exit 0: Dual-Mode -> Compact-Stream for info/filter-matched commands, Gate 1-line PASS for test/build/lint!
+		var rendered string
+		var logID string
+		if compact, used := digest.CompactStream(childArgs, raw, *budget, wrapFilters); used {
+			outLines := strings.Count(compact, "\n")
+			if cacheDir != "" && rawLines > outLines+5 {
+				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+			}
+			footer := fmt.Sprintf("[loup wrap: %s | %d -> %d lines | %s", cmdClass, rawLines, outLines, elapsed)
+			if logID != "" {
+				footer += " | recall: loup wrap recall " + logID
+			}
+			footer += "]\n"
+			rendered = compact + footer
+		} else {
+			if cacheDir != "" && rawLines > 20 {
+				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+			}
+			recallHint := ""
+			if logID != "" {
+				recallHint = " | recall: " + logID
+			}
+			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", cmdStr, rawLines, elapsed, recallHint)
+		}
+		if *record && !*noRecord {
+			recordDigestEvent(ctx, "wrap", cmdClass, &digest.Brief{
+				RawLines:       max(rawLines, 1),
+				OutLines:       max(1, strings.Count(rendered, "\n")),
+				FailureClasses: map[model.FailureClass]int{},
+			}, len(raw), rendered, explicitRecord)
+		}
+		fmt.Print(rendered)
+		return model.ExitOK
+	}
+	_ = mode
+
+	exitCode := 1
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		if ee.ExitCode() > 0 {
+			exitCode = ee.ExitCode()
+		}
+	} else if ctx.Err() != nil {
+		// Interrupted/cancelled: still flush captured head/tail failure brief!
+		exitCode = 130
+	} else {
+		fmt.Fprintf(os.Stderr, "loup wrap: failed to execute %q: %v\n", childArgs[0], err)
+		return model.ExitRuntimeError
+	}
+
+	// HARD INVARIANT: Non-zero exit ALWAYS falls back to Gate Mode & preserves exact exit code!
+	logID := ""
+	if cacheDir != "" && len(raw) > 0 {
+		logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+	}
+	brief := digest.ParseRawLog(raw)
+	if len(brief.Failures) == 0 {
+		lines := strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n")
+		if len(lines) > 40 {
+			lines = lines[len(lines)-40:]
+		}
+		fc := model.FailTestAssertion
+		brief.FailureClasses[fc]++
+		brief.Failures = append(brief.Failures, digest.FailureItem{
+			Source:       "wrap-exit",
+			FailureClass: fc,
+			Title:        fmt.Sprintf("Command exited with code %d: %s", exitCode, cmdStr),
+			Details:      strings.Join(lines, "\n"),
+			ReproCmd:     cmdStr,
+		})
+	} else {
+		for i := range brief.Failures {
+			if brief.Failures[i].ReproCmd == "" {
+				brief.Failures[i].ReproCmd = cmdStr
+			}
+		}
+	}
+
+	if cwd, cErr := os.Getwd(); cErr == nil {
+		if repo, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
+			brief.EnrichWithSourceSnippets(repo.TopLevel)
+		} else {
+			brief.EnrichWithSourceSnippets(cwd)
+		}
+	}
+
+	rendered := brief.FormatTextWithBudget(*budget)
+	if logID != "" {
+		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
+	}
+	if brief.RawLines < rawLines {
+		brief.RawLines = rawLines
+	}
+	if *record && !*noRecord {
+		recordDigestEvent(ctx, "wrap", cmdClass, brief, len(raw), rendered, explicitRecord)
+	}
+	fmt.Print(rendered)
+	return exitCode
+}
+
+func cmdWrapRecall(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("wrap recall", flag.ContinueOnError)
+	linesFlag := fs.String("lines", "", "Line range A:B (1-indexed inclusive)")
+	grepFlag := fs.String("grep", "", "Regex pattern to filter log lines")
+	tailFlag := fs.Int("tail", 80, "Show last N lines (default 80)")
+	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "tail": true})
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id> [--lines A:B | --grep <pat> | --tail N]")
+		return model.ExitRuntimeError
+	}
+	repo, _, err := openRepoAndConfig(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	startLine, endLine := 0, 0
+	if *linesFlag != "" {
+		a, b, ok := strings.Cut(*linesFlag, ":")
+		if !ok {
+			fmt.Fprintln(os.Stderr, "loup wrap recall: --lines expects A:B (e.g. 1:80)")
+			return model.ExitRuntimeError
+		}
+		var e1, e2 error
+		startLine, e1 = strconv.Atoi(strings.TrimSpace(a))
+		endLine, e2 = strconv.Atoi(strings.TrimSpace(b))
+		if e1 != nil || e2 != nil || startLine <= 0 || endLine < startLine {
+			fmt.Fprintln(os.Stderr, "loup wrap recall: invalid --lines range")
+			return model.ExitRuntimeError
+		}
+	}
+	out, err := digest.RecallWrapLog(repo.CacheDir(), fs.Arg(0), startLine, endLine, *grepFlag, *tailFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	fmt.Print(out)
+	return model.ExitOK
+}
+
+func cmdWrapDiscover(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("wrap discover", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	repo, _, err := openRepoAndConfig(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wrap discover: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	events, err := loadRepoRunEvents(repo)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wrap discover: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	type agg struct {
+		cls         string
+		runs        int
+		rawLines    int
+		outLines    int
+		tokensSaved int
+	}
+	byCls := make(map[string]*agg)
+	for _, ev := range events {
+		if ev.Source != "wrap" && ev.Source != "digest" {
+			continue
+		}
+		cls := cmp.Or(ev.CmdClass, ev.Source)
+		a := byCls[cls]
+		if a == nil {
+			a = &agg{cls: cls}
+			byCls[cls] = a
+		}
+		a.runs++
+		a.rawLines += ev.DigestRawLines
+		a.outLines += ev.DigestOutLines
+		a.tokensSaved += ev.TokensSavedEst
+	}
+	if len(byCls) == 0 {
+		fmt.Println("loup wrap discover: no wrap telemetry yet. Run `loup wrap -- <cmd>` or enable `hooks.auto_wrap = true`.")
+		return model.ExitOK
+	}
+	list := make([]*agg, 0, len(byCls))
+	for _, a := range byCls {
+		list = append(list, a)
+	}
+	slices.SortFunc(list, func(a, b *agg) int {
+		if c := cmp.Compare(b.tokensSaved, a.tokensSaved); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.cls, b.cls)
+	})
+	fmt.Println("=== LOUP WRAP DISCOVER (Command Class ROI & Filter Candidates) ===")
+	for _, a := range list {
+		pct := 0.0
+		if a.rawLines > 0 {
+			pct = float64(max(0, a.rawLines-a.outLines)) / float64(a.rawLines) * 100
+		}
+		fmt.Printf("  %-20s runs=%-4d raw=%-6d out=%-5d saved~%d tok (%.0f%% reduction)\n",
+			a.cls, a.runs, a.rawLines, a.outLines, a.tokensSaved, pct)
+	}
+	return model.ExitOK
+}
+
+func recordDigestEvent(ctx context.Context, source, cmdClass string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool) {
+	repo, cfg, err := openRepoAndConfig(ctx)
+	if err != nil || !cfg.Analytics.Enabled {
+		return
+	}
+	headSHA, _ := repo.HeadSHA(ctx)
+	passed := len(brief.Failures) == 0 && len(brief.ToolFindings) == 0
+	outLines := strings.Count(rendered, "\n")
+	tokensSaved := 0
+	if rawBytes > len(rendered) {
+		tokensSaved = (rawBytes - len(rendered)) / 4
+	}
+	if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
+		SchemaVersion:  1,
+		Timestamp:      time.Now().UTC(),
+		Branch:         repo.CurrentBranch(ctx),
+		CommitSHA:      headSHA,
+		Source:         source,
+		CmdClass:       cmdClass,
+		Passed:         passed,
+		FailureClasses: brief.FailureClasses,
+		DigestRawLines: max(brief.RawLines, 1),
+		DigestOutLines: outLines,
+		TokensSavedEst: tokensSaved,
+	}); wErr != nil && logErrors {
+		fmt.Fprintf(os.Stderr, "loup %s: record telemetry: %v\n", source, wErr)
+	}
+}
+
+// headTailBuffer safely captures up to headLimit + tailLimit bytes (mutex-protected),
+// preserving BOTH early build headers and final crash/failure tails on >32 MB logs!
+type headTailBuffer struct {
+	mu        sync.Mutex
+	head      bytes.Buffer
+	headLimit int
+	tail      []byte
+	tailLimit int
+	truncated bool
+	lines     int
+	lastByte  byte
+	hasBytes  bool
+}
+
+func newHeadTailBuffer(headLimit, tailLimit int) *headTailBuffer {
+	return &headTailBuffer{headLimit: headLimit, tailLimit: tailLimit}
+}
+
+func (b *headTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	origLen := len(p)
+	if origLen == 0 {
+		return 0, nil
+	}
+	b.lines += bytes.Count(p, []byte{'\n'})
+	b.lastByte = p[origLen-1]
+	b.hasBytes = true
+
+	rem := b.headLimit - b.head.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			b.head.Write(p)
+			return origLen, nil
+		}
+		b.head.Write(p[:rem])
+		p = p[rem:]
+	}
+	if b.tailLimit <= 0 {
+		b.truncated = true
+		return origLen, nil
+	}
+	if len(p) >= b.tailLimit {
+		b.truncated = true
+		b.tail = append(b.tail[:0], p[len(p)-b.tailLimit:]...)
+	} else {
+		b.tail = append(b.tail, p...)
+		if len(b.tail) > b.tailLimit {
+			b.truncated = true
+			overflow := len(b.tail) - b.tailLimit
+			copy(b.tail, b.tail[overflow:])
+			b.tail = b.tail[:b.tailLimit]
+		}
+	}
+	return origLen, nil
+}
+
+func (b *headTailBuffer) TotalLines() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.hasBytes && b.lastByte != '\n' {
+		return b.lines + 1
+	}
+	return b.lines
+}
+
+func (b *headTailBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.tail) == 0 {
+		return bytes.Clone(b.head.Bytes())
+	}
+	var out bytes.Buffer
+	out.Write(b.head.Bytes())
+	if b.truncated {
+		out.WriteString("\n... (middle output omitted by loup wrap 32MB cap) ...\n")
+	}
+	out.Write(b.tail)
+	return out.Bytes()
+}

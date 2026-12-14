@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,13 +9,17 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
+	"time"
 
+	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -40,16 +45,28 @@ func run(ctx context.Context, args []string) int {
 		fmt.Printf("loup %s\n", version)
 		return model.ExitOK
 	case "help", "--help", "-h":
-		printUsage()
+		if len(args) > 1 && (args[1] == "--all" || args[1] == "-a" || args[1] == "all") {
+			printUsageAll()
+		} else {
+			printUsage()
+		}
 		return model.ExitOK
 	case "check":
 		return cmdCheck(ctx, args[1:])
+	case "ci":
+		return cmdCI(ctx, args[1:])
+	case "baseline":
+		return cmdBaseline(ctx, args[1:])
 	case "review":
 		return cmdReview(ctx, args[1:])
 	case "docs":
 		return cmdDocs(ctx, args[1:])
 	case "kb":
 		return cmdKB(ctx, args[1:])
+	case "remember":
+		return cmdRemember(ctx, args[1:])
+	case "mcp":
+		return cmdMCP(ctx, args[1:])
 	case "ctx":
 		return cmdCtx(ctx, args[1:])
 	case "view":
@@ -74,6 +91,8 @@ func run(ctx context.Context, args []string) int {
 		return cmdRule(ctx, args[1:])
 	case "hook":
 		return cmdHook(ctx, args[1:])
+	case "wt":
+		return cmdWT(ctx, args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "loup: unknown command %q\n\n", args[0])
 		printUsage()
@@ -82,25 +101,51 @@ func run(ctx context.Context, args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`loup — Commit-First AI Integrity Gate, Zero-Token Living Docs, Brutal Analytics & Zero-Rule Self-Tuning
+	fmt.Print(`loup — Shift-Left AI Context, Architecture Studio, Integrity Gate & Self-Tuning ($0 LLM)
 
-Usage:
-  loup check   [range] [--base <ref>] [--ci] [--history N] [--worktrees] [--mutate [--mutate-cmd <cmd>]] [--no-record] [--format text|json|sarif|gitlab-codequality]
-  loup review  [commit|range] [--base <ref>] [--ci] [--format text|json]
-  loup docs    <update|check|sync|audit>
-  loup kb      <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
-  loup ctx     [--budget N] [--diff] [--no-inline-kb] [target1 target2 ...]
-  loup view    [scope] [--flow <route|file|domain>] [--diff [range]] [--format auto|ascii|mermaid]
-  loup map     [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
-  loup digest  [--sarif|--junit|--go-test-json|--squawk|--oasdiff|--ast-grep|--trufflehog|--biome <file> | --from-gh <owner/repo:run_id> | stdin] [--budget N] [--no-record]
-  loup wrap    [--budget N] [--no-record] -- <cmd> [args...]
-  loup stats   [merge <runs.jsonl...> | --days N --open --record --format text|json|markdown]
-  loup tune    [--proposals | --apply <id> | --dismiss <id> --reason <why> | rule test | rule backtest --last N]
-  loup doctor  [--format text|json]
-  loup init    [--dry-run] [--ci github|gitlab|none] [--uninstall [--purge]]
-  loup changed [--base <ref>] [--ci] [--tests] [--format text|json|github-outputs]
-  loup rule    test
-  loup hook    <install|uninstall|pre|post|stop> [--agent claude|codex|cursor|opencode|all]
+Core Workflow (5 Verbs):
+  loup init      [--ci auto|github|gitlab|none] [--hooks auto|all|none] [--skill] [--mcp] [--dry-run] [--uninstall]
+  loup ctx       [--task "<intent>"] [--diff] [--budget N] [target1 target2 ...]
+  loup check     [range] [--uncommitted] [--review] [--advisories] [--format text|agent|json|sarif]
+  loup wrap      [--budget N] [--] <cmd> [args...]
+  loup map       [--diff <working|range>] [--scope <domain>] [--open]
+
+Power Commands:
+  loup remember  "<decision>" --for <path|glob|domain> | --list | --prune
+  loup stats     [--days N] [--open] [--record] [--format text|json|markdown]
+  loup tune      [--proposals | --apply <id> | --dismiss <id> | rule test | rule backtest --last N]
+  loup doctor    [--format text|json]
+
+Run 'loup help --all' for all 20 commands (ci, review, mcp, docs, kb, view, digest, baseline, changed, rule, hook).
+`)
+}
+
+func printUsageAll() {
+	fmt.Print(`loup — Shift-Left AI Context, Architecture Studio, Integrity Gate & Self-Tuning ($0 LLM)
+
+Core Commands (5-Verb Workflow):
+  loup init     [--skill] [--mcp] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
+  loup ctx      [--task "<intent>"] [--diff] [--budget N] [--no-inline-kb] [target1 target2 ...]
+  loup check    [range] [--uncommitted] [--review] [--advisories] [--base <ref>] [--ci] [--stage local|pr|merge_queue|release] [--mode fast|balanced|strict] [--mutate] [--format text|agent|json|sarif|gitlab-codequality]
+  loup wrap     [--budget N] [--sarif|--junit|--go-test-json|--stdin|-] [--] <cmd> [args...]
+  loup map      [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
+
+Workflow, Memory, CI & Ops Commands:
+  loup remember "<decision>" --for <path|glob|domain> | --list [--for <scope>] | --prune
+  loup mcp      (read-only 3-tool NDJSON stdio MCP server: loup_context, loup_impact, loup_verify)
+  loup ci       [range] [--base <ref>] [--stage ...] [--mode ...] [--annotations] [--summary-out <path>] [--docs-out <dir>] [--format text|json|sarif|gitlab-codequality]
+  loup review   [commit|range] [--base <ref>] [--ci] [--format text|json|markdown]
+  loup baseline <capture [--base <ref>] [--repo-kb] [--allow-dirty] | tighten>
+  loup docs     <update [--out <dir>]|show [map|overview|arch|data|metrics]|audit [--format text|json] [--strict]|check>
+  loup kb       <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
+  loup view     [scope] [--flow <route|file|domain>] [--diff [range]] [--format auto|ascii|mermaid]
+  loup digest   [--sarif|--junit|--go-test-json|--squawk|--oasdiff|--ast-grep|--trufflehog|--biome <file> | --from-gh <owner/repo:run_id> | stdin] [--budget N]
+  loup stats    [merge <runs.jsonl...> | --days N --open --record --format text|json|markdown]
+  loup tune     [--proposals | --apply <id> [--force] | --dismiss <id> --reason <why> | rule test | rule backtest --last N]
+  loup doctor   [--format text|json]
+  loup changed  [--base <ref>] [--ci] [--tests] [--format text|json|github-outputs]
+  loup rule     test
+  loup hook     <install|uninstall|pre|post|stop> [--agent claude|codex|cursor|opencode|all]
   loup version
 `)
 }
@@ -118,17 +163,116 @@ func openRepoAndConfig(ctx context.Context) (*gitrepo.Repo, config.Config, error
 	if err != nil {
 		return nil, config.Config{}, err
 	}
+	// Apply strictly UX-only overrides from `<cacheDir>/local.toml` (created by `loup init --local`)
+	// when running interactively outside CI. Security/policy fields are hard-ignored by ApplyLocalOverrides.
+	if os.Getenv("CI") == "" {
+		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+	}
 	return repo, cfg, nil
 }
 
-func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
-	paths, err := repo.ListWorkingFiles(ctx)
+// sharedRunsDir returns the git-common-dir analytics directory (`<git-common-dir>/loup`) so runs.jsonl
+// aggregates cleanly across all linked worktrees of the repository.
+func sharedRunsDir(repo *gitrepo.Repo) string {
+	if repo == nil {
+		return ""
+	}
+	return cmp.Or(repo.SharedCacheDir(), repo.CacheDir())
+}
+
+// loadRepoRunEvents loads runs.jsonl from `<git-common-dir>/loup` and merges any legacy pre-v3
+// per-worktree events from `<git-dir>/loup` when running inside a linked worktree.
+func loadRepoRunEvents(repo *gitrepo.Repo) ([]model.CommitRunEvent, error) {
+	if repo == nil {
+		return nil, nil
+	}
+	shared := sharedRunsDir(repo)
+	events, err := analytics.LoadRunEvents(shared)
 	if err != nil {
+		return nil, err
+	}
+	local := repo.CacheDir()
+	if local != "" && !sameWorktreePath(local, shared) {
+		if legacy, lErr := analytics.LoadRunEvents(local); lErr == nil && len(legacy) > 0 {
+			seen := make(map[string]bool, len(events))
+			evKey := func(e model.CommitRunEvent) string {
+				return e.Timestamp.UTC().Format(time.RFC3339Nano) + "\x00" + e.Branch + "\x00" + e.CommitSHA + "\x00" + e.Source + "\x00" + e.CmdClass
+			}
+			for _, e := range events {
+				seen[evKey(e)] = true
+			}
+			for _, e := range legacy {
+				k := evKey(e)
+				if !seen[k] {
+					seen[k] = true
+					events = append(events, e)
+				}
+			}
+			slices.SortFunc(events, func(a, b model.CommitRunEvent) int {
+				return a.Timestamp.Compare(b.Timestamp)
+			})
+		}
+	}
+	return events, nil
+}
+
+type repoGitSnapshot struct {
+	repoRoot string
+	takenAt  time.Time
+	blobOIDs map[string]string
+	dirtyMap map[string]bool
+	dirtyErr error
+}
+
+var (
+	lastSnapMu sync.Mutex
+	lastSnap   *repoGitSnapshot
+)
+
+// getCachedRepoSnapshot consumes a fresh (<5s) repo snapshot at most once so subsequent writes
+// or long-lived MCP sessions never observe a stale snapshot!
+func getCachedRepoSnapshot(repoRoot string) (*repoGitSnapshot, bool) {
+	lastSnapMu.Lock()
+	defer lastSnapMu.Unlock()
+	if lastSnap != nil && lastSnap.repoRoot == repoRoot && time.Since(lastSnap.takenAt) <= 5*time.Second {
+		snap := lastSnap
+		lastSnap = nil
+		return snap, true
+	}
+	lastSnap = nil
+	return nil, false
+}
+
+func invalidateRepoSnapshot() {
+	lastSnapMu.Lock()
+	lastSnap = nil
+	lastSnapMu.Unlock()
+}
+
+func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
+	// Run ListWorkingFiles, ListBlobOIDs, and DirtyPaths in PARALLEL (3x faster on Windows!)
+	// and cache snapshot so subsequent `indexDocs` skips 2 redundant git subprocesses!
+	var (
+		paths    []string
+		err      error
+		blobOIDs map[string]string
+		dirtyMap map[string]bool
+		dirtyErr error
+		gitWG    sync.WaitGroup
+	)
+	gitWG.Add(3)
+	go func() { defer gitWG.Done(); paths, err = repo.ListWorkingFiles(ctx) }()
+	go func() { defer gitWG.Done(); blobOIDs, _ = repo.ListBlobOIDs(ctx) }()
+	go func() { defer gitWG.Done(); dirtyMap, dirtyErr = repo.DirtyPaths(ctx) }()
+	gitWG.Wait()
+	if err != nil {
+		invalidateRepoSnapshot()
 		return nil, graph.Build(repo.TopLevel, nil), nil
 	}
+	lastSnapMu.Lock()
+	lastSnap = &repoGitSnapshot{repoRoot: repo.TopLevel, takenAt: time.Now(), blobOIDs: blobOIDs, dirtyMap: dirtyMap, dirtyErr: dirtyErr}
+	lastSnapMu.Unlock()
 	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
-	blobOIDs, _ := repo.ListBlobOIDs(ctx)
-	dirtyMap, dirtyErr := repo.DirtyPaths(ctx)
 	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
 
 	type parseJob struct {
@@ -185,7 +329,12 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 			go func() {
 				defer wg.Done()
 				for j := range jobCh {
-					raw, rErr := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel)))
+					fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel))
+					// Guard against 50MB minified bundles / SQL dumps causing OOM or bloating facts.cbor.zst!
+					if info, sErr := os.Stat(fullPath); sErr != nil || info.IsDir() || info.Size() > 4*1024*1024 {
+						continue
+					}
+					raw, rErr := os.ReadFile(fullPath)
 					if rErr != nil {
 						continue
 					}
@@ -234,11 +383,20 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 		cache.Prune(activeKeys)
 		_ = cache.Save(repo.CacheDir())
 	}
-	return files, graph.Build(repo.TopLevel, files), paths
+	g := graph.Build(repo.TopLevel, files)
+	if dirty {
+		_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
+	}
+	return files, g, paths
 }
 
 func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, baseFlag string, ciFlag bool) ([]gitrepo.FileChange, string, string, string, int) {
-	baseRef := repo.ResolveDefaultBranch(ctx, baseFlag, cfg.Git.DefaultBranch)
+	// SECURITY P0: In --ci mode, NEVER let untrusted PR-HEAD loup.toml `git.default_branch` override diffBase!
+	cfgDefaultBranch := cfg.Git.DefaultBranch
+	if ciFlag {
+		cfgDefaultBranch = ""
+	}
+	baseRef := repo.ResolveDefaultBranch(ctx, baseFlag, cfgDefaultBranch)
 	headSHA, _ := repo.HeadSHA(ctx)
 
 	var changes []gitrepo.FileChange

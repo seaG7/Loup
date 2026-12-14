@@ -310,8 +310,18 @@ func RenderDiff(g *graph.Graph, in DiffSummaryInput) string {
 				blast2 = append(blast2, d)
 			}
 		}
-		slices.Sort(blast1)
-		slices.Sort(blast2)
+		// Rank blast1 & blast2 by DomainCentrality desc (never alphabetically drop critical hub dependents!)
+		domCent := g.DomainCentrality()
+		sortByCent := func(list []string) {
+			slices.SortFunc(list, func(a, b string) int {
+				if c := cmp.Compare(domCent[b], domCent[a]); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+		}
+		sortByCent(blast1)
+		sortByCent(blast2)
 	}
 
 	if in.Format == "mermaid" {
