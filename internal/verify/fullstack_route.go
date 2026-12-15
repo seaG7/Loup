@@ -17,7 +17,8 @@ const maxFrontendRouteScanFiles = 400
 
 var (
 	clientAPICallRe = regexp.MustCompile(`\b(?:fetch|\$fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|api(?:\.(?:get|post|put|patch|delete|request))?|http(?:Client)?\.(?:get|post|put|patch|delete)|ky\.(?:get|post|put|patch|delete)|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*["'\x60]([^"'\x60]{2,200})["'\x60]`)
-	routeParamSegRe = regexp.MustCompile(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
+	routeParamSegRe = regexp.MustCompile(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\]|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
+	leadingBaseVarRe = regexp.MustCompile(`^\$\{[^}]+\}(/.*)$`)
 )
 
 // CheckFullStackRouteDrift detects frontend client API calls (`fetch`, `axios`, `api.*`, `useSWR`)
@@ -83,23 +84,29 @@ func CheckFullStackRouteDrift(
 		return strings.Compare(a.norm, b.norm)
 	})
 
-	// Collect candidate frontend files (capped at 400)
+	// Collect candidate frontend files (prioritize dedicated UI/client roots BEFORE capping at 400 so
+	// monorepos with backend-first alphabetical paths never starve frontend callers!).
 	candPool := workingFiles
 	if headRef != "" && repo != nil {
 		if tree, err := repo.ListTreeFiles(ctx, headRef, ""); err == nil {
 			candPool = tree
 		}
 	}
-	var feFiles []string
+	var highPri, lowPri []string
 	for _, rel := range candPool {
 		p := filepath.ToSlash(rel)
 		if !isFrontendClientFile(p) || isSlopTestOrFixture(p) {
 			continue
 		}
-		feFiles = append(feFiles, p)
-		if len(feFiles) >= maxFrontendRouteScanFiles {
-			break
+		if isHighPriorityFrontendPath(p) {
+			highPri = append(highPri, p)
+		} else {
+			lowPri = append(lowPri, p)
 		}
+	}
+	feFiles := append(highPri, lowPri...)
+	if len(feFiles) > maxFrontendRouteScanFiles {
+		feFiles = feFiles[:maxFrontendRouteScanFiles]
 	}
 	if len(feFiles) == 0 {
 		return nil
@@ -193,6 +200,9 @@ func CheckFullStackRouteDrift(
 
 func normalizeFullStackRoutePath(p string) string {
 	s := strings.ToLower(strings.TrimSpace(p))
+	if m := leadingBaseVarRe.FindStringSubmatch(s); len(m) == 2 {
+		s = m[1]
+	}
 	if q := strings.IndexAny(s, "?#"); q >= 0 {
 		s = s[:q]
 	}
@@ -203,6 +213,16 @@ func normalizeFullStackRoutePath(p string) string {
 		s = strings.TrimRight(s, "/")
 	}
 	return s
+}
+
+func isHighPriorityFrontendPath(rel string) bool {
+	low := "/" + strings.ToLower(filepath.ToSlash(rel))
+	for _, seg := range []string{"/frontend/", "/web/", "/client/", "/ui/", "/app/", "/pages/", "/components/", "/hooks/", "/services/", "/api/"} {
+		if strings.Contains(low, seg) {
+			return true
+		}
+	}
+	return false
 }
 
 func splitRouteSegments(p string) []string {

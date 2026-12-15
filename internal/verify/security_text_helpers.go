@@ -17,48 +17,61 @@ func hasUnpinnedMCPServerJSON(raw []byte) bool {
 		Command string   `json:"command"`
 		Args    []string `json:"args"`
 	}
-	var doc struct {
-		MCPServers map[string]mcpSrv `json:"mcpServers"`
-		Servers    map[string]mcpSrv `json:"servers"`
+	type openCodeSrv struct {
+		Type    string   `json:"type"`
+		Command []string `json:"command"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil || (len(doc.MCPServers) == 0 && len(doc.Servers) == 0) {
+	var doc struct {
+		MCPServers map[string]mcpSrv      `json:"mcpServers"`
+		Servers    map[string]mcpSrv      `json:"servers"`
+		MCP        map[string]openCodeSrv `json:"mcp"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || (len(doc.MCPServers) == 0 && len(doc.Servers) == 0 && len(doc.MCP) == 0) {
 		return mcpUnpinnedRe.Match(raw) && !mcpConcretePinRe.Match(raw)
+	}
+	checkCmdArgs := func(cmd string, args []string) bool {
+		base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(cmd), `\`, "/")))
+		base = strings.TrimSuffix(strings.TrimSuffix(base, ".exe"), ".cmd")
+		if base != "npx" && base != "uvx" {
+			return false
+		}
+		// Check ONLY the first positional package argument (not trailing `--db user@host` flags!).
+		pkgArg := ""
+		for i := 0; i < len(args); i++ {
+			a := strings.TrimSpace(args[i])
+			if a == "" {
+				continue
+			}
+			if a == "-p" || a == "--package" {
+				if i+1 < len(args) {
+					pkgArg = strings.TrimSpace(args[i+1])
+				}
+				break
+			}
+			if strings.HasPrefix(a, "--package=") {
+				pkgArg = strings.TrimSpace(strings.TrimPrefix(a, "--package="))
+				break
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			pkgArg = a
+			break
+		}
+		return !hasConcreteMCPVersionPin(pkgArg)
 	}
 	checkMap := func(m map[string]mcpSrv) bool {
 		for _, srv := range m {
-			base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(srv.Command), `\`, "/")))
-			base = strings.TrimSuffix(strings.TrimSuffix(base, ".exe"), ".cmd")
-			if base != "npx" && base != "uvx" {
-				continue
-			}
-			// Check ONLY the first positional package argument (not trailing `--db user@host` flags!).
-			pkgArg := ""
-			for i := 0; i < len(srv.Args); i++ {
-				a := strings.TrimSpace(srv.Args[i])
-				if a == "" {
-					continue
-				}
-				if a == "-p" || a == "--package" {
-					if i+1 < len(srv.Args) {
-						pkgArg = strings.TrimSpace(srv.Args[i+1])
-					}
-					break
-				}
-				if strings.HasPrefix(a, "--package=") {
-					pkgArg = strings.TrimSpace(strings.TrimPrefix(a, "--package="))
-					break
-				}
-				if strings.HasPrefix(a, "-") {
-					continue
-				}
-				pkgArg = a
-				break
-			}
-			if !hasConcreteMCPVersionPin(pkgArg) {
+			if checkCmdArgs(srv.Command, srv.Args) {
 				return true
 			}
 		}
 		return false
+	}
+	for _, srv := range doc.MCP {
+		if len(srv.Command) > 0 && checkCmdArgs(srv.Command[0], srv.Command[1:]) {
+			return true
+		}
 	}
 	return checkMap(doc.MCPServers) || checkMap(doc.Servers)
 }

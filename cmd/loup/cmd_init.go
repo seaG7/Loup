@@ -1,0 +1,502 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/design"
+	"github.com/seaG7/Loup/internal/docs"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/hooks"
+	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/setup"
+	"github.com/seaG7/Loup/internal/verify"
+	"github.com/seaG7/Loup/internal/view"
+)
+
+func cmdInit(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	dryRun := fs.Bool("dry-run", false, "Preview changes without writing")
+	localOnly := fs.Bool("local", false, "Zero-footprint local init (default when no team flags passed; 0 tracked files)")
+	teamMode := fs.Bool("team", false, "Team repo setup (writes tracked loup.toml, CI workflow, optional Skill & MCP)")
+	ciType := fs.String("ci", "auto", "CI template: auto | github | gitlab | none")
+	hooksMode := fs.String("hooks", "auto", "Install native AI hooks: auto | all | none")
+	fullHooks := fs.Bool("full-hooks", false, "Install full 6-event hook profile instead of minimal fast profile (PreToolUse+Stop)")
+	autoWrapFlag := fs.Bool("auto-wrap", false, "Opt-in: enable hooks.auto_wrap for transparent test/build/compact-stream compression")
+	installSkill := fs.Bool("skill", false, "Install concise (<220 tok) conditional Agent Skill (auto-enabled when .claude/.cursor detected)")
+	installMCP := fs.Bool("mcp", false, "Merge read-only 6-tool `loup mcp` server into detected agent MCP configs")
+	withDocs := fs.Bool("with-docs", false, "Opt-in: generate human-facing living docs (`loup docs update`)")
+	writeAgents := fs.Bool("write-agents", false, "Opt-in: create AGENTS.md pointer file if absent (default: only patch existing AGENTS.md/CLAUDE.md)")
+	noDocs := fs.Bool("no-docs", false, "Deprecated no-op alias (init skips auto-generated docs by default)")
+	uninstall := fs.Bool("uninstall", false, "Remove Loup CI/setup artifacts")
+	purge := fs.Bool("purge", false, "With --uninstall, also remove loup.toml, .loup/, docs/loup/, and local runs")
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	skillExplicit := false
+	ciExplicit := false
+	localExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "skill":
+			skillExplicit = true
+		case "ci":
+			ciExplicit = true
+		case "local":
+			localExplicit = true
+		}
+	})
+	// Reject contradictory --local + team-only flags instead of silently ignoring them!
+	if localExplicit && (*teamMode || ciExplicit || skillExplicit || *installMCP) {
+		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team, --ci, --skill, or --mcp (use --team for tracked repo setup)")
+		return model.ExitRuntimeError
+	}
+	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`, `--skill`, `--mcp`) are given!
+	if !localExplicit && !*teamMode && !ciExplicit && !skillExplicit && !*installMCP && !*uninstall {
+		*localOnly = true
+	}
+
+	// Open git repo directly (WITHOUT parsing loup.toml) so `--uninstall` still works if loup.toml is malformed!
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	repo, err := gitrepo.Open(ctx, cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	if *uninstall {
+		removed, err := setup.Uninstall(repo.TopLevel, repo.CacheDir(), *purge)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup init --uninstall: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		if hRes, hErr := hooks.Uninstall(repo.TopLevel, "all"); hErr == nil && hRes != nil {
+			removed = append(removed, hRes.Files...)
+		}
+		if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "all", "local"); hErr == nil && hRes != nil {
+			removed = append(removed, hRes.Files...)
+		}
+		removed = append(removed, setup.UninstallSkillAndMCP(repo.TopLevel)...)
+		fmt.Printf("loup uninstall: removed %d item(s)\n", len(removed))
+		for _, r := range removed {
+			fmt.Printf("  - %s\n", r)
+		}
+		return model.ExitOK
+	}
+
+	// Validate --hooks upfront BEFORE mutating any repository files!
+	hMode := strings.ToLower(strings.TrimSpace(*hooksMode))
+	switch hMode {
+	case "auto", "", "all", "none":
+	default:
+		fmt.Fprintf(os.Stderr, "loup init: unknown --hooks mode %q (expected auto | all | none)\n", *hooksMode)
+		return model.ExitRuntimeError
+	}
+
+	// Single indexRepo pass shared across profile detection, Day-0 docs generation, and readiness summary!
+	cfg := config.Default()
+	if loaded, cErr := config.Load(repo.TopLevel); cErr == nil {
+		cfg = loaded
+	}
+	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	profile := verify.DetectProfile(repo.TopLevel, files, cfg)
+	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
+	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile)), "minimal")
+	if *fullHooks {
+		hookProf = "full"
+	}
+
+	if *localOnly {
+		localFiles, lErr := setup.InitLocalWithProfile(repo.CacheDir(), hookProf, *dryRun)
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init --local: %v\n", lErr)
+			return model.ExitRuntimeError
+		}
+		if *autoWrapFlag && !*dryRun {
+			enableLocalAutoWrap(repo.CacheDir())
+		}
+		var installed []string
+		var skipped []hooks.SkippedHook
+		installed = append(installed, localFiles...)
+		if hMode != "none" {
+			var agents []string
+			if hMode == "all" {
+				agents = []string{"claude", "codex", "cursor", "opencode"}
+			} else {
+				agents = setup.DetectAgentDirs(repo.TopLevel)
+				if len(agents) == 0 {
+					agents = setup.DetectGlobalAgents()
+				}
+				if len(agents) == 0 {
+					agents = []string{"claude"}
+				}
+			}
+			for _, ag := range agents {
+				if res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "local", hookProf, *dryRun); hErr == nil && res != nil {
+					installed = append(installed, res.Files...)
+					skipped = append(skipped, res.Skipped...)
+				}
+			}
+		}
+		if !*dryRun && *withDocs && !*noDocs {
+			co := gitrepo.LoadCodeowners(repo.TopLevel)
+			mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
+			enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
+			_, _ = docs.UpdateToDir(filepath.Join(repo.CacheDir(), "docs"), repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
+			installed = append(installed, filepath.Join(repo.CacheDir(), "docs"))
+		}
+		if !*dryRun {
+			_ = setup.WriteCacheManifest(repo.CacheDir(), "local", installed)
+		}
+		mode := "applied"
+		if *dryRun {
+			mode = "dry-run"
+		}
+		fmt.Printf("loup init --local (%s, hooks=%s) — zero tracked files touched (%d local item(s))\n", mode, hookProf, len(installed))
+		for _, f := range installed {
+			fmt.Printf("  - %s\n", f)
+		}
+		for _, sk := range skipped {
+			fmt.Printf("  ! skipped %s (%s): %s -> run `%s`\n", sk.Agent, sk.Path, sk.Reason, sk.SuggestedCmd)
+		}
+		printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles)
+		return model.ExitOK
+	}
+
+	detectedAgents := setup.DetectAgentDirs(repo.TopLevel)
+	if len(detectedAgents) == 0 {
+		detectedAgents = setup.DetectGlobalAgents()
+	}
+	wantSkill := *installSkill
+	if !skillExplicit {
+		for _, ag := range detectedAgents {
+			if ag == "claude" || ag == "cursor" {
+				wantSkill = true
+				break
+			}
+		}
+	}
+
+	// Skip .gitattributes churn whenever docs are ephemeral (default) or prototype!
+	initOpts := setup.InitOptions{
+		CI:                *ciType,
+		DryRun:            *dryRun,
+		SkipGitattributes: outMode != "committed" || profile == verify.ProfilePrototype,
+		HookProfile:       hookProf,
+		WriteAgents:       *writeAgents,
+	}
+	if profile == verify.ProfilePrototype {
+		initOpts.StartupTokenBudget = 400
+	}
+
+	plan, err := setup.PlanAndApplyInit(repo.TopLevel, initOpts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	if *autoWrapFlag && !*dryRun {
+		enableLocalAutoWrap(repo.CacheDir())
+	}
+	if !*dryRun {
+		invalidateRepoSnapshot()
+	}
+	mode := "applied"
+	if *dryRun {
+		mode = "dry-run"
+	}
+	fmt.Printf("loup init (%s) — detected stack: %s\n", mode, cmp.Or(strings.Join(plan.DetectedStack, ", "), "generic"))
+	for _, f := range plan.Files {
+		fmt.Printf("  - %s\n", f)
+	}
+
+	if *dryRun {
+		switch hMode {
+		case "all":
+			if res, hErr := hooks.InstallWithProfile(repo.TopLevel, "all", "repo", hookProf, true); hErr == nil {
+				for _, f := range res.Files {
+					fmt.Printf("  - %s (hook:%s)\n", f, hookProf)
+				}
+			}
+		case "auto", "":
+			for _, ag := range detectedAgents {
+				if res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "repo", hookProf, true); hErr == nil {
+					for _, f := range res.Files {
+						fmt.Printf("  - %s (hook:%s)\n", f, hookProf)
+					}
+				}
+			}
+		}
+		if *installMCP {
+			if mcpFiles, mErr := setup.InstallMCPConfigs(repo.TopLevel, true); mErr == nil {
+				for _, mf := range mcpFiles {
+					fmt.Printf("  - %s (loup mcp server)\n", mf)
+				}
+			}
+		}
+		if wantSkill {
+			var sFiles []string
+			var sErr error
+			if skillExplicit {
+				sFiles, sErr = setup.InstallSkill(repo.TopLevel, true)
+			} else {
+				sFiles, sErr = setup.InstallSkillAuto(repo.TopLevel, true)
+			}
+			if sErr == nil {
+				for _, f := range sFiles {
+					fmt.Printf("  - %s (skill)\n", f)
+				}
+			}
+		}
+		return model.ExitOK
+	}
+
+	// Wire native hooks BEFORE InstallSkillAuto so `.claude/` / `.cursor/` exist on fresh repos!
+	var installedHooks []string
+	switch hMode {
+	case "all":
+		res, hErr := hooks.InstallWithProfile(repo.TopLevel, "all", "repo", hookProf, false)
+		if hErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: failed to install hooks: %v\n", hErr)
+		} else if len(res.Files) > 0 {
+			installedHooks = append(installedHooks, res.Files...)
+			fmt.Printf("loup init: installed native hooks (%s; profile=%s)\n", strings.Join(res.Files, ", "), hookProf)
+		}
+	case "auto", "":
+		if len(detectedAgents) > 0 {
+			for _, ag := range detectedAgents {
+				res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "repo", hookProf, false)
+				if hErr != nil {
+					fmt.Fprintf(os.Stderr, "loup init: warning: failed to install %s hook: %v\n", ag, hErr)
+					continue
+				}
+				installedHooks = append(installedHooks, res.Files...)
+			}
+			if len(installedHooks) > 0 {
+				fmt.Printf("loup init: auto-installed native hooks (%s; profile=%s)\n", strings.Join(installedHooks, ", "), hookProf)
+			}
+		}
+	}
+
+	// Wire MCP BEFORE skill so claudeSkillMD() adapts automatically to CLI-first vs MCP-first!
+	if *installMCP {
+		if mcpFiles, mErr := setup.InstallMCPConfigs(repo.TopLevel, false); mErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: install mcp config: %v\n", mErr)
+		} else if len(mcpFiles) > 0 {
+			fmt.Printf("loup init: wired read-only MCP server in %s\n", strings.Join(mcpFiles, ", "))
+		}
+	}
+	if wantSkill {
+		var sFiles []string
+		var sErr error
+		if skillExplicit {
+			sFiles, sErr = setup.InstallSkill(repo.TopLevel, false)
+		} else {
+			sFiles, sErr = setup.InstallSkillAuto(repo.TopLevel, false)
+		}
+		if sErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: install skill: %v\n", sErr)
+		} else if len(sFiles) > 0 {
+			fmt.Printf("loup init: installed agent skill (%s)\n", strings.Join(sFiles, ", "))
+		}
+	}
+
+	// Human-facing docs are strictly opt-in (--with-docs) so init never adds AI doc bloat!
+	if *withDocs && !*noDocs {
+		if reloaded, cErr := config.Load(repo.TopLevel); cErr == nil {
+			cfg = reloaded
+		}
+		co := gitrepo.LoadCodeowners(repo.TopLevel)
+		mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
+		enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
+		var wErr error
+		if outMode != "committed" {
+			_, wErr = docs.UpdateToDir(filepath.Join(repo.CacheDir(), "docs"), repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
+		} else {
+			_, wErr = docs.UpdateAllWithEnrichment(repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
+		}
+		if wErr != nil {
+			fmt.Fprintf(os.Stderr, "loup init: warning: initial docs update failed: %v\n", wErr)
+		}
+	}
+
+	// Concise 4-line Day-0 readiness summary
+	totalExports := 0
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		for _, s := range f.Symbols {
+			if s.Exported {
+				totalExports++
+			}
+		}
+	}
+	hooksLabel := "none (run `loup hook install --agent all`)"
+	if len(installedHooks) > 0 {
+		hooksLabel = fmt.Sprintf("%d file(s)", len(installedHooks))
+	}
+	fmt.Printf("\nReady: profile=%s | %d files, %d exports | docs=%s | hooks=%s\n",
+		profile, len(files), totalExports, outMode, hooksLabel)
+	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles)
+	fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
+	fmt.Println("       loup test                  (graph-targeted compressed test run)")
+	fmt.Println("       loup check                 (fast integrity gate before finishing)")
+	fmt.Println("       loup map --open            (interactive architecture & metrics studio)")
+	return model.ExitOK
+}
+
+// enableLocalAutoWrap surgically enables `auto_wrap = true` in `<cacheDir>/local.toml` without clobbering sibling keys.
+func enableLocalAutoWrap(cacheDir string) {
+	if cacheDir == "" {
+		return
+	}
+	localPath := filepath.Join(cacheDir, "local.toml")
+	raw, err := os.ReadFile(localPath)
+	if err != nil {
+		_ = os.MkdirAll(cacheDir, 0o755)
+		_ = os.WriteFile(localPath, []byte("[hooks]\nauto_wrap = true\n"), 0o644)
+		return
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	inHooks := false
+	replaced := false
+	hooksIdx := -1
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+			inHooks = strings.EqualFold(t, "[hooks]")
+			if inHooks {
+				hooksIdx = i
+			}
+			continue
+		}
+		if inHooks && strings.HasPrefix(t, "auto_wrap") {
+			if eq := strings.IndexByte(t, '='); eq > 0 && strings.TrimSpace(t[:eq]) == "auto_wrap" {
+				lines[i] = "auto_wrap = true"
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		if hooksIdx >= 0 {
+			lines = append(lines[:hooksIdx+1], append([]string{"auto_wrap = true"}, lines[hooksIdx+1:]...)...)
+		} else {
+			lines = append(lines, "", "[hooks]", "auto_wrap = true")
+		}
+	}
+	_ = os.WriteFile(localPath, []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n")+"\n"), 0o644)
+}
+
+// printDay1Diagnostic prints an immediate, factual structural + frontend Design System snapshot on Day 1
+// without spawning git log.
+func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, files []*astcore.FileFacts, g *graph.Graph, workingFiles []string) {
+	repoRoot := repo.TopLevel
+	oversized := 0
+	for _, f := range files {
+		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) {
+			oversized++
+		}
+	}
+	var hubs []string
+	if g != nil {
+		domains, edges := g.DomainEdges()
+		inDeg := make(map[string]int, len(domains))
+		for pair := range edges {
+			inDeg[pair[1]]++
+		}
+		for _, d := range domains {
+			if inDeg[d] >= 4 {
+				hubs = append(hubs, fmt.Sprintf("%s(fan-in=%d)", d, inDeg[d]))
+			}
+		}
+	}
+	risks := 0
+	for _, it := range setup.RunDoctor(repoRoot, cfg, files) {
+		if it.Status == "RISK" || it.Status == "GAP" {
+			risks++
+		}
+	}
+	hubStr := "none"
+	if len(hubs) > 0 {
+		hubStr = strings.Join(hubs[:min(3, len(hubs))], ", ")
+	}
+	fmt.Printf("Day-1 Scan: %d prod/test files | oversized(>800 LOC)=%d | top hubs: %s | doctor findings=%d\n",
+		len(files), oversized, hubStr, risks)
+	if linters := detectInstalledLinters(repoRoot); len(linters) > 0 {
+		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml or run `loup check --ingest <report>`\n",
+			strings.Join(linters, ", "))
+		if snippet := adapterHintSnippet(linters[0]); snippet != "" {
+			fmt.Printf("  Example: %s\n", snippet)
+		}
+	}
+	// Spec 14C §3.4: Surface discovered Design System & Anti-AI-Slop packs on UI repos!
+	hasUI := false
+	for _, p := range workingFiles {
+		if design.IsUIFile(p) {
+			hasUI = true
+			break
+		}
+	}
+	if hasUI {
+		dp := hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
+		if dp.HasSemanticTokens || dp.HasDESIGNMD {
+			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — PreToolUse Design Capsule active!\n",
+				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD)
+			if len(cfg.Verify.Packs) == 0 {
+				fmt.Println("  Anti-Slop Packs: add `packs = [\"ui-slop\", \"copy-slop\"]` under `[verify]` in loup.toml (or run `loup rule pack list`)")
+			}
+		}
+	}
+}
+
+func detectInstalledLinters(repoRoot string) []string {
+	candidates := []struct {
+		bin     string
+		cfgFile string
+	}{
+		{"gitleaks", ".gitleaks.toml"},
+		{"golangci-lint", ".golangci.yml"},
+		{"ruff", "ruff.toml"},
+		{"biome", "biome.json"},
+		{"squawk", ".squawk.toml"},
+		{"oasdiff", ""},
+		{"opengrep", ""},
+		{"trivy", ""},
+	}
+	var found []string
+	for _, c := range candidates {
+		_, inPath := exec.LookPath(c.bin)
+		hasCfg := c.cfgFile != "" && func() bool { _, err := os.Stat(filepath.Join(repoRoot, c.cfgFile)); return err == nil }()
+		if inPath == nil || hasCfg {
+			found = append(found, c.bin)
+		}
+	}
+	return found
+}
+
+func adapterHintSnippet(bin string) string {
+	switch bin {
+	case "gitleaks":
+		return `[[adapters]] name="gitleaks" format="gitleaks" command=["gitleaks","detect","--no-git","--report-format","json","--report-path","-"] domain="secret" supersedes=["HARDCODED_SECRET"]`
+	case "golangci-lint":
+		return `[[adapters]] name="golangci-lint" format="sarif" command=["golangci-lint","run","--output.sarif.path=stdout"] domain="lint"`
+	case "ruff":
+		return `[[adapters]] name="ruff" format="sarif" command=["ruff","check","--output-format","sarif"] files_arg="append" domain="lint"`
+	case "biome":
+		return `[[adapters]] name="biome" format="biome" command=["biome","check","--reporter=json"] files_arg="append" domain="lint"`
+	}
+	return ""
+}

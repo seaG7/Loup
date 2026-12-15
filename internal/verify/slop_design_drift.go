@@ -101,11 +101,13 @@ func CheckDesignTokenDrift(
 					if r, g, b, ok := design.ParseColorToRGB(rawVal); ok {
 						if tok, dist, tokOK := design.NearestColorTokenWithDist(r, g, b, profile.Colors); tokOK {
 							hint = fmt.Sprintf("Replace raw color `%s` with nearest project semantic token `%s`.", rawVal, tok)
-							// Safe autofix ONLY for Tailwind arbitrary color utility when perceptual distance sqrt(d) <= 25,
+							// Safe autofix ONLY for Tailwind arbitrary color utility when perceptual distance sqrt(d) <= 25 AND
+							// the target token is a verified Tailwind utility (Tailwind v4 @theme, tailwind.config, or standard shadcn token),
 							// strictly preserving the source utility prefix (e.g., bg-[#0f172a] -> bg-foreground, NEVER text-foreground!).
 							if fullClassMatch != "" && srcPrefix != "" && dist <= 25.0 && headNorm != "" {
 								slug := extractColorTokenSlug(tok)
-								if slug != "" {
+								tokSrc := findColorTokenSource(tok, profile.Colors)
+								if slug != "" && (profile.StrictTailwindV4 || tokSrc == "theme" || tokSrc == "tailwind" || isStandardShadcnColorSlug(slug)) {
 									if start, end, okSpan := lineByteSpan(headNorm, ln); okSpan {
 										if idx := strings.Index(headNorm[start:end], fullClassMatch); idx >= 0 {
 											fixEdit = &model.TextEdit{
@@ -376,6 +378,31 @@ func isExemptStatusHue(hue string, hasStatusTokens bool) bool {
 	}
 	switch hue {
 	case "emerald", "green", "amber", "yellow", "red", "rose", "sky", "blue":
+		return true
+	}
+	return false
+}
+
+func findColorTokenSource(name string, tokens []model.DesignColorToken) string {
+	for _, t := range tokens {
+		if t.Name == name {
+			return t.Source
+		}
+	}
+	return ""
+}
+
+func isStandardShadcnColorSlug(slug string) bool {
+	switch strings.ToLower(strings.TrimSpace(slug)) {
+	case "background", "foreground",
+		"card", "card-foreground",
+		"popover", "popover-foreground",
+		"primary", "primary-foreground",
+		"secondary", "secondary-foreground",
+		"muted", "muted-foreground",
+		"accent", "accent-foreground",
+		"destructive", "destructive-foreground",
+		"border", "input", "ring":
 		return true
 	}
 	return false

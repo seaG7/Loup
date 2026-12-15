@@ -97,34 +97,7 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		if !ok {
 			continue
 		}
-		fam := langFamily(f.Lang)
-		dir := path.Dir(f.Path)
-		if dir == "." {
-			dir = ""
-		}
-		r.pkgByLang[langDirKey{family: fam, dir: dir}] = append(r.pkgByLang[langDirKey{family: fam, dir: dir}], id)
-
-		noExt := strings.TrimSuffix(f.Path, path.Ext(f.Path))
-		indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id, 8)
-		indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id, 8)
-		if dir != "" {
-			indexPathSuffixes(r.byDirSuf, fam, strings.ToLower(dir), id, 64)
-			dirParts := strings.Split(strings.ToLower(dir), "/")
-			maxSegs := min(len(dirParts), 4)
-			for _, sym := range f.Symbols {
-				if !sym.Exported || sym.Name == "" || sym.ParentSym != "" {
-					continue
-				}
-				symLow := strings.ToLower(sym.Name)
-				for segs := 1; segs <= maxSegs; segs++ {
-					suf := strings.Join(dirParts[len(dirParts)-segs:], "/")
-					pk := langPkgSymKey{family: fam, dirSuf: suf, sym: symLow}
-					if len(r.byPkgSym[pk]) < 4 {
-						r.byPkgSym[pk] = append(r.byPkgSym[pk], id)
-					}
-				}
-			}
-		}
+		r.indexFile(f, id)
 	}
 
 	if repoRoot != "" {
@@ -144,6 +117,106 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 	}
 	r.pySourceRoots = discoverPythonSourceRoots(repoRoot, byFile)
 	return r
+}
+
+func (r *depResolver) indexFile(f *astcore.FileFacts, id uint32) {
+	if f == nil || astcore.IsTestFile(f.Path) {
+		return
+	}
+	fam := langFamily(f.Lang)
+	dir := path.Dir(f.Path)
+	if dir == "." {
+		dir = ""
+	}
+	r.pkgByLang[langDirKey{family: fam, dir: dir}] = append(r.pkgByLang[langDirKey{family: fam, dir: dir}], id)
+
+	noExt := strings.TrimSuffix(f.Path, path.Ext(f.Path))
+	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id, 8)
+	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id, 8)
+	if dir != "" {
+		indexPathSuffixes(r.byDirSuf, fam, strings.ToLower(dir), id, 64)
+		dirParts := strings.Split(strings.ToLower(dir), "/")
+		maxSegs := min(len(dirParts), 4)
+		for _, sym := range f.Symbols {
+			if !sym.Exported || sym.Name == "" || sym.ParentSym != "" {
+				continue
+			}
+			symLow := strings.ToLower(sym.Name)
+			for segs := 1; segs <= maxSegs; segs++ {
+				suf := strings.Join(dirParts[len(dirParts)-segs:], "/")
+				pk := langPkgSymKey{family: fam, dirSuf: suf, sym: symLow}
+				if len(r.byPkgSym[pk]) < 4 {
+					r.byPkgSym[pk] = append(r.byPkgSym[pk], id)
+				}
+			}
+		}
+	}
+}
+
+// cloneWithOverlay creates a fast copy of depResolver sharing immutable disk-scanned manifests O(1),
+// removing deletedIDs, and indexing any newly added/overridden FileFacts so CI overlays preserve
+// exact tsconfig/workspace/Go/Python/Rust/JVM import resolution!
+func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []*astcore.FileFacts, deletedIDs map[uint32]bool) *depResolver {
+	if r == nil {
+		return nil
+	}
+	filterIDs := func(ids []uint32) []uint32 {
+		if len(deletedIDs) == 0 {
+			return slices.Clone(ids)
+		}
+		var out []uint32
+		for _, id := range ids {
+			if !deletedIDs[id] {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	cp := &depResolver{
+		byFile:          newByFile,
+		pkgByLang:       make(map[langDirKey][]uint32, len(r.pkgByLang)+len(overrides)),
+		bySuffix:        make(map[langSuffixKey][]uint32, len(r.bySuffix)+len(overrides)*4),
+		byDirSuf:        make(map[langSuffixKey][]uint32, len(r.byDirSuf)+len(overrides)*2),
+		byPkgSym:        make(map[langPkgSymKey][]uint32, len(r.byPkgSym)+len(overrides)*2),
+		goModules:       r.goModules,
+		tsBaseURL:       r.tsBaseURL,
+		tsPaths:         r.tsPaths,
+		tsWorkspaces:    r.tsWorkspaces,
+		tsWorkspaceKeys: r.tsWorkspaceKeys,
+		rustCrates:      r.rustCrates,
+		pySourceRoots:   r.pySourceRoots,
+	}
+	for k, v := range r.pkgByLang {
+		if fv := filterIDs(v); len(fv) > 0 {
+			cp.pkgByLang[k] = fv
+		}
+	}
+	for k, v := range r.bySuffix {
+		if fv := filterIDs(v); len(fv) > 0 {
+			cp.bySuffix[k] = fv
+		}
+	}
+	for k, v := range r.byDirSuf {
+		if fv := filterIDs(v); len(fv) > 0 {
+			cp.byDirSuf[k] = fv
+		}
+	}
+	for k, v := range r.byPkgSym {
+		if fv := filterIDs(v); len(fv) > 0 {
+			cp.byPkgSym[k] = fv
+		}
+	}
+	for _, hf := range overrides {
+		if hf == nil {
+			continue
+		}
+		if id, ok := newByFile[hf.Path]; ok {
+			if _, existedInBase := r.byFile[hf.Path]; !existedInBase {
+				cp.indexFile(hf, id)
+			}
+		}
+	}
+	return cp
 }
 
 func indexPathSuffixes(m map[langSuffixKey][]uint32, fam, slashPath string, id uint32, maxCap int) {

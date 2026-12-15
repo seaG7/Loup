@@ -676,7 +676,7 @@ export const LoupPlugin = async (pluginCtx = {}) => {
       const sid = input?.sessionID || "default";
       const res = await runLoupHook("pre", { session_id: sid, tool_name: tool, tool_input: output?.args ?? input?.args ?? {} }, workDir);
       if (res.blocked) throw new Error(res.stderr);
-      const updatedCmd = res.out?.hookSpecificOutput?.updatedInput?.command;
+      const updatedCmd = res.out?.hookSpecificOutput?.updatedInput?.command ?? res.out?.hookSpecificOutput?.updatedInput?.cmd;
       if (updatedCmd && output?.args) {
         if (typeof output.args.command === "string") output.args.command = updatedCmd;
         else if (typeof output.args.cmd === "string") output.args.cmd = updatedCmd;

@@ -14,13 +14,14 @@ import (
 const wrapThrashThreshold = 3
 
 var (
-	thrashHexAddrRe = regexp.MustCompile(`0x[0-9a-fA-F]{4,}`)
-	thrashTimeRe    = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ms|s|ns|µs)\b`)
-	thrashDigitRe   = regexp.MustCompile(`\b\d{4,}\b`)
+	thrashHexAddrRe    = regexp.MustCompile(`0x[0-9a-fA-F]{4,}`)
+	thrashTimeRe       = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ms|s|ns|µs)\b`)
+	thrashDigitRe      = regexp.MustCompile(`\b\d{4,}\b`)
+	thrashGluedDigitRe = regexp.MustCompile(`([A-Za-z_/-])\d{5,}`)
 )
 
-// WrapThrashState persists the last failing wrap failure signature per branch to detect
-// 3 consecutive identical test/build thrash loops without burning agent tokens.
+// WrapThrashState persists the last failing wrap failure signature per (branch, cmdClass) to detect
+// 3 consecutive identical test/build thrash loops without cross-command state stomping.
 type WrapThrashState struct {
 	CmdClass  string    `json:"cmd_class"`
 	Signature string    `json:"signature"`
@@ -31,32 +32,42 @@ type WrapThrashState struct {
 // WrapThrashDiagnostic is the concise 2-line pivot hint appended on strike >= 3.
 const WrapThrashDiagnostic = "[LOOP BREAKER] Same failure repeated 3x consecutively. Stop repeating minor edits; inspect the failing caller/contract with 'loup ctx --diff' or ask the user before retrying."
 
-func wrapThrashPath(cacheDir, branch string) string {
+func wrapThrashBranchPrefix(branch string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(branch)))
+	return "wrap-thrash-" + hex.EncodeToString(sum[:6]) + "-"
+}
+
+func wrapThrashPath(cacheDir, branch, cmdClass string) string {
 	if cacheDir == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(branch)))
-	return filepath.Join(cacheDir, "wrap-thrash-"+hex.EncodeToString(sum[:6])+".json")
+	cls := strings.ToLower(strings.TrimSpace(cmdClass))
+	if cls == "" {
+		cls = "default"
+	}
+	clsSum := sha256.Sum256([]byte(cls))
+	return filepath.Join(cacheDir, wrapThrashBranchPrefix(branch)+hex.EncodeToString(clsSum[:4])+".json")
 }
 
-// NormalizeFailureSignature strips ANSI codes, memory addresses, timings, and collapses whitespace
-// so identical repeated failures produce the exact same signature across runs.
+// NormalizeFailureSignature strips ANSI codes, memory addresses, timings, temp-dir glued digits,
+// and collapses whitespace (UTF-8 rune-safe <=160 runes) so identical repeated failures match cleanly.
 func NormalizeFailureSignature(raw string) string {
 	s := StripANSI(raw)
 	s = thrashHexAddrRe.ReplaceAllString(s, "0xADDR")
 	s = thrashTimeRe.ReplaceAllString(s, "0s")
+	s = thrashGluedDigitRe.ReplaceAllString(s, "${1}<N>")
 	s = thrashDigitRe.ReplaceAllString(s, "N")
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
-	if len(s) > 160 {
-		s = s[:160]
+	if rs := []rune(s); len(rs) > 160 {
+		s = string(rs[:160])
 	}
 	return s
 }
 
-// RecordWrapOutcome updates per-branch wrap-thrash state atomically.
+// RecordWrapOutcome updates per-(branch, cmdClass) wrap-thrash state atomically via unique CreateTemp.
 // Resets cleanly on PASS or new failure signature; returns (true, count) when count >= 3.
 func RecordWrapOutcome(cacheDir, branch, cmdClass, primarySig string, passed bool) (loopBroken bool, count int) {
-	p := wrapThrashPath(cacheDir, branch)
+	p := wrapThrashPath(cacheDir, branch, cmdClass)
 	if p == "" {
 		return false, 0
 	}
@@ -84,31 +95,53 @@ func RecordWrapOutcome(cacheDir, branch, cmdClass, primarySig string, passed boo
 
 	_ = os.MkdirAll(cacheDir, 0o755)
 	if encoded, err := json.Marshal(st); err == nil {
-		tmp := p + ".tmp"
-		if os.WriteFile(tmp, encoded, 0o600) == nil {
-			if os.Rename(tmp, p) != nil {
+		if f, err := os.CreateTemp(cacheDir, "wrap-thrash-*.tmp"); err == nil {
+			tmp := f.Name()
+			_ = os.Chmod(tmp, 0o600)
+			_, wErr := f.Write(encoded)
+			cErr := f.Close()
+			if wErr == nil && cErr == nil {
+				if os.Rename(tmp, p) != nil {
+					_ = os.Remove(tmp)
+					_ = os.WriteFile(p, encoded, 0o600)
+				}
+			} else {
 				_ = os.Remove(tmp)
-				_ = os.WriteFile(p, encoded, 0o600)
 			}
 		}
 	}
 	return st.Count >= wrapThrashThreshold, st.Count
 }
 
-// ReadLastWrapThrash returns a short summary of the most recent active wrap failure on branch
-// (used by Layer 8 `loup hook pre-compact` for compaction continuity without violating DAG rules).
+// ReadLastWrapThrash returns the most recent active wrap failure signature across all command classes
+// on the current branch (used by Layer 8 `loup hook pre-compact` for compaction continuity).
 func ReadLastWrapThrash(cacheDir, branch string) string {
-	p := wrapThrashPath(cacheDir, branch)
-	if p == "" {
+	if cacheDir == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(p)
+	pref := wrapThrashBranchPrefix(branch)
+	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
 		return ""
 	}
-	var st WrapThrashState
-	if json.Unmarshal(raw, &st) != nil || st.Signature == "" || time.Since(st.UpdatedAt) > 2*time.Hour {
-		return ""
+	var bestSig string
+	var bestTime time.Time
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), pref) || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(cacheDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var st WrapThrashState
+		if json.Unmarshal(raw, &st) != nil || st.Signature == "" || time.Since(st.UpdatedAt) > 2*time.Hour {
+			continue
+		}
+		if bestSig == "" || st.UpdatedAt.After(bestTime) {
+			bestSig = st.Signature
+			bestTime = st.UpdatedAt
+		}
 	}
-	return st.Signature
+	return bestSig
 }

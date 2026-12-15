@@ -244,8 +244,8 @@ func buildStripInvisibleRuneEdit(relPath, norm string, lineNum int) *model.TextE
 	}
 }
 
-// buildTransitionAllEdit safely replaces `transition-all` -> `transition-colors` ONLY when the line
-// does NOT also animate transform/opacity/layout dimensions (`translate-`, `scale-`, `rotate-`, `opacity-`, `max-h-`, `w-`, `h-`).
+// buildTransitionAllEdit safely replaces `transition-all` -> `transition-colors` ONLY when inside a quoted
+// class string and neither the line nor its surrounding 6-line element animates transform/opacity/dimensions.
 func buildTransitionAllEdit(relPath, norm string, lineNum int) *model.TextEdit {
 	start, end, ok := lineByteSpan(norm, lineNum)
 	if !ok {
@@ -253,11 +253,15 @@ func buildTransitionAllEdit(relPath, norm string, lineNum int) *model.TextEdit {
 	}
 	line := norm[start:end]
 	idx := findWordBoundarySubstr(line, "transition-all")
-	if idx < 0 {
+	if idx < 0 || !isIndexInsideQuotes(line, idx) {
 		return nil
 	}
-	for _, guard := range []string{"translate-", "scale-", "rotate-", "opacity-", "max-h-", " w-", " h-", `"w-`, `"h-`, `'w-`, `'h-`} {
-		if strings.Contains(line, guard) {
+	lines := strings.Split(norm, "\n")
+	winStart := max(0, lineNum-4)
+	winEnd := min(len(lines), lineNum+3)
+	win := strings.Join(lines[winStart:winEnd], "\n")
+	for _, guard := range []string{"translate-", "scale-", "rotate-", "skew-", "opacity-", "max-h-", "size-", " w-", " h-", `"w-`, `"h-`, `'w-`, `'h-`, "\tw-", "\th-"} {
+		if strings.Contains(win, guard) {
 			return nil
 		}
 	}
@@ -271,7 +275,8 @@ func buildTransitionAllEdit(relPath, norm string, lineNum int) *model.TextEdit {
 }
 
 // buildFocusOutlineEdit appends ` focus-visible:ring-2 focus-visible:ring-ring` right after `outline-none`
-// STRICTLY inside quoted utility class strings in JSX/HTML/Vue/Svelte/Astro files (NEVER .css/.scss!).
+// STRICTLY inside quoted utility class strings in JSX/HTML/Vue/Svelte/Astro files (NEVER .css/.scss!),
+// and skips if a multi-line element window (12 lines) already defines `focus-visible:` or `focus:ring`.
 func buildFocusOutlineEdit(relPath, norm string, lineNum int) *model.TextEdit {
 	switch strings.ToLower(filepath.Ext(relPath)) {
 	case ".tsx", ".jsx", ".vue", ".svelte", ".html", ".astro":
@@ -284,22 +289,14 @@ func buildFocusOutlineEdit(relPath, norm string, lineNum int) *model.TextEdit {
 	}
 	line := norm[start:end]
 	idx := findWordBoundarySubstr(line, "outline-none")
-	if idx < 0 {
+	if idx < 0 || !isIndexInsideQuotes(line, idx) {
 		return nil
 	}
-	// Verify `outline-none` sits inside a quoted string on this line (never bare CSS property!).
-	inQuote := byte(0)
-	for i := 0; i < idx; i++ {
-		c := line[i]
-		if inQuote == 0 {
-			if c == '"' || c == '\'' || c == '`' {
-				inQuote = c
-			}
-		} else if c == inQuote && (i == 0 || line[i-1] != '\\') {
-			inQuote = 0
-		}
-	}
-	if inQuote == 0 {
+	lines := strings.Split(norm, "\n")
+	winStart := max(0, lineNum-7)
+	winEnd := min(len(lines), lineNum+6)
+	win := strings.ToLower(strings.Join(lines[winStart:winEnd], "\n"))
+	if strings.Contains(win, "focus-visible:") || strings.Contains(win, "focus:ring") || strings.Contains(win, "focus-within:ring") {
 		return nil
 	}
 	return &model.TextEdit{
@@ -309,6 +306,21 @@ func buildFocusOutlineEdit(relPath, norm string, lineNum int) *model.TextEdit {
 		Replacement: "outline-none focus-visible:ring-2 focus-visible:ring-ring",
 		RuleID:      "FOCUS_OUTLINE_REMOVED",
 	}
+}
+
+func isIndexInsideQuotes(line string, idx int) bool {
+	inQuote := byte(0)
+	for i := 0; i < idx && i < len(line); i++ {
+		c := line[i]
+		if inQuote == 0 {
+			if c == '"' || c == '\'' || c == '`' {
+				inQuote = c
+			}
+		} else if c == inQuote && (i == 0 || line[i-1] != '\\') {
+			inQuote = 0
+		}
+	}
+	return inQuote != 0
 }
 
 func extractColorTokenSlug(tok string) string {

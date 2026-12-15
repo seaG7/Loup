@@ -244,6 +244,10 @@ func emitGitHubAnnotations(findings []model.Finding, limit int) {
 // mixed code+loup.toml tampering against BaseRef, so an untrusted PR cannot mask RULE_TAMPERING_IN_CODE_COMMIT
 // with a broken/unknown-key loup.toml! Returns (exitCode, handled).
 func checkConfigParseTamperFallback(ctx context.Context, baseFlag string, ciFlag bool, rangeArg, format string) (int, bool) {
+	return checkConfigParseTamperFallbackWithSinks(ctx, baseFlag, ciFlag, rangeArg, format, ciArtifactSinks{}, false)
+}
+
+func checkConfigParseTamperFallbackWithSinks(ctx context.Context, baseFlag string, ciFlag bool, rangeArg, format string, sinks ciArtifactSinks, emitAnnotations bool) (int, bool) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return 0, false
@@ -254,12 +258,12 @@ func checkConfigParseTamperFallback(ctx context.Context, baseFlag string, ciFlag
 	}
 	defCfg := config.Default()
 	var changes []gitrepo.FileChange
-	var diffBase, headRef string
+	var diffBase, headRef, headSHA string
 	var code int
 	if rangeArg != "" {
-		changes, diffBase, headRef, _, code = resolveExplicitRange(ctx, repo, rangeArg)
+		changes, diffBase, headRef, headSHA, code = resolveExplicitRange(ctx, repo, rangeArg)
 	} else {
-		changes, diffBase, headRef, _, code = resolveDiffChanges(ctx, repo, defCfg, baseFlag, ciFlag)
+		changes, diffBase, headRef, headSHA, code = resolveDiffChanges(ctx, repo, defCfg, baseFlag, ciFlag)
 	}
 	if code != -1 || len(changes) == 0 {
 		return 0, false
@@ -292,6 +296,14 @@ func checkConfigParseTamperFallback(ctx context.Context, baseFlag string, ciFlag
 	if len(tamperFindings) == 0 {
 		return 0, false
 	}
+	baseSHA := diffBase
+	if resolvedBase, rErr := repo.ResolveCommitSHA(ctx, diffBase); rErr == nil && resolvedBase != "" {
+		baseSHA = resolvedBase
+	}
+	policySHA := ""
+	if sinks.receiptOut != "" {
+		policySHA = verify.ComputePolicyTreeSHA256(ctx, repo, diffBase, trustedCfg)
+	}
 	rep := &verify.Report{
 		BaseRef:      diffBase,
 		HeadRef:      headRef,
@@ -300,6 +312,11 @@ func checkConfigParseTamperFallback(ctx context.Context, baseFlag string, ciFlag
 		Stage:        verify.StagePR,
 		Findings:     tamperFindings,
 		BlockerCount: len(tamperFindings),
+	}
+	pkt := review.BuildWithOptions(changes, nil, nil, tamperFindings, nil, review.BuildOptions{RepoRoot: repo.TopLevel})
+	emitCISinks(rep, pkt, sinks, baseSHA, headSHA, policySHA, nil)
+	if emitAnnotations {
+		emitGitHubAnnotations(tamperFindings, 10)
 	}
 	_ = renderCIReport(rep, format)
 	return model.ExitBlocker, true

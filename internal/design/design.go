@@ -113,7 +113,8 @@ func SortDesignCandidates(paths []string, explicitDesignMD string) []string {
 // filename-based UI component primitives, and optional DESIGN.md YAML frontmatter into a DesignProfile.
 func Discover(files map[string][]byte, treePaths []string, explicitDesignMD string) model.DesignProfile {
 	p := model.DesignProfile{
-		CSSVars: make(map[string]bool),
+		DesignSystemPath: strings.TrimSpace(explicitDesignMD),
+		CSSVars:          make(map[string]bool),
 	}
 
 	var keys []string
@@ -195,10 +196,15 @@ func Discover(files map[string][]byte, treePaths []string, explicitDesignMD stri
 					addSource(rel)
 					if !colorSeen[varName] {
 						colorSeen[varName] = true
+						srcKind := "cssvar"
+						if strings.Contains(text, "@theme") && strings.HasPrefix(lowVar, "--color-") {
+							srcKind = "theme"
+						}
 						tok := model.DesignColorToken{
-							Name:  varName,
-							Class: cssVarToTailwindClass(varName),
-							Raw:   sanitizeShortText(varVal, 48),
+							Name:   varName,
+							Class:  cssVarToTailwindClass(varName),
+							Source: srcKind,
+							Raw:    sanitizeShortText(varVal, 48),
 						}
 						if r, g, b, ok := ParseColorToRGB(varVal); ok {
 							tok.HasRGB = true
@@ -350,6 +356,12 @@ func FormatCapsule(p model.DesignProfile) string {
 
 // LoadCachedProfile reads `<cacheDir>/design-profile-<sha[:12]>.json` if present and valid.
 func LoadCachedProfile(cacheDir, headSHA string) (model.DesignProfile, bool) {
+	return LoadCachedProfileForPath(cacheDir, headSHA, "")
+}
+
+// LoadCachedProfileForPath reads `<cacheDir>/design-profile-<sha[:12]>.json` only when its recorded
+// DesignSystemPath matches the requested designPath (preventing cache poisoning from custom DESIGN.md configs!).
+func LoadCachedProfileForPath(cacheDir, headSHA, designPath string) (model.DesignProfile, bool) {
 	if cacheDir == "" || len(headSHA) < 8 {
 		return model.DesignProfile{}, false
 	}
@@ -359,6 +371,9 @@ func LoadCachedProfile(cacheDir, headSHA string) (model.DesignProfile, bool) {
 	}
 	var p model.DesignProfile
 	if json.Unmarshal(raw, &p) != nil {
+		return model.DesignProfile{}, false
+	}
+	if strings.TrimSpace(p.DesignSystemPath) != strings.TrimSpace(designPath) {
 		return model.DesignProfile{}, false
 	}
 	if p.CSSVars == nil {
@@ -552,7 +567,7 @@ func parseTailwindV3Config(p *model.DesignProfile, text string, colorSeen map[st
 			found = true
 			if !colorSeen[name] {
 				colorSeen[name] = true
-				p.Colors = append(p.Colors, model.DesignColorToken{Name: name, Class: "bg-" + name})
+				p.Colors = append(p.Colors, model.DesignColorToken{Name: name, Class: "bg-" + name, Source: "tailwind"})
 			}
 		case "success", "warning", "info":
 			p.HasStatusTokens = true

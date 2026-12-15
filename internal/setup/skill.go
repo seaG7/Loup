@@ -76,16 +76,24 @@ func InstallMCPConfig(repoRoot string, dryRun bool) (string, error) {
 // InstallMCPConfigs merges Loup's read-only 6-tool MCP server across ALL detected agent configs:
 // Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), OpenCode (`opencode.json`),
 // and Codex CLI (`.codex/config.toml`, edited surgically without touching user comments!).
+// Never pollutes Cursor/OpenCode/Codex-only repos with an unneeded `.mcp.json`!
 func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
 	var written []string
-	// 1. Claude Code (.mcp.json) — canonical default
-	if p, err := InstallMCPConfig(repoRoot, dryRun); err != nil {
-		return written, err
-	} else if p != "" {
-		written = append(written, p)
+	hasClaude := dirExists(filepath.Join(repoRoot, ".claude")) || fileExists(filepath.Join(repoRoot, mcpConfigRelPath))
+	hasCursor := dirExists(filepath.Join(repoRoot, ".cursor"))
+	hasOpenCode := dirExists(filepath.Join(repoRoot, ".opencode")) || fileExists(filepath.Join(repoRoot, opencodeConfigRelPath))
+	hasCodex := dirExists(filepath.Join(repoRoot, ".codex"))
+
+	// 1. Claude Code (.mcp.json) — written when .claude/.mcp.json exists OR no other agent dir was detected!
+	if hasClaude || (!hasCursor && !hasOpenCode && !hasCodex) {
+		if p, err := InstallMCPConfig(repoRoot, dryRun); err != nil {
+			return written, err
+		} else if p != "" {
+			written = append(written, p)
+		}
 	}
 	// 2. Cursor (.cursor/mcp.json) when .cursor/ exists
-	if dirExists(filepath.Join(repoRoot, ".cursor")) {
+	if hasCursor {
 		if err := mergeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(cursorMCPRelPath)), "mcpServers", map[string]any{
 			"command": "loup",
 			"args":    []string{"mcp"},
@@ -95,7 +103,7 @@ func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
 		written = append(written, cursorMCPRelPath)
 	}
 	// 3. OpenCode (opencode.json) when .opencode/ or opencode.json exists
-	if dirExists(filepath.Join(repoRoot, ".opencode")) || fileExists(filepath.Join(repoRoot, opencodeConfigRelPath)) {
+	if hasOpenCode {
 		if err := mergeJSONMCPServer(filepath.Join(repoRoot, opencodeConfigRelPath), "mcp", map[string]any{
 			"type":    "local",
 			"command": []string{"loup", "mcp"},
@@ -106,7 +114,7 @@ func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
 		written = append(written, opencodeConfigRelPath)
 	}
 	// 4. Codex CLI (.codex/config.toml) via surgical text-section edit when .codex/ exists
-	if dirExists(filepath.Join(repoRoot, ".codex")) {
+	if hasCodex {
 		if err := upsertCodexMCPSection(filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath)), dryRun); err != nil {
 			return written, err
 		}
@@ -124,7 +132,8 @@ func mergeJSONMCPServer(fullPath, parentKey string, serverDef map[string]any, dr
 	}
 	root := make(map[string]any)
 	if raw, err := os.ReadFile(fullPath); err == nil && len(raw) > 0 {
-		if uErr := json.Unmarshal(raw, &root); uErr != nil {
+		cleaned := stripJSONCComments(string(raw))
+		if uErr := json.Unmarshal([]byte(cleaned), &root); uErr != nil {
 			return uErr
 		}
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -149,7 +158,7 @@ func removeJSONMCPServer(fullPath, relPath, parentKey string) string {
 		return ""
 	}
 	var root map[string]any
-	if json.Unmarshal(raw, &root) != nil {
+	if json.Unmarshal([]byte(stripJSONCComments(string(raw))), &root) != nil {
 		return ""
 	}
 	servers, ok := root[parentKey].(map[string]any)
@@ -209,8 +218,10 @@ func stripCodexMCPSection(text string) (string, bool) {
 	removed := false
 	for _, ln := range lines {
 		trimmed := strings.TrimSpace(ln)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			if strings.EqualFold(trimmed, "[mcp_servers.loup]") || strings.HasPrefix(strings.ToLower(trimmed), "[mcp_servers.loup.") {
+		// Strip inline `# comment` outside quotes before checking TOML `[section]` headers!
+		headerCheck := stripTOMLInlineComment(trimmed)
+		if strings.HasPrefix(headerCheck, "[") && strings.HasSuffix(headerCheck, "]") {
+			if strings.EqualFold(headerCheck, "[mcp_servers.loup]") || strings.HasPrefix(strings.ToLower(headerCheck), "[mcp_servers.loup.") {
 				skipping = true
 				removed = true
 				continue
@@ -263,21 +274,52 @@ func UninstallSkillAndMCP(repoRoot string) []string {
 	return removed
 }
 
+func stripTOMLInlineComment(s string) string {
+	inQuote := byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote == 0 {
+			if c == '"' || c == '\'' {
+				inQuote = c
+			} else if c == '#' {
+				return strings.TrimSpace(s[:i])
+			}
+		} else if c == inQuote && (i == 0 || s[i-1] != '\\') {
+			inQuote = 0
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
 func hasLoupMCPConfig(repoRoot string) bool {
-	raw, err := os.ReadFile(filepath.Join(repoRoot, mcpConfigRelPath))
-	if err != nil || len(raw) == 0 {
-		return false
+	for _, spec := range []struct {
+		rel       string
+		parentKey string
+	}{
+		{mcpConfigRelPath, "mcpServers"},
+		{cursorMCPRelPath, "mcpServers"},
+		{opencodeConfigRelPath, "mcp"},
+	} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(spec.rel)))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var root map[string]any
+		if json.Unmarshal([]byte(stripJSONCComments(string(raw))), &root) != nil {
+			continue
+		}
+		if servers, ok := root[spec.parentKey].(map[string]any); ok {
+			if _, exists := servers["loup"]; exists {
+				return true
+			}
+		}
 	}
-	var root map[string]any
-	if json.Unmarshal(raw, &root) != nil {
-		return false
+	if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath))); err == nil {
+		if strings.Contains(strings.ToLower(string(raw)), "[mcp_servers.loup]") {
+			return true
+		}
 	}
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok {
-		return false
-	}
-	_, exists := servers["loup"]
-	return exists
+	return false
 }
 
 func claudeSkillMD(hasMCP bool) string {
@@ -289,9 +331,9 @@ description: On-demand architecture contracts, blast radius, structural AST sear
 # Loup Engineering Workflow
 
 - **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): call ` + "`loup_context`" + ` (or ` + "`loup ctx --task \"<goal>\"`" + `), ` + "`loup_search`" + `, and ` + "`loup_symbol`" + ` / ` + "`loup_impact`" + `.
-- **Run noisy tests cleanly:** wrap test/lint commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
+- **Run impacted tests cleanly:** run ` + "`loup test`" + ` or wrap commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
 - **Before finishing:** call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) to confirm 0 integrity blockers.
-- **Record durable invariants:** call ` + "`loup_memory`" + ` with ` + "`anchors`" + ` (or add ` + "`// loup:invariant: <text>`" + `).
+- **Session handoff & durable invariants:** use ` + "`loup_memory`" + ` (` + "`search`" + `/` + "`handoff`" + `), or persist invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant: <text>`" + `.
 `
 	}
 	return `---
@@ -301,9 +343,9 @@ description: On-demand architecture contracts, blast radius, structural AST sear
 # Loup Engineering Workflow
 
 - **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): run ` + "`loup ctx --task \"<goal>\"`" + `, ` + "`loup search --ast \"<pattern>\"`" + `, or ` + "`loup changed --tests`" + `.
-- **Run noisy tests cleanly:** wrap test/lint commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
+- **Run impacted tests cleanly:** run ` + "`loup test`" + ` or wrap commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
 - **Before finishing:** run ` + "`loup check --format agent`" + ` to confirm 0 integrity blockers.
-- **Record durable invariants:** ` + "`loup remember \"<rule>\" --for <path> --anchor <file:Symbol>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
+- **Record durable invariants:** ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
 `
 }
 
@@ -314,8 +356,8 @@ description: Use Loup MCP/CLI on demand for cross-file refactors, blast radius, 
 alwaysApply: false
 ---
 - When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): call ` + "`loup_context`" + `, ` + "`loup_search`" + `, or ` + "`loup_impact`" + `.
-- Run noisy tests cleanly: ` + "`loup changed --tests`" + ` and ` + "`loup wrap -- <cmd>`" + `.
-- Before finishing: call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `); record durable invariants via ` + "`loup_memory`" + `.
+- Run impacted tests cleanly: ` + "`loup test`" + ` or ` + "`loup wrap -- <cmd>`" + `.
+- Before finishing: call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `); record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant:`" + `.
 `
 	}
 	return `---
@@ -323,7 +365,7 @@ description: Use Loup CLI on demand for cross-file refactors, blast radius, pair
 alwaysApply: false
 ---
 - When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup search --ast \"<pat>\"`" + `.
-- Run noisy tests cleanly: ` + "`loup changed --tests`" + ` and ` + "`loup wrap -- <cmd>`" + `.
-- Before finishing: ` + "`loup check --format agent`" + `; record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <file:Symbol>`" + `.
+- Run impacted tests cleanly: ` + "`loup test`" + ` or ` + "`loup wrap -- <cmd>`" + `.
+- Before finishing: ` + "`loup check --format agent`" + `; record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + `.
 `
 }

@@ -84,6 +84,10 @@ type StudioHealth struct {
 	LoopBreaks          int                `json:"loop_breaks,omitempty"`
 	PreCICatches        int                `json:"pre_ci_catches,omitempty"`
 	TokensSaved         int                `json:"tokens_saved,omitempty"`
+	TokensInjected      int                `json:"tokens_injected,omitempty"`
+	NetTokenDelta       int                `json:"net_token_delta,omitempty"`
+	HookP50Ms           int                `json:"hook_p50_ms,omitempty"`
+	HookP95Ms           int                `json:"hook_p95_ms,omitempty"`
 	Digest1ShotRate     float64            `json:"digest_1shot_rate,omitempty"`
 	WeeklyTrend         []StudioWeekPoint  `json:"weekly_trend,omitempty"`
 	FailureTaxonomy     []StudioCountItem  `json:"failure_taxonomy,omitempty"`

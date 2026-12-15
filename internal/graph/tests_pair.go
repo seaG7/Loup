@@ -152,7 +152,44 @@ func normalizeTestStem(lowerBase string) string {
 
 // InferTestCommands translates a set of paired/affected test files into compact, runnable test commands
 // tailored to the repository's language runners (Go, Vitest/Jest, Pytest, Cargo).
+// TestCommand is a structured, shell-free executable test invocation returned by InferTestCommandSpecs.
+type TestCommand struct {
+	Bin              string   `json:"bin"`
+	Args             []string `json:"args"`
+	UsesLocalWrapper bool     `json:"uses_local_wrapper,omitempty"`
+}
+
+// ShellString formats a TestCommand safely with POSIX quoting for display or GitHub outputs.
+func (tc TestCommand) ShellString() string {
+	parts := make([]string, 0, 1+len(tc.Args))
+	parts = append(parts, shellQuote(tc.Bin))
+	for _, a := range tc.Args {
+		if strings.HasPrefix(a, "-") {
+			if k, v, ok := strings.Cut(a, "="); ok && shellQuote(k) == k {
+				parts = append(parts, k+"="+shellQuote(v))
+				continue
+			}
+		}
+		parts = append(parts, shellQuote(a))
+	}
+	return strings.Join(parts, " ")
+}
+
+// InferTestCommands formats InferTestCommandSpecs as POSIX-quoted shell strings for display/CI outputs.
 func InferTestCommands(repoRoot string, testFiles []string) []string {
+	specs := InferTestCommandSpecs(repoRoot, testFiles)
+	if len(specs) == 0 {
+		return nil
+	}
+	cmds := make([]string, len(specs))
+	for i, s := range specs {
+		cmds[i] = s.ShellString()
+	}
+	return cmds
+}
+
+// InferTestCommandSpecs builds structured, shell-free test commands for paired test files.
+func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 	if len(testFiles) == 0 {
 		return nil
 	}
@@ -212,111 +249,96 @@ func InferTestCommands(repoRoot string, testFiles []string) []string {
 		}
 	}
 
-	var cmds []string
+	var cmds []TestCommand
 	if len(goPkgs) > 0 {
 		pkgs := make([]string, 0, len(goPkgs))
 		for p := range goPkgs {
-			pkgs = append(pkgs, shellQuote(p))
+			pkgs = append(pkgs, p)
 		}
 		slices.Sort(pkgs)
 		if len(pkgs) > 12 {
 			pkgs = []string{"./..."}
 		}
-		cmds = append(cmds, "go test "+strings.Join(pkgs, " "))
+		cmds = append(cmds, TestCommand{Bin: "go", Args: append([]string{"test"}, pkgs...)})
 	}
 	if len(tsTests) > 0 {
 		slices.Sort(tsTests)
-		runner := detectJSTestRunner(repoRoot)
-		if len(tsTests) > 8 {
-			cmds = append(cmds, runner)
-		} else {
-			quoted := make([]string, len(tsTests))
-			for i, t := range tsTests {
-				quoted[i] = shellQuote(t)
-			}
-			cmds = append(cmds, runner+" "+strings.Join(quoted, " "))
+		bin, baseArgs := detectJSTestRunnerSpec(repoRoot)
+		args := slices.Clone(baseArgs)
+		if len(tsTests) <= 8 {
+			args = append(args, tsTests...)
 		}
+		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
 	}
 	if len(pyTests) > 0 {
 		slices.Sort(pyTests)
-		if len(pyTests) > 8 {
-			cmds = append(cmds, "pytest")
-		} else {
-			quoted := make([]string, len(pyTests))
-			for i, t := range pyTests {
-				quoted[i] = shellQuote(t)
-			}
-			cmds = append(cmds, "pytest "+strings.Join(quoted, " "))
+		var args []string
+		if len(pyTests) <= 8 {
+			args = append(args, pyTests...)
 		}
+		cmds = append(cmds, TestCommand{Bin: "pytest", Args: args})
 	}
 	if hasRust {
+		args := []string{"test"}
 		if len(rustIntegrationTests) > 0 && len(rustIntegrationTests) <= 4 {
 			slices.Sort(rustIntegrationTests)
-			var flags []string
 			for _, st := range rustIntegrationTests {
-				flags = append(flags, "--test "+shellQuote(st))
+				args = append(args, "--test", st)
 			}
-			cmds = append(cmds, "cargo test "+strings.Join(flags, " "))
-		} else {
-			cmds = append(cmds, "cargo test")
 		}
+		cmds = append(cmds, TestCommand{Bin: "cargo", Args: args})
 	}
 	if len(jvmTestClasses) > 0 {
 		slices.Sort(jvmTestClasses)
-		cmds = append(cmds, inferJVMTestCommand(repoRoot, jvmTestClasses))
+		cmds = append(cmds, inferJVMTestCommandSpec(repoRoot, jvmTestClasses))
 	}
 	if len(dotnetTestClasses) > 0 {
 		slices.Sort(dotnetTestClasses)
-		if len(dotnetTestClasses) > 6 {
-			cmds = append(cmds, "dotnet test")
-		} else {
+		args := []string{"test"}
+		if len(dotnetTestClasses) <= 6 {
 			var parts []string
 			for _, cls := range dotnetTestClasses {
 				parts = append(parts, "FullyQualifiedName~"+cls)
 			}
-			cmds = append(cmds, "dotnet test --filter "+shellQuote(strings.Join(parts, "|")))
+			args = append(args, "--filter", strings.Join(parts, "|"))
 		}
+		cmds = append(cmds, TestCommand{Bin: "dotnet", Args: args})
 	}
 	if len(rubyTests) > 0 {
 		slices.Sort(rubyTests)
-		runner := "rspec"
+		bin := "rspec"
+		var args []string
 		if repoRoot != "" {
 			if _, err := os.Stat(filepath.Join(repoRoot, "Gemfile")); err == nil {
-				runner = "bundle exec rspec"
+				bin = "bundle"
+				args = []string{"exec", "rspec"}
 			}
 		}
-		if len(rubyTests) > 8 {
-			cmds = append(cmds, runner)
-		} else {
-			quoted := make([]string, len(rubyTests))
-			for i, t := range rubyTests {
-				quoted[i] = shellQuote(t)
-			}
-			cmds = append(cmds, runner+" "+strings.Join(quoted, " "))
+		if len(rubyTests) <= 8 {
+			args = append(args, rubyTests...)
 		}
+		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
 	}
 	if len(phpTests) > 0 {
 		slices.Sort(phpTests)
-		runner := "phpunit"
+		bin := "phpunit"
+		localWrap := false
 		if repoRoot != "" {
 			if _, err := os.Stat(filepath.Join(repoRoot, "vendor", "bin", "phpunit")); err == nil {
-				runner = "./vendor/bin/phpunit"
+				bin = "./vendor/bin/phpunit"
+				localWrap = true
 			}
 		}
-		if len(phpTests) > 8 {
-			cmds = append(cmds, runner)
-		} else {
-			quoted := make([]string, len(phpTests))
-			for i, t := range phpTests {
-				quoted[i] = shellQuote(t)
-			}
-			cmds = append(cmds, runner+" "+strings.Join(quoted, " "))
+		var args []string
+		if len(phpTests) <= 8 {
+			args = append(args, phpTests...)
 		}
+		cmds = append(cmds, TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap})
 	}
 	return cmds
 }
 
-func inferJVMTestCommand(repoRoot string, classes []string) string {
+func inferJVMTestCommandSpec(repoRoot string, classes []string) TestCommand {
 	hasGradle := false
 	hasGradlew := false
 	if repoRoot != "" {
@@ -331,7 +353,9 @@ func inferJVMTestCommand(repoRoot string, classes []string) string {
 	}
 	if hasGradle {
 		bin := "gradle"
+		localWrap := false
 		if hasGradlew {
+			localWrap = true
 			if runtime.GOOS == "windows" {
 				if _, err := os.Stat(filepath.Join(repoRoot, "gradlew.bat")); err == nil {
 					bin = "gradlew.bat"
@@ -342,19 +366,19 @@ func inferJVMTestCommand(repoRoot string, classes []string) string {
 				bin = "./gradlew"
 			}
 		}
-		if len(classes) > 6 {
-			return bin + " test"
+		args := []string{"test"}
+		if len(classes) <= 6 {
+			for _, c := range classes {
+				args = append(args, "--tests", "*"+c)
+			}
 		}
-		var flags []string
-		for _, c := range classes {
-			flags = append(flags, "--tests "+shellQuote("*"+c))
-		}
-		return bin + " test " + strings.Join(flags, " ")
+		return TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap}
 	}
-	if len(classes) > 8 {
-		return "mvn test"
+	args := []string{"test"}
+	if len(classes) <= 8 {
+		args = append(args, "-Dtest="+strings.Join(classes, ","))
 	}
-	return "mvn test -Dtest=" + shellQuote(strings.Join(classes, ","))
+	return TestCommand{Bin: "mvn", Args: args}
 }
 
 // shellQuote POSIX-quotes any argument containing shell metacharacters, spaces, or parens/brackets
@@ -376,14 +400,14 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func detectJSTestRunner(repoRoot string) string {
+func detectJSTestRunnerSpec(repoRoot string) (string, []string) {
 	if repoRoot != "" {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil {
 			s := strings.ToLower(string(raw))
 			if strings.Contains(s, `"vitest"`) {
-				return "npx vitest run"
+				return "npx", []string{"vitest", "run"}
 			}
 		}
 	}
-	return "npx jest"
+	return "npx", []string{"jest"}
 }

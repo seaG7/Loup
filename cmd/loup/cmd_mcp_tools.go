@@ -8,14 +8,13 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
-	"github.com/seaG7/Loup/internal/graph"
-	"github.com/seaG7/Loup/internal/verify"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
@@ -58,11 +57,13 @@ func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
 				"type":     "object",
 				"required": []string{"mode"},
 				"properties": map[string]any{
-					"mode":  map[string]any{"type": "string", "enum": []string{"find", "read", "refs", "trace"}},
-					"query": map[string]any{"type": "string"},
-					"file":  map[string]any{"type": "string"},
-					"name":  map[string]any{"type": "string"},
-					"depth": map[string]any{"type": "integer"},
+					"mode":        map[string]any{"type": "string", "enum": []string{"find", "read", "refs", "trace"}},
+					"query":       map[string]any{"type": "string"},
+					"file":        map[string]any{"type": "string"},
+					"name":        map[string]any{"type": "string"},
+					"depth":       map[string]any{"type": "integer"},
+					"offset_line": map[string]any{"type": "integer"},
+					"max_lines":   map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -230,33 +231,42 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 	}
 	cachedHotspots := analytics.LoadCachedHotspots(snap.repo.CacheDir(), snap.headSHA, snap.g, cleanTargets)
 	designCapsule := maybeBuildDesignCapsuleForContext(ctx, snap.repo, snap.cfg, snap.workingFiles, cleanTargets, args.Task)
-	return docs.ContextSliceMulti(snap.repoRoot, snap.g, snap.files, snap.workingFiles, docs.ContextOptions{
-		BudgetTokens:  budget,
-		Targets:       cleanTargets,
-		Seeds:         extraSeeds,
-		DiffNote:      diffNote,
-		BranchHandoff: handoff,
-		DesignCapsule: designCapsule,
-		KBDirs:        snap.cfg.Docs.KBDirs,
-		Notes:         snap.notes,
-		Sections:      snap.sections,
-		DocsPreloaded: true,
-		ActiveRules:   snap.activeRules,
+	out := docs.ContextSliceMulti(snap.repoRoot, snap.g, snap.files, snap.workingFiles, docs.ContextOptions{
+		BudgetTokens:   budget,
+		Targets:        cleanTargets,
+		Seeds:          extraSeeds,
+		DiffNote:       diffNote,
+		BranchHandoff:  handoff,
+		DesignCapsule:  designCapsule,
+		KBDirs:         snap.cfg.Docs.KBDirs,
+		Notes:          snap.notes,
+		Sections:       snap.sections,
+		DocsPreloaded:  true,
+		ActiveRules:    snap.activeRules,
 		MemoryRecords:  snap.memRecords,
 		SearchIndex:    snap.searchIdx,
 		DocSearchIndex: snap.docSearchIdx,
 		Hotspots:       cachedHotspots,
-		TaskQuery:     args.Task,
-	}), nil
+		TaskQuery:      args.Task,
+	})
+	if wtWarns := formatOverlappingWorktreeLeases(snap.repo, cleanTargets); len(wtWarns) > 0 {
+		out += "\n=== WORKTREE COLLISION WARNING ===\n" + strings.Join(wtWarns, "\n") + "\n"
+	}
+	if snap.cfg.Analytics.Enabled {
+		recordContextSavings(snap.repo.CacheDir(), snap.headSHA, "mcp", "mcp_context", cleanTargets, snap.files, out)
+	}
+	return out, nil
 }
 
 func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
 	var args struct {
-		Mode  string `json:"mode"`
-		Query string `json:"query"`
-		File  string `json:"file"`
-		Name  string `json:"name"`
-		Depth int    `json:"depth"`
+		Mode       string `json:"mode"`
+		Query      string `json:"query"`
+		File       string `json:"file"`
+		Name       string `json:"name"`
+		Depth      int    `json:"depth"`
+		OffsetLine int    `json:"offset_line"`
+		MaxLines   int    `json:"max_lines"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return "", fmt.Errorf("invalid loup_symbol arguments")
@@ -388,16 +398,43 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 			return "", rErr
 		}
 		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-		sl := max(1, targetSym.StartLine)
-		el := min(len(lines), max(sl, targetSym.EndLine))
-		if el-sl > 250 {
-			el = sl + 250
+		symStart := max(1, targetSym.StartLine)
+		symEnd := min(len(lines), max(symStart, targetSym.EndLine))
+		sl := symStart
+		if args.OffsetLine > sl {
+			sl = min(args.OffsetLine, symEnd)
 		}
-		fmt.Fprintf(&b, "=== %s#%s (L%d-L%d) ===\n", targetFile.Path, targetSym.Name, sl, el)
+		maxLines := args.MaxLines
+		if maxLines <= 0 {
+			maxLines = 250
+		}
+		maxLines = min(maxLines, 250)
+		el := min(symEnd, sl+maxLines-1)
+		fmt.Fprintf(&b, "=== %s#%s (L%d-L%d of L%d-L%d) ===\n", targetFile.Path, targetSym.Name, sl, el, symStart, symEnd)
 		for ln := sl; ln <= el; ln++ {
 			fmt.Fprintf(&b, "%4d | %s\n", ln, lines[ln-1])
 		}
-		return b.String(), nil
+		if el < symEnd {
+			fmt.Fprintf(&b, "... (%d more lines; call loup_symbol(mode=\"read\", file=%q, name=%q, offset_line=%d) to continue)\n",
+				symEnd-el, targetFile.Path, targetSym.Name, el+1)
+		}
+		out := b.String()
+		if snap.cfg.Analytics.Enabled && len(raw) > len(out) {
+			saved := (len(raw) - len(out)) / 4
+			if saved > 0 {
+				_ = analytics.AppendRunEvent(snap.repo.CacheDir(), model.CommitRunEvent{
+					Timestamp:      time.Now().UTC(),
+					CommitSHA:      snap.headSHA,
+					Source:         "mcp",
+					CmdClass:       "mcp_symbol_read",
+					Passed:         true,
+					DigestRawLines: len(lines),
+					DigestOutLines: el - sl + 1,
+					TokensSavedEst: saved,
+				})
+			}
+		}
+		return out, nil
 
 	case "refs":
 		symName := strings.TrimSpace(cmp.Or(args.Name, args.Query))
@@ -493,230 +530,6 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	}
 }
 
-func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
-	var args struct {
-		Paths []string `json:"paths"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil || len(args.Paths) == 0 {
-		return "", fmt.Errorf("paths array is required")
-	}
-	snap, err := cache.getSnapshot(ctx)
-	if err != nil {
-		return "", err
-	}
-	var rels []string
-	var symTargets [][2]string
-	for _, p := range args.Paths {
-		if len(rels) >= 50 {
-			break
-		}
-		filePart, symPart, hasSym := strings.Cut(p, "#")
-		if rel := gitrepo.ToRepoRel(snap.repoRoot, filePart); rel != "" {
-			rels = append(rels, rel)
-			if hasSym && strings.TrimSpace(symPart) != "" {
-				symTargets = append(symTargets, [2]string{rel, strings.TrimSpace(symPart)})
-			}
-		}
-	}
-	if len(rels) == 0 {
-		return "", fmt.Errorf("no valid repository-local paths provided")
-	}
-	blast1 := snap.g.RankedBlastRadius(rels, 1)
-	blast2 := snap.g.RankedBlastRadius(rels, 2)
-	paired := graph.FindPairedTests(snap.g, snap.files, snap.workingFiles, rels)
-	cmds := graph.InferTestCommands(snap.repoRoot, paired)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "=== LOUP IMPACT (%d target(s)) ===\n", len(rels))
-	fmt.Fprintf(&b, "Targets: %s\n", strings.Join(rels, ", "))
-	for _, st := range symTargets {
-		callers := snap.g.CallersOfSymbol(st[0], st[1])
-		fmt.Fprintf(&b, "Symbol Callers (%s#%s, %d):", st[0], st[1], len(callers))
-		for i, c := range callers[:min(8, len(callers))] {
-			if i > 0 {
-				b.WriteString(",")
-			}
-			fmt.Fprintf(&b, " %s:%d", c.CallerFile, c.Line)
-		}
-		b.WriteByte('\n')
-	}
-	if len(blast1) > 0 {
-		fmt.Fprintf(&b, "Direct Callers (1-hop, %d): %s\n", len(blast1), strings.Join(blast1[:min(12, len(blast1))], ", "))
-	}
-	if len(blast2) > len(blast1) {
-		fmt.Fprintf(&b, "2-Hop Blast Radius: %d file(s)\n", len(blast2))
-	}
-	if len(paired) > 0 {
-		fmt.Fprintf(&b, "Paired Tests: %s\n", strings.Join(paired[:min(8, len(paired))], ", "))
-	}
-	if len(cmds) > 0 {
-		fmt.Fprintf(&b, "Run Commands: %s\n", strings.Join(cmds, " ; "))
-	}
-	for _, r := range snap.activeRules {
-		for _, sc := range r.Scope {
-			matched := false
-			for _, rp := range rels {
-				if graph.MatchGlobPath(sc, rp) {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				fmt.Fprintf(&b, "Rule [%s]: %s\n", r.ID, cmp.Or(r.Message, r.Description))
-				break
-			}
-		}
-	}
-	relSet := make(map[string]bool, len(rels))
-	for _, rp := range rels {
-		relSet[rp] = true
-	}
-	for _, f := range snap.files {
-		if f != nil && relSet[f.Path] {
-			for _, inv := range f.Invariants {
-				fmt.Fprintf(&b, "Invariant (%s:%d): %s\n", f.Path, inv.Line, inv.Text)
-			}
-		}
-	}
-	for _, m := range docindex.SortMemoriesBySpecificity(snap.memRecords) {
-		for _, rp := range rels {
-			if docindex.MemoryScopeMatchesPath(rp, m.Scope) {
-				fmt.Fprintf(&b, "Memory [%s:%s]: %s\n", m.Kind, m.Scope, m.Text)
-				break
-			}
-		}
-	}
-	return b.String(), nil
-}
-
-func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
-	var args struct {
-		Stage   string `json:"stage"`
-		Base    string `json:"base"`
-		AutoFix bool   `json:"auto_fix"`
-	}
-	if len(rawArgs) > 0 {
-		_ = json.Unmarshal(rawArgs, &args)
-	}
-	if args.AutoFix && !cache.allowAutofix {
-		return "", fmt.Errorf("auto_fix is disabled in read-only MCP mode; start server with `loup mcp --allow-autofix`")
-	}
-	if args.Base != "" {
-		if strings.HasPrefix(args.Base, "-") || strings.Contains(args.Base, "..") || !mcpSafeGitRefRe.MatchString(args.Base) {
-			return "", fmt.Errorf("invalid base git ref %q", args.Base)
-		}
-	}
-	stage := strings.ToLower(strings.TrimSpace(args.Stage))
-	if stage != "" && stage != "local" && stage != "pr" {
-		return "", fmt.Errorf("invalid stage %q (expected local | pr)", args.Stage)
-	}
-
-	// SECURITY: load trusted config, parser, and rules STRICTLY from diffBase (NEVER untrusted working tree)!
-	repo, cfg, _ := openRepoTrustedFromHead(ctx)
-	if repo == nil {
-		return "", fmt.Errorf("not inside a git repository")
-	}
-	// Never trust HEAD:loup.toml's git.default_branch to pick diffBase (prevents feature-branch self-diff bypass)!
-	if args.Base == "" {
-		cfg.Git.DefaultBranch = ""
-	}
-	changes, diffBase, headRef, headSHA, code := resolveDiffChanges(ctx, repo, cfg, args.Base, false)
-	if code != -1 {
-		return "loup_verify: no diff available", nil
-	}
-	if len(changes) == 0 {
-		return `{"schema_version":1,"verdict":"pass","blocker_count":0,"advisory_count":0,"items":[]}`, nil
-	}
-	if args.AutoFix && headRef != "" {
-		return "", fmt.Errorf("auto_fix is only allowed on the local working tree")
-	}
-	trustedRef := cmp.Or(diffBase, "HEAD")
-	cfg = verify.LoadTrustedPolicyConfig(ctx, repo, trustedRef, cfg)
-	parser := verify.LoadTrustedParser(ctx, repo, trustedRef, astcore.NewParser())
-
-	runPass := func(curChanges []gitrepo.FileChange, useCache bool) (*verify.Report, error) {
-		var files []*astcore.FileFacts
-		var g *graph.Graph
-		var workingFiles []string
-		if useCache {
-			if snap, sErr := cache.getSnapshot(ctx); sErr == nil && snap != nil && snap.parserSpecHash == astcore.ParserSpecHash(parser) {
-				files, g, workingFiles = snap.files, snap.g, snap.workingFiles
-			}
-		}
-		if g == nil {
-			files, g, workingFiles = indexRepo(ctx, repo, parser)
-		}
-		kbCfg := cfg
-		kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, trustedRef, cfg.Docs.KBDirs)
-		kbNotes, _ := indexDocs(ctx, repo, kbCfg, workingFiles)
-		return verify.Run(ctx, repo, parser, curChanges, verify.Options{
-			BaseRef:             diffBase,
-			HeadRef:             headRef,
-			Stage:               cmp.Or(stage, string(verify.StageLocal)),
-			CurrentSHA:          headSHA,
-			Config:              cfg,
-			CustomRules:         nil, // Strictly loaded from BaseRef inside verify.Run!
-			Graph:               g,
-			RepoFiles:           files,
-			WorkingFiles:        workingFiles,
-			KBNotes:             kbNotes,
-			Mutate:              false,
-			TrustedPolicyLoaded: true,
-			TrustedParserLoaded: true,
-		})
-	}
-
-	rep, err := runPass(changes, true)
-	if err != nil {
-		return "", err
-	}
-	appliedEdits := 0
-	if args.AutoFix && cache.allowAutofix && headRef == "" {
-		allowed := make(map[string]bool, len(changes))
-		for _, ch := range changes {
-			allowed[ch.Path] = true
-		}
-		fixRes, fErr := verify.ApplyFixes(rep.Findings, verify.AutoFixOptions{
-			RepoRoot:     repo.TopLevel,
-			FixTests:     false, // Hard-locked false for MCP autofix
-			FixExternal:  false, // Hard-locked false for MCP autofix
-			Parser:       parser,
-			AllowedFiles: allowed,
-		})
-		if fErr != nil {
-			return "", fErr
-		}
-		if fixRes != nil && fixRes.AppliedEdits > 0 {
-			appliedEdits = fixRes.AppliedEdits
-			cache.invalidate()
-			if newChanges, _, _, _, c2 := resolveDiffChanges(ctx, repo, cfg, args.Base, false); c2 == -1 {
-				if rep2, r2Err := runPass(newChanges, false); r2Err == nil {
-					rep = rep2
-				}
-			}
-		}
-	}
-
-	pkt := verify.BuildAgentFixPacket(rep, "loup check --format agent")
-	if len(pkt.Items) > 20 {
-		pkt.Truncated += len(pkt.Items) - 20
-		pkt.Items = pkt.Items[:20]
-	}
-	// Strip raw byte-offset Fix structs to keep MCP payload compact while retaining `has_autofix: bool`!
-	for i := range pkt.Items {
-		pkt.Items[i].Fix = nil
-	}
-	if appliedEdits > 0 {
-		out := map[string]any{
-			"applied_edits": appliedEdits,
-			"packet":        pkt,
-		}
-		raw, _ := json.Marshal(out)
-		return string(raw), nil
-	}
-	raw, _ := json.Marshal(pkt)
-	return string(raw), nil
-}
 
 // matchesCamelSubsequence matches CamelCase/snake_case initialisms like "SBR" -> "SymbolBlastRadius".
 func matchesCamelSubsequence(sym, query string) bool {

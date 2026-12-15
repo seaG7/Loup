@@ -415,9 +415,17 @@ func cmdWrap(ctx context.Context, args []string) int {
 	loopBroken := false
 	if cacheDir != "" && len(brief.Failures) > 0 {
 		primarySig := strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
+		if brief.Failures[0].Source == "wrap-exit" && brief.Failures[0].Details != "" {
+			if errLine := firstMeaningfulErrorLine(brief.Failures[0].Details); errLine != "" {
+				primarySig += " | " + errLine
+			}
+		}
 		loopBroken, _ = digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, primarySig, false)
 		if loopBroken {
 			rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
+			if pivot := buildStrike3PivotBrief(repoTop, cacheDir, brief); pivot != "" {
+				rendered += pivot
+			}
 		}
 	}
 	if logID != "" {
@@ -721,4 +729,24 @@ func summarizeWrapPassDiagnostics(raw []byte) string {
 		return ""
 	}
 	return " | " + strings.Join(parts, ", ")
+}
+
+func firstMeaningfulErrorLine(details string) string {
+	for line := range strings.SplitSeq(strings.ReplaceAll(details, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		low := strings.ToLower(t)
+		if strings.Contains(low, "error") || strings.Contains(low, "fail") || strings.Contains(low, "panic") ||
+			strings.Contains(low, "exception") || strings.Contains(low, "fatal") || strings.Contains(low, "denied") {
+			return t
+		}
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(details, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
 }

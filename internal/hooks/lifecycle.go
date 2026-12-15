@@ -274,30 +274,68 @@ type jitIndexFile struct {
 	Entries   map[string]JITIndexEntry `json:"entries"`
 }
 
-// WriteJITIndex precomputes `<cacheDir>/jit-index.json` (hard-capped <= 20 KiB) from the indexed graph.
+// WriteJITIndex precomputes `<cacheDir>/jit-index.json` (hard-capped <= 20 KiB) from the indexed graph in O(N).
 func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, workingFiles []string) error {
 	if cacheDir == "" || g == nil || len(files) == 0 {
 		return nil
 	}
 	cent := g.FileCentrality()
 	type cand struct {
-		f     *astcore.FileFacts
-		score float64
-		deps  []string
-		hub   bool
-		tests []string
-		h     float64
+		f         *astcore.FileFacts
+		score     float64
+		deps      []string
+		testDeps  []string
+		hub       bool
+		tests     []string
+		h         float64
 	}
+	// Pre-index all test files ONCE in O(N) (never call FindPairedTests inside an N-file loop!).
+	testsByDir := make(map[string][]string)
+	testsByStem := make(map[string][]string)
+	seenTest := make(map[string]bool)
+	registerTest := func(raw string) {
+		p := strings.ReplaceAll(filepath.ToSlash(raw), `\`, "/")
+		if p == "" || seenTest[p] || !astcore.IsTestFile(p) {
+			return
+		}
+		seenTest[p] = true
+		d := filepath.ToSlash(filepath.Dir(p))
+		testsByDir[d] = append(testsByDir[d], p)
+		stem := jitNormalizeTestStem(strings.ToLower(filepath.Base(p)))
+		if stem != "" {
+			testsByStem[stem] = append(testsByStem[stem], p)
+		}
+	}
+	for _, f := range files {
+		if f != nil {
+			registerTest(f.Path)
+		}
+	}
+	for _, wf := range workingFiles {
+		registerTest(wf)
+	}
+	for d := range testsByDir {
+		slices.Sort(testsByDir[d])
+	}
+	for s := range testsByStem {
+		slices.Sort(testsByStem[s])
+	}
+
 	var cands []cand
 	for _, f := range files {
 		if f == nil || astcore.IsTestFile(f.Path) {
 			continue
 		}
 		var importDeps []string
+		var testImporters []string
 		if fid, ok := g.FileNodeID(f.Path); ok {
 			for _, e := range g.InEdges(fid, model.EdgeImports) {
-				if df := g.Nodes[e.From].File; df != "" && !astcore.IsTestFile(df) {
-					importDeps = append(importDeps, df)
+				if df := g.Nodes[e.From].File; df != "" {
+					if astcore.IsTestFile(df) {
+						testImporters = append(testImporters, df)
+					} else {
+						importDeps = append(importDeps, df)
+					}
 				}
 			}
 		}
@@ -308,8 +346,12 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		// while keeping EdgeImports fallback for Dependents when symbol refs are sparse.
 		var symDeps []string
 		for _, caller := range g.SymbolBlastRadius([]string{f.Path}, 1) {
-			if caller != f.Path && !astcore.IsTestFile(caller) {
-				symDeps = append(symDeps, caller)
+			if caller != f.Path {
+				if astcore.IsTestFile(caller) {
+					testImporters = append(testImporters, caller)
+				} else {
+					symDeps = append(symDeps, caller)
+				}
 			}
 		}
 		deps := symDeps
@@ -326,16 +368,12 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		if len(deps) == 0 && fh.Score >= 8.0 {
 			continue
 		}
-		paired := graph.FindPairedTests(g, files, workingFiles, []string{f.Path})
-		if len(paired) > 4 {
-			paired = paired[:4]
-		}
 		if len(deps) > 5 {
 			deps = deps[:5]
 		}
 		cands = append(cands, cand{
 			f: f, score: cent[f.Path] + float64(len(deps))*0.1 + (10.0-fh.Score)*0.05,
-			deps: deps, hub: isHub, tests: paired, h: fh.Score,
+			deps: deps, testDeps: testImporters, hub: isHub, h: fh.Score,
 		})
 	}
 	slices.SortFunc(cands, func(a, b cand) int {
@@ -344,10 +382,49 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		}
 		return cmp.Compare(a.f.Path, b.f.Path)
 	})
+	// Slice top 500 FIRST before pairing tests (strictly bounded O(N + 500) even on 10K-file repos!).
+	if len(cands) > 500 {
+		cands = cands[:500]
+	}
+	for i := range cands {
+		c := &cands[i]
+		scores := make(map[string]int)
+		for _, td := range c.testDeps {
+			scores[td] += 5
+		}
+		base := strings.ToLower(filepath.Base(c.f.Path))
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		dir := filepath.ToSlash(filepath.Dir(c.f.Path))
+		for _, tf := range testsByStem[stem] {
+			scores[tf] += 4
+			if filepath.ToSlash(filepath.Dir(tf)) == dir {
+				scores[tf] += 3
+			}
+		}
+		for _, tf := range testsByDir[dir] {
+			scores[tf] += 1
+		}
+		if len(scores) > 0 {
+			paired := make([]string, 0, len(scores))
+			for tf := range scores {
+				paired = append(paired, tf)
+			}
+			slices.SortFunc(paired, func(a, b string) int {
+				if d := cmp.Compare(scores[b], scores[a]); d != 0 {
+					return d
+				}
+				return cmp.Compare(a, b)
+			})
+			if len(paired) > 4 {
+				paired = paired[:4]
+			}
+			c.tests = paired
+		}
+	}
 
 	idx := jitIndexFile{
 		UpdatedAt: time.Now().UTC(),
-		Entries:   make(map[string]JITIndexEntry, min(len(cands), 500)),
+		Entries:   make(map[string]JITIndexEntry, len(cands)),
 	}
 	approxBytes := 64
 	for _, c := range cands {
@@ -377,6 +454,23 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 	_ = os.MkdirAll(cacheDir, 0o755)
 	writeHookTempAtomic(filepath.Join(cacheDir, jitIndexFileName), raw)
 	return nil
+}
+
+func jitNormalizeTestStem(base string) string {
+	s := strings.TrimSuffix(base, filepath.Ext(base))
+	for _, suf := range []string{"_test", ".test", ".spec", "_spec", "tests", "test", "spec"} {
+		if strings.HasSuffix(s, suf) && len(s) > len(suf) {
+			s = strings.TrimSuffix(s, suf)
+			break
+		}
+	}
+	for _, pref := range []string{"test_", "spec_"} {
+		if strings.HasPrefix(s, pref) && len(s) > len(pref) {
+			s = strings.TrimPrefix(s, pref)
+			break
+		}
+	}
+	return strings.Trim(s, "_.-")
 }
 
 // LookupJITIndex reads `<cacheDir>/jit-index.json` in <0.5ms for fast PreToolUse context injection.

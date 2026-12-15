@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -419,21 +420,31 @@ func (r *Repo) ShowFile(ctx context.Context, ref, relPath string) ([]byte, error
 	return NormalizeLF(raw), nil
 }
 
-// ReadWorkingFile reads a regular file from the working tree (rejecting symlinks and repo-escape paths), normalized to LF.
+// ReadWorkingFile reads a regular file from the working tree confined via os.OpenRoot
+// (rejecting intermediate-directory symlinks, leaf symlinks, directories, and repo-escape paths), normalized to LF.
 func (r *Repo) ReadWorkingFile(relPath string) ([]byte, error) {
-	cleanRel := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(relPath, `\`, "/")))
-	if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+	norm := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
+	norm = strings.TrimPrefix(path.Clean(norm), "./")
+	localRel := filepath.FromSlash(norm)
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") || !filepath.IsLocal(localRel) {
 		return nil, fmt.Errorf("refusing path outside repository: %q", relPath)
 	}
-	full := filepath.Join(r.TopLevel, cleanRel)
-	info, err := os.Lstat(full)
+	root, err := os.OpenRoot(r.TopLevel)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(localRel)
 	if err != nil {
 		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("refusing symlink read: %q", relPath)
 	}
-	raw, err := os.ReadFile(full)
+	if info.IsDir() {
+		return nil, fmt.Errorf("refusing directory read: %q", relPath)
+	}
+	raw, err := root.ReadFile(localRel)
 	if err != nil {
 		return nil, err
 	}

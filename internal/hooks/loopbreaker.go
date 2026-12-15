@@ -143,7 +143,12 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, kbDirs []string) 
 	if repo == nil {
 		return nil, nil, nil
 	}
-	headSHA, _ := repo.HeadSHA(ctx)
+	headSHA := ""
+	if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
+		headSHA = fastSHA
+	} else {
+		headSHA, _ = repo.HeadSHA(ctx)
+	}
 	sortedDirs := slices.Clone(kbDirs)
 	slices.Sort(sortedDirs)
 	dirsKey := strings.Join(sortedDirs, "\x00")

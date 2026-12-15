@@ -65,27 +65,42 @@ func TestOSSBenchmarkHarness(t *testing.T) {
 	g := graph.Build(repo.TopLevel, facts)
 	coldMs := time.Since(t0).Milliseconds()
 
-	// 2. PreToolUse p50 / p95 latency on silent explicit-only path
-	var preLat []time.Duration
-	for _, f := range facts[:min(30, len(facts))] {
+	// 2. PreToolUse p50 / p95 latency on silent explicit-only path (cold first-edit + warm repeat-edit!)
+	sample := facts[:min(30, len(facts))]
+	var preColdLat, preWarmLat []time.Duration
+	for _, f := range sample {
 		st := time.Now()
 		_ = hooks.HandlePre(ctx, repo, cfg, hooks.Event{
-			ToolName: "Edit",
-			FilePath: filepath.Join(repo.TopLevel, filepath.FromSlash(f.Path)),
+			SessionID: "bench-oss-session",
+			ToolName:  "Edit",
+			FilePath:  filepath.Join(repo.TopLevel, filepath.FromSlash(f.Path)),
 		}, nil)
-		preLat = append(preLat, time.Since(st))
+		preColdLat = append(preColdLat, time.Since(st))
 	}
-	slices.Sort(preLat)
-	p50 := preLat[(len(preLat)-1)*50/100]
-	p95 := preLat[(len(preLat)-1)*95/100]
+	for _, f := range sample {
+		st := time.Now()
+		_ = hooks.HandlePre(ctx, repo, cfg, hooks.Event{
+			SessionID: "bench-oss-session",
+			ToolName:  "Edit",
+			FilePath:  filepath.Join(repo.TopLevel, filepath.FromSlash(f.Path)),
+		}, nil)
+		preWarmLat = append(preWarmLat, time.Since(st))
+	}
+	slices.Sort(preColdLat)
+	slices.Sort(preWarmLat)
+	p50 := preWarmLat[(len(preWarmLat)-1)*50/100]
+	p95 := preWarmLat[(len(preWarmLat)-1)*95/100]
+	coldP50 := preColdLat[(len(preColdLat)-1)*50/100]
+	_ = coldP50
 
 	// 3. Log compression ratio (`digest`)
 	var rawLog strings.Builder
 	for i := 0; i < 200; i++ {
 		rawLog.WriteString("--- FAIL: TestOrder (0.00s)\n    order_test.go:42: expected 200, got 500\n")
 	}
-	dig := digest.Parse(rawLog.String(), 300)
-	compRatio := 100.0 * (1.0 - float64(len(dig.Rendered))/float64(len(rawLog.String())))
+	dig := digest.ParseRawLog([]byte(rawLog.String()))
+	rendered := dig.FormatTextWithBudget(300)
+	compRatio := 100.0 * (1.0 - float64(len(rendered))/float64(len(rawLog.String())))
 
 	// 4. Historical blocker FP scan across last 20 first-parent commits
 	commits, _ := repo.RecentCommits(ctx, 20)
@@ -112,6 +127,6 @@ func TestOSSBenchmarkHarness(t *testing.T) {
 		}
 	}
 
-	t.Logf("REPO=%s files=%d parsed=%d cold_index=%dms pre_p50=%v pre_p95=%v digest_compress=%.1f%% hist_blockers=%d/%d",
-		filepath.Base(repo.TopLevel), len(paths), len(facts), coldMs, p50, p95, compRatio, blockCommits, len(commits))
+	t.Logf("REPO=%s files=%d parsed=%d cold_index=%dms pre_cold_p50=%v pre_warm_p50=%v pre_warm_p95=%v digest_compress=%.1f%% hist_blockers=%d/%d",
+		filepath.Base(repo.TopLevel), len(paths), len(facts), coldMs, coldP50, p50, p95, compRatio, blockCommits, len(commits))
 }

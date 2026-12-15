@@ -437,6 +437,7 @@ type VerificationReceipt struct {
 type DesignColorToken struct {
 	Name   string `json:"name"`             // e.g. "--primary" or "primary"
 	Class  string `json:"class,omitempty"`  // e.g. "bg-primary" / "text-foreground"
+	Source string `json:"source,omitempty"` // "theme" (@theme) | "tailwind" (tailwind.config.*) | "cssvar" (:root)
 	Raw    string `json:"raw,omitempty"`    // e.g. "#6366f1" or "oklch(0.6 0.15 260)"
 	HasRGB bool   `json:"has_rgb,omitzero"`
 	R      uint8  `json:"r,omitzero"`
@@ -449,6 +450,7 @@ type DesignColorToken struct {
 // Layer 5 `internal/verify`, Layer 6 `internal/hooks`, and Layer 8 `cmd/loup` share one schema cleanly.
 type DesignProfile struct {
 	Sources           []string           `json:"sources,omitzero"`
+	DesignSystemPath  string             `json:"design_system_path,omitempty"` // tracks explicit verify.design_system_path for cache key safety
 	HasSemanticTokens bool               `json:"has_semantic_tokens,omitzero"`
 	HasDESIGNMD       bool               `json:"has_design_md,omitzero"`
 	StrictTokens      bool               `json:"strict_tokens,omitzero"`

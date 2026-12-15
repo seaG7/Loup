@@ -245,22 +245,62 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 		t.Fatalf("Claude auto_wrap_allow=true must emit permissionDecision=allow: %s", decAllow.StdoutJSON)
 	}
 
-	// 2. Codex & Cursor ALSO support auto-wrap when AutoWrap=true (Cursor emits native updated_input!); unknown/empty agent does NOT!
+	// 2. Codex & Cursor ALSO support auto-wrap when AutoWrap=true (Cursor ONLY on preToolUse, NEVER beforeShellExecution, and defaults to permission="ask"!).
 	decCodexWrap := HandlePreWithLookPath(ctx, repo, cfg, Event{
 		Agent:     "codex",
 		ToolName:  "Bash",
 		ToolInput: map[string]any{"command": "go test ./..."},
 	}, nil, fakeLookPath)
-	if !strings.Contains(decCodexWrap.StdoutJSON, "loup wrap -- go test ./...") {
-		t.Fatalf("codex expected auto-wrap JSON, got: %s", decCodexWrap.StdoutJSON)
+	if !strings.Contains(decCodexWrap.StdoutJSON, "loup wrap -- go test ./...") || !strings.Contains(decCodexWrap.StdoutJSON, `"permissionDecision":"ask"`) {
+		t.Fatalf("codex expected auto-wrap JSON with permissionDecision=ask, got: %s", decCodexWrap.StdoutJSON)
 	}
 	decCursorWrap := HandlePreWithLookPath(ctx, repo, cfg, Event{
-		Agent:     "cursor",
-		ToolName:  "Bash",
-		ToolInput: map[string]any{"command": "go test ./..."},
+		Agent:         "cursor",
+		HookEventName: "preToolUse",
+		ToolName:      "Bash",
+		ToolInput:     map[string]any{"command": "go test ./..."},
 	}, nil, fakeLookPath)
-	if !strings.Contains(decCursorWrap.StdoutJSON, `"updated_input"`) || !strings.Contains(decCursorWrap.StdoutJSON, "loup wrap -- go test ./...") {
-		t.Fatalf("cursor expected native updated_input auto-wrap JSON, got: %s", decCursorWrap.StdoutJSON)
+	if !strings.Contains(decCursorWrap.StdoutJSON, `"updated_input"`) ||
+		!strings.Contains(decCursorWrap.StdoutJSON, `"permission":"ask"`) ||
+		!strings.Contains(decCursorWrap.StdoutJSON, "loup wrap -- go test ./...") {
+		t.Fatalf("cursor preToolUse expected native updated_input + permission=ask auto-wrap JSON, got: %s", decCursorWrap.StdoutJSON)
+	}
+	decCursorBeforeShell := HandlePreWithLookPath(ctx, repo, cfg, Event{
+		Agent:         "cursor",
+		HookEventName: "beforeShellExecution",
+		ToolName:      "Bash",
+		ToolInput:     map[string]any{"command": "go test ./..."},
+	}, nil, fakeLookPath)
+	if decCursorBeforeShell.StdoutJSON != "" {
+		t.Fatalf("cursor beforeShellExecution MUST NOT emit updated_input, got: %s", decCursorBeforeShell.StdoutJSON)
+	}
+	if code, out, _ := FormatAgentOutput("cursor", "pre", Decision{}); out != "{}" || code != 0 {
+		t.Fatalf("cursor pre passthrough must return {} with exit 0 (never blind allow), got: %q code=%d", out, code)
+	}
+	// Compact-Stream safe read-only commands wrap; dangerous/secret/machine-format variants MUST NOT wrap!
+	for _, safeRead := range []string{"git status", "git diff main", "git log -n 20", "gh pr view 42", "docker ps", "kubectl get pods"} {
+		dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": safeRead}}, nil, fakeLookPath)
+		if !strings.Contains(dec.StdoutJSON, "loup wrap -- "+safeRead) {
+			t.Fatalf("expected safe read-only command %q to auto-wrap, got: %q", safeRead, dec.StdoutJSON)
+		}
+	}
+	for _, unsafeRead := range []string{
+		"git show HEAD:logo.png",
+		"git diff --name-only",
+		"git status --porcelain",
+		"git log --format=%H",
+		"git -c core.fsmonitor=evil status",
+		"gh pr view 42 --json title",
+		"docker logs -f api",
+		"kubectl get secret db-creds -o yaml",
+		"kubectl get cm app-config",
+		"kubectl logs -f deploy/api",
+		"git show HEAD:.env",
+	} {
+		dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": unsafeRead}}, nil, fakeLookPath)
+		if dec.StdoutJSON != "" {
+			t.Fatalf("unsafe/flag-sensitive command %q MUST NOT auto-wrap, got: %s", unsafeRead, dec.StdoutJSON)
+		}
 	}
 	for _, agent := range []string{"unknown-agent", ""} {
 		dec := HandlePreWithLookPath(ctx, repo, cfg, Event{

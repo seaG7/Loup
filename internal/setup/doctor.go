@@ -132,6 +132,14 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 			Check:   "agent_hooks",
 			Message: fmt.Sprintf("Agent config dir(s) detected [%s] without Loup hooks — run `loup hook install --agent all`", strings.Join(missingHooks, ", ")),
 		})
+	} else if len(installedHooks) == 0 {
+		if globalAgents := DetectGlobalAgents(); len(globalAgents) > 0 {
+			items = append(items, DoctorItem{
+				Status:  "GAP",
+				Check:   "agent_hooks",
+				Message: fmt.Sprintf("Global AI agent(s) detected [%s] without Loup hooks — run `loup init --local` or `loup hook install --agent %s`", strings.Join(globalAgents, ", "), globalAgents[0]),
+			})
+		}
 	}
 
 	// 7. Warn if hooks.auto_wrap is enabled without auto_wrap_allow (causes interactive "ask" modals in Claude Code!)

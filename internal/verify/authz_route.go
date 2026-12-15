@@ -1,8 +1,10 @@
 package verify
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -10,7 +12,7 @@ import (
 )
 
 var (
-	authTokenRe = regexp.MustCompile(`(?i)\b(requireAuth|authMiddleware|authenticate|jwtAuth|verifyJWT|UseGuards|AuthGuard|protect|login_required|permission_required|PreAuthorize|Secured|Authorize|WithAuth|RequireAuth|AuthRequired|checkAuth|ensureAuth|isAuthenticated|auth_required|require_auth|require_user|get_current_user|requireAdmin|requireRole|requirePermission|withSession|requireSession)\b`)
+	authTokenRe       = regexp.MustCompile(`(?i)\b(requireAuth|authMiddleware|authenticate|jwtAuth|verifyJWT|UseGuards|AuthGuard|protect|login_required|permission_required|PreAuthorize|Secured|Authorize|WithAuth|RequireAuth|AuthRequired|checkAuth|ensureAuth|isAuthenticated|auth_required|require_auth|require_user|get_current_user|requireAdmin|requireRole|requirePermission|withSession|requireSession)\b`)
 	routerLevelAuthRe = regexp.MustCompile(`(?i)(?:\.(?:Use|use)\s*\([^)]*(?:auth|jwt|guard|protect|session|token|rbac|acl|login)[^)]*\)|APIRouter\s*\([^)]*dependencies\s*=|before_request\b)`)
 	classLevelAuthRe  = regexp.MustCompile(`(?m)^[ \t]*(?:@(?:UseGuards|PreAuthorize|Secured|RolesAllowed|login_required)\b|\[Authorize\b)[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:export\s+)?(?:public\s+)?class\b`)
 	publicRoutePrefixes = []string{
@@ -25,8 +27,8 @@ var (
 
 // CheckRouteMissingAuthz runs a deterministic cross-route consistency check on newly added HTTP routes:
 // if a file already has >=3 sibling routes, >=80% of them apply a recognized auth middleware/decorator,
-// no router/class-level auth middleware covers the whole file, and a new non-public route omits auth
-// within a +-6 line window, emits AdvisoryOnly ROUTE_MISSING_AUTHZ_MIDDLEWARE.
+// no router/class-level auth middleware covers the route block, and a new non-public route omits auth
+// within its clamped `(prevRouteLine, nextRouteLine)` window, emits AdvisoryOnly ROUTE_MISSING_AUTHZ_MIDDLEWARE.
 func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte) []model.Finding {
 	var findings []model.Finding
 	for _, pair := range astPairs {
@@ -38,8 +40,25 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 			continue
 		}
 		src := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		// Router-level or class-level auth covers all routes in this file -> 0% FP skip!
-		if routerLevelAuthRe.MatchString(src) || classLevelAuthRe.MatchString(src) {
+		if classLevelAuthRe.MatchString(src) {
+			continue
+		}
+
+		// Sort all routes by line so each route's scan window is clamped strictly between adjacent routes!
+		sortedRoutes := slices.Clone(pair.Head.Routes)
+		slices.SortFunc(sortedRoutes, func(a, b astcore.RouteDecl) int {
+			if c := cmp.Compare(a.Line, b.Line); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Path, b.Path)
+		})
+		lines := strings.Split(src, "\n")
+
+		// Router-level auth applies only when declared BEFORE the first route in the file
+		// (prevents a separate sub-router `.use(auth)` at the bottom of the file from blinding routes above!).
+		firstRouteLine := max(1, sortedRoutes[0].Line)
+		prefixSrc := strings.Join(lines[:min(firstRouteLine, len(lines))], "\n")
+		if routerLevelAuthRe.MatchString(prefixSrc) {
 			continue
 		}
 
@@ -50,23 +69,60 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 			}
 		}
 
-		var addedRoutes, siblingRoutes []astcore.RouteDecl
-		for _, rt := range pair.Head.Routes {
-			if baseKeys[routeKey(rt)] {
-				siblingRoutes = append(siblingRoutes, rt)
+		type indexedRoute struct {
+			rt       astcore.RouteDecl
+			winStart int
+			winEnd   int
+			isAdded  bool
+		}
+		indexed := make([]indexedRoute, len(sortedRoutes))
+		for i, rt := range sortedRoutes {
+			prevLine := 0
+			for j := i - 1; j >= 0; j-- {
+				if sortedRoutes[j].Line < rt.Line {
+					prevLine = sortedRoutes[j].Line
+					break
+				}
+			}
+			nextLine := len(lines) + 1
+			for j := i + 1; j < len(sortedRoutes); j++ {
+				if sortedRoutes[j].Line > rt.Line {
+					nextLine = sortedRoutes[j].Line
+					break
+				}
+			}
+			wStart := max(1, rt.Line-5, prevLine+1)
+			wEnd := min(len(lines), rt.Line+5, nextLine-1)
+			if wStart > rt.Line {
+				wStart = rt.Line
+			}
+			if wEnd < rt.Line {
+				wEnd = rt.Line
+			}
+			indexed[i] = indexedRoute{
+				rt:       rt,
+				winStart: wStart,
+				winEnd:   wEnd,
+				isAdded:  !baseKeys[routeKey(rt)],
+			}
+		}
+
+		var addedRoutes, siblingRoutes []indexedRoute
+		for _, ir := range indexed {
+			if ir.isAdded {
+				addedRoutes = append(addedRoutes, ir)
 			} else {
-				addedRoutes = append(addedRoutes, rt)
+				siblingRoutes = append(siblingRoutes, ir)
 			}
 		}
 		if len(addedRoutes) == 0 || len(siblingRoutes) < 3 {
 			continue
 		}
 
-		lines := strings.Split(src, "\n")
 		authedSiblings := 0
 		tokenFreq := make(map[string]int)
-		for _, rt := range siblingRoutes {
-			if tok := findAuthTokenNearLine(lines, rt.Line, 6); tok != "" {
+		for _, ir := range siblingRoutes {
+			if tok := findAuthTokenInRange(lines, ir.winStart, ir.winEnd); tok != "" {
 				authedSiblings++
 				tokenFreq[tok]++
 			}
@@ -77,11 +133,11 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 		}
 		dominantTok := mostCommonAuthToken(tokenFreq)
 
-		for _, rt := range addedRoutes {
-			if isPublicRoutePath(rt.Path) {
+		for _, ir := range addedRoutes {
+			if isPublicRoutePath(ir.rt.Path) {
 				continue
 			}
-			if findAuthTokenNearLine(lines, rt.Line, 6) != "" {
+			if findAuthTokenInRange(lines, ir.winStart, ir.winEnd) != "" {
 				continue
 			}
 			findings = append(findings, model.Finding{
@@ -90,9 +146,9 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 				Severity:     model.SevAdvisory,
 				AdvisoryOnly: true,
 				File:         pair.Path,
-				Line:         max(1, rt.Line),
-				Message:      fmt.Sprintf("New route `%s %s` has no auth middleware/decorator, unlike %d/%d sibling routes in this file (which use `%s`)", rt.Method, rt.Path, authedSiblings, len(siblingRoutes), dominantTok),
-				FixHint:      fmt.Sprintf("Apply `%s` to `%s %s` (or document explicitly if intentionally public).", dominantTok, rt.Method, rt.Path),
+				Line:         max(1, ir.rt.Line),
+				Message:      fmt.Sprintf("New route `%s %s` has no auth middleware/decorator, unlike %d/%d sibling routes in this file (which use `%s`)", ir.rt.Method, ir.rt.Path, authedSiblings, len(siblingRoutes), dominantTok),
+				FixHint:      fmt.Sprintf("Apply `%s` to `%s %s` (or document explicitly if intentionally public).", dominantTok, ir.rt.Method, ir.rt.Path),
 			})
 		}
 	}
@@ -103,13 +159,13 @@ func routeKey(rt astcore.RouteDecl) string {
 	return strings.ToUpper(strings.TrimSpace(rt.Method)) + " " + strings.ToLower(strings.TrimSpace(rt.Path))
 }
 
-func findAuthTokenNearLine(lines []string, lineNum, radius int) string {
-	if lineNum <= 0 || len(lines) == 0 {
+func findAuthTokenInRange(lines []string, startLine, endLine int) string {
+	if len(lines) == 0 || startLine <= 0 || endLine < startLine {
 		return ""
 	}
-	start := max(0, lineNum-1-radius)
-	end := min(len(lines)-1, lineNum-1+radius)
-	for i := start; i <= end; i++ {
+	s := max(0, startLine-1)
+	e := min(len(lines)-1, endLine-1)
+	for i := s; i <= e; i++ {
 		trimmed := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") {
 			continue

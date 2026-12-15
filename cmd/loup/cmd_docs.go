@@ -44,10 +44,15 @@ func cmdDocs(ctx context.Context, args []string) int {
 	}
 
 	// Zero-write Day-0 wedge: `loup docs audit` works even WITHOUT `loup init` or a git repo and writes 0 bytes!
+	// Optional `--migrate` previews (or with `--apply` executes) safe H2 extraction into `docs/kb/<domain>.md`.
 	if sub == "audit" {
 		fs := flag.NewFlagSet("docs audit", flag.ContinueOnError)
 		format := fs.String("format", "text", "Output format: text | json")
 		strict := fs.Bool("strict", false, "Exit 1 if any context bloat, redundancy, or staleness issue is found")
+		migrate := fs.Bool("migrate", false, "Preview migrating oversized AGENTS.md/CLAUDE.md domain sections into docs/kb/<domain>.md")
+		apply := fs.Bool("apply", false, "Write migrated docs/kb/<domain>.md files (requires --migrate)")
+		dropRedundant := fs.Bool("drop-redundant", false, "Also delete linter-duplicate prose sections during --migrate --apply")
+		force := fs.Bool("force", false, "Allow overwriting existing docs/kb/<domain>.md files during --migrate --apply")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
 		}
@@ -60,11 +65,36 @@ func cmdDocs(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		if repo, _, gErr := gitrepo.OpenFast(ctx, root); gErr == nil && repo != nil {
-			root = repo.TopLevel
+		var repo *gitrepo.Repo
+		if r, _, gErr := gitrepo.OpenFast(ctx, root); gErr == nil && r != nil {
+			repo = r
+			root = r.TopLevel
 		}
 		activeRules, _ := rules.LoadDir(root)
-		rep := docs.AuditContextFiles(root, nil, activeRules)
+		if *migrate {
+			mRes, mErr := docs.MigrateContextFiles(root, activeRules, docs.MigrateOptions{
+				Apply:         *apply,
+				DropRedundant: *dropRedundant,
+				Force:         *force,
+			})
+			if mErr != nil {
+				fmt.Fprintf(os.Stderr, "loup docs audit --migrate: %v\n", mErr)
+				return model.ExitRuntimeError
+			}
+			if *format == "json" {
+				if err := writeJSON(mRes); err != nil {
+					return model.ExitRuntimeError
+				}
+			} else {
+				fmt.Print(mRes.FormatText())
+			}
+			return model.ExitOK
+		}
+		var g *graph.Graph
+		if repo != nil {
+			_, g, _ = indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+		}
+		rep := docs.AuditContextFiles(root, g, activeRules)
 		if *format == "json" {
 			if err := writeJSON(rep); err != nil {
 				return model.ExitRuntimeError
@@ -345,7 +375,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	cachedHotspots := analytics.LoadCachedHotspots(repo.CacheDir(), headSHA, g, posArgs)
 	// Layer 1 Shift-Left Design Capsule: included ONLY when target files include a UI file or whole-word UI task token (0 tokens on backend!).
 	designCapsule := maybeBuildDesignCapsuleForContext(ctx, repo, cfg, workingFiles, posArgs, *taskFlag)
-	fmt.Print(docs.ContextSliceMulti(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
+	out := docs.ContextSliceMulti(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
 		BudgetTokens:  *budget,
 		Targets:       posArgs,
 		Seeds:         extraSeeds,
@@ -363,8 +393,63 @@ func cmdCtx(ctx context.Context, args []string) int {
 		SearchIndex:   searchIdx,
 		Hotspots:      cachedHotspots,
 		TaskQuery:     *taskFlag,
-	}))
+	})
+	fmt.Print(out)
+	if cfg.Analytics.Enabled {
+		recordContextSavings(repo.CacheDir(), headSHA, "ctx", "ctx", posArgs, files, out)
+	}
 	return model.ExitOK
+}
+
+// recordContextSavings logs honest estimated token savings (`rawSelectedFileTokens - outputTokens`, only when > 0)
+// for `loup ctx` and MCP `loup_context` without spawning any extra git commands.
+func recordContextSavings(cacheDir, headSHA, source, cmdClass string, targets []string, files []*astcore.FileFacts, rendered string) {
+	if cacheDir == "" || len(rendered) == 0 || len(targets) == 0 {
+		return
+	}
+	// Sum exact raw lines of directly matched target files (capped at 10 files to keep estimate strictly honest!).
+	rawLines := 0
+	matched := 0
+	for _, t := range targets {
+		clean := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(t)), "./"), "/")
+		if clean == "" {
+			continue
+		}
+		for _, f := range files {
+			if f == nil {
+				continue
+			}
+			if f.Path == clean || strings.HasPrefix(f.Path, clean+"/") {
+				rawLines += f.LineCount
+				matched++
+				if matched >= 10 {
+					break
+				}
+			}
+		}
+		if matched >= 10 {
+			break
+		}
+	}
+	if rawLines <= 0 {
+		return
+	}
+	rawTok := rawLines * 10 // conservative ~10 tokens/line (~40 chars/line)
+	outTok := max(1, len(rendered)/4)
+	saved := rawTok - outTok
+	if saved <= 0 {
+		return
+	}
+	_ = analytics.AppendRunEvent(cacheDir, model.CommitRunEvent{
+		Timestamp:      time.Now().UTC(),
+		CommitSHA:      headSHA,
+		Source:         source,
+		CmdClass:       cmdClass,
+		Passed:         true,
+		DigestRawLines: rawLines,
+		DigestOutLines: strings.Count(rendered, "\n") + 1,
+		TokensSavedEst: saved,
+	})
 }
 
 // buildDiffContextBundle resolves diff targets, deleted-file caller seeds, and a compact

@@ -392,7 +392,7 @@ func isLoupInitSetupFile(l string, isNewSetup bool) bool {
 		".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json",
 		".opencode/plugins/loup-hook.js",
 		".claude/skills/loup/skill.md", ".agents/skills/loup/skill.md", ".cursor/rules/loup.mdc",
-		".mcp.json":
+		".mcp.json", ".cursor/mcp.json", "opencode.json", ".codex/config.toml":
 		return isNewSetup
 	}
 	return false

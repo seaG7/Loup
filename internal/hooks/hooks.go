@@ -92,7 +92,9 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 				})
 				return model.ExitOK, string(raw), ""
 			}
-			return model.ExitOK, `{"permission":"allow"}`, ""
+			// Never emit a blind `{"permission":"allow"}` passthrough on Cursor shell hooks
+			// (let Cursor's own user-approval policy govern when Loup neither blocks nor rewrites!).
+			return model.ExitOK, "{}", ""
 		case "post":
 			if dec.Blocked {
 				return ExitHookBlock, "", dec.Message
@@ -307,9 +309,11 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
 		if cfg.Hooks.AutoWrap && !runInBg {
 			if wrapped, ok := AutoWrapCommandWithRepo(ctx, repo, cmdStr, ev.Agent, lookPath); ok {
-				return Decision{
-					Blocked:    false,
-					StdoutJSON: buildPreAutoWrapJSON(wrapped, ev.ToolInput, ev.Agent, cfg.Hooks.AutoWrapAllow),
+				if outJSON := buildPreAutoWrapJSON(wrapped, ev.ToolInput, ev.Agent, ev.HookEventName, cfg.Hooks.AutoWrapAllow); outJSON != "" {
+					return Decision{
+						Blocked:    false,
+						StdoutJSON: outJSON,
+					}
 				}
 			}
 		}

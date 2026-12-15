@@ -440,12 +440,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	// In --ci / A..B commit-range mode, overlay HeadRef changed files onto Graph so working-tree edits never leak!
 	evalGraph := buildHeadRefOverlayGraph(repoRoot, opts.HeadRef, opts.Graph, astPairs)
+	// Assign trusted BaseRef policyCfg and compute ExecutionStage BEFORE full-stack/PR checks so
+	// StageLocal cleanly skips frontend scans (<150ms budget) and StageDraftPR downgrades accurately!
+	opts.Config = policyCfg
+	stage := DetectStage(opts)
+	rep.Stage = stage
 	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, opts.HeadRef, astPairs, opts.RepoFiles, evalGraph)...)
 	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, opts.HeadRef, astPairs, opts.RepoFiles)...)
 	// Spec 13D: Cross-route authz middleware consistency & full-stack frontend/backend route contract drift
 	rep.Findings = append(rep.Findings, CheckRouteMissingAuthz(astPairs, headRawByPath)...)
 	if len(deletedRoutes) > 0 {
-		rep.Findings = append(rep.Findings, CheckFullStackRouteDrift(ctx, repo, opts.HeadRef, rep.Stage, deletedRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
+		rep.Findings = append(rep.Findings, CheckFullStackRouteDrift(ctx, repo, opts.HeadRef, stage, deletedRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
 	}
 	// Wave 6/12: Active KB note link/symbol/wikilink integrity (diff-scoped on PRs unless opts.AllKB!)
 	kbToCheck := opts.KBNotes
@@ -574,10 +579,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 	}
 
-	// Assign trusted BaseRef policyCfg BEFORE DetectStage so default_branch is trusted!
-	opts.Config = policyCfg
-	// Compute deterministic Stage, Profile, and 0..100 RiskScore BEFORE optional release mutation & finalization!
-	stage := DetectStage(opts)
+	// Compute deterministic Profile and 0..100 RiskScore BEFORE optional release mutation & finalization!
 	var profile RepoProfile
 	if opts.CI && opts.BaseRef != "" && repo != nil {
 		profile = DetectProfileAtRef(ctx, repo, opts.BaseRef, repoRoot, opts.RepoFiles, policyCfg)

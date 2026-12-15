@@ -17,6 +17,7 @@ type HistoricalOverlayBuilder struct {
 }
 
 // NewHistoricalOverlayBuilder prepares a reusable overlay builder from a base Graph.
+// Reuses base.resolver directly when non-nil (O(1) manifest reuse, exact language fidelity!).
 func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Parser) *HistoricalOverlayBuilder {
 	if base == nil {
 		base = &Graph{
@@ -25,13 +26,20 @@ func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Pa
 			byFile:        make(map[string]uint32),
 		}
 	}
+	if base.resolver != nil {
+		return &HistoricalOverlayBuilder{
+			base:     base,
+			resolver: base.resolver,
+		}
+	}
+	if parser == nil {
+		parser = astcore.NewParser()
+	}
 	stubs := make([]*astcore.FileFacts, 0, len(base.byFile))
 	for fp := range base.byFile {
 		lang := astcore.LangGo
-		if parser != nil {
-			if l, ok := parser.Supports(fp); ok {
-				lang = l
-			}
+		if l, ok := parser.Supports(fp); ok {
+			lang = l
 		}
 		stubs = append(stubs, &astcore.FileFacts{Path: fp, Lang: lang})
 	}
@@ -85,22 +93,34 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 	}
 
 	overrideFrom := make(map[uint32]bool, len(overrides)+len(deletedPaths))
+	deletedIDs := make(map[uint32]bool, len(deletedPaths))
+	deletedSet := make(map[string]bool, len(deletedPaths))
+	changedFileSet := make(map[string]bool, len(overrides)+len(deletedPaths))
 	for _, hf := range overrides {
 		if hf == nil {
 			continue
 		}
 		overrideFrom[ensureFileNode(hf.Path)] = true
+		changedFileSet[hf.Path] = true
 	}
 	for _, dp := range deletedPaths {
+		deletedSet[dp] = true
+		changedFileSet[dp] = true
 		if id, ok := g.byFile[dp]; ok {
 			overrideFrom[id] = true
+			deletedIDs[id] = true
+			delete(g.byFile, dp)
 		}
 	}
+
+	// Clone depResolver sharing immutable manifests, removing deleted files, and indexing newly added overrides!
+	overlayRes := hb.resolver.cloneWithOverlay(g.byFile, overrides, deletedIDs)
+	g.resolver = overlayRes
 
 	g.Edges = make([]model.Edge, 0, len(hb.base.Edges)+len(overrides)*4)
 	seen := make(map[edgeKey]bool, len(hb.base.Edges))
 	for _, e := range hb.base.Edges {
-		if (e.Kind == model.EdgeImports || e.Kind == model.EdgeTypeImports) && overrideFrom[e.From] {
+		if (e.Kind == model.EdgeImports || e.Kind == model.EdgeTypeImports) && (overrideFrom[e.From] || deletedIDs[e.To]) {
 			continue
 		}
 		g.Edges = append(g.Edges, e)
@@ -117,7 +137,7 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 			if imp.TypeOnly {
 				edgeKind = model.EdgeTypeImports
 			}
-			targets, conf := hb.resolver.resolve(hf.Path, hf.Lang, imp.Target)
+			targets, conf := overlayRes.resolve(hf.Path, hf.Lang, imp.Target)
 			if len(targets) == 0 {
 				if synth := hb.syntheticHistoricalTarget(hf.Path, hf.Lang, imp.Target); synth != "" {
 					targets = []uint32{ensureFileNode(synth)}
@@ -134,6 +154,55 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 				}
 				seen[ek] = true
 				g.Edges = append(g.Edges, model.Edge{From: fromID, To: toID, Kind: edgeKind, Confidence: conf})
+			}
+		}
+	}
+	// Preserve unchanged symbol-level edges (symFileOut, symFileIn, symCallers) without mutating hb.base!
+	if len(hb.base.symFileOut) > 0 {
+		g.symFileOut = make(map[uint32]map[uint32]float64, len(hb.base.symFileOut))
+		for fromID, outs := range hb.base.symFileOut {
+			if overrideFrom[fromID] {
+				continue
+			}
+			for toID, w := range outs {
+				if deletedIDs[toID] {
+					continue
+				}
+				if g.symFileOut[fromID] == nil {
+					g.symFileOut[fromID] = make(map[uint32]float64, len(outs))
+				}
+				g.symFileOut[fromID][toID] = w
+			}
+		}
+	}
+	if len(hb.base.symFileIn) > 0 {
+		g.symFileIn = make(map[uint32][]uint32, len(hb.base.symFileIn))
+		for toID, ins := range hb.base.symFileIn {
+			if deletedIDs[toID] {
+				continue
+			}
+			for _, fromID := range ins {
+				if !overrideFrom[fromID] {
+					g.symFileIn[toID] = append(g.symFileIn[toID], fromID)
+				}
+			}
+		}
+	}
+	if len(hb.base.symCallers) > 0 {
+		g.symCallers = make(map[string][]SymbolCaller, len(hb.base.symCallers))
+		for symKey, callers := range hb.base.symCallers {
+			defFile, _, _ := strings.Cut(symKey, "#")
+			if deletedSet[defFile] {
+				continue
+			}
+			var kept []SymbolCaller
+			for _, sc := range callers {
+				if !changedFileSet[sc.CallerFile] {
+					kept = append(kept, sc)
+				}
+			}
+			if len(kept) > 0 {
+				g.symCallers[symKey] = kept
 			}
 		}
 	}

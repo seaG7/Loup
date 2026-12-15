@@ -84,6 +84,30 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 			}
 		}
 	}
+	// Audit installed Agent Skills (.claude/skills/*/SKILL.md and .agents/skills/*/SKILL.md) for prompt bloat (>500 tok)!
+	for _, skillRoot := range []string{".claude/skills", ".agents/skills"} {
+		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(skillRoot))); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				skillRel := skillRoot + "/" + e.Name() + "/SKILL.md"
+				if raw, rErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(skillRel))); rErr == nil {
+					toks := max(1, len(raw)/4)
+					if toks > 500 {
+						rep.RecoverableTokens += toks - 350
+						rep.Issues = append(rep.Issues, AuditIssue{
+							Kind:    "skill_bloat",
+							File:    skillRel,
+							Line:    1,
+							Message: fmt.Sprintf("%s is ~%d tokens (exceeds 500-token Agent Skill budget)", skillRel, toks),
+							FixHint: "Keep Agent Skills under ~350 tokens and move reference details into on-demand docs/kb/ notes.",
+						})
+					}
+				}
+			}
+		}
+	}
 	for _, rel := range agentFiles {
 		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
 		if err != nil {

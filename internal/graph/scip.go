@@ -45,7 +45,7 @@ func (g *Graph) overlaySCIP(repoRoot string) int {
 	}
 	defer root.Close()
 	for _, rel := range []string{".loup/index.scip", "index.scip"} {
-		info, lErr := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		info, lErr := root.Lstat(rel)
 		if lErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > maxSCIPFileBytes {
 			continue
 		}
@@ -73,7 +73,8 @@ func (g *Graph) overlaySCIP(repoRoot string) int {
 	return 0
 }
 
-// readGitHeadSHAFast resolves HEAD commit SHA in pure Go without spawning git.exe (Layer 3 isolation).
+// readGitHeadSHAFast resolves HEAD commit SHA in pure Go without spawning git.exe (Layer 3 isolation),
+// supporting linked worktrees (`commondir`), `packed-refs`, and strict ref-path validation!
 func readGitHeadSHAFast(repoRoot string) string {
 	gitDir := filepath.Join(repoRoot, ".git")
 	if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
@@ -82,10 +83,20 @@ func readGitHeadSHAFast(repoRoot string) string {
 			if strings.HasPrefix(line, "gitdir:") {
 				rel := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
 				if filepath.IsAbs(rel) {
-					gitDir = rel
+					gitDir = filepath.Clean(rel)
 				} else {
-					gitDir = filepath.Join(repoRoot, rel)
+					gitDir = filepath.Clean(filepath.Join(repoRoot, rel))
 				}
+			}
+		}
+	}
+	commonDir := gitDir
+	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if rel := strings.TrimSpace(string(rawCommon)); rel != "" {
+			if filepath.IsAbs(rel) {
+				commonDir = filepath.Clean(rel)
+			} else {
+				commonDir = filepath.Clean(filepath.Join(gitDir, rel))
 			}
 		}
 	}
@@ -94,14 +105,34 @@ func readGitHeadSHAFast(repoRoot string) string {
 		return ""
 	}
 	head := strings.TrimSpace(string(headRaw))
-	if strings.HasPrefix(head, "ref:") {
-		refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
-		if refRaw, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(refName))); err == nil {
-			return strings.TrimSpace(string(refRaw))
-		}
+	if !strings.HasPrefix(head, "ref:") {
+		return head
+	}
+	refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+	if refName == "" || strings.HasPrefix(refName, "/") || strings.Contains(refName, "..") || strings.Contains(refName, `\`) {
 		return ""
 	}
-	return head
+	for _, baseDir := range []string{gitDir, commonDir} {
+		if refRaw, err := os.ReadFile(filepath.Join(baseDir, filepath.FromSlash(refName))); err == nil {
+			if sha := strings.TrimSpace(string(refRaw)); sha != "" {
+				return sha
+			}
+		}
+	}
+	// Fallback to packed-refs in commonDir (standard after `git gc` or CI clones!)
+	if packedRaw, err := os.ReadFile(filepath.Join(commonDir, "packed-refs")); err == nil {
+		for line := range strings.SplitSeq(strings.ReplaceAll(string(packedRaw), "\r\n", "\n"), "\n") {
+			t := strings.TrimSpace(line)
+			if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "^") {
+				continue
+			}
+			sha, name, ok := strings.Cut(t, " ")
+			if ok && strings.TrimSpace(name) == refName {
+				return strings.TrimSpace(sha)
+			}
+		}
+	}
+	return ""
 }
 
 // OverlaySCIPBytes decodes a raw SCIP proto3 binary index and overlays compiler-precision (`ConfCompiler`)

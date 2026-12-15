@@ -72,7 +72,7 @@ func cmdCI(ctx context.Context, args []string) int {
 		if fs.NArg() > 0 {
 			rangeArg = fs.Arg(0)
 		}
-		if code, handled := checkConfigParseTamperFallback(ctx, *baseFlag, true, rangeArg, *format); handled {
+		if code, handled := checkConfigParseTamperFallbackWithSinks(ctx, *baseFlag, true, rangeArg, *format, sinks, emitAnnotations); handled {
 			return code
 		}
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
@@ -215,9 +215,10 @@ func cmdCI(ctx context.Context, args []string) int {
 		return model.ExitBlocker
 	}
 
-	// Fast-path empty diff BEFORE calling full-repo indexRepo() (still emits pass sinks so CI uploads never 404!).
+	// Fast-path empty diff BEFORE calling full-repo indexRepo() (only when neither docsOut nor mapOut needs the graph,
+	// while still emitting pass sinks + changed-tests-out so CI uploads never 404!).
 	repoWideIngest := len(ingestFlags) > 0 && strings.EqualFold(strings.TrimSpace(*ingestScope), "repo")
-	if len(changes) == 0 && !repoWideIngest && *docsOut == "" {
+	if len(changes) == 0 && !repoWideIngest && *docsOut == "" && sinks.mapOut == "" {
 		emptyRep := &verify.Report{
 			BaseRef:  diffBase,
 			HeadRef:  cmp.Or(headRef, "HEAD"),
@@ -226,6 +227,7 @@ func cmdCI(ctx context.Context, args []string) int {
 		}
 		emptyPkt := review.BuildWithOptions(nil, nil, nil, nil, nil, review.BuildOptions{RepoRoot: repo.TopLevel})
 		emitCISinks(emptyRep, emptyPkt, sinks, baseSHA, headSHA, policySHA, nil)
+		emitCISinglePassExtras(sinks, repo.TopLevel, cfg, nil, nil, nil, nil, nil, customRules)
 		if *format == "text" {
 			fmt.Println("loup ci: PASS (0 files changed)")
 		} else if err := renderCIReport(emptyRep, *format); err != nil {
@@ -257,6 +259,7 @@ func cmdCI(ctx context.Context, args []string) int {
 		}
 		emptyPkt := review.BuildWithOptions(nil, nil, nil, nil, g, review.BuildOptions{RepoRoot: repo.TopLevel})
 		emitCISinks(emptyRep, emptyPkt, sinks, baseSHA, headSHA, policySHA, nil)
+		emitCISinglePassExtras(sinks, repo.TopLevel, cfg, nil, g, files, workingFiles, nil, customRules)
 		if *format == "text" {
 			fmt.Println("loup ci: PASS (0 files changed)")
 		} else if err := renderCIReport(emptyRep, *format); err != nil {

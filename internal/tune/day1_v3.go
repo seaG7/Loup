@@ -96,7 +96,7 @@ func appendDay1AndTelemetryProposals(repoRoot string, rep *analytics.FullReport,
 						WindowDays:      14,
 						MetricsSummary:  fmt.Sprintf("%d/%d lines rewritten within 14d (%.1f%% rework)", fr.RewrittenIn14d, fr.AddedLines, fr.ReworkRate*100),
 					},
-					HumanAction: fmt.Sprintf("Run `loup remember \"<invariant>\" --for %s --anchor %s:<Symbol>` so AI sessions stop repeating rework here.", fr.Path, fr.Path),
+					HumanAction: fmt.Sprintf("Run `loup remember \"<invariant>\" --for %s --anchor %s#<Symbol>` so AI sessions stop repeating rework here.", fr.Path, fr.Path),
 				})
 				break
 			}

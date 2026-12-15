@@ -17,11 +17,15 @@ function renderMetricsPanel(){
   const h = IR.health || {};
 
   const kpiGrid = el("div", "m-grid");
+  const netTok = (h.net_token_delta || 0);
+  const netStr = (netTok >= 0 ? "+" : "") + netTok + " tok";
+  const hookStr = h.hook_p50_ms ? ("p50 " + h.hook_p50_ms + "ms / p95 " + (h.hook_p95_ms || h.hook_p50_ms) + "ms") : "hook latency n/a";
   const kpis = [
     ["First-Green Rate", h.total_sessions ? Math.round((h.first_green_rate || 0) * 100) + "%" : "n/a", (h.total_sessions || 0) + " sessions"],
+    ["Net Token Balance", netStr, "saved " + (h.tokens_saved || 0) + " | injected " + (h.tokens_injected || 0)],
     ["14d Rework Rate", Math.round((h.overall_rework_rate || 0) * 100) + "%", "lines rewritten <14d"],
     ["AST Clone Ratio", ((h.ast_clone_ratio || 0) * 100).toFixed(1) + "%", "MinHash structural dupes"],
-    ["Pre-CI Catches", String(h.pre_ci_catches || 0), (h.tokens_saved || 0) + " tokens saved"],
+    ["Pre-CI Catches", String(h.pre_ci_catches || 0), hookStr],
     ["Loop Breaks", String(h.loop_breaks || 0), "digest 1-shot: " + Math.round((h.digest_1shot_rate || 0) * 100) + "%"]
   ];
   kpis.forEach(([label, val, sub]) => {

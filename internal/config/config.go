@@ -395,6 +395,31 @@ func (c Config) IsOffline() bool {
 // ApplyLocalOverrides merges strict UX-only local preferences from `<cacheDir>/local.toml`
 // (written by `loup init --local`). Security/policy fields (`offline`, `git.*`, `verify.*`,
 // `scopes.*`, `hooks.auto_wrap_allow`, `docs.kb_dirs`/`sources`) are strictly ignored!
+// localOverridesSchema is the strict UX-only schema permitted in `<git-dir>/loup/local.toml`.
+// Security-critical sections (`[verify]`, `hooks.auto_wrap_allow`, `[[adapters]]`, `[git]`) are intentionally excluded.
+type localOverridesSchema struct {
+	Docs struct {
+		OutputMode string `toml:"output_mode"`
+	} `toml:"docs"`
+	View struct {
+		MaxNodes int `toml:"max_nodes"`
+		MaxEdges int `toml:"max_edges"`
+	} `toml:"view"`
+	Analytics struct {
+		Enabled *bool `toml:"enabled"`
+	} `toml:"analytics"`
+	Hooks struct {
+		Profile          string `toml:"profile"`
+		AutoWrap         *bool  `toml:"auto_wrap"`
+		JITContext       *bool  `toml:"jit_context"`
+		JITHeuristics    *bool  `toml:"jit_heuristics"`
+		StopTimeoutMs    int    `toml:"stop_timeout_ms"`
+		JITDesignCapsule *bool  `toml:"jit_design_capsule"`
+	} `toml:"hooks"`
+	Search  SearchConfig          `toml:"search"`
+	Domains map[string]DomainMeta `toml:"domains"`
+}
+
 func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if cfg == nil || cacheDir == "" {
 		return
@@ -403,28 +428,7 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	var local struct {
-		Docs struct {
-			OutputMode string `toml:"output_mode"`
-		} `toml:"docs"`
-		View struct {
-			MaxNodes int `toml:"max_nodes"`
-			MaxEdges int `toml:"max_edges"`
-		} `toml:"view"`
-		Analytics struct {
-			Enabled *bool `toml:"enabled"`
-		} `toml:"analytics"`
-		Hooks struct {
-			Profile          string `toml:"profile"`
-			AutoWrap         *bool  `toml:"auto_wrap"`
-			JITContext       *bool  `toml:"jit_context"`
-			JITHeuristics    *bool  `toml:"jit_heuristics"`
-			StopTimeoutMs    int    `toml:"stop_timeout_ms"`
-			JITDesignCapsule *bool  `toml:"jit_design_capsule"`
-		} `toml:"hooks"`
-		Search  SearchConfig          `toml:"search"`
-		Domains map[string]DomainMeta `toml:"domains"`
-	}
+	var local localOverridesSchema
 	if toml.Unmarshal(raw, &local) != nil {
 		return
 	}
@@ -503,8 +507,8 @@ func hookProfileRank(p string) int {
 	}
 }
 
-// ValidateLocalOverrides checks `<cacheDir>/local.toml` for TOML syntax errors so `loup doctor`
-// can surface a clear warning instead of silently ignoring broken local preferences.
+// ValidateLocalOverrides checks `<cacheDir>/local.toml` strictly against localOverridesSchema
+// so typos or disallowed security keys (`[verify]`, `auto_wrap_allow`) surface cleanly in `loup doctor`.
 func ValidateLocalOverrides(cacheDir string) error {
 	if cacheDir == "" {
 		return nil
@@ -520,9 +524,11 @@ func ValidateLocalOverrides(cacheDir string) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
-	var probe map[string]any
-	if err := toml.Unmarshal(raw, &probe); err != nil {
-		return fmt.Errorf("malformed %s: %w", p, err)
+	var probe localOverridesSchema
+	dec := toml.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&probe); err != nil {
+		return fmt.Errorf("invalid %s: %w", p, err)
 	}
 	return nil
 }

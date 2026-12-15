@@ -175,7 +175,7 @@ func BuildGainSummary(events []model.CommitRunEvent) GainSummary {
 		if ev.Source == "hook" && ev.HookDurationMs > 0 {
 			hookLat = append(hookLat, ev.HookDurationMs)
 		}
-		if ev.Source == "wrap" || ev.Source == "digest" {
+		if ev.Source == "wrap" || ev.Source == "digest" || ev.Source == "ctx" || ev.Source == "mcp" {
 			cls := cmp.Or(ev.CmdClass, ev.Source)
 			a := byCls[cls]
 			if a == nil {

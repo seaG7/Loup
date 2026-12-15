@@ -88,6 +88,7 @@ type mcpSessionCache struct {
 	mu               sync.Mutex
 	buildMu          sync.Mutex // singleflight gate: prevents thundering-herd index rebuilds under concurrent tool calls
 	snap             *mcpSnapshot
+	gen              uint64 // monotonic invalidation generation preventing stale in-flight builds from overwriting post-autofix state
 	allowMemoryWrite bool
 	allowAutofix     bool
 	astRebuildCount  int // tracks full code AST/graph rebuilds (0 on pure .md/.mdc/memory edits!)
@@ -95,6 +96,7 @@ type mcpSessionCache struct {
 
 func (c *mcpSessionCache) invalidate() {
 	c.mu.Lock()
+	c.gen++
 	c.snap = nil
 	c.mu.Unlock()
 }
@@ -260,6 +262,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 
 	c.mu.Lock()
 	prev = c.snap
+	startGen := c.gen
 	c.mu.Unlock()
 	if dirtyErr == nil && prev != nil && prev.repoRoot == repo.TopLevel && prev.headSHA == headSHA && prev.dirtySig == dirtySig && prev.g != nil {
 		return prev, nil
@@ -318,7 +321,9 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 				docSearchIdx:   docindex.BuildDocSearchIndex(notes, sections),
 			}
 			c.mu.Lock()
-			c.snap = nextSnap
+			if c.gen == startGen {
+				c.snap = nextSnap
+			}
 			c.mu.Unlock()
 			return nextSnap, nil
 		}
@@ -452,7 +457,9 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 	}
 	if dirtyErr == nil {
 		c.mu.Lock()
-		c.snap = nextSnap
+		if c.gen == startGen {
+			c.snap = nextSnap
+		}
 		c.mu.Unlock()
 	}
 	return nextSnap, nil

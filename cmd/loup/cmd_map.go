@@ -393,7 +393,7 @@ func cmdMap(ctx context.Context, args []string) int {
 		Runs:     runM,
 	}
 	props := tune.GenerateProposalsWithGraph(repo.TopLevel, fullRep, activeRules, g, workingFiles, time.Now().UTC())
-	studioHealth = buildStudioHealth(fullRep, props)
+	studioHealth = buildStudioHealth(fullRep, events, props)
 
 	var impactedTests []string
 	if len(changedFiles) > 0 && headGraph != nil {
@@ -401,8 +401,8 @@ func cmdMap(ctx context.Context, args []string) int {
 		impacted = append(impacted, headGraph.BlastRadius(changedFiles, 2)...)
 		impactedTests = graph.FindPairedTests(headGraph, headFiles, workingFiles, impacted)
 	}
-	hotspots := analytics.ComputeHotspots(ctx, repo.TopLevel, files)
-	knowledge := analytics.ComputeKnowledgeDistribution(ctx, repo.TopLevel, hotspots)
+	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
+	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 	var busByDom map[string]int
 	if knowledge != nil {
 		busByDom = knowledge.BusFactorByDomain
@@ -452,9 +452,15 @@ func cmdMap(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-// buildStudioHealth projects FullReport + proposals into plain serializable mapgen.StudioHealth (0 DAG violations!).
-func buildStudioHealth(fullRep *analytics.FullReport, props []model.TuningProposal) *mapgen.StudioHealth {
+// buildStudioHealth projects FullReport + gain summary + proposals into plain serializable mapgen.StudioHealth (0 DAG violations!).
+func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEvent, props []model.TuningProposal) *mapgen.StudioHealth {
 	sh := &mapgen.StudioHealth{}
+	gain := analytics.BuildGainSummary(events)
+	sh.TokensSaved = gain.TokensSaved
+	sh.TokensInjected = gain.TokensInjected
+	sh.NetTokenDelta = gain.NetTokenDelta
+	sh.HookP50Ms = gain.HookP50Ms
+	sh.HookP95Ms = gain.HookP95Ms
 	if fullRep != nil {
 		if runM := fullRep.Runs; runM != nil {
 			sh.FirstGreenRate = runM.FirstGreenRate
@@ -462,7 +468,9 @@ func buildStudioHealth(fullRep *analytics.FullReport, props []model.TuningPropos
 			sh.MeanTriesToGreen = runM.MeanTriesToGreen
 			sh.LoopBreaks = runM.LoopBreaks
 			sh.PreCICatches = runM.PreCICatches
-			sh.TokensSaved = runM.TotalTokensSaved
+			if sh.TokensSaved == 0 {
+				sh.TokensSaved = runM.TotalTokensSaved
+			}
 			sh.Digest1ShotRate = runM.Digest1ShotFixRate
 			for _, wk := range runM.WeeklyBuckets {
 				sh.WeeklyTrend = append(sh.WeeklyTrend, mapgen.StudioWeekPoint{
@@ -571,6 +579,7 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 	if fullRep != nil && fullRep.Knowledge != nil {
 		busByDom = fullRep.Knowledge.BusFactorByDomain
 	}
+	events, _ := loadRepoRunEvents(repo)
 	ir := mapgen.BuildIR(mapgen.Input{
 		RepoName:       filepath.Base(repo.TopLevel),
 		RepoRoot:       repo.TopLevel,
@@ -585,7 +594,7 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 		ReworkByDomain: reworkByDom,
 		BusFactorByDom: busByDom,
 		HiddenCoChange: coArcs,
-		Health:         buildStudioHealth(fullRep, props),
+		Health:         buildStudioHealth(fullRep, events, props),
 	})
 	outPath := filepath.Join(repo.CacheDir(), "map.html")
 	if err := mapgen.WriteFile(outPath, ir); err != nil {

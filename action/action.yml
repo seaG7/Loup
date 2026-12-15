@@ -153,16 +153,28 @@ runs:
       id: loup-changed
       if: inputs.changed-tests == 'true' && !startsWith(inputs.args, 'ci')
       shell: bash
+      env:
+        LOUP_ARGS: ${{ inputs.args }}
       run: |
         set -euo pipefail
+        FIRST_ARG=$(printf '%s' "$LOUP_ARGS" | awk '{print $1}')
+        if [ "$FIRST_ARG" = "ci" ]; then
+          exit 0
+        fi
         loup changed --tests --ci --format github-outputs >> "$GITHUB_OUTPUT"
 
     - name: Generate offline architecture map (legacy non-ci fallback)
       id: loup-map
       if: inputs.generate-map == 'true' && !startsWith(inputs.args, 'ci')
       shell: bash
+      env:
+        LOUP_ARGS: ${{ inputs.args }}
       run: |
         set -euo pipefail
+        FIRST_ARG=$(printf '%s' "$LOUP_ARGS" | awk '{print $1}')
+        if [ "$FIRST_ARG" = "ci" ]; then
+          exit 0
+        fi
         MAP_OUT="${RUNNER_TEMP:-/tmp}/loup-map.html"
         loup map --out "$MAP_OUT"
         echo "map_path=${MAP_OUT}" >> "$GITHUB_OUTPUT"
@@ -265,13 +277,13 @@ runs:
           if [ -n "$MAP_OUT" ] && [ -f "$MAP_OUT" ]; then
             echo "map_path=${MAP_OUT}" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$LOUP_SARIF_OUT" ]; then
+          if [ -n "$LOUP_SARIF_OUT" ] && [ -f "$LOUP_SARIF_OUT" ]; then
             echo "sarif_path=${LOUP_SARIF_OUT}" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$LOUP_FIX_PACKET_OUT" ]; then
+          if [ -n "$LOUP_FIX_PACKET_OUT" ] && [ -f "$LOUP_FIX_PACKET_OUT" ]; then
             echo "fix_packet_path=${LOUP_FIX_PACKET_OUT}" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$LOUP_RECEIPT_OUT" ]; then
+          if [ -n "$LOUP_RECEIPT_OUT" ] && [ -f "$LOUP_RECEIPT_OUT" ]; then
             echo "receipt_path=${LOUP_RECEIPT_OUT}" >> "$GITHUB_OUTPUT"
           fi
           exit "$STATUS"

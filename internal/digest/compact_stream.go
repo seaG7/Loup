@@ -1,6 +1,7 @@
 package digest
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"path/filepath"
@@ -107,6 +108,10 @@ func IsSecretBearingCommand(args []string) bool {
 // all actionable file paths, symbols, headers, and error hints within `budgetTokens`.
 func CompactStream(args []string, raw []byte, budgetTokens int, filters []WrapFilter) (string, bool) {
 	if len(raw) == 0 {
+		return "", false
+	}
+	// Never compact binary streams (e.g. git show HEAD:img.png, archive blobs).
+	if bytes.IndexByte(raw[:min(len(raw), 8192)], 0) >= 0 {
 		return "", false
 	}
 	mode, cmdClass := ClassifyCommand(args)

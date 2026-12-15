@@ -608,6 +608,21 @@ jobs:
           sarif-out: "loup.sarif"
           fix-packet-out: "loup-fix-packet.json"
           receipt-out: "loup-receipt.json"
+      - name: Upload Loup CI artifacts (SARIF, Agent Fix Packet, Receipt)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loup-ci-artifacts
+          if-no-files-found: ignore
+          path: |
+            loup.sarif
+            loup-fix-packet.json
+            loup-receipt.json
+      # Optional: upload SARIF to GitHub Code Scanning (requires permissions: security-events: write)
+      # - if: always()
+      #   uses: github/codeql-action/upload-sarif@v3
+      #   with:
+      #     sarif_file: loup.sarif
 `
 }
 

@@ -117,32 +117,55 @@ func checkTextFileWithAdded(path, headStr string, added map[int]string) (finding
 		}
 	}
 
-	// 5. UNSAFE_MCP_CONFIG in *mcp.json / claude_desktop_config.json (JSON-aware for multi-line pinned npx/uvx!)
-	if strings.HasSuffix(lower, "mcp.json") || strings.HasSuffix(lower, "claude_desktop_config.json") {
-		unpinnedMCP := hasUnpinnedMCPServerJSON([]byte(headStr))
+	// 5. UNSAFE_MCP_CONFIG in *mcp.json, claude_desktop_config.json, opencode.json, and .codex/config.toml!
+	isJSONMCP := strings.HasSuffix(lower, "mcp.json") || strings.HasSuffix(lower, "claude_desktop_config.json") || lower == "opencode.json"
+	isCodexMCP := lower == ".codex/config.toml"
+	if isJSONMCP || isCodexMCP {
+		unpinnedMCP := false
+		if isJSONMCP {
+			unpinnedMCP = hasUnpinnedMCPServerJSON([]byte(headStr))
+		}
 		reportedUnpinned := false
 		for lineNum, line := range added {
+			trimmed := strings.TrimSpace(line)
+			if isCodexMCP && strings.HasPrefix(trimmed, "#") {
+				continue
+			}
 			if unsafeShellRe.MatchString(line) {
 				findings = append(findings, model.Finding{
-					RuleID:   "UNSAFE_MCP_CONFIG",
-					Category: "agent-sec",
-					Severity: model.SevBlocker,
-					File:     path,
-					Line:     lineNum,
-					Message:  "Unsafe shell pipe/execution in MCP configuration",
-					FixHint:  "Invoke pinned package binaries directly without curl|sh or inline shell wrappers.",
+					RuleID:         "UNSAFE_MCP_CONFIG",
+					Category:       "agent-sec",
+					Severity:       model.SevBlocker,
+					NoInlineWaiver: true,
+					File:           path,
+					Line:           lineNum,
+					Message:        "Unsafe shell pipe/execution in MCP/agent configuration",
+					FixHint:        "Invoke pinned package binaries directly without curl|sh or inline shell wrappers.",
+				})
+			} else if isCodexMCP && isDangerousCodexConfigLine(line) {
+				findings = append(findings, model.Finding{
+					RuleID:         "UNSAFE_MCP_CONFIG",
+					Category:       "agent-sec",
+					Severity:       model.SevBlocker,
+					NoInlineWaiver: true,
+					File:           path,
+					Line:           lineNum,
+					Message:        "Unsafe Codex sandbox/approval posture in .codex/config.toml (danger-full-access or approval_policy=never)",
+					FixHint:        "Remove danger-full-access / approval_policy=\"never\" from repository-committed .codex/config.toml.",
 				})
 			} else if mcpSecretRe.MatchString(line) && !strings.Contains(line, "${") {
 				findings = append(findings, model.Finding{
-					RuleID:   "UNSAFE_MCP_CONFIG",
-					Category: "agent-sec",
-					Severity: model.SevBlocker,
-					File:     path,
-					Line:     lineNum,
-					Message:  "Plaintext secret/token hardcoded in MCP configuration",
-					FixHint:  "Reference environment variables (e.g. ${API_KEY}) instead of hardcoding secrets in MCP JSON.",
+					RuleID:         "UNSAFE_MCP_CONFIG",
+					Category:       "agent-sec",
+					Severity:       model.SevBlocker,
+					NoInlineWaiver: true,
+					File:           path,
+					Line:           lineNum,
+					Message:        "Plaintext secret/token hardcoded in MCP/agent configuration",
+					FixHint:        "Reference environment variables (e.g. ${API_KEY}) instead of hardcoding secrets in config files.",
 				})
-			} else if unpinnedMCP && !reportedUnpinned && (mcpUnpinnedRe.MatchString(line) || strings.Contains(line, `"args"`) || strings.Contains(line, `"command"`)) {
+			} else if (unpinnedMCP || (isCodexMCP && mcpUnpinnedRe.MatchString(line))) && !reportedUnpinned &&
+				(mcpUnpinnedRe.MatchString(line) || strings.Contains(line, `"args"`) || strings.Contains(line, `"command"`)) {
 				reportedUnpinned = true
 				findings = append(findings, model.Finding{
 					RuleID:       "UNSAFE_MCP_CONFIG",
@@ -511,4 +534,13 @@ func addedLines(baseSrc, headSrc string) map[int]string {
 		out[n] = line
 	}
 	return out
+}
+
+var (
+	codexNeverApprovalRe  = regexp.MustCompile(`(?i)\bapproval_policy\s*=\s*["']never["']`)
+	codexDangerSandboxRe  = regexp.MustCompile(`(?i)\bsandbox_mode\s*=\s*["']danger-full-access["']`)
+)
+
+func isDangerousCodexConfigLine(line string) bool {
+	return codexNeverApprovalRe.MatchString(line) || codexDangerSandboxRe.MatchString(line)
 }

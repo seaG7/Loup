@@ -7,14 +7,15 @@ import (
 )
 
 var (
-	nestControllerRe  = regexp.MustCompile(`@Controller\s*\(\s*['"]([^'"]*)['"]\s*\)`)
-	nestVerbRe        = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
-	honoRouteRe       = regexp.MustCompile(`\b(?:app|hono|api|router|route|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `]*)['"` + "`" + `]`)
-	springBaseRe      = regexp.MustCompile(`@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"`)
-	springVerbRe      = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:(?:value|path)\s*=\s*)?(?:"([^"]*)")?\s*\)`)
-	aspnetRouteRe     = regexp.MustCompile(`\[Route\s*\(\s*"([^"]*)"\s*\)\s*\]`)
-	aspnetVerbRe      = regexp.MustCompile(`\[Http(Get|Post|Put|Patch|Delete|Head|Options)(?:\s*\(\s*"([^"]*)"\s*\))?\s*\]`)
-	aspnetMinimalRe   = regexp.MustCompile(`\.\s*Map(Get|Post|Put|Patch|Delete|Methods)\s*\(\s*"(/[^"]*)"`)
+	nestControllerRe   = regexp.MustCompile(`@Controller\s*\(\s*(?:(?:['"]([^'"]*)['"])|\{\s*[^}]*\bpath\s*:\s*['"]([^'"]*)['"][^}]*\})?\s*\)`)
+	nestVerbRe         = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
+	tsClassDeclRe      = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\b`)
+	honoRouteRe        = regexp.MustCompile(`\b(?:app|hono|api|router|route|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `]*)['"` + "`" + `]`)
+	springBaseRe       = regexp.MustCompile(`@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"`)
+	springVerbRe       = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:(?:(?:value|path)\s*=\s*)?"([^"]*)"[^)]*)?\)`)
+	aspnetRouteRe      = regexp.MustCompile(`\[Route\s*\(\s*"([^"]*)"`)
+	aspnetVerbRe       = regexp.MustCompile(`\[Http(Get|Post|Put|Patch|Delete|Head|Options)(?:\s*\(\s*"([^"]*)"[^)]*\))?\s*\]`)
+	aspnetMinimalRe    = regexp.MustCompile(`\.\s*Map(Get|Post|Put|Patch|Delete|Methods)\s*\(\s*"(/[^"]*)"`)
 	nextAppRoutePathRe = regexp.MustCompile(`(?:^|/)app/(.+)/route\.(?:[cm]?[jt]sx?)$`)
 )
 
@@ -60,12 +61,22 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				}
 			}
 		}
-		// 2. NestJS (`@Controller('users')` + `@Get(':id')`) & Hono (`hono.get('/health', ...)`)
+		// 2. NestJS (`@Controller('users')` / `@Controller({ path: 'users' })` + `@Get(':id')`) & Hono
 		ctrlBase := ""
+		pendingCtrl := false
 		for i, raw := range lines {
 			code := stripFrameworkLineComment(ff.Lang, raw)
-			if cm := nestControllerRe.FindStringSubmatch(code); len(cm) >= 2 {
+			if cm := nestControllerRe.FindStringSubmatch(code); len(cm) >= 3 {
 				ctrlBase = cm[1]
+				if ctrlBase == "" {
+					ctrlBase = cm[2]
+				}
+				pendingCtrl = true
+			} else if tsClassDeclRe.MatchString(code) {
+				if !pendingCtrl {
+					ctrlBase = ""
+				}
+				pendingCtrl = false
 			}
 			if vm := nestVerbRe.FindStringSubmatch(code); len(vm) >= 2 {
 				sub := ""

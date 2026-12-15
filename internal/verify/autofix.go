@@ -64,9 +64,9 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: outside repo root", f.Fix.File))
 			continue
 		}
-		if f.External && len(opts.AllowedFiles) > 0 && !opts.AllowedFiles[rel] {
+		if len(opts.AllowedFiles) > 0 && !opts.AllowedFiles[rel] {
 			res.SkippedEdits++
-			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: external SARIF fix targets file outside git diff", rel))
+			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: fix targets file outside allowed scope", rel))
 			continue
 		}
 		if reason := autofixDenyReason(rel, opts.FixTests); reason != "" {
@@ -100,9 +100,8 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 	}
 
 	for _, rel := range files {
-		// Reject symlinks on target path
-		fullPath := filepath.Join(opts.RepoRoot, filepath.FromSlash(rel))
-		if info, lErr := os.Lstat(fullPath); lErr != nil {
+		// Reject symlinks on target path AND any intermediate directory via confined root.Lstat!
+		if info, lErr := root.Lstat(rel); lErr != nil {
 			res.SkippedEdits += len(byFile[rel])
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: lstat failed (%v)", rel, lErr))
 			continue

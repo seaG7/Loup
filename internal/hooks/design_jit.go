@@ -38,7 +38,7 @@ func buildPreEditDesignCapsule(ctx context.Context, repo *gitrepo.Repo, cfg conf
 		return "" // <0.2ms skip after first UI edit in this session!
 	}
 
-	profile, ok := design.LoadCachedProfile(repo.CacheDir(), headSHA)
+	profile, ok := design.LoadCachedProfileForPath(repo.CacheDir(), headSHA, cfg.Verify.DesignSystemPath)
 	if !ok {
 		// Realistic 120ms cold discovery budget (enough for Windows git.exe spawns once per headSHA; warm hits are <0.5ms).
 		dCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
@@ -107,7 +107,7 @@ func LoadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		return model.DesignProfile{}
 	}
 	headSHA, _ := repo.HeadSHA(ctx)
-	if p, ok := design.LoadCachedProfile(repo.CacheDir(), headSHA); ok {
+	if p, ok := design.LoadCachedProfileForPath(repo.CacheDir(), headSHA, cfg.Verify.DesignSystemPath); ok {
 		return p
 	}
 	if len(treePaths) == 0 {
@@ -143,19 +143,9 @@ func LoadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 }
 
 // WarmHeadDesignProfile pre-warms `<cacheDir>/design-profile-<sha12>.json` during indexRepo
-// ONLY when the repo has UI/design files and the cache for HEAD is not yet populated.
+// ONLY when the repo has UI/design files and the cache for (HEAD, designSystemPath) is not yet populated.
 func WarmHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, paths []string) {
 	if repo == nil || len(paths) == 0 {
-		return
-	}
-	hasUIOrDesign := false
-	for _, p := range paths {
-		if design.IsUIFile(p) || design.IsDesignCandidatePath(p, "") {
-			hasUIOrDesign = true
-			break
-		}
-	}
-	if !hasUIOrDesign {
 		return
 	}
 	wCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -164,8 +154,19 @@ func WarmHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, paths []stri
 	if err != nil || len(headSHA) < 8 {
 		return
 	}
-	if _, ok := design.LoadCachedProfile(repo.CacheDir(), headSHA); ok {
+	cfg := LoadHeadConfigCached(wCtx, repo, headSHA)
+	hasUIOrDesign := false
+	for _, p := range paths {
+		if design.IsUIFile(p) || design.IsDesignCandidatePath(p, cfg.Verify.DesignSystemPath) {
+			hasUIOrDesign = true
+			break
+		}
+	}
+	if !hasUIOrDesign {
 		return
 	}
-	_ = LoadHeadDesignProfile(wCtx, repo, config.Config{}, paths)
+	if _, ok := design.LoadCachedProfileForPath(repo.CacheDir(), headSHA, cfg.Verify.DesignSystemPath); ok {
+		return
+	}
+	_ = LoadHeadDesignProfile(wCtx, repo, cfg, paths)
 }

@@ -2,6 +2,7 @@ package graph
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -65,10 +66,14 @@ func withFactsLock(cacheDir string, fn func() error) error {
 		return err
 	}
 	lockPath := filepath.Join(cacheDir, factsLockFileName)
+	var nonceBuf [8]byte
+	_, _ = rand.Read(nonceBuf[:])
+	nonce := fmt.Sprintf("%d:%d:%s", os.Getpid(), time.Now().UnixNano(), hex.EncodeToString(nonceBuf[:]))
 	acquired := false
-	for range 25 {
+	for range 50 {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
+			_, _ = f.WriteString(nonce)
 			_ = f.Close()
 			acquired = true
 			break
@@ -77,12 +82,17 @@ func withFactsLock(cacheDir string, fn func() error) error {
 			_ = os.Remove(lockPath)
 			continue
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
 	if !acquired {
 		return fmt.Errorf("facts cache lock busy (%s)", lockPath)
 	}
-	defer func() { _ = os.Remove(lockPath) }()
+	defer func() {
+		// Verify lock ownership nonce before unlinking so a slow writer never deletes a successor's lock!
+		if raw, err := os.ReadFile(lockPath); err == nil && string(raw) == nonce {
+			_ = os.Remove(lockPath)
+		}
+	}()
 	return fn()
 }
 
@@ -175,8 +185,17 @@ func (c *FactsCache) AppendDelta(cacheDir string, newEntries map[string]*astcore
 			return ErrDeltaNeedsCompaction
 		}
 		deltaPath := filepath.Join(cacheDir, FactsDeltaFileName)
-		if dInfo, dErr := os.Stat(deltaPath); dErr == nil {
-			if dInfo.Size() >= maxDeltaBytes || countDeltaFrames(deltaPath) >= maxDeltaFrames {
+		if raw, dErr := os.ReadFile(deltaPath); dErr == nil && len(raw) > 0 {
+			validOff, validFrames := scanValidDeltaPrefix(raw)
+			if validOff < len(raw) {
+				if validOff == 0 {
+					return ErrDeltaNeedsCompaction
+				}
+				if tErr := os.Truncate(deltaPath, int64(validOff)); tErr != nil {
+					return ErrDeltaNeedsCompaction
+				}
+			}
+			if int64(validOff) >= maxDeltaBytes || validFrames >= maxDeltaFrames {
 				return ErrDeltaNeedsCompaction
 			}
 		}
@@ -208,23 +227,25 @@ func (c *FactsCache) AppendDelta(cacheDir string, newEntries map[string]*astcore
 	})
 }
 
-func countDeltaFrames(deltaPath string) int {
-	raw, err := os.ReadFile(deltaPath)
-	if err != nil {
-		return 0
-	}
+// scanValidDeltaPrefix walks self-framing records verifying both length and CRC32
+// and returns (validByteOffset, validFrameCount) so torn tail bytes can be repaired before appending.
+func scanValidDeltaPrefix(raw []byte) (int, int) {
 	off := 0
 	frames := 0
 	for off+8 <= len(raw) {
 		frameLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
-		off += 8
-		if frameLen <= 0 || off+frameLen > len(raw) {
+		wantCRC := binary.BigEndian.Uint32(raw[off+4 : off+8])
+		if frameLen <= 0 || off+8+frameLen > len(raw) {
 			break
 		}
-		off += frameLen
+		payload := raw[off+8 : off+8+frameLen]
+		if crc32.ChecksumIEEE(payload) != wantCRC {
+			break
+		}
+		off += 8 + frameLen
 		frames++
 	}
-	return frames
+	return off, frames
 }
 
 // Prune removes stale cache entries not present in activeKeys (prevents unbounded cache growth).

@@ -3,8 +3,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,33 +32,13 @@ func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dr
 	if rep == nil {
 		return model.ExitOK, 0, nil
 	}
-	expectedHashes := make(map[string]string, len(rep.HeadRawByPath)+4)
-	for p, raw := range rep.HeadRawByPath {
-		sum := sha256.Sum256(gitrepo.NormalizeLF(raw))
-		expectedHashes[filepath.ToSlash(p)] = hex.EncodeToString(sum[:])
-	}
-	// Seed ExpectedHashes for auxiliary target files (e.g. `.env.example` for ENV_VAR_UNDOCUMENTED) via os.OpenRoot!
-	if root, rErr := os.OpenRoot(repoRoot); rErr == nil {
-		defer root.Close()
-		for _, f := range rep.Findings {
-			if f.Fix == nil || f.Fix.File == "" {
-				continue
-			}
-			rel := filepath.ToSlash(f.Fix.File)
-			if _, ok := expectedHashes[rel]; !ok && filepath.IsLocal(filepath.FromSlash(rel)) {
-				if raw, err := root.ReadFile(rel); err == nil {
-					sum := sha256.Sum256(gitrepo.NormalizeLF(raw))
-					expectedHashes[rel] = hex.EncodeToString(sum[:])
-				}
-			}
-		}
-	}
-	allowedFiles := make(map[string]bool, len(changes))
+	allowedFiles := make(map[string]bool, len(changes)+2)
 	for _, ch := range changes {
 		if ch.Kind != gitrepo.ChangeDeleted {
 			allowedFiles[filepath.ToSlash(ch.Path)] = true
 		}
 	}
+	expectedHashes := buildAutofixExpectedHashes(repoRoot, rep, allowedFiles)
 	res, err := verify.ApplyFixes(rep.Findings, verify.AutoFixOptions{
 		RepoRoot:       repoRoot,
 		FixTests:       fixTests,
