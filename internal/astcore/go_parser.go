@@ -27,6 +27,7 @@ func parseGoFile(path string, src []byte) (*FileFacts, error) {
 		Lang:          LangGo,
 		LineCount:     strings.Count(string(src), "\n") + 1,
 		DeclaredConst: make(map[string]bool),
+		BuildTag:      extractGoBuildTag(path, src),
 	}
 
 	if parseErr != nil {
@@ -178,7 +179,11 @@ func extractGoFuncDecl(fset *token.FileSet, src []byte, fn *ast.FuncDecl, isTest
 		LineCount: endLine - startLine + 1,
 	}
 	if sym.LineCount >= 5 && bodyStr != "" {
-		sym.BodySig, sym.HasBodySig = ComputeMinHash(bodyStr)
+		if isTest || isHelper {
+			sym.BodySig, sym.HasBodySig = ComputeMinHash(bodyStr)
+		} else {
+			sym.BodySig, sym.HasBodySig = ComputeProdMinHash(bodyStr)
+		}
 	}
 
 	if fn.Body != nil {
@@ -696,6 +701,8 @@ func recvTypeName(expr ast.Expr) string {
 	case *ast.StarExpr:
 		return recvTypeName(e.X)
 	case *ast.IndexExpr:
+		return recvTypeName(e.X)
+	case *ast.IndexListExpr:
 		return recvTypeName(e.X)
 	}
 	return ""

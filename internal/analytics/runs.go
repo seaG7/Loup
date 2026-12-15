@@ -306,7 +306,11 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			if prev, hasPrev := lastDigestByBranch[branch]; hasPrev && !prev.Passed {
 				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
 				localWrapLoop := src == "wrap" && prev.Source == "wrap" && ev.Timestamp.After(prev.Timestamp)
-				if (!sameSHA || localWrapLoop) && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
+				// Causal match: require same command class AND same target when recorded so
+				// `go test ./pkgA` (FAIL) followed by `go test ./pkgB` (PASS) NEVER inflates Digest1ShotFixed!
+				sameCmd := (prev.CmdClass == "" || ev.CmdClass == "" || prev.CmdClass == ev.CmdClass) &&
+					(prev.CmdTarget == "" || ev.CmdTarget == "" || prev.CmdTarget == ev.CmdTarget)
+				if sameCmd && (!sameSHA || localWrapLoop) && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
 					m.DigestRuns++
 					if ev.Passed || totalNonInfraFailures(ev.FailureClasses) < totalNonInfraFailures(prev.FailureClasses) {
 						m.Digest1ShotFixed++
@@ -315,12 +319,13 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			}
 			lastDigestByBranch[branch] = ev
 		}
+		prevCheck, hadPrevCheck := lastCheckByBranch[branch]
 		if isCheckEvent {
-			if prev, hasPrev := lastCheckByBranch[branch]; hasPrev && !prev.Passed {
-				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
-				localCheckLoop := src == "check" && prev.Source == "check" && ev.Timestamp.After(prev.Timestamp)
+			if hadPrevCheck && !prevCheck.Passed {
+				sameSHA := prevCheck.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA
+				localCheckLoop := src == "check" && prevCheck.Source == "check" && ev.Timestamp.After(prevCheck.Timestamp)
 				if !sameSHA || localCheckLoop {
-					for ruleID := range prev.FindingsByRule {
+					for ruleID := range prevCheck.FindingsByRule {
 						if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
 							if sameSHA {
 								key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
@@ -337,23 +342,30 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			lastCheckByBranch[branch] = ev
 		}
 
-		// Strictly partition TotalRuns, FirstGreenRate & AvgFailToGreenCycles to check/ci events (NEVER passing hooks or snapshots!).
+		// Strictly partition TotalRuns, FirstGreenRate & AvgFailToGreenCycles to check/ci events.
+		// Deduplicate consecutive clean-tree PASS runs on identical (branch, CommitSHA) so re-running
+		// `loup check` twice on an already-clean tree does NOT artificially inflate FirstGreenRate!
 		if isCheckEvent {
-			m.TotalRuns++
-			if ev.Passed {
-				m.RecentPassSeries = append(m.RecentPassSeries, 100)
-				streak := failStreakByBranch[branch]
-				completedCycles = append(completedCycles, streak)
-				if streak == 0 {
-					firstGreenCount++
+			dupCleanPass := ev.Passed && hadPrevCheck && prevCheck.Passed &&
+				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
+				ev.LinesChanged == 0 && prevCheck.LinesChanged == 0
+			if !dupCleanPass {
+				m.TotalRuns++
+				if ev.Passed {
+					m.RecentPassSeries = append(m.RecentPassSeries, 100)
+					streak := failStreakByBranch[branch]
+					completedCycles = append(completedCycles, streak)
+					if streak == 0 {
+						firstGreenCount++
+					}
+					failStreakByBranch[branch] = 0
+				} else {
+					m.RecentPassSeries = append(m.RecentPassSeries, 0)
+					failStreakByBranch[branch]++
 				}
-				failStreakByBranch[branch] = 0
-			} else {
-				m.RecentPassSeries = append(m.RecentPassSeries, 0)
-				failStreakByBranch[branch]++
-			}
-			if len(m.RecentPassSeries) > 16 {
-				m.RecentPassSeries = m.RecentPassSeries[len(m.RecentPassSeries)-16:]
+				if len(m.RecentPassSeries) > 16 {
+					m.RecentPassSeries = m.RecentPassSeries[len(m.RecentPassSeries)-16:]
+				}
 			}
 		}
 

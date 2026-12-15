@@ -20,7 +20,7 @@ import (
 	"github.com/seaG7/Loup/internal/worktree"
 )
 
-// cmdWT orchestrates first-class parallel worktrees (`loup wt list|new|merge|claim|release`) in Layer 8
+// cmdWT orchestrates first-class parallel worktrees (`loup wt list|new|rm|prune|merge|claim|release`) in Layer 8
 // so Layer-5 `internal/worktree` never imports sibling Layer-5 `internal/verify`!
 func cmdWT(ctx context.Context, args []string) int {
 	if len(args) == 0 {
@@ -31,6 +31,10 @@ func cmdWT(ctx context.Context, args []string) int {
 		return cmdWTList(ctx, args[1:])
 	case "new", "add":
 		return cmdWTNew(ctx, args[1:])
+	case "rm", "remove":
+		return cmdWTRemove(ctx, args[1:])
+	case "prune":
+		return cmdWTPrune(ctx, args[1:])
 	case "merge":
 		return cmdWTMerge(ctx, args[1:])
 	case "claim":
@@ -38,7 +42,7 @@ func cmdWT(ctx context.Context, args []string) int {
 	case "release":
 		return cmdWTRelease(ctx, args[1:])
 	default:
-		fmt.Fprintf(os.Stderr, "usage: loup wt <list|new|merge|claim|release>\n")
+		fmt.Fprintf(os.Stderr, "usage: loup wt <list|new|rm|prune|merge|claim|release>\n")
 		return model.ExitRuntimeError
 	}
 }
@@ -46,6 +50,7 @@ func cmdWT(ctx context.Context, args []string) int {
 func cmdWTList(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("wt list", flag.ContinueOnError)
 	format := fs.String("format", "text", "Output format: text | json")
+	noSemantic := fs.Bool("no-semantic", false, "Fast mode: skip graph semantic conflict scan")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -59,7 +64,10 @@ func cmdWTList(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	defaultBranch := repo.ResolveDefaultBranch(ctx, "", cfg.Git.DefaultBranch)
-	_, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	var g *graph.Graph
+	if !*noSemantic {
+		_, g, _ = indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	}
 	entries, err := worktree.ListStatus(ctx, repo, defaultBranch, g)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wt list: %v\n", err)
@@ -350,6 +358,57 @@ func sameWorktreePath(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+func cmdWTRemove(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("wt rm", flag.ContinueOnError)
+	force := fs.Bool("force", false, "Force removal even with uncommitted edits")
+	delBranch := fs.Bool("delete-branch", false, "Also delete the worktree branch")
+	args = reorderFlags(args, nil)
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: loup wt rm <branch|path> [--force] [--delete-branch]")
+		return model.ExitRuntimeError
+	}
+	repo, _, err := openRepoAndConfig(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wt rm: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	removedPath, err := worktree.Remove(ctx, repo, fs.Arg(0), *force, *delBranch)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wt rm: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	fmt.Printf("loup wt rm: removed worktree %s\n", removedPath)
+	return model.ExitOK
+}
+
+func cmdWTPrune(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("wt prune", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	repo, _, err := openRepoAndConfig(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wt prune: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	pruned, err := worktree.Prune(ctx, repo)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wt prune: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	if len(pruned) == 0 {
+		fmt.Println("loup wt prune: nothing to prune")
+		return model.ExitOK
+	}
+	for _, line := range pruned {
+		fmt.Printf("loup wt prune: %s\n", line)
+	}
+	return model.ExitOK
 }
 
 func cmdWTClaim(ctx context.Context, args []string) int {

@@ -109,8 +109,8 @@ func computeASTEntropyOnly(files []*astcore.FileFacts, g *graph.Graph) *EntropyR
 			rep.ToxicFiles = append(rep.ToxicFiles, fmt.Sprintf("%s (%d LOC, fan-in %d)", f.Path, f.LineCount, fanIn))
 		}
 		for _, s := range f.Symbols {
-			if s.LineCount >= 10 && s.HasBodySig {
-				funcs = append(funcs, lshFuncEntry{file: f.Path, name: s.Name, sig: s.BodySig})
+			if s.LineCount >= 10 && s.HasBodySig && s.BodySig != nil {
+				funcs = append(funcs, lshFuncEntry{file: f.Path, name: s.Name, sig: *s.BodySig})
 			}
 		}
 	}
@@ -217,21 +217,21 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 		}
 	}
 
-	// 4 bands of 4 lanes over unique signature groups (100% recall for Jaccard >= 0.80).
-	var bands [4]map[[4]uint64][]int
-	for b := range 4 {
-		bands[b] = make(map[[4]uint64][]int, len(groups))
+	// 16 bands of 4 lanes over 64-lane unique signature groups (99.98% recall for Jaccard >= 0.80).
+	var bands [16]map[[4]uint32][]int
+	for b := range 16 {
+		bands[b] = make(map[[4]uint32][]int, len(groups))
 	}
 	for gid, gr := range groups {
-		for b := range 4 {
+		for b := range 16 {
 			off := b * 4
-			key := [4]uint64{gr.sig[off], gr.sig[off+1], gr.sig[off+2], gr.sig[off+3]}
+			key := [4]uint32{gr.sig[off], gr.sig[off+1], gr.sig[off+2], gr.sig[off+3]}
 			bands[b][key] = append(bands[b][key], gid)
 		}
 	}
 
 	checked := make(map[[2]int]bool)
-	for b := range 4 {
+	for b := range 16 {
 		for _, bucket := range bands[b] {
 			if len(bucket) < 2 {
 				continue
@@ -245,7 +245,7 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 						continue
 					}
 					checked[pair] = true
-					if sim := astcore.Jaccard(groups[gA].sig, groups[gB].sig); sim >= 0.80 {
+					if sim := astcore.Jaccard(&groups[gA].sig, &groups[gB].sig); sim >= 0.80 {
 						recordPair(funcs[groups[gA].members[0]], funcs[groups[gB].members[0]], sim)
 						for _, idx := range groups[gA].members {
 							cloned[idx] = true

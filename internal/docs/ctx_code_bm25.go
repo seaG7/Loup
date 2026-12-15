@@ -63,98 +63,6 @@ func mergeMemoryRecords(recs []model.MemoryRecord, legacy []MemoryEntry) []model
 	return docindex.DeduplicateActiveMemories(merged)
 }
 
-// bm25SearchCodeFiles ranks non-test repository code files using pure-Go BM25 over
-// path segments, exported symbol names, routes, SQL tables, and code invariants so
-// `loup ctx "mutation testing"` or `loup ctx --task "..."` works even with 0 KB notes!
-func bm25SearchCodeFiles(files []*astcore.FileFacts, query string, topK int) []*astcore.FileFacts {
-	qTerms := tokenizeCodeQuery(query)
-	if len(qTerms) == 0 || len(files) == 0 {
-		return nil
-	}
-
-	type codeDoc struct {
-		file  *astcore.FileFacts
-		tf    map[string]int
-		dl    int
-		score float64
-	}
-	var docs []codeDoc
-	df := make(map[string]int)
-	totalLen := 0
-
-	for _, f := range files {
-		if f == nil || astcore.IsTestFile(f.Path) {
-			continue
-		}
-		var tokens []string
-		// Weight path segments & filename stem 2x
-		pathToks := tokenizeCodeQuery(f.Path)
-		tokens = append(tokens, pathToks...)
-		tokens = append(tokens, pathToks...)
-		for _, s := range f.Symbols {
-			if s.Exported || astcore.IsFuncKind(s.Kind) {
-				tokens = append(tokens, tokenizeCodeQuery(s.Name)...)
-			}
-		}
-		for _, r := range f.Routes {
-			tokens = append(tokens, tokenizeCodeQuery(r.Path)...)
-		}
-		for _, tb := range f.Tables {
-			tokens = append(tokens, tokenizeCodeQuery(tb.Name)...)
-		}
-		for _, inv := range f.Invariants {
-			tokens = append(tokens, tokenizeCodeQuery(inv.Text)...)
-		}
-		if len(tokens) == 0 {
-			continue
-		}
-		tf := make(map[string]int, len(tokens))
-		for _, tok := range tokens {
-			tf[tok]++
-		}
-		for tok := range tf {
-			df[tok]++
-		}
-		totalLen += len(tokens)
-		docs = append(docs, codeDoc{file: f, tf: tf, dl: len(tokens)})
-	}
-	if len(docs) == 0 {
-		return nil
-	}
-	avgDL := float64(totalLen) / float64(len(docs))
-	const k1, bParam = 1.5, 0.75
-	nDocs := float64(len(docs))
-
-	for i := range docs {
-		d := &docs[i]
-		score := 0.0
-		for _, qt := range qTerms {
-			freq := float64(d.tf[qt])
-			if freq == 0 {
-				continue
-			}
-			docFreq := float64(df[qt])
-			idf := math.Log(1.0 + (nDocs-docFreq+0.5)/(docFreq+0.5))
-			score += idf * (freq * (k1 + 1.0)) / (freq + k1*(1.0-bParam+bParam*float64(d.dl)/avgDL))
-		}
-		d.score = score
-	}
-	slices.SortFunc(docs, func(a, b codeDoc) int {
-		if c := cmp.Compare(b.score, a.score); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.file.Path, b.file.Path)
-	})
-	var out []*astcore.FileFacts
-	for _, d := range docs {
-		if d.score <= 0 || len(out) >= topK {
-			break
-		}
-		out = append(out, d.file)
-	}
-	return out
-}
-
 func tokenizeCodeQuery(s string) []string {
 	var out []string
 	var cur strings.Builder
@@ -170,9 +78,11 @@ func tokenizeCodeQuery(s string) []string {
 	runes := []rune(s)
 	for i, r := range runes {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			// Split camelCase / PascalCase boundaries (`CheckRuleTampering` -> `check`, `rule`, `tampering`)
-			if i > 0 && unicode.IsUpper(r) && unicode.IsLower(runes[i-1]) {
-				flush()
+			// Split camelCase / PascalCase / Acronym boundaries (`HTTPServer` -> `http`, `server`)
+			if i > 0 && unicode.IsUpper(r) {
+				if unicode.IsLower(runes[i-1]) || (unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) {
+					flush()
+				}
 			}
 			cur.WriteRune(unicode.ToLower(r))
 		} else {
@@ -281,7 +191,11 @@ func renderConstraintsSections(b *strings.Builder, capChars int, g *graph.Graph,
 			}
 			if matched {
 				kindTag := cmp.Or(mem.Kind, "memory")
-				addTo(&memLines, 4, fmt.Sprintf("- `[%s:%s]` %s", kindTag, mem.Scope, mem.Text))
+				staleTag := ""
+				if stale, _ := docindex.MemoryAnchorDriftStatus(mem, byPath); stale {
+					staleTag = " [STALE: anchored symbol changed]"
+				}
+				addTo(&memLines, 4, fmt.Sprintf("- `[%s:%s]`%s %s", kindTag, mem.Scope, staleTag, mem.Text))
 			}
 		}
 		combined := make([]string, 0, len(codeLines)+len(memLines)+len(waiverLines))
@@ -441,6 +355,20 @@ func renderReusableHelpers(b *strings.Builder, capChars int, files []*astcore.Fi
 		}
 		return cmp.Compare(a.line, b.line)
 	})
+
+	// Gate reusable helpers by BM25 relevance when query terms exist (prevents low-signal helper spam!).
+	if len(qTerms) > 0 {
+		filtered := cands[:0]
+		for _, c := range cands {
+			if c.score >= 0.35 {
+				filtered = append(filtered, c)
+			}
+		}
+		cands = filtered
+		if len(cands) == 0 {
+			return
+		}
+	}
 
 	b.WriteString("[Reusable Domain Helpers]\n")
 	limit := min(6, len(cands))

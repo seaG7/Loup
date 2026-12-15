@@ -125,9 +125,10 @@ type MapIR struct {
 	ImpactedTests     []string            `json:"impacted_tests,omitempty"`
 	Cycles            [][]string          `json:"cycles,omitempty"`
 	CoChanges         []CoChangeArc       `json:"co_changes,omitempty"`
-	Flows             []FlowTrace         `json:"flows,omitempty"`
-	HasDiff           bool                `json:"has_diff,omitempty"`
-	Health            *StudioHealth       `json:"health,omitempty"`
+	Flows              []FlowTrace         `json:"flows,omitempty"`
+	HasDiff            bool                `json:"has_diff,omitempty"`
+	SymbolEdgesTrimmed bool                `json:"symbol_edges_trimmed,omitempty"`
+	Health             *StudioHealth       `json:"health,omitempty"`
 }
 
 // DomainCard merges deterministic Sugiyama geometry with drill-down metadata, KB notes, diff status, and health.
@@ -162,6 +163,8 @@ type DomainCard struct {
 	KBNotes        []KBNoteRef    `json:"kb_notes,omitempty"`
 	Files          []FileCard     `json:"files,omitempty"`
 	InternalEdges  [][2]string    `json:"internal_edges,omitempty"`
+	ExtInEdges     [][2]string    `json:"ext_in_edges,omitempty"`
+	ExtOutEdges    [][2]string    `json:"ext_out_edges,omitempty"`
 	SymbolEdges    []SymbolEdgeIR `json:"symbol_edges,omitempty"`
 }
 
@@ -213,9 +216,10 @@ func BuildIR(in Input) MapIR {
 	}
 
 	domCent := in.Graph.DomainCentrality()
+	domSub := domainSubsystemMap(in.Graph, domains)
 	inNodes := make([]layout.InputNode, 0, len(domains))
 	for _, d := range domains {
-		inNodes = append(inNodes, layout.InputNode{ID: d, Label: d, Weight: domCent[d]})
+		inNodes = append(inNodes, layout.InputNode{ID: d, Label: d, Weight: domCent[d], Subsystem: domSub[d]})
 	}
 	inEdges := make([]layout.InputEdge, 0, len(domEdges))
 	for pair, w := range domEdges {
@@ -344,8 +348,18 @@ func BuildIR(in Input) MapIR {
 		}
 	}
 	symEdgesByDom := buildSymbolEdgesByDomain(in.Graph, in.Scope, changedDomSet, domCent)
+	fileCent := in.Graph.FileCentrality()
 	for d := range filesByDom {
 		slices.SortFunc(filesByDom[d], func(a, b FileCard) int {
+			if a.Changed != b.Changed {
+				if a.Changed {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(fileCent[b.Path], fileCent[a.Path]); c != 0 {
+				return c
+			}
 			if c := cmp.Compare(b.LOC, a.LOC); c != 0 {
 				return c
 			}
@@ -353,29 +367,73 @@ func BuildIR(in Input) MapIR {
 		})
 	}
 
-	// Internal file-level edges per domain (for Level-1 Drill-Down)
+	// Internal file-level edges & external boundary edges per domain (for Level-1 Drill-Down):
+	// Synthesizes intra-domain edges from BOTH file imports AND symbol call/extends edges so
+	// Go/Java/C# packages with zero intra-package file imports get rich drill-down call graphs!
 	intEdgesByDom := make(map[string][][2]string)
 	intEdgeSeen := make(map[string]map[[2]string]bool)
-	for _, e := range in.Graph.Edges {
-		if e.Kind != model.EdgeImports {
-			continue
+	extInByDom := make(map[string][][2]string)  // [extDomain, localFile]
+	extOutByDom := make(map[string][][2]string) // [localFile, extDomain]
+	extInSeen := make(map[string]map[[2]string]bool)
+	extOutSeen := make(map[string]map[[2]string]bool)
+	addIntEdge := func(d, fromFile, toFile string) {
+		if fromFile == "" || toFile == "" || fromFile == toFile || astcore.IsTestFile(fromFile) || astcore.IsTestFile(toFile) {
+			return
 		}
-		u := in.Graph.Nodes[e.From]
-		v := in.Graph.Nodes[e.To]
-		if u.Kind != model.NodeFile || v.Kind != model.NodeFile || u.Domain != v.Domain || u.File == v.File {
-			continue
-		}
-		if astcore.IsTestFile(u.File) || astcore.IsTestFile(v.File) {
-			continue
-		}
-		d := u.Domain
 		if intEdgeSeen[d] == nil {
 			intEdgeSeen[d] = make(map[[2]string]bool)
 		}
-		pair := [2]string{u.File, v.File}
+		pair := [2]string{fromFile, toFile}
 		if !intEdgeSeen[d][pair] {
 			intEdgeSeen[d][pair] = true
 			intEdgesByDom[d] = append(intEdgesByDom[d], pair)
+		}
+	}
+	addExtEdge := func(fromDom, fromFile, toDom, toFile string) {
+		if fromDom == "" || toDom == "" || fromDom == toDom || astcore.IsTestFile(fromFile) || astcore.IsTestFile(toFile) {
+			return
+		}
+		if extOutSeen[fromDom] == nil {
+			extOutSeen[fromDom] = make(map[[2]string]bool)
+		}
+		outP := [2]string{fromFile, toDom}
+		if !extOutSeen[fromDom][outP] {
+			extOutSeen[fromDom][outP] = true
+			extOutByDom[fromDom] = append(extOutByDom[fromDom], outP)
+		}
+		if extInSeen[toDom] == nil {
+			extInSeen[toDom] = make(map[[2]string]bool)
+		}
+		inP := [2]string{fromDom, toFile}
+		if !extInSeen[toDom][inP] {
+			extInSeen[toDom][inP] = true
+			extInByDom[toDom] = append(extInByDom[toDom], inP)
+		}
+	}
+	for _, e := range in.Graph.Edges {
+		u := in.Graph.Nodes[e.From]
+		v := in.Graph.Nodes[e.To]
+		switch e.Kind {
+		case model.EdgeImports, model.EdgeTypeImports:
+			if u.Kind != model.NodeFile || v.Kind != model.NodeFile {
+				continue
+			}
+			if u.Domain == v.Domain {
+				addIntEdge(u.Domain, u.File, v.File)
+			} else {
+				addExtEdge(u.Domain, u.File, v.Domain, v.File)
+			}
+		case model.EdgeCalls, model.EdgeExtends:
+			if u.File == "" || v.File == "" || u.File == v.File {
+				continue
+			}
+			du := graph.InferDomain(u.File)
+			dv := graph.InferDomain(v.File)
+			if du == dv {
+				addIntEdge(du, u.File, v.File)
+			} else {
+				addExtEdge(du, u.File, dv, v.File)
+			}
 		}
 	}
 
@@ -429,6 +487,72 @@ func BuildIR(in Input) MapIR {
 
 	buildCard := func(ln layout.LayoutNode) DomainCard {
 		d := ln.ID
+		// Aggregate real metrics for synthetic `other (+N)` collapsed-tail cards so they NEVER render `0 files | 0 LOC`!
+		if len(res.CollapsedDomains) > 0 && strings.HasPrefix(ln.Label, "other (+") && len(filesByDom[d]) == 0 {
+			var aggFiles []FileCard
+			var aggToxic []string
+			aggTests, aggLOC, aggMaxC, aggMaxN := 0, 0, 0, 0
+			aggHW, aggHS, aggRework := 0.0, 0.0, 0.0
+			reworkCnt := 0
+			for _, cd := range res.CollapsedDomains {
+				aggFiles = append(aggFiles, filesByDom[cd]...)
+				aggTests += testCountByDom[cd]
+				aggLOC += locByDom[cd]
+				aggMaxC = max(aggMaxC, maxCompByDom[cd])
+				aggMaxN = max(aggMaxN, maxNestByDom[cd])
+				aggToxic = append(aggToxic, toxicByDom[cd]...)
+				aggHW += healthWeight[cd]
+				aggHS += healthWeightedSum[cd]
+				if r, ok := in.ReworkByDomain[cd]; ok {
+					aggRework += r
+					reworkCnt++
+				}
+			}
+			domHealth := 10.0
+			if aggHW > 0 {
+				domHealth = math.Round((aggHS/aggHW)*10) / 10
+			}
+			healthTier := "green"
+			if domHealth < 5.0 {
+				healthTier = "red"
+			} else if domHealth < 8.0 {
+				healthTier = "yellow"
+			}
+			avgRework := 0.0
+			if reworkCnt > 0 {
+				avgRework = aggRework / float64(reworkCnt)
+			}
+			trunc := 0
+			if len(aggFiles) > 40 {
+				trunc = len(aggFiles) - 40
+				aggFiles = aggFiles[:40]
+			}
+			return DomainCard{
+				ID:             ln.ID,
+				Label:          ln.Label,
+				Role:           string(ln.Role),
+				Layer:          ln.Layer,
+				X:              ln.X,
+				Y:              ln.Y,
+				W:              ln.W,
+				H:              ln.H,
+				InDegree:       ln.InDegree,
+				OutDegree:      ln.OutDegree,
+				InCycle:        ln.InCycle,
+				FileCount:      len(aggFiles) + trunc,
+				TestCount:      aggTests,
+				TotalLOC:       aggLOC,
+				MaxComplexity:  aggMaxC,
+				MaxNesting:     aggMaxN,
+				CodeHealth:     domHealth,
+				HealthTier:     healthTier,
+				TruncatedFiles: trunc,
+				ToxicFiles:     aggToxic,
+				ReworkRate:     avgRework,
+				Summary:        "Collapsed domains: " + strings.Join(res.CollapsedDomains, ", "),
+				Files:          aggFiles,
+			}
+		}
 		diffStatus := ""
 		switch {
 		case changedDomSet[d]:
@@ -457,7 +581,6 @@ func BuildIR(in Input) MapIR {
 		}
 		ie := intEdgesByDom[d]
 		// Deterministic sort by target centrality/dependents descending, then lexicographic before capping at 60!
-		fileCent := in.Graph.FileCentrality()
 		slices.SortFunc(ie, func(a, b [2]string) int {
 			if c := cmp.Compare(fileCent[b[1]], fileCent[a[1]]); c != 0 {
 				return c
@@ -469,6 +592,32 @@ func BuildIR(in Input) MapIR {
 		})
 		if len(ie) > 60 {
 			ie = ie[:60]
+		}
+		extIn := extInByDom[d]
+		slices.SortFunc(extIn, func(a, b [2]string) int {
+			if c := cmp.Compare(fileCent[b[1]], fileCent[a[1]]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a[0], b[0]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a[1], b[1])
+		})
+		if len(extIn) > 24 {
+			extIn = extIn[:24]
+		}
+		extOut := extOutByDom[d]
+		slices.SortFunc(extOut, func(a, b [2]string) int {
+			if c := cmp.Compare(fileCent[b[0]], fileCent[a[0]]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a[0], b[0]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a[1], b[1])
+		})
+		if len(extOut) > 24 {
+			extOut = extOut[:24]
 		}
 		domHealth := 10.0
 		if healthWeight[d] > 0 {
@@ -511,6 +660,8 @@ func BuildIR(in Input) MapIR {
 			KBNotes:        kbByDom[d],
 			Files:          fcs,
 			InternalEdges:  ie,
+			ExtInEdges:     extIn,
+			ExtOutEdges:    extOut,
 			SymbolEdges:    symEdgesByDom[d],
 		}
 	}
@@ -581,7 +732,7 @@ func RenderHTML(ir MapIR) (string, error) {
 	// Single-pass replacement prevents RepoName containing `__LOUP_MAP_JSON__` from hijacking JSON substitution!
 	repl := strings.NewReplacer(
 		"__LOUP_TITLE__", title,
-		"__LOUP_STYLE_CSS__", embeddedStyleCSS,
+		"__LOUP_STYLE_CSS__", minifyAssetSafe(embeddedStyleCSS, true),
 		"__LOUP_MAP_JSON__", safeJSON,
 		"__LOUP_APP_JS__", buildCombinedAppJS(),
 	)

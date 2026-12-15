@@ -11,14 +11,15 @@
 - `internal/graph` -> internal/astcore, internal/model
 - `internal/gitrepo`
 - `internal/config`
-- `internal/docindex` -> internal/astcore, internal/graph, internal/model
 - `internal/rules` -> internal/astcore, internal/graph, internal/model
-- `internal/analytics` -> internal/astcore, internal/graph, internal/model
+- `internal/docindex` -> internal/astcore, internal/config, internal/graph, internal/model
 - `internal/verify` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/layout, internal/model, internal/rules
+- `internal/analytics` -> internal/astcore, internal/graph, internal/model
 - `internal/layout`
 - `internal/docs` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/model
-- `internal/view` -> internal/graph, internal/layout, internal/model
+- `internal/view` -> internal/astcore, internal/graph, internal/layout, internal/model
 - `internal/hooks` -> internal/astcore, internal/config, internal/docindex, internal/gitrepo, internal/graph, internal/model, internal/rules, internal/verify
+- Entrypoints: `cmd/loup`
 - ...(+8 more domains)
 
 ## Active Guardrails (.loup/rules)
@@ -30,11 +31,10 @@
 - `dag-mapgen-layer5-isolation` (boundary_deny, blocker)
 
 ## Core Abstractions
-- `internal/model/model.go`: `DocSectionKind` [T] — DocSectionKind classifies parsed Markdown sections.
-- `internal/model/model.go`: `EdgeConfidence` [T] — EdgeConfidence tracks how a graph edge was resolved (compact uint
-- `internal/astcore/types.go`: `AssertStrength` [T] — AssertStrength models ASDM v2.1 assertion strength levels.
+- `internal/model/model.go`: `Finding` [struct] — Finding is a single deterministic verification diagnostic.
+- `internal/model/model.go`: `RuleSpec` [struct] — RuleSpec is a declarative project rule loaded from…
+- `internal/astcore/types.go`: `FileFacts` [struct] — FileFacts is the unified, parser-agnostic result of analyzing a…
 - `internal/astcore/types.go`: `Language` [T] — Language identifies a supported source language.
-- `internal/astcore/complexity.go`: `IsFuncKind` [fn] — IsFuncKind reports whether a SymbolDecl.Kind denotes a top-level 
 
 ## On-Demand Contract Lookup
 - Run `loup ctx <file|symbol|domain>` for exact exported contracts, callers, and KB invariants.

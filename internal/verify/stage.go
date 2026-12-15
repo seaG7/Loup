@@ -145,7 +145,7 @@ func isCoreIntegrityBlocker(f model.Finding) bool {
 		return f.Severity == model.SevBlocker
 	}
 	switch f.RuleID {
-	case "SQL_DESTRUCTIVE_DROP", "SQL_UNSAFE_NOT_NULL", "PARTIAL_REFACTOR_BROKEN_CALLER":
+	case "SQL_DESTRUCTIVE_DROP", "SQL_UNSAFE_NOT_NULL", "SQL_BREAKING_RENAME", "SQL_CONCURRENT_IN_TX", "PARTIAL_REFACTOR_BROKEN_CALLER":
 		return f.Severity == model.SevBlocker
 	case "CIRCULAR_DEP_INTRODUCED":
 		// Go package cycles are compile-breaking -> always Core Integrity; non-Go cycles may downgrade on low-risk PRs!
@@ -220,8 +220,9 @@ type inlineAllowKey struct {
 }
 
 // detectUnusedInlineAllows emits Ruff-RUF100-style `UNUSED_LOUP_ALLOW` findings for stale
-// `// loup:allow <RULE>` directives in changed files that did not match any finding.
-func detectUnusedInlineAllows(pairs []FilePair, matched map[inlineAllowKey]bool, stage ExecutionStage) []model.Finding {
+// `// loup:allow <RULE>` directives in changed files that did not match any finding,
+// attaching a safe deterministic line-removal TextEdit when the directive occupies its own line.
+func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte, matched map[inlineAllowKey]bool, stage ExecutionStage) []model.Finding {
 	sev := model.SevAdvisory
 	if stage == StageMergeQueue || stage == StageRelease {
 		sev = model.SevBlocker
@@ -230,6 +231,10 @@ func detectUnusedInlineAllows(pairs []FilePair, matched map[inlineAllowKey]bool,
 	for _, p := range pairs {
 		if p.Head == nil {
 			continue
+		}
+		normSrc := ""
+		if raw := headRawByPath[p.Path]; len(raw) > 0 {
+			normSrc = strings.ReplaceAll(string(raw), "\r\n", "\n")
 		}
 		for _, d := range p.Head.Directives {
 			if d.Kind != "allow" || d.Reason == "" {
@@ -246,9 +251,41 @@ func detectUnusedInlineAllows(pairs []FilePair, matched map[inlineAllowKey]bool,
 					Line:         d.Line,
 					Message:      fmt.Sprintf("Unused inline directive `// loup:allow %s` (no matching finding on line %d or %d)", d.RuleID, d.Line, d.Line+1),
 					FixHint:      "Remove the stale `// loup:allow` directive so suppressions stay clean.",
+					Fix:          buildRemoveCommentLineEdit(normSrc, d.Line),
 				})
 			}
 		}
 	}
 	return out
+}
+
+func buildRemoveCommentLineEdit(normSrc string, lineNum int) *model.TextEdit {
+	if normSrc == "" || lineNum <= 0 {
+		return nil
+	}
+	start := 0
+	cur := 1
+	for cur < lineNum && start < len(normSrc) {
+		nl := strings.IndexByte(normSrc[start:], '\n')
+		if nl < 0 {
+			return nil
+		}
+		start += nl + 1
+		cur++
+	}
+	end := len(normSrc)
+	hasNL := false
+	if nl := strings.IndexByte(normSrc[start:], '\n'); nl >= 0 {
+		end = start + nl
+		hasNL = true
+	}
+	trimmed := strings.TrimSpace(normSrc[start:end])
+	// Only auto-remove whole-line comment directives so inline trailing code on the same line is NEVER deleted!
+	if !(strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "--")) {
+		return nil
+	}
+	if hasNL {
+		end++
+	}
+	return &model.TextEdit{StartByte: start, EndByte: end, Replacement: ""}
 }

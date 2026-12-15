@@ -10,46 +10,50 @@ config:
 ---
 flowchart TD
     subgraph L_roots["Composition Roots"]
-        n1["other &#40;+7&#41;"]:::root
+        n1["cmd/loup"]:::root
     end
     subgraph L0["Layer 1"]
-        n2["internal/analytics"]
-        n3["internal/hooks"]
+        n2["internal/hooks"]
     end
     subgraph L1["Layer 2"]
-        n4["internal/docs"]
-        n5["internal/review"]
-        n6["internal/verify"]
-        n7["internal/view"]
+        n3["internal/docs"]
+        n4["internal/verify"]
+        n5["internal/view"]
+        n6["other &#40;+7&#41;"]
     end
     subgraph L2["Layer 3"]
-        n8["internal/config"]
-        n9["internal/docindex"]
-        n10["internal/gitrepo"]
-        n11["internal/rules"]
-        n12["internal/layout"]
+        n7["internal/docindex"]
+        n8["internal/gitrepo"]
+        n9["internal/layout"]
+        n10["internal/rules"]
+        n11["internal/analytics"]
     end
-    n6 --> n10
-    n4 --> n9
+    subgraph L3["Layer 4"]
+        n12["internal/config"]
+    end
+    n4 --> n8
     n6 --> n8
-    n5 --> n10
+    n3 --> n7
+    n4 --> n10
+    n5 --> n9
+    n6 --> n9
+    n6 --> n10
+    n4 --> n7
     n6 --> n11
     n7 --> n12
-    n4 --> n8
-    n4 --> n10
-    n3 --> n6
-    n6 --> n9
-    n6 --> n12
+    n3 --> n8
+    n2 --> n4
+    n4 --> n9
+    n6 --> n7
     n1 --> n2
-    n1 --> n3
     n1 --> n6
     n1 --> n4
-    n1 --> n7
+    n1 --> n3
     n1 --> n5
-    n1 --> n10
     n1 --> n8
     n1 --> n11
-    n1 --> n9
+    n1 --> n10
+    n1 --> n7
     n1 --> n12
     classDef root stroke:#0284c7,stroke-width:2px
 ```
@@ -60,24 +64,24 @@ _Shared foundation (fan-in >= 55%): `internal/astcore`, `internal/graph`, `inter
 | Domain | Files | Core Files (Top by PageRank) | Cross-Domain Deps |
 | :--- | :---: | :--- | :--- |
 | `internal/model` | 1 | `model.go` | — |
-| `internal/astcore` | 19 | `complexity.go`, `custom_lang.go`, `directives.go`, `extract_surface.go`, `go_parser.go`, +14 more | `internal/model` |
-| `internal/graph` | 9 | `cache.go`, `docs_attach.go`, `graph.go`, `leiden.go`, `manifests.go`, +4 more | `internal/astcore`, `internal/model` |
-| `internal/gitrepo` | 4 | `codeowners.go`, `fast_open.go`, `gitrepo.go`, `path.go` | — |
+| `internal/astcore` | 23 | `types.go`, `parser.go`, `cst_pool.go`, `minhash.go`, `complexity.go`, +18 more | `internal/model` |
+| `internal/graph` | 11 | `graph.go`, `docs_attach.go`, `symbol_edges.go`, `tests_pair.go`, `resolver_overlay.go`, +6 more | `internal/astcore`, `internal/model` |
+| `internal/gitrepo` | 4 | `gitrepo.go`, `codeowners.go`, `fast_open.go`, `path.go` | — |
 | `internal/config` | 1 | `config.go` | — |
-| `internal/docindex` | 7 | `bm25.go`, `cache.go`, `code_search.go`, `docindex.go`, `kb.go`, +2 more | `internal/astcore`, `internal/graph`, `internal/model` |
-| `internal/rules` | 4 | `arch_rules.go`, `astgrep.go`, `rules.go`, `struct_engine.go` | `internal/astcore`, `internal/graph`, `internal/model` |
-| `internal/analytics` | 7 | `cache.go`, `cochange.go`, `dashboard.go`, `hotspots.go`, `knowledge.go`, +2 more | `internal/astcore`, `internal/graph`, `internal/model` |
-| `internal/verify` | 24 | `anticheat.go`, `autofix.go`, `baseline.go`, `callgraph_check.go`, `doc_drift.go`, +19 more | `internal/astcore`, `internal/config`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/layout`, `internal/model`, `internal/rules` |
-| `internal/layout` | 5 | `bk.go`, `layout.go`, `ortho.go`, `scc.go`, `simplex.go` | — |
-| `internal/docs` | 6 | `audit.go`, `ctx.go`, `ctx_code_bm25.go`, `ctx_kb.go`, `docs.go`, +1 more | `internal/astcore`, `internal/config`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/model` |
-| `internal/view` | 4 | `ascii2d.go`, `d2.go`, `flow_diff.go`, `view.go` | `internal/graph`, `internal/layout`, `internal/model` |
-| `internal/hooks` | 7 | `autowrap_jit.go`, `hooks.go`, `install.go`, `lifecycle.go`, `loopbreaker.go`, +2 more | `internal/astcore`, `internal/config`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/model`, `internal/rules`, `internal/verify` |
-| `internal/review` | 4 | `behavioral.go`, `deltas_ast.go`, `review.go`, `sarif_github.go` | `internal/astcore`, `internal/gitrepo`, `internal/graph`, `internal/model` |
+| `internal/rules` | 5 | `rules.go`, `astgrep.go`, `struct_relational.go`, `struct_engine.go`, `arch_rules.go` | `internal/astcore`, `internal/graph`, `internal/model` |
+| `internal/docindex` | 10 | `memory.go`, `inverted_index.go`, `docindex.go`, `kb.go`, `memory_anchors.go`, +5 more | `internal/astcore`, `internal/config`, `internal/graph`, `internal/model` |
+| `internal/verify` | 31 | `anticheat.go`, `slop_guard.go`, `engine.go`, `stage.go`, `tamper.go`, +26 more | `internal/astcore`, `internal/config`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/layout`, `internal/model`, `internal/rules` |
+| `internal/analytics` | 7 | `runs.go`, `survival.go`, `cochange.go`, `cache.go`, `dashboard.go`, +2 more | `internal/astcore`, `internal/graph`, `internal/model` |
+| `internal/layout` | 5 | `layout.go`, `scc.go`, `bk.go`, `ortho.go`, `simplex.go` | — |
+| `internal/docs` | 8 | `docs.go`, `ctx.go`, `audit.go`, `skeleton.go`, `ctx_code_bm25.go`, +3 more | `internal/astcore`, `internal/config`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/model` |
+| `internal/view` | 4 | `view.go`, `flow_diff.go`, `ascii2d.go`, `d2.go` | `internal/astcore`, `internal/graph`, `internal/layout`, `internal/model` |
+| `internal/hooks` | 9 | `hooks.go`, `lifecycle.go`, `autowrap_jit.go`, `install.go`, `worktree_guard.go`, +4 more | `internal/astcore`, `internal/config`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/model`, `internal/rules`, `internal/verify` |
+| `internal/review` | 5 | `review.go`, `review_format.go`, `behavioral.go`, `sarif_github.go`, `deltas_ast.go` | `internal/astcore`, `internal/gitrepo`, `internal/graph`, `internal/model` |
 | `internal/worktree` | 2 | `manage.go`, `worktree.go` | `internal/gitrepo`, `internal/graph`, `internal/model`, `internal/rules` |
-| `internal/tune` | 3 | `apply_v2.go`, `day1_v3.go`, `tune.go` | `internal/analytics`, `internal/astcore`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/model`, `internal/rules` |
-| `internal/digest` | 5 | `adapters.go`, `cluster.go`, `compact_stream.go`, `digest.go`, `tee_filters.go` | `internal/model` |
-| `internal/setup` | 3 | `init.go`, `local_init.go`, `skill.go` | `internal/astcore`, `internal/config` |
-| `internal/mapgen` | 9 | `mapgen.go`, `mapgen_ir.go`, `template.go`, `app.js`, `drilldown.js`, +4 more | `internal/astcore`, `internal/config`, `internal/gitrepo`, `internal/graph`, `internal/layout`, `internal/model` |
-| `cmd/loup` | 18 | `args.go`, `browser_other.go`, `browser_windows.go`, `cmd_autofix.go`, `cmd_ci.go`, +13 more | `internal/analytics`, `internal/astcore`, `internal/config`, `internal/digest`, `internal/docindex`, `internal/docs`, `internal/gitrepo`, `internal/graph`, `internal/hooks`, `internal/mapgen`, `internal/model`, `internal/review`, `internal/rules`, `internal/setup`, `internal/tune`, `internal/verify`, `internal/view`, `internal/worktree` |
+| `internal/tune` | 3 | `tune.go`, `apply_v2.go`, `day1_v3.go` | `internal/analytics`, `internal/astcore`, `internal/docindex`, `internal/gitrepo`, `internal/graph`, `internal/model`, `internal/rules` |
+| `internal/digest` | 6 | `digest.go`, `tee_filters.go`, `adapters_extra.go`, `cluster.go`, `compact_stream.go`, +1 more | `internal/model` |
+| `internal/mapgen` | 10 | `mapgen.go`, `mapgen_ir.go`, `mapgen_subsystems.go`, `template.go`, `app.js`, +5 more | `internal/astcore`, `internal/config`, `internal/gitrepo`, `internal/graph`, `internal/layout`, `internal/model` |
+| `internal/setup` | 4 | `init.go`, `local_init.go`, `skill.go`, `doctor.go` | `internal/astcore`, `internal/config` |
+| `cmd/loup` | 22 | `main.go`, `cmd_wrap.go`, `cmd_kb.go`, `output.go`, `args.go`, +17 more | `internal/analytics`, `internal/astcore`, `internal/config`, `internal/digest`, `internal/docindex`, `internal/docs`, `internal/gitrepo`, `internal/graph`, `internal/hooks`, `internal/mapgen`, `internal/model`, `internal/review`, `internal/rules`, `internal/setup`, `internal/tune`, `internal/verify`, `internal/view`, `internal/worktree` |
 | `root` | 1 | `go.mod` | — |
 

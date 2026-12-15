@@ -23,13 +23,13 @@ func ComputeFileHealth(f *FileFacts) FileHealth {
 	score := 10.0
 	fh := FileHealth{}
 
-	// 1. Oversized file penalty (context-toxic > 500 / > 800 LOC)
+	// 1. Oversized file penalty (context-toxic > 500 / > 800 LOC; clean <=400 LOC gets 0 penalty)
 	if f.LineCount > 800 {
-		pen := min(2.2, 1.0+float64(f.LineCount-800)/600.0)
+		pen := min(2.4, 1.5+float64(f.LineCount-800)/500.0)
 		score -= pen
 		fh.Findings = append(fh.Findings, "oversized_file(>800 LOC)")
 	} else if f.LineCount > 500 {
-		score -= 0.4 + float64(f.LineCount-500)/1000.0
+		score -= 0.25 + float64(f.LineCount-500)/1200.0
 	}
 
 	// 2. Per-function structural biomarkers
@@ -44,42 +44,42 @@ func ComputeFileHealth(f *FileFacts) FileHealth {
 		if s.MaxNesting > fh.MaxNesting {
 			fh.MaxNesting = s.MaxNesting
 		}
-		// Brain Method: long (>80 LOC) AND complex (CC >= 18 or branches >= 12)
-		if s.LineCount > 80 && (s.CognitiveComplexity >= 18 || s.BranchCount >= 12) {
+		// Brain Method: long (>100 LOC) AND genuinely complex (CC >= 22 or branches >= 15)
+		if s.LineCount > 100 && (s.CognitiveComplexity >= 22 || s.BranchCount >= 15) {
 			fh.BrainFunctions++
 		}
-		// Deep Nesting (>= 4 levels)
-		if s.MaxNesting >= 4 {
+		// Deep Nesting (>= 5 levels, or >= 4 with high CC >= 20)
+		if s.MaxNesting >= 5 || (s.MaxNesting >= 4 && s.CognitiveComplexity >= 20) {
 			fh.DeepNestFuncs++
 		}
-		// Excess Parameters (>= 6 params)
-		if s.ParamCount >= 6 {
+		// Excess Parameters (>= 7 params)
+		if s.ParamCount >= 7 {
 			fh.ExcessArgFuncs++
 		}
-		// Bumpy Road: moderate-high complexity concentrated in multiple functions
-		if s.CognitiveComplexity >= 15 {
+		// Bumpy Road: high complexity concentrated in multiple functions
+		if s.CognitiveComplexity >= 20 {
 			bumpyCount++
 		}
 	}
 
 	if fh.BrainFunctions > 0 {
-		score -= min(3.2, float64(fh.BrainFunctions)*1.1)
+		score -= min(2.4, float64(fh.BrainFunctions)*0.75)
 		fh.Findings = append(fh.Findings, "brain_method")
 	}
 	if fh.DeepNestFuncs > 0 {
-		score -= min(2.0, float64(fh.DeepNestFuncs)*0.55)
+		score -= min(1.5, float64(fh.DeepNestFuncs)*0.45)
 		fh.Findings = append(fh.Findings, "deep_nesting")
 	}
 	if fh.ExcessArgFuncs > 0 {
-		score -= min(1.0, float64(fh.ExcessArgFuncs)*0.25)
+		score -= min(0.7, float64(fh.ExcessArgFuncs)*0.20)
 		fh.Findings = append(fh.Findings, "excess_arguments")
 	}
 	if bumpyCount >= 3 {
-		score -= min(1.5, float64(bumpyCount-2)*0.35)
+		score -= min(1.2, float64(bumpyCount-2)*0.25)
 		fh.Findings = append(fh.Findings, "bumpy_road")
 	}
-	if fh.MaxComplexity >= 35 {
-		score -= min(1.5, float64(fh.MaxComplexity-30)/25.0)
+	if fh.MaxComplexity >= 40 {
+		score -= min(1.2, float64(fh.MaxComplexity-35)/30.0)
 	}
 
 	// Clamp to [1.0, 10.0] rounded to 1 decimal place

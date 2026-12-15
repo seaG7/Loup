@@ -37,8 +37,8 @@ var (
 )
 
 // CheckCloneReuseHints compares newly added/rewritten production functions (>=12 LOC)
-// against existing repository functions AND within-commit peers using an 8-band LSH index
-// (O(N+M), 99.97% recall at 0.80 Jaccard) and prints exact `Reuse existing helper path:line` hints.
+// against existing repository functions AND within-commit peers using a 16-band x 4-lane LSH index
+// over 64-lane MinHash signatures (O(N+M), 99.98% recall at 0.80 Jaccard).
 func CheckCloneReuseHints(pairs []FilePair, repoFiles []*astcore.FileFacts) []model.Finding {
 	type helperEntry struct {
 		path string
@@ -46,16 +46,20 @@ func CheckCloneReuseHints(pairs []FilePair, repoFiles []*astcore.FileFacts) []mo
 	}
 	type bandKey struct {
 		band uint8
-		a, b uint64
+		h    [4]uint32
 	}
 
 	var existing []helperEntry
 	lsh := make(map[bandKey][]int)
 	addEntry := func(p string, s *astcore.SymbolDecl) {
+		if s.BodySig == nil {
+			return
+		}
 		idx := len(existing)
 		existing = append(existing, helperEntry{path: p, sym: s})
-		for band := range 8 {
-			k := bandKey{band: uint8(band), a: s.BodySig[band*2], b: s.BodySig[band*2+1]}
+		for band := range 16 {
+			off := band * 4
+			k := bandKey{band: uint8(band), h: [4]uint32{s.BodySig[off], s.BodySig[off+1], s.BodySig[off+2], s.BodySig[off+3]}}
 			lsh[k] = append(lsh[k], idx)
 		}
 	}
@@ -101,12 +105,13 @@ func CheckCloneReuseHints(pairs []FilePair, repoFiles []*astcore.FileFacts) []mo
 				}
 			}
 
-			// O(1) LSH candidate lookup across 8 bands x 2 lanes!
+			// O(1) LSH candidate lookup across 16 bands x 4 lanes!
 			checked := make(map[int]bool)
 			bestSim := 0.0
 			var best helperEntry
-			for band := range 8 {
-				k := bandKey{band: uint8(band), a: hs.BodySig[band*2], b: hs.BodySig[band*2+1]}
+			for band := range 16 {
+				off := band * 4
+				k := bandKey{band: uint8(band), h: [4]uint32{hs.BodySig[off], hs.BodySig[off+1], hs.BodySig[off+2], hs.BodySig[off+3]}}
 				for _, idx := range lsh[k] {
 					if checked[idx] {
 						continue
@@ -163,7 +168,7 @@ func CheckCloneReuseHints(pairs []FilePair, repoFiles []*astcore.FileFacts) []mo
 }
 
 func isCloneCandidateSym(s *astcore.SymbolDecl) bool {
-	if s == nil || s.LineCount < 12 || !s.HasBodySig {
+	if s == nil || s.LineCount < 12 || !s.HasBodySig || s.BodySig == nil {
 		return false
 	}
 	switch s.Kind {
@@ -179,12 +184,16 @@ func isCloneCandidateSym(s *astcore.SymbolDecl) bool {
 func CheckSilentFallbacks(path string, baseSrc, headSrc []byte) []model.Finding {
 	headStr := strings.ReplaceAll(string(headSrc), "\r\n", "\n")
 	baseStr := strings.ReplaceAll(string(baseSrc), "\r\n", "\n")
-	return checkSilentFallbacksWithAdded(path, headStr, diffAddedLines(baseStr, headStr))
+	return checkSilentFallbacksWithContext(path, headStr, diffAddedLines(baseStr, headStr), diffRemovedHeadLines(baseStr, headStr), nil)
 }
 
 func checkSilentFallbacksWithAdded(path, headStr string, added map[int]string) []model.Finding {
+	return checkSilentFallbacksWithContext(path, headStr, added, nil, nil)
+}
+
+func checkSilentFallbacksWithContext(path, headStr string, added map[int]string, removed map[int]bool, sharedCST *astcore.ParsedCST) []model.Finding {
 	path = filepath.ToSlash(path)
-	if astcore.IsTestFile(path) || astcore.IsTestHelperFile(path) || isDocOrConfigPath(path) || len(added) == 0 {
+	if astcore.IsTestFile(path) || astcore.IsTestHelperFile(path) || isDocOrConfigPath(path) || (len(added) == 0 && len(removed) == 0) {
 		return nil
 	}
 
@@ -204,7 +213,7 @@ func checkSilentFallbacksWithAdded(path, headStr string, added map[int]string) [
 
 	// Primary engine: AST/CST silent-error detection across Go (go/ast) and TS/JS/Py/Rust/Java/C#/Kotlin/PHP/Ruby/Swift (gotreesitter CST)!
 	astHandled := false
-	if astFindings, ok := checkSilentErrorFallbackAST(path, headStr, added); ok {
+	if astFindings, ok := checkSilentErrorFallbackAST(path, headStr, added, removed, sharedCST); ok {
 		astHandled = true
 		for _, af := range astFindings {
 			if !seenLine[af.Line] {
@@ -377,6 +386,83 @@ func diffAddedLines(baseStr, headStr string) map[int]string {
 			out[pre+j+1] = hMid[j]
 		}
 		j++
+	}
+	return out
+}
+
+// diffRemovedHeadLines returns 1-based head line numbers immediately adjacent to deleted base lines,
+// so gutting an existing `catch (e) { log(e); throw e; }` body into `catch (e) {}` without touching
+// the header line is still caught as a diff-touched silent error swallow!
+func diffRemovedHeadLines(baseStr, headStr string) map[int]bool {
+	if baseStr == "" || headStr == "" {
+		return nil
+	}
+	baseLines := strings.Split(baseStr, "\n")
+	headLines := strings.Split(headStr, "\n")
+	pre := 0
+	for pre < len(baseLines) && pre < len(headLines) && baseLines[pre] == headLines[pre] {
+		pre++
+	}
+	bEnd := len(baseLines)
+	hEnd := len(headLines)
+	for bEnd > pre && hEnd > pre && baseLines[bEnd-1] == headLines[hEnd-1] {
+		bEnd--
+		hEnd--
+	}
+	if pre == bEnd {
+		return nil
+	}
+	bMid := baseLines[pre:bEnd]
+	hMid := headLines[pre:hEnd]
+	out := make(map[int]bool)
+	markNear := func(headIdx int) {
+		if headIdx >= 1 && headIdx <= len(headLines) {
+			out[headIdx] = true
+		}
+		if headIdx+1 <= len(headLines) {
+			out[headIdx+1] = true
+		}
+	}
+	if len(bMid)*len(hMid) > 4_000_000 {
+		markNear(pre)
+		markNear(hEnd)
+		return out
+	}
+	m, n := len(bMid), len(hMid)
+	dp := make([][]int, m+1)
+	for i := range m + 1 {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if bMid[i] == hMid[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+	i, j := 0, 0
+	for i < m && j < n {
+		if bMid[i] == hMid[j] {
+			i++
+			j++
+		} else if dp[i+1][j] >= dp[i][j+1] {
+			if strings.TrimSpace(bMid[i]) != "" {
+				markNear(pre + j)
+			}
+			i++
+		} else {
+			j++
+		}
+	}
+	for i < m {
+		if strings.TrimSpace(bMid[i]) != "" {
+			markNear(pre + j)
+		}
+		i++
 	}
 	return out
 }

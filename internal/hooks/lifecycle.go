@@ -25,7 +25,7 @@ import (
 
 const (
 	jitIndexFileName     = "jit-index.json"
-	maxJITIndexJSONBytes = 20 * 1024 // Hard <20 KiB budget for <1ms PreToolUse lookup!
+	maxJITIndexJSONBytes = 256 * 1024 // Bounded 256 KiB budget for <2ms PreToolUse lookup across 1k+ file repos!
 	compactSnapshotTTL   = 24 * time.Hour
 	maxRestoreChars      = 1150 // <= ~300 tokens on SessionStart restore
 )
@@ -160,6 +160,8 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 	if rs := []rune(txt); len(rs) > maxRestoreChars {
 		txt = string(rs[:maxRestoreChars-3]) + "..."
 	}
+	// Consume snapshot once so stale pre-compaction state never replays on unrelated fresh sessions!
+	_ = os.Remove(snapPath)
 	return Decision{
 		Blocked:           false,
 		StdoutJSON:        buildHookAdditionalContextJSON("SessionStart", txt),
@@ -177,7 +179,12 @@ func HandleSubagentStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 	if err != nil || len(changes) == 0 {
 		return Decision{} // Read-only subagent with 0 edits -> instant 0-cost allow!
 	}
-	return HandleStopWithKB(ctx, repo, cfg, parser, nil, nil, nil, changes, ev)
+	cachedFiles := loadBoundedPostFacts(repo, parser, "")
+	var g *graph.Graph
+	if len(cachedFiles) > 0 {
+		g = graph.Build(repo.TopLevel, cachedFiles)
+	}
+	return HandleStopWithKB(ctx, repo, cfg, parser, g, cachedFiles, nil, changes, ev)
 }
 
 // JITIndexEntry is a precomputed per-file summary stored in `<cacheDir>/jit-index.json` (<20 KiB total)
@@ -204,6 +211,7 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		f     *astcore.FileFacts
 		score float64
 		deps  []string
+		hub   bool
 		tests []string
 		h     float64
 	}
@@ -212,16 +220,34 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		if f == nil || astcore.IsTestFile(f.Path) {
 			continue
 		}
-		var deps []string
+		var importDeps []string
 		if fid, ok := g.FileNodeID(f.Path); ok {
 			for _, e := range g.InEdges(fid, model.EdgeImports) {
 				if df := g.Nodes[e.From].File; df != "" && !astcore.IsTestFile(df) {
-					deps = append(deps, df)
+					importDeps = append(importDeps, df)
 				}
 			}
 		}
-		slices.Sort(deps)
-		deps = slices.Compact(deps)
+		slices.Sort(importDeps)
+		importDeps = slices.Compact(importDeps)
+
+		// Use symbol-verified callers for Hub status in Go (package-level EdgeImports fans out to every file in the pkg!),
+		// while keeping EdgeImports fallback for Dependents when symbol refs are sparse.
+		var symDeps []string
+		for _, caller := range g.SymbolBlastRadius([]string{f.Path}, 1) {
+			if caller != f.Path && !astcore.IsTestFile(caller) {
+				symDeps = append(symDeps, caller)
+			}
+		}
+		deps := symDeps
+		if len(deps) == 0 {
+			deps = importDeps
+		}
+		isHub := len(symDeps) >= 3
+		if len(symDeps) == 0 && f.Lang != astcore.LangGo {
+			isHub = len(importDeps) >= 3
+		}
+
 		fh := astcore.ComputeFileHealth(f)
 		// Only index non-trivial files (hubs, files with dependents, or low health) to stay compact!
 		if len(deps) == 0 && fh.Score >= 8.0 {
@@ -236,7 +262,7 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		}
 		cands = append(cands, cand{
 			f: f, score: cent[f.Path] + float64(len(deps))*0.1 + (10.0-fh.Score)*0.05,
-			deps: deps, tests: paired, h: fh.Score,
+			deps: deps, hub: isHub, tests: paired, h: fh.Score,
 		})
 	}
 	slices.SortFunc(cands, func(a, b cand) int {
@@ -248,12 +274,12 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 
 	idx := jitIndexFile{
 		UpdatedAt: time.Now().UTC(),
-		Entries:   make(map[string]JITIndexEntry, min(len(cands), 120)),
+		Entries:   make(map[string]JITIndexEntry, min(len(cands), 500)),
 	}
 	approxBytes := 64
 	for _, c := range cands {
 		ent := JITIndexEntry{
-			Hub:         len(c.deps) >= 3,
+			Hub:         c.hub,
 			Dependents:  c.deps,
 			PairedTests: c.tests,
 			Health:      c.h,

@@ -23,7 +23,7 @@ const (
 	MemoryJSONLRelPath = ".loup/memory.jsonl"
 	MemoryMDRelPath    = ".loup/memory.md"
 	MaxMemoryRecords   = 500
-	MaxMemoryRunes     = 240
+	MaxMemoryRunes     = 480
 )
 
 var (
@@ -69,6 +69,9 @@ func ParseMemoryJSONL(raw []byte) []model.MemoryRecord {
 		}
 		if rec.ID == "" {
 			rec.ID = MemoryRecordID(rec.Scope, rec.Text)
+		}
+		if len(rec.Anchors) > 0 {
+			rec.Anchors = SanitizeMemoryAnchors(rec.Anchors)
 		}
 		out = append(out, rec)
 	}
@@ -140,6 +143,13 @@ func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRe
 			return model.MemoryRecord{}, false, errors.New("rejected unsafe control/unicode runes in memory tags")
 		}
 		rec.Tags[i] = SanitizeMemoryText(tag)
+	}
+	if len(rec.Anchors) > 0 {
+		cleanAnchors, aErr := ValidateMemoryAnchors(rec.Anchors)
+		if aErr != nil {
+			return model.MemoryRecord{}, false, aErr
+		}
+		rec.Anchors = cleanAnchors
 	}
 	rec.Scope = NormalizeMemoryScope(rec.Scope)
 	rec.Text = SanitizeMemoryText(rec.Text)

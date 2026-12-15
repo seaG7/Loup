@@ -22,6 +22,7 @@ type analyticsCacheDisk struct {
 	HeadSHA       string                     `json:"head_sha"`
 	Survival      map[string]*SurvivalReport `json:"survival,omitempty"`
 	Changesets    map[int][]Changeset        `json:"changesets,omitempty"`
+	HotspotScores map[string]float64         `json:"hotspot_scores,omitempty"`
 }
 
 func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
@@ -54,6 +55,9 @@ func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
 	}
 	// Atomic merge-on-write: re-read existing disk cache for the same HeadSHA so concurrent processes never drop each other's entries!
 	if cur := loadAnalyticsCache(cacheDir, disk.HeadSHA); cur != nil {
+		if len(disk.HotspotScores) == 0 && len(cur.HotspotScores) > 0 {
+			disk.HotspotScores = cur.HotspotScores
+		}
 		for k, v := range cur.Survival {
 			if _, exists := disk.Survival[k]; !exists {
 				disk.Survival[k] = v
@@ -185,6 +189,27 @@ func ComputeStructuralEntropyCached(ctx context.Context, repoRoot, cacheDir, hea
 		rep.InsufficientHist = insuff
 	}
 	return rep, nil
+}
+
+// LoadCachedHotspotScores reads cached per-file hotspot scores at 0ms (zero git-log spawns).
+func LoadCachedHotspotScores(cacheDir, headSHA string) map[string]float64 {
+	disk := loadAnalyticsCache(cacheDir, headSHA)
+	if disk == nil || len(disk.HotspotScores) == 0 {
+		return nil
+	}
+	return disk.HotspotScores
+}
+
+// SaveCachedHotspotScores persists per-file hotspot scores for instant reuse by `loup check`.
+func SaveCachedHotspotScores(cacheDir, headSHA string, scores map[string]float64) {
+	if cacheDir == "" || headSHA == "" || len(scores) == 0 {
+		return
+	}
+	saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
+		SchemaVersion: 1,
+		HeadSHA:       headSHA,
+		HotspotScores: scores,
+	})
 }
 
 // LoadCachedHotspots reads strictly from `<cacheDir>/analytics-cache.json` (ZERO git-log spawn!)

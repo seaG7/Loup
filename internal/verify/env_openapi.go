@@ -77,14 +77,18 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 		}
 	}
 
+	missingByEnvFile := make(map[string][]string)
+	envMetaByFile := make(map[string]cachedEnvTemplate)
 	for _, p := range pairs {
 		if astcore.IsTestFile(p.Path) || astcore.IsTestHelperFile(p.Path) {
 			continue
 		}
-		envFile, envKeys := resolveNearestEnvTemplate(ctx, repo, headRef, treeSet, p.Path, envCache)
+		envMeta := resolveNearestEnvTemplate(ctx, repo, headRef, treeSet, p.Path, envCache)
+		envFile, envKeys := envMeta.file, envMeta.keys
 		if envFile == "" {
 			continue
 		}
+		envMetaByFile[envFile] = envMeta
 		baseEnv := make(map[string]bool)
 		if p.Base != nil {
 			for _, k := range p.Base.EnvKeys {
@@ -101,6 +105,7 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 			if baseEnv[k] || isStandardSystemEnv(k) || envKeys[k] {
 				continue
 			}
+			missingByEnvFile[envFile] = append(missingByEnvFile[envFile], k)
 			findings = append(findings, model.Finding{
 				RuleID:   "ENV_VAR_UNDOCUMENTED",
 				Category: "doc-integrity",
@@ -124,6 +129,38 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 				Message:  fmt.Sprintf("Removed env var %q from %s is still listed in %s", k, p.Path, envFile),
 				FixHint:  fmt.Sprintf("Remove obsolete %s entry from %s if no longer used.", k, envFile),
 			})
+		}
+	}
+	// Attach one clean combined pure-insertion TextEdit per env template file (zero overlapping spans!).
+	attachedEnvFix := make(map[string]bool)
+	for i := range findings {
+		if findings[i].RuleID != "ENV_VAR_UNDOCUMENTED" {
+			continue
+		}
+		for envFile, keys := range missingByEnvFile {
+			if attachedEnvFix[envFile] || len(keys) == 0 || !strings.Contains(findings[i].Message, envFile) {
+				continue
+			}
+			meta := envMetaByFile[envFile]
+			slices.Sort(keys)
+			keys = slices.Compact(keys)
+			var ins strings.Builder
+			if meta.normLen > 0 && !meta.endsWithNL {
+				ins.WriteByte('\n')
+			}
+			for _, k := range keys {
+				ins.WriteString(k)
+				ins.WriteString("=\n")
+			}
+			findings[i].Fix = &model.TextEdit{
+				File:        envFile,
+				StartByte:   meta.normLen,
+				EndByte:     meta.normLen,
+				Replacement: ins.String(),
+				RuleID:      "ENV_VAR_UNDOCUMENTED",
+			}
+			attachedEnvFix[envFile] = true
+			break
 		}
 	}
 
@@ -198,8 +235,10 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 }
 
 type cachedEnvTemplate struct {
-	file string
-	keys map[string]bool
+	file       string
+	keys       map[string]bool
+	normLen    int
+	endsWithNL bool
 }
 
 type cachedOpenAPISpec struct {
@@ -227,24 +266,24 @@ func ancestorDirs(relPath string) []string {
 	}
 }
 
-func resolveNearestEnvTemplate(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, filePath string, cache map[string]cachedEnvTemplate) (string, map[string]bool) {
+func resolveNearestEnvTemplate(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, filePath string, cache map[string]cachedEnvTemplate) cachedEnvTemplate {
 	for _, dir := range ancestorDirs(filePath) {
 		if c, ok := cache[dir]; ok {
 			if c.file != "" {
-				return c.file, c.keys
+				return c
 			}
 			continue
 		}
-		f, ks := loadEnvTemplateInDir(ctx, repo, headRef, treeSet, dir)
-		cache[dir] = cachedEnvTemplate{file: f, keys: ks}
-		if f != "" {
-			return f, ks
+		c := loadEnvTemplateInDir(ctx, repo, headRef, treeSet, dir)
+		cache[dir] = c
+		if c.file != "" {
+			return c
 		}
 	}
-	return "", nil
+	return cachedEnvTemplate{}
 }
 
-func loadEnvTemplateInDir(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, dir string) (string, map[string]bool) {
+func loadEnvTemplateInDir(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, dir string) cachedEnvTemplate {
 	for _, name := range envTemplateFiles {
 		cand := name
 		if dir != "" {
@@ -263,8 +302,9 @@ func loadEnvTemplateInDir(ctx context.Context, repo *gitrepo.Repo, headRef strin
 		if err != nil || len(raw) == 0 {
 			continue
 		}
+		norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
 		keys := make(map[string]bool)
-		for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		for line := range strings.SplitSeq(norm, "\n") {
 			t := strings.TrimSpace(line)
 			if t == "" || strings.HasPrefix(t, "#") {
 				continue
@@ -277,9 +317,14 @@ func loadEnvTemplateInDir(ctx context.Context, repo *gitrepo.Repo, headRef strin
 				}
 			}
 		}
-		return filepath.ToSlash(cand), keys
+		return cachedEnvTemplate{
+			file:       filepath.ToSlash(cand),
+			keys:       keys,
+			normLen:    len(norm),
+			endsWithNL: strings.HasSuffix(norm, "\n"),
+		}
 	}
-	return "", nil
+	return cachedEnvTemplate{}
 }
 
 func resolveNearestOpenAPISpec(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, filePath string, cache map[string]cachedOpenAPISpec) (string, map[string]bool, map[string]map[string]bool, map[string]bool) {
@@ -537,9 +582,28 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 		return nil
 	}
 
+	// Build yaml.Node line index on headSrc (and baseSrc) for exact 1-based line reporting!
+	headLines := indexOpenAPIPathLines(headSrc)
+	baseLines := indexOpenAPIPathLines(baseSrc)
+	lineFor := func(pathKey, meth string) int {
+		if ln := headLines[pathKey+"\x00"+meth]; ln > 0 {
+			return ln
+		}
+		if ln := headLines[pathKey]; ln > 0 {
+			return ln
+		}
+		if ln := baseLines[pathKey+"\x00"+meth]; ln > 0 {
+			return ln
+		}
+		if ln := baseLines[pathKey]; ln > 0 {
+			return ln
+		}
+		return 1
+	}
+
 	headByNorm := make(map[string]map[string]any, len(headPaths))
 	for hp, hv := range headPaths {
-		if hm, ok := hv.(map[string]any); ok {
+		if hm, ok := resolveOpenAPILocalRef(headDoc, hv).(map[string]any); ok {
 			headByNorm[normalizeRoutePath(hp)] = hm
 		}
 	}
@@ -552,8 +616,8 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 	slices.Sort(keys)
 
 	for _, p := range keys {
-		bItem, _ := basePaths[p].(map[string]any)
-		hItem, exists := headPaths[p].(map[string]any)
+		bItem, _ := resolveOpenAPILocalRef(baseDoc, basePaths[p]).(map[string]any)
+		hItem, exists := resolveOpenAPILocalRef(headDoc, headPaths[p]).(map[string]any)
 		if !exists {
 			// Allow path-parameter renames (`/users/{id}` -> `/users/{userId}`) without false breaking change!
 			hItem, exists = headByNorm[normalizeRoutePath(p)]
@@ -564,33 +628,33 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 				Category: "prod-integrity",
 				Severity: model.SevBlocker,
 				File:     relPath,
-				Line:     1,
+				Line:     lineFor(p, ""),
 				Message:  fmt.Sprintf("Breaking OpenAPI change: endpoint path %q removed from %s", p, relPath),
 				FixHint:  "Deprecate the endpoint instead of removing it, or bump the API version.",
 			})
 			continue
 		}
 		for _, meth := range []string{"get", "post", "put", "delete", "patch", "head", "options"} {
-			bOp, bOK := bItem[meth].(map[string]any)
+			bOp, bOK := resolveOpenAPILocalRef(baseDoc, bItem[meth]).(map[string]any)
 			if !bOK {
 				continue
 			}
-			hOp, hOK := hItem[meth].(map[string]any)
+			hOp, hOK := resolveOpenAPILocalRef(headDoc, hItem[meth]).(map[string]any)
 			if !hOK {
 				findings = append(findings, model.Finding{
 					RuleID:   "OPENAPI_BREAKING_CHANGE",
 					Category: "prod-integrity",
 					Severity: model.SevBlocker,
 					File:     relPath,
-					Line:     1,
+					Line:     lineFor(p, meth),
 					Message:  fmt.Sprintf("Breaking OpenAPI change: %s %s removed from %s", strings.ToUpper(meth), p, relPath),
 					FixHint:  "Mark the operation deprecated instead of deleting it in-place.",
 				})
 				continue
 			}
-			// Check newly added required parameters on existing operation (deterministically sorted!)
-			bReq := extractOpenAPIRequiredParams(bOp)
-			hReq := extractOpenAPIRequiredParams(hOp)
+			// Check newly added required parameters on existing operation (resolving local `#/components/...` $refs!)
+			bReq := extractOpenAPIRequiredParams(baseDoc, bOp)
+			hReq := extractOpenAPIRequiredParams(headDoc, hOp)
 			var hReqNames []string
 			for paramName := range hReq {
 				hReqNames = append(hReqNames, paramName)
@@ -603,7 +667,7 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 						Category: "prod-integrity",
 						Severity: model.SevBlocker,
 						File:     relPath,
-						Line:     1,
+						Line:     lineFor(p, meth),
 						Message:  fmt.Sprintf("Breaking OpenAPI change: new required parameter %q added to %s %s", paramName, strings.ToUpper(meth), p),
 						FixHint:  "Make the new parameter optional with a safe default value to avoid breaking existing API clients.",
 					})
@@ -614,14 +678,75 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 	return findings
 }
 
-func extractOpenAPIRequiredParams(op map[string]any) map[string]bool {
+func resolveOpenAPILocalRef(doc map[string]any, v any) any {
+	for range 4 {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return v
+		}
+		ref, ok := m["$ref"].(string)
+		if !ok || !strings.HasPrefix(ref, "#/") {
+			return v
+		}
+		parts := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
+		var cur any = doc
+		for _, part := range parts {
+			part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+			cm, ok := cur.(map[string]any)
+			if !ok {
+				return v
+			}
+			cur, ok = cm[part]
+			if !ok {
+				return v
+			}
+		}
+		v = cur
+	}
+	return v
+}
+
+func indexOpenAPIPathLines(raw []byte) map[string]int {
+	lines := make(map[string]int)
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil || len(root.Content) == 0 {
+		return lines
+	}
+	docNode := root.Content[0]
+	if docNode.Kind != yaml.MappingNode {
+		return lines
+	}
+	for i := 0; i+1 < len(docNode.Content); i += 2 {
+		if docNode.Content[i].Value != "paths" {
+			continue
+		}
+		pathsNode := docNode.Content[i+1]
+		if pathsNode.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(pathsNode.Content); j += 2 {
+			pk := pathsNode.Content[j].Value
+			lines[pk] = pathsNode.Content[j].Line
+			itemNode := pathsNode.Content[j+1]
+			if itemNode.Kind == yaml.MappingNode {
+				for k := 0; k+1 < len(itemNode.Content); k += 2 {
+					mk := strings.ToLower(itemNode.Content[k].Value)
+					lines[pk+"\x00"+mk] = itemNode.Content[k].Line
+				}
+			}
+		}
+	}
+	return lines
+}
+
+func extractOpenAPIRequiredParams(doc map[string]any, op map[string]any) map[string]bool {
 	out := make(map[string]bool)
 	params, ok := op["parameters"].([]any)
 	if !ok {
 		return out
 	}
 	for _, rawP := range params {
-		pm, ok := rawP.(map[string]any)
+		pm, ok := resolveOpenAPILocalRef(doc, rawP).(map[string]any)
 		if !ok {
 			continue
 		}

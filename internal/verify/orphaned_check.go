@@ -79,13 +79,17 @@ func checkOrphanedInternalExports(ctx context.Context, repo *gitrepo.Repo, repoR
 	var findings []model.Finding
 	for _, p := range pairs {
 		normPath := strings.ReplaceAll(filepath.ToSlash(p.Path), `\`, "/")
-		if p.Head == nil || !strings.HasSuffix(strings.ToLower(normPath), ".go") {
+		if p.Head == nil {
+			continue
+		}
+		lowExt := strings.ToLower(path.Ext(normPath))
+		if lowExt != ".go" && lowExt != ".py" && lowExt != ".rs" && lowExt != ".java" && lowExt != ".ts" && lowExt != ".tsx" {
 			continue
 		}
 		if astcore.IsTestFile(normPath) || astcore.IsTestHelperFile(normPath) {
 			continue
 		}
-		if !strings.HasPrefix(normPath, "internal/") && !strings.Contains(normPath, "/internal/") {
+		if !strings.HasPrefix(normPath, "internal/") && !strings.Contains(normPath, "/internal/") && !strings.Contains(normPath, "/_internal/") {
 			continue
 		}
 
@@ -415,18 +419,18 @@ func isOrphanedFileExempt(norm string, ff *astcore.FileFacts) bool {
 }
 
 // checkDeprecatedSymbolUsage flags newly added AST references targeting `Deprecated == true` symbols
-// across the repository (strictly AdvisoryOnly: true).
-func checkDeprecatedSymbolUsage(pairs []FilePair, headFiles []*astcore.FileFacts) []model.Finding {
-	depSyms := make(map[string]string) // symName -> defining file
+// strictly scoped to resolved imports or same-package definitions (preventing bare leaf-name FPs!).
+func checkDeprecatedSymbolUsage(pairs []FilePair, headFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
+	depSyms := make(map[string][]string) // symName -> defining file(s)
 	for _, f := range headFiles {
 		if f == nil || astcore.IsTestFile(f.Path) {
 			continue
 		}
 		for _, s := range f.Symbols {
 			if s.Exported && s.Deprecated {
-				depSyms[s.Name] = f.Path
+				depSyms[s.Name] = append(depSyms[s.Name], f.Path)
 				if _, leaf, ok := strings.Cut(s.Name, "."); ok && leaf != "" {
-					depSyms[leaf] = f.Path
+					depSyms[leaf] = append(depSyms[leaf], f.Path)
 				}
 			}
 		}
@@ -440,6 +444,14 @@ func checkDeprecatedSymbolUsage(pairs []FilePair, headFiles []*astcore.FileFacts
 		if p.Head == nil || astcore.IsTestFile(p.Path) {
 			continue
 		}
+		// Build reachable defining-file set: direct imports (from graph) + same package directory.
+		reachable := make(map[string]bool)
+		if headGraph != nil {
+			for _, dep := range headGraph.DirectDependencies(p.Path) {
+				reachable[filepath.ToSlash(dep)] = true
+			}
+		}
+		pDir := path.Dir(filepath.ToSlash(p.Path))
 		baseRefs := make(map[string]int)
 		if p.Base != nil {
 			for _, r := range p.Base.Refs {
@@ -448,8 +460,22 @@ func checkDeprecatedSymbolUsage(pairs []FilePair, headFiles []*astcore.FileFacts
 		}
 		reported := make(map[string]bool)
 		for _, r := range p.Head.Refs {
-			defFile, isDep := depSyms[r.Name]
-			if !isDep || defFile == p.Path {
+			defFiles := depSyms[r.Name]
+			if len(defFiles) == 0 {
+				continue
+			}
+			matchedDef := ""
+			for _, df := range defFiles {
+				normDF := filepath.ToSlash(df)
+				if normDF == filepath.ToSlash(p.Path) {
+					continue
+				}
+				if reachable[normDF] || path.Dir(normDF) == pDir {
+					matchedDef = normDF
+					break
+				}
+			}
+			if matchedDef == "" {
 				continue
 			}
 			if baseRefs[r.Name] > 0 {
@@ -467,7 +493,7 @@ func checkDeprecatedSymbolUsage(pairs []FilePair, headFiles []*astcore.FileFacts
 				AdvisoryOnly: true,
 				File:         p.Path,
 				Line:         max(1, r.Line),
-				Message:      fmt.Sprintf("Newly added reference to deprecated symbol `%s` (defined in %s)", r.Name, defFile),
+				Message:      fmt.Sprintf("Newly added reference to deprecated symbol `%s` (defined in %s)", r.Name, matchedDef),
 				FixHint:      "Migrate to the replacement API documented on the deprecated symbol.",
 			})
 		}

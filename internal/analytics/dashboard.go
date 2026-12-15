@@ -207,13 +207,9 @@ func (r *FullReport) RenderMarkdown() string {
 	}
 
 	b.WriteString("| Metric | Value | Trend / Sparkline | Notes |\n| :--- | :---: | :---: | :--- |\n")
-	if r.Survival != nil {
-		note := fmt.Sprintf("%d commits scanned (bulk/bot filtered)", r.Survival.CommitsScanned)
-		if r.Survival.InsufficientHistory {
-			note = fmt.Sprintf("insufficient_history (%d commits; need >=50)", r.Survival.CommitsScanned)
-		}
-		fmt.Fprintf(&b, "| 14-Day Rework Rate | **%.1f%%** | %s | %s |\n",
-			r.Survival.OverallReworkRate*100, reworkSpark, note)
+	if r.Survival != nil && !r.Survival.InsufficientHistory {
+		fmt.Fprintf(&b, "| 14-Day Rework Rate | **%.1f%%** | %s | %d commits scanned (bulk/bot filtered) |\n",
+			r.Survival.OverallReworkRate*100, reworkSpark, r.Survival.CommitsScanned)
 	}
 	if r.Entropy != nil {
 		fmt.Fprintf(&b, "| AST Clone Ratio (Type-2/3) | **%.1f%%** | — | %d/%d functions >=10 LOC |\n",
@@ -226,14 +222,22 @@ func (r *FullReport) RenderMarkdown() string {
 		if len(r.Runs.RecentPassSeries) >= 2 {
 			runSpark = "`" + Sparkline(r.Runs.RecentPassSeries) + "`"
 		}
-		fmt.Fprintf(&b, "| CI First-Green Rate | **%.1f%%** | %s | %d recorded runs (avg %.2f fail cycles) |\n",
-			r.Runs.FirstGreenRate*100, runSpark, r.Runs.TotalRuns, r.Runs.AvgFailToGreenCycles)
-		fmt.Fprintf(&b, "| Digest 1-Shot Fix Rate | **%.1f%%** | — | %d/%d post-digest commits fixed |\n",
-			r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
-		fmt.Fprintf(&b, "| Estimated Tokens Saved | **~%d** | — | Compressed via `loup wrap` / `loup digest` |\n",
-			r.Runs.TotalTokensSaved)
-		fmt.Fprintf(&b, "| Pre-CI Blocker Catches | **%d** | — | Blocked locally by `loup hook` / `loup check` before push |\n",
-			r.Runs.PreCICatches)
+		if r.Runs.TotalRuns > 0 {
+			fmt.Fprintf(&b, "| CI First-Green Rate | **%.1f%%** | %s | %d recorded runs (avg %.2f fail cycles) |\n",
+				r.Runs.FirstGreenRate*100, runSpark, r.Runs.TotalRuns, r.Runs.AvgFailToGreenCycles)
+		}
+		if r.Runs.DigestRuns > 0 {
+			fmt.Fprintf(&b, "| Digest 1-Shot Fix Rate | **%.1f%%** | — | %d/%d post-digest commits fixed |\n",
+				r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns)
+		}
+		if r.Runs.TotalTokensSaved > 0 {
+			fmt.Fprintf(&b, "| Estimated Tokens Saved | **~%d** | — | Compressed via `loup wrap` / `loup digest` |\n",
+				r.Runs.TotalTokensSaved)
+		}
+		if r.Runs.PreCICatches > 0 {
+			fmt.Fprintf(&b, "| Pre-CI Blocker Catches | **%d** | — | Blocked locally by `loup hook` / `loup check` before push |\n",
+				r.Runs.PreCICatches)
+		}
 		if r.Runs.LoopBreaks > 0 {
 			fmt.Fprintf(&b, "| Hook Retry Loop-Breaks | **%d** | — | 3-strike retry escalations caught by hook loop-breaker |\n",
 				r.Runs.LoopBreaks)

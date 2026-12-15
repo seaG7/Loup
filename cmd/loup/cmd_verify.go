@@ -37,7 +37,12 @@ func cmdCheck(ctx context.Context, args []string) int {
 	mutateJobs := fs.Int("mutate-jobs", 0, "Parallel workers for mutation schemata (0=auto, 1=serial)")
 	fixFlag := fs.Bool("fix", false, "Apply safe deterministic autofixes from BaseRef structural rules (local working tree only)")
 	fixTestsFlag := fs.Bool("fix-tests", false, "Allow --fix to modify test files (default: denied)")
+	fixExternalFlag := fs.Bool("fix-external", false, "Allow --fix to apply single-file external SARIF fixes[] (local working tree only)")
 	dryRunFlag := fs.Bool("dry-run", false, "Preview --fix edits without modifying files on disk")
+	var ingestFlags stringSliceFlag
+	fs.Var(&ingestFlags, "ingest", "Ingest external scanner report (<format>:<path> or <path>, repeatable)")
+	ingestScope := fs.String("ingest-scope", "diff", "External finding scope: diff | file | repo")
+	adaptersFlag := fs.Bool("adapters", false, "Execute BaseRef-trusted [[adapters]] commands (opt-in; also via LOUP_ALLOW_ADAPTERS=1)")
 	reviewFlag := fs.Bool("review", false, "Also render the deterministic commit review packet in one pass")
 	advisoriesFlag := fs.Bool("advisories", false, "Expand full advisory list instead of 1-line rollup")
 	uncommittedFlag := fs.Bool("uncommitted", false, "Check only uncommitted working-tree changes vs HEAD (skip committed branch history)")
@@ -45,7 +50,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	noRecord := fs.Bool("no-record", false, "Disable local runs.jsonl telemetry for this invocation")
 	format := fs.String("format", "text", "Output format: text | agent | json | sarif | gitlab-codequality | github-review | markdown")
 	args = reorderFlags(args, map[string]bool{
-		"base": true, "stage": true, "mode": true, "history": true, "mutate-cmd": true, "mutate-jobs": true, "format": true,
+		"base": true, "stage": true, "mode": true, "history": true, "mutate-cmd": true, "mutate-jobs": true, "format": true, "ingest": true, "ingest-scope": true,
 	})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -62,7 +67,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	if *fixFlag && (*ciFlag || fs.NArg() > 0) {
+	if (*fixFlag || *fixExternalFlag) && (*ciFlag || fs.NArg() > 0) {
 		fmt.Fprintln(os.Stderr, "loup check --fix: refused in --ci or commit-range mode (local working tree only)")
 		return model.ExitRuntimeError
 	}
@@ -140,10 +145,22 @@ func cmdCheck(ctx context.Context, args []string) int {
 	var hotspotByFile map[string]float64
 	effMode := strings.ToLower(strings.TrimSpace(cmp.Or(*modeFlag, trustedCheckCfg.Verify.Mode)))
 	if effMode != "fast" {
-		if hs := analytics.ComputeHotspots(ctx, repo.TopLevel, files); hs != nil {
-			hotspotByFile = hs.HotspotScoreByFile
+		// Load warm cached hotspot scores at 0ms; only spawn cold `git log` ComputeHotspots when --review is requested!
+		hotspotByFile = analytics.LoadCachedHotspotScores(repo.CacheDir(), headSHA)
+		if hotspotByFile == nil && *reviewFlag {
+			if hs := analytics.ComputeHotspots(ctx, repo.TopLevel, files); hs != nil {
+				hotspotByFile = hs.HotspotScoreByFile
+				analytics.SaveCachedHotspotScores(repo.CacheDir(), headSHA, hotspotByFile)
+			}
 		}
 	}
+	extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
+	if ingErr != nil {
+		fmt.Fprintf(os.Stderr, "loup check: %v\n", ingErr)
+		return model.ExitRuntimeError
+	}
+	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag)
+	extFindings = append(extFindings, adapterFindings...)
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:             diffBase,
 		HeadRef:             headRef,
@@ -164,6 +181,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 		MutateJobs:          *mutateJobs,
 		TrustedPolicyLoaded: true,
 		TrustedParserLoaded: true,
+		ExternalFindings:    extFindings,
+		SupersededRules:     supersededRules,
+		IngestScope:         *ingestScope,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
@@ -183,7 +203,8 @@ func cmdCheck(ctx context.Context, args []string) int {
 				wtChangedExports[p.Path] = true
 			}
 		}
-		conflicts, wtErr := worktree.CheckConflictsWithExports(ctx, repo, defaultBranch, changes, wtChangedExports, g, customRules)
+		trustedWTRules := verify.LoadTrustedCustomRules(ctx, repo, diffBase, customRules)
+		conflicts, wtErr := worktree.CheckConflictsWithExports(ctx, repo, defaultBranch, changes, wtChangedExports, g, trustedWTRules)
 		if wtErr != nil {
 			fmt.Fprintf(os.Stderr, "loup check --worktrees: warning: %v\n", wtErr)
 		} else if len(conflicts) > 0 {
@@ -273,14 +294,38 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
-	if *fixFlag {
-		if fc := runCheckAutoFix(repo.TopLevel, headRef, *ciFlag, *fixTestsFlag, *dryRunFlag, parser, rep); fc != model.ExitOK {
+	if *fixFlag || *fixExternalFlag {
+		fc, applied := runCheckAutoFix(repo.TopLevel, headRef, *ciFlag, *fixTestsFlag, *fixExternalFlag, *dryRunFlag, parser, changes, rep)
+		if fc != model.ExitOK {
 			return fc
+		}
+		// Re-run verification after applying edits so the exit code and printed report reflect post-fix state!
+		if applied > 0 && !*dryRunFlag {
+			if postRep, postErr := verify.Run(ctx, repo, parser, changes, verify.Options{
+				BaseRef:             diffBase,
+				HeadRef:             headRef,
+				CI:                  *ciFlag,
+				Stage:               *stageFlag,
+				Mode:                *modeFlag,
+				AllKB:               allKB,
+				CurrentSHA:          headSHA,
+				Config:              trustedCheckCfg,
+				CustomRules:         customRules,
+				Graph:               g,
+				RepoFiles:           files,
+				WorkingFiles:        workingFiles,
+				KBNotes:             kbNotes,
+				HotspotScoreByFile:  hotspotByFile,
+				TrustedPolicyLoaded: true,
+				TrustedParserLoaded: true,
+			}); postErr == nil && postRep != nil {
+				rep = postRep
+			}
 		}
 	}
 
 	if *reviewFlag {
-		if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, rep, nil, nil, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, *format); err != nil {
+		if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, rep, nil, nil, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, 4000, *format); err != nil {
 			fmt.Fprintf(os.Stderr, "loup check --review: %v\n", err)
 			return model.ExitRuntimeError
 		}
@@ -298,8 +343,9 @@ func cmdReview(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref")
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD")
+	budgetFlag := fs.Int("budget", 4000, "Max output token budget for text/markdown (0 = unlimited)")
 	format := fs.String("format", "text", "Output format: text | json | markdown")
-	args = reorderFlags(args, map[string]bool{"base": true, "format": true})
+	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "format": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -443,7 +489,7 @@ func cmdReview(ctx context.Context, args []string) int {
 		}
 	}
 
-	if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, nil, *format); err != nil {
+	if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, nil, *budgetFlag, *format); err != nil {
 		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -464,6 +510,7 @@ func buildAndPrintReviewPacket(
 	files []*astcore.FileFacts,
 	workingFiles []string,
 	hotspotByFile map[string]float64,
+	budgetTokens int,
 	format string,
 ) error {
 	if baseFacts == nil {
@@ -528,9 +575,9 @@ func buildAndPrintReviewPacket(
 	case "json":
 		return writeJSON(pkt)
 	case "markdown":
-		fmt.Print(pkt.FormatMarkdown())
+		fmt.Print(pkt.FormatMarkdownWithBudget(budgetTokens))
 	default:
-		fmt.Print(pkt.FormatText())
+		fmt.Print(pkt.FormatTextWithBudget(budgetTokens))
 	}
 	return nil
 }

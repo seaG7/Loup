@@ -1,29 +1,51 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/seaG7/Loup/internal/gitrepo"
 )
+
+// SkippedHook describes an agent hook target skipped during local install (e.g. tracked team file).
+type SkippedHook struct {
+	Agent        string
+	Path         string
+	Reason       string
+	SuggestedCmd string
+}
 
 // InstallResult lists agent hook configuration files created, updated, or removed.
 type InstallResult struct {
-	Files []string
+	Files   []string
+	Skipped []SkippedHook
 }
 
 // Install merges idempotent Loup native hook entries into the chosen agent config(s)
 // (`claude`, `cursor`, `codex`, `opencode`, or `all`) at repo scope (backwards-compatible default).
 func Install(repoRoot, agent string, dryRun bool) (*InstallResult, error) {
-	return InstallWithScope(repoRoot, agent, "repo", dryRun)
+	return InstallWithProfile(repoRoot, agent, "repo", "full", dryRun)
 }
 
-// InstallWithScope installs native Loup hooks at `scope`:
-//   - "local": zero-footprint local settings (`.claude/settings.local.json`, git-ignored/untracked!)
-//   - "repo": shared repository settings (`.claude/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, `.opencode/plugins/loup-hook.js`)
-//   - "global": user home settings (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cursor/hooks.json`)
+// InstallWithScope installs native Loup hooks at `scope` (`local`, `repo`, or `global`) with the full profile.
 func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResult, error) {
+	return InstallWithProfile(repoRoot, agent, scope, "full", dryRun)
+}
+
+// InstallWithProfile installs native Loup hooks at `scope` (`local` | `repo` | `global`)
+// and `profile` (`minimal` | `standard` | `full`):
+//   - "minimal": PreToolUse (fast guard) + Stop (diff gate) only
+//   - "standard": adds PostToolUse + SubagentStop
+//   - "full": adds PreCompact + SessionStart(matcher:"compact")
+//
+// In "local" scope, non-Claude agents (`codex`, `cursor`, `opencode`) install locally into untracked files
+// excluded via `<repo.CommonDir>/info/exclude` (worktree-safe!), or report an explicit skip hint if already tracked.
+func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*InstallResult, error) {
 	targets, err := resolveAgents(agent)
 	if err != nil {
 		return nil, err
@@ -37,6 +59,14 @@ func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResul
 	default:
 		return nil, fmt.Errorf("unsupported scope %q (expected local | repo | global)", scope)
 	}
+	prof := strings.ToLower(strings.TrimSpace(profile))
+	switch prof {
+	case "", "full":
+		prof = "full"
+	case "minimal", "standard":
+	default:
+		return nil, fmt.Errorf("unsupported hook profile %q (expected minimal | standard | full)", profile)
+	}
 	baseDir := repoRoot
 	if sc == "global" {
 		home, hErr := os.UserHomeDir()
@@ -45,7 +75,19 @@ func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResul
 		}
 		baseDir = home
 	}
+
+	// One batched git ls-files check + worktree-safe CommonDir lookup for local scope (gracefully degrades on non-git dirs!)
+	trackedLocal := map[string]bool{}
+	commonGitDir := ""
+	if sc == "local" && repoRoot != "" {
+		if r, _, oErr := gitrepo.OpenFast(context.Background(), repoRoot); oErr == nil && r != nil {
+			commonGitDir = r.CommonDir
+			trackedLocal = batchGitTracked(repoRoot, ".codex/hooks.json", ".cursor/hooks.json", ".opencode/plugins/loup-hook.js")
+		}
+	}
+
 	res := &InstallResult{}
+	var localExcludes []string
 	for _, a := range targets {
 		switch a {
 		case "claude":
@@ -54,7 +96,7 @@ func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResul
 				rel = ".claude/settings.local.json"
 			}
 			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeClaudeOrCodexHooks(full, "claude", dryRun); err != nil {
+			if err := mergeClaudeOrCodexHooks(full, "claude", prof, dryRun); err != nil {
 				return nil, err
 			}
 			if sc == "global" {
@@ -63,38 +105,71 @@ func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResul
 				res.Files = append(res.Files, rel)
 			}
 		case "codex":
-			if sc == "local" {
-				continue // Zero-footprint local scope only writes git-ignored `.claude/settings.local.json`!
-			}
 			rel := ".codex/hooks.json"
-			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeClaudeOrCodexHooks(full, "codex", dryRun); err != nil {
-				return nil, err
-			}
-			if sc == "global" {
-				res.Files = append(res.Files, full)
-			} else {
-				res.Files = append(res.Files, rel)
-			}
-		case "cursor":
-			if sc == "local" {
+			if sc == "local" && trackedLocal[rel] {
+				res.Skipped = append(res.Skipped, SkippedHook{
+					Agent:        "codex",
+					Path:         rel,
+					Reason:       "tracked team file (not overwritten in --local mode)",
+					SuggestedCmd: "loup hook install --agent codex --scope global",
+				})
 				continue
 			}
-			rel := ".cursor/hooks.json"
 			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeCursorHooks(full, dryRun); err != nil {
+			if err := mergeClaudeOrCodexHooks(full, "codex", prof, dryRun); err != nil {
 				return nil, err
 			}
 			if sc == "global" {
 				res.Files = append(res.Files, full)
 			} else {
 				res.Files = append(res.Files, rel)
+				if sc == "local" {
+					localExcludes = append(localExcludes, rel)
+				}
+			}
+		case "cursor":
+			rel := ".cursor/hooks.json"
+			if sc == "local" && trackedLocal[rel] {
+				res.Skipped = append(res.Skipped, SkippedHook{
+					Agent:        "cursor",
+					Path:         rel,
+					Reason:       "tracked team file (not overwritten in --local mode)",
+					SuggestedCmd: "loup hook install --agent cursor --scope global",
+				})
+				continue
+			}
+			full := filepath.Join(baseDir, filepath.FromSlash(rel))
+			if err := mergeCursorHooks(full, prof, dryRun); err != nil {
+				return nil, err
+			}
+			if sc == "global" {
+				res.Files = append(res.Files, full)
+			} else {
+				res.Files = append(res.Files, rel)
+				if sc == "local" {
+					localExcludes = append(localExcludes, rel)
+				}
 			}
 		case "opencode":
-			if sc == "global" || sc == "local" {
+			if sc == "global" {
+				res.Skipped = append(res.Skipped, SkippedHook{
+					Agent:        "opencode",
+					Path:         ".opencode/plugins/loup-hook.js",
+					Reason:       "OpenCode plugins are repository-scoped",
+					SuggestedCmd: "loup hook install --agent opencode --scope local",
+				})
 				continue
 			}
 			rel := ".opencode/plugins/loup-hook.js"
+			if sc == "local" && trackedLocal[rel] {
+				res.Skipped = append(res.Skipped, SkippedHook{
+					Agent:        "opencode",
+					Path:         rel,
+					Reason:       "tracked team file (not overwritten in --local mode)",
+					SuggestedCmd: "loup init --team",
+				})
+				continue
+			}
 			if !dryRun {
 				full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -105,7 +180,13 @@ func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResul
 				}
 			}
 			res.Files = append(res.Files, rel)
+			if sc == "local" {
+				localExcludes = append(localExcludes, rel)
+			}
 		}
+	}
+	if !dryRun && sc == "local" && commonGitDir != "" && len(localExcludes) > 0 {
+		_ = addLocalHookExcludes(commonGitDir, localExcludes)
 	}
 	return res, nil
 }
@@ -178,6 +259,11 @@ func UninstallWithScope(repoRoot, agent, scope string) (*InstallResult, error) {
 			}
 		}
 	}
+	if sc == "local" && repoRoot != "" {
+		if r, _, oErr := gitrepo.OpenFast(context.Background(), repoRoot); oErr == nil && r != nil && r.CommonDir != "" {
+			_ = clearLocalHookExcludes(r.CommonDir)
+		}
+	}
 	return res, nil
 }
 
@@ -229,7 +315,7 @@ func resolveAgents(agent string) ([]string, error) {
 	}
 }
 
-func mergeClaudeOrCodexHooks(filePath, agentName string, dryRun bool) error {
+func mergeClaudeOrCodexHooks(filePath, agentName, profile string, dryRun bool) error {
 	doc, err := readJSONObject(filePath)
 	if err != nil {
 		return err
@@ -244,29 +330,40 @@ func mergeClaudeOrCodexHooks(filePath, agentName string, dryRun bool) error {
 			"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
 			"hooks":   []any{map[string]any{"type": "command", "command": "loup hook pre --agent " + agentName}},
 		},
-		"PostToolUse": {
-			"matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": "loup hook post --agent " + agentName}},
-		},
 		"Stop": {
 			"hooks": []any{map[string]any{"type": "command", "command": "loup hook stop --agent " + agentName}},
 		},
-		"SubagentStop": {
+	}
+	if profile == "standard" || profile == "full" {
+		desired["PostToolUse"] = map[string]any{
+			"matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch",
+			"hooks":   []any{map[string]any{"type": "command", "command": "loup hook post --agent " + agentName}},
+		}
+		desired["SubagentStop"] = map[string]any{
 			"hooks": []any{map[string]any{"type": "command", "command": "loup hook subagent-stop --agent " + agentName}},
-		},
-		"PreCompact": {
+		}
+	}
+	if profile == "full" {
+		desired["PreCompact"] = map[string]any{
 			"hooks": []any{map[string]any{"type": "command", "command": "loup hook pre-compact --agent " + agentName}},
-		},
-		"SessionStart": {
-			"hooks": []any{map[string]any{"type": "command", "command": "loup hook session-start --agent " + agentName}},
-		},
+		}
+		desired["SessionStart"] = map[string]any{
+			"matcher": "compact",
+			"hooks":   []any{map[string]any{"type": "command", "command": "loup hook session-start --agent " + agentName}},
+		}
 	}
 
-	for eventName, entry := range desired {
+	for _, eventName := range []string{"PreToolUse", "PostToolUse", "Stop", "SubagentStop", "PreCompact", "SessionStart"} {
 		existing, _ := hooksObj[eventName].([]any)
 		filtered, _ := filterOutLoupHooks(existing)
-		filtered = append(filtered, entry)
-		hooksObj[eventName] = filtered
+		if entry, ok := desired[eventName]; ok {
+			filtered = append(filtered, entry)
+			hooksObj[eventName] = filtered
+		} else if len(filtered) == 0 {
+			delete(hooksObj, eventName)
+		} else {
+			hooksObj[eventName] = filtered
+		}
 	}
 	doc["hooks"] = hooksObj
 
@@ -276,7 +373,7 @@ func mergeClaudeOrCodexHooks(filePath, agentName string, dryRun bool) error {
 	return writeJSONObject(filePath, doc)
 }
 
-func mergeCursorHooks(filePath string, dryRun bool) error {
+func mergeCursorHooks(filePath, profile string, dryRun bool) error {
 	doc, err := readJSONObject(filePath)
 	if err != nil {
 		return err
@@ -291,20 +388,106 @@ func mergeCursorHooks(filePath string, dryRun bool) error {
 	desired := map[string]map[string]any{
 		"beforeShellExecution": {"command": "loup hook pre --agent cursor", "timeout": 15},
 		"preToolUse":           {"matcher": "Write|Edit|MultiEdit|StrReplace|Delete", "command": "loup hook pre --agent cursor", "timeout": 15},
-		"afterFileEdit":        {"command": "loup hook post --agent cursor", "timeout": 15},
 		"stop":                 {"command": "loup hook stop --agent cursor", "timeout": 30},
 	}
-	for eventName, entry := range desired {
+	if profile == "standard" || profile == "full" {
+		desired["afterFileEdit"] = map[string]any{"command": "loup hook post --agent cursor", "timeout": 15}
+	}
+	for _, eventName := range []string{"beforeShellExecution", "preToolUse", "afterFileEdit", "stop"} {
 		existing, _ := hooksObj[eventName].([]any)
 		filtered, _ := filterOutLoupHooks(existing)
-		filtered = append(filtered, entry)
-		hooksObj[eventName] = filtered
+		if entry, ok := desired[eventName]; ok {
+			filtered = append(filtered, entry)
+			hooksObj[eventName] = filtered
+		} else if len(filtered) == 0 {
+			delete(hooksObj, eventName)
+		} else {
+			hooksObj[eventName] = filtered
+		}
 	}
 	doc["hooks"] = hooksObj
 	if dryRun {
 		return nil
 	}
 	return writeJSONObject(filePath, doc)
+}
+
+func batchGitTracked(repoRoot string, relPaths ...string) map[string]bool {
+	out := make(map[string]bool, len(relPaths))
+	if len(relPaths) == 0 {
+		return out
+	}
+	args := append([]string{"-C", repoRoot, "ls-files", "--"}, relPaths...)
+	raw, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return out
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if t := filepath.ToSlash(strings.TrimSpace(line)); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
+const (
+	localExcludeStart = "# --- LOUP-LOCAL-HOOKS-START ---"
+	localExcludeEnd   = "# --- LOUP-LOCAL-HOOKS-END ---"
+)
+
+func addLocalHookExcludes(commonGitDir string, relPaths []string) error {
+	excludePath := filepath.Join(commonGitDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return err
+	}
+	raw, _ := os.ReadFile(excludePath)
+	base := stripLocalExcludeBlock(string(raw))
+	seen := make(map[string]bool, len(relPaths))
+	var block strings.Builder
+	block.WriteString(localExcludeStart + "\n")
+	for _, p := range relPaths {
+		np := filepath.ToSlash(strings.TrimSpace(p))
+		if np != "" && !seen[np] {
+			seen[np] = true
+			block.WriteString(np + "\n")
+		}
+	}
+	block.WriteString(localExcludeEnd + "\n")
+	if base != "" && !strings.HasSuffix(base, "\n") {
+		base += "\n"
+	}
+	return os.WriteFile(excludePath, []byte(base+block.String()), 0o644)
+}
+
+func clearLocalHookExcludes(commonGitDir string) error {
+	excludePath := filepath.Join(commonGitDir, "info", "exclude")
+	raw, err := os.ReadFile(excludePath)
+	if err != nil {
+		return nil
+	}
+	orig := string(raw)
+	next := stripLocalExcludeBlock(orig)
+	if next == orig {
+		return nil
+	}
+	return os.WriteFile(excludePath, []byte(next), 0o644)
+}
+
+func stripLocalExcludeBlock(src string) string {
+	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	sIdx := strings.Index(norm, localExcludeStart)
+	if sIdx < 0 {
+		return norm
+	}
+	eIdx := strings.Index(norm[sIdx:], localExcludeEnd)
+	if eIdx < 0 {
+		return norm
+	}
+	end := sIdx + eIdx + len(localExcludeEnd)
+	if end < len(norm) && norm[end] == '\n' {
+		end++
+	}
+	return norm[:sIdx] + norm[end:]
 }
 
 func stripLoupHooksJSON(filePath string) (bool, error) {

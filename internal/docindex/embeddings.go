@@ -1,0 +1,310 @@
+package docindex
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fxamacker/cbor/v2"
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
+)
+
+const EmbeddingsCacheFileName = "embeddings.cbor.zst"
+
+type embeddingCache struct {
+	Model   string               `cbor:"1,keyasint"`
+	Vectors map[uint64][]float32 `cbor:"2,keyasint"`
+}
+
+// RankByLocalEmbeddings optionally queries a strictly loopback-local embedding endpoint (e.g. Ollama
+// `http://127.0.0.1:11434/api/embed` or OpenAI-compatible `/v1/embeddings`) configured via
+// `<cacheDir>/local.toml` or `LOUP_EMBED_URL` (NEVER repo-committed `loup.toml`!), returning a ranked
+// list of file paths suitable for RRF(k=60) fusion. Fails closed / returns nil when offline or unconfigured.
+func RankByLocalEmbeddings(ctx context.Context, cfg config.Config, cacheDir string, idx *CodeSearchIndex, files []*astcore.FileFacts, query string, topK int) []string {
+	if cfg.IsOffline() || idx == nil || len(idx.Docs) == 0 || topK <= 0 {
+		return nil
+	}
+	rawURL := strings.TrimSpace(cfg.Search.EmbedURL)
+	if rawURL == "" {
+		return nil
+	}
+	modelName := cmp.Or(strings.TrimSpace(cfg.Search.EmbedModel), "nomic-embed-text")
+	timeoutMs := cmp.Or(cfg.Search.EmbedTimeoutMs, 1500)
+	timeoutMs = min(max(timeoutMs, 200), 5000)
+
+	client, err := newLoopbackEmbedClient(rawURL, time.Duration(timeoutMs)*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+
+	qVec, err := requestEmbedding(ctx, client, rawURL, modelName, query)
+	if err != nil || len(qVec) == 0 {
+		return nil
+	}
+
+	cache := loadEmbeddingCache(cacheDir, modelName)
+	byPath := make(map[string]*astcore.FileFacts, len(files))
+	for _, f := range files {
+		if f != nil {
+			byPath[f.Path] = f
+		}
+	}
+
+	// Embed at most 24 uncached non-test files per call so CLI latency stays bounded; cached vectors score all files!
+	dirty := false
+	newEmbeds := 0
+	type scoredPath struct {
+		path  string
+		score float64
+	}
+	var hits []scoredPath
+	for _, d := range idx.Docs {
+		if d.IsTest || d.ContentHash == 0 {
+			continue
+		}
+		vec := cache.Vectors[d.ContentHash]
+		if len(vec) == 0 && newEmbeds < 24 {
+			summary := buildFileEmbedSummary(d.Path, byPath[d.Path])
+			if v, eErr := requestEmbedding(ctx, client, rawURL, modelName, summary); eErr == nil && len(v) == len(qVec) {
+				cache.Vectors[d.ContentHash] = v
+				vec = v
+				dirty = true
+				newEmbeds++
+			}
+		}
+		if len(vec) == len(qVec) {
+			if sim := cosineSimFloat32(qVec, vec); sim > 0.25 {
+				hits = append(hits, scoredPath{path: d.Path, score: sim})
+			}
+		}
+	}
+	if dirty && cacheDir != "" {
+		_ = saveEmbeddingCache(cacheDir, cache)
+	}
+	slices.SortFunc(hits, func(a, b scoredPath) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+	limit := min(topK, len(hits))
+	out := make([]string, limit)
+	for i := range limit {
+		out[i] = hits[i].path
+	}
+	return out
+}
+
+// newLoopbackEmbedClient builds an HTTP client that enforces strictly loopback-only socket connections
+// at the resolved IP level (`netip.Addr.Unmap().IsLoopback()`) and disables HTTP redirects (SSRF defense).
+func newLoopbackEmbedClient(rawURL string, timeout time.Duration) (*http.Client, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported embedding URL scheme %q", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, errors.New("empty embedding host")
+	}
+	baseDialer := &net.Dialer{Timeout: timeout}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			h, port, sErr := net.SplitHostPort(addr)
+			if sErr != nil {
+				return nil, sErr
+			}
+			ips, lErr := net.DefaultResolver.LookupNetIP(ctx, "ip", h)
+			if lErr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("resolve loopback host %q: %w", h, lErr)
+			}
+			for _, ip := range ips {
+				if !ip.Unmap().IsLoopback() {
+					return nil, fmt.Errorf("refused non-loopback embedding address %s", ip.String())
+				}
+			}
+			// Dial ONLY the verified loopback IP directly (prevents DNS rebinding!).
+			target := net.JoinHostPort(ips[0].Unmap().String(), port)
+			return baseDialer.DialContext(ctx, network, target)
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+// VerifyLoopbackEmbedURL validates that rawURL resolves strictly to a loopback IP (exported for security tests).
+func VerifyLoopbackEmbedURL(ctx context.Context, rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	h := u.Hostname()
+	if ip, pErr := netip.ParseAddr(h); pErr == nil {
+		if !ip.Unmap().IsLoopback() {
+			return fmt.Errorf("non-loopback IP %s rejected", h)
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", h)
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("cannot resolve %q", h)
+	}
+	for _, ip := range ips {
+		if !ip.Unmap().IsLoopback() {
+			return fmt.Errorf("host %q resolved to non-loopback IP %s", h, ip.String())
+		}
+	}
+	return nil
+}
+
+func requestEmbedding(ctx context.Context, client *http.Client, endpoint, modelName, input string) ([]float32, error) {
+	bodyMap := map[string]any{"model": modelName, "input": input}
+	if strings.Contains(endpoint, "/api/embeddings") {
+		bodyMap = map[string]any{"model": modelName, "prompt": input}
+	}
+	payload, err := json.Marshal(bodyMap)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("embed HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	// Parse Ollama `/api/embed` (`embeddings: [[...]]`), `/api/embeddings` (`embedding: [...]`), or OpenAI (`data: [{embedding: [...]}]`).
+	var parsed struct {
+		Embedding  []float32   `json:"embedding"`
+		Embeddings [][]float32 `json:"embeddings"`
+		Data       []struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Embedding) > 0 {
+		return parsed.Embedding, nil
+	}
+	if len(parsed.Embeddings) > 0 && len(parsed.Embeddings[0]) > 0 {
+		return parsed.Embeddings[0], nil
+	}
+	if len(parsed.Data) > 0 && len(parsed.Data[0].Embedding) > 0 {
+		return parsed.Data[0].Embedding, nil
+	}
+	return nil, errors.New("empty embedding vector in response")
+}
+
+func buildFileEmbedSummary(path string, ff *astcore.FileFacts) string {
+	var b strings.Builder
+	b.WriteString(path)
+	if ff != nil {
+		for _, s := range ff.Symbols {
+			if s.Exported && b.Len() < 1200 {
+				b.WriteByte(' ')
+				b.WriteString(cmp.Or(s.Signature, s.Name))
+			}
+		}
+	}
+	return b.String()
+}
+
+func cosineSimFloat32(a, b []float32) float64 {
+	if len(a) != len(b) || len(a) == 0 {
+		return 0
+	}
+	var dot, na, nb float64
+	for i := range a {
+		x, y := float64(a[i]), float64(b[i])
+		dot += x * y
+		na += x * x
+		nb += y * y
+	}
+	if na == 0 || nb == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}
+
+func loadEmbeddingCache(cacheDir, modelName string) embeddingCache {
+	empty := embeddingCache{Model: modelName, Vectors: make(map[uint64][]float32)}
+	if cacheDir == "" {
+		return empty
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, EmbeddingsCacheFileName))
+	if err != nil || len(raw) == 0 {
+		return empty
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		return empty
+	}
+	defer dec.Close()
+	plain, err := dec.DecodeAll(raw, nil)
+	if err != nil {
+		return empty
+	}
+	var c embeddingCache
+	if err := cbor.Unmarshal(plain, &c); err != nil || c.Model != modelName {
+		return empty
+	}
+	if c.Vectors == nil {
+		c.Vectors = make(map[uint64][]float32)
+	}
+	return c
+}
+
+func saveEmbeddingCache(cacheDir string, c embeddingCache) error {
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return err
+	}
+	plain, err := cbor.Marshal(c)
+	if err != nil {
+		return err
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		return err
+	}
+	compressed := enc.EncodeAll(plain, nil)
+	_ = enc.Close()
+	return os.WriteFile(filepath.Join(cacheDir, EmbeddingsCacheFileName), compressed, 0o644)
+}

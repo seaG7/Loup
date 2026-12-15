@@ -124,6 +124,11 @@ func loadTrustedAstGrepRules(ctx context.Context, repo *gitrepo.Repo, baseRef st
 	return out
 }
 
+// LoadTrustedCustomRules loads .loup/rules/*.toml STRICTLY from BaseRef whenever repo != nil && baseRef != "".
+func LoadTrustedCustomRules(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallback []model.RuleSpec) []model.RuleSpec {
+	return loadTrustedCustomRules(ctx, repo, baseRef, fallback)
+}
+
 // loadTrustedCustomRules loads .loup/rules/*.toml STRICTLY from BaseRef whenever repo != nil && baseRef != ""
 // (NEVER falls back to untrusted working-tree rules — closing PR rule-injection / autofix bypass!).
 func loadTrustedCustomRules(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallback []model.RuleSpec) []model.RuleSpec {

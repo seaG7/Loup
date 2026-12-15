@@ -359,7 +359,7 @@ func copyIgnoredConfined(srcRoot, dstRoot string, allowList []string) error {
 
 	excludedDir := func(name string) bool {
 		switch strings.ToLower(name) {
-		case ".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", ".nuxt", "__pycache__":
+		case ".git", "node_modules", "vendor", ".venv", "venv", "target", "dist", "build", ".next", ".nuxt", "__pycache__", ".claude", ".loup":
 			return true
 		}
 		return false
@@ -375,20 +375,44 @@ func copyIgnoredConfined(srcRoot, dstRoot string, allowList []string) error {
 			candidates = append(candidates, norm)
 		}
 	} else {
-		// Default safe ignored bootstrap files: top-level `.env*` files only!
-		entries, rErr := os.ReadDir(srcRoot)
-		if rErr == nil {
+		// Default safe ignored bootstrap files: `.env*` at repo root AND nested sub-packages (up to depth 3),
+		// strictly avoiding symlinks and build/vendor/cache trees!
+		var walkEnv func(relDir string, depth int)
+		walkEnv = func(relDir string, depth int) {
+			if depth > 3 || len(candidates) >= maxCopyIgnoredFiles {
+				return
+			}
+			absDir := srcRoot
+			if relDir != "" {
+				absDir = filepath.Join(srcRoot, filepath.FromSlash(relDir))
+			}
+			entries, rErr := os.ReadDir(absDir)
+			if rErr != nil {
+				return
+			}
 			for _, e := range entries {
+				if len(candidates) >= maxCopyIgnoredFiles {
+					return
+				}
 				name := e.Name()
-				if e.IsDir() || excludedDir(name) {
+				if excludedDir(name) || e.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				rel := name
+				if relDir != "" {
+					rel = relDir + "/" + name
+				}
+				if e.IsDir() {
+					walkEnv(rel, depth+1)
 					continue
 				}
 				low := strings.ToLower(name)
 				if low == ".env" || strings.HasPrefix(low, ".env.") {
-					candidates = append(candidates, name)
+					candidates = append(candidates, rel)
 				}
 			}
 		}
+		walkEnv("", 0)
 	}
 
 	copied := 0
@@ -471,6 +495,121 @@ func copyIgnoredConfined(srcRoot, dstRoot string, allowList []string) error {
 		copied++
 	}
 	return nil
+}
+
+// Remove removes a sibling git worktree matched by branch name or directory path (including
+// `.claude/worktrees/*` and `worktrunk` paths), cleans up its soft leases, and optionally deletes the branch.
+func Remove(ctx context.Context, repo *gitrepo.Repo, target string, force bool, deleteBranch bool) (string, error) {
+	if repo == nil {
+		return "", errors.New("nil repository")
+	}
+	target = strings.TrimSpace(target)
+	if target == "" || strings.HasPrefix(target, "-") {
+		return "", fmt.Errorf("invalid worktree target %q", target)
+	}
+	wts, err := repo.ListWorktrees(ctx)
+	if err != nil {
+		return "", err
+	}
+	var matched *gitrepo.WorktreeInfo
+	for i := range wts {
+		wt := wts[i]
+		if wt.Branch == target || sameDir(wt.Path, target) || filepath.Base(wt.Path) == target {
+			matched = &wt
+			break
+		}
+	}
+	if matched == nil {
+		return "", fmt.Errorf("worktree %q not found", target)
+	}
+	if sameDir(matched.Path, repo.TopLevel) {
+		return "", fmt.Errorf("refusing to remove the current active worktree %q", matched.Path)
+	}
+	rmArgs := []string{"-C", repo.TopLevel, "worktree", "remove"}
+	if force {
+		rmArgs = append(rmArgs, "--force")
+	}
+	rmArgs = append(rmArgs, "--", matched.Path)
+	if out, err := exec.CommandContext(ctx, "git", rmArgs...).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git worktree remove failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	// Clean up any leases held by the removed worktree
+	_ = dropLeasesForWorktree(repo, matched.Path)
+	if deleteBranch && matched.Branch != "" && !strings.HasPrefix(matched.Branch, "-") {
+		bFlag := "-d"
+		if force {
+			bFlag = "-D"
+		}
+		_ = exec.CommandContext(ctx, "git", "-C", repo.TopLevel, "branch", bFlag, "--", matched.Branch).Run()
+	}
+	return matched.Path, nil
+}
+
+// Prune runs `git worktree prune` and removes stale/orphaned soft leases from `<git-common-dir>/loup/leases.json`.
+func Prune(ctx context.Context, repo *gitrepo.Repo) ([]string, error) {
+	if repo == nil {
+		return nil, errors.New("nil repository")
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", repo.TopLevel, "worktree", "prune", "-v").CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("git worktree prune failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var pruned []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			pruned = append(pruned, t)
+		}
+	}
+	// Prune leases referencing non-existent or unregistered worktrees
+	wts, wErr := repo.ListWorktrees(ctx)
+	if wErr == nil && repo.SharedCacheDir() != "" {
+		existing := ListLeases(repo)
+		var kept []Lease
+		dropped := 0
+		for _, l := range existing {
+			alive := false
+			for _, wt := range wts {
+				if sameDir(l.Worktree, wt.Path) {
+					alive = true
+					break
+				}
+			}
+			if alive {
+				kept = append(kept, l)
+			} else {
+				dropped++
+			}
+		}
+		if dropped > 0 {
+			_ = os.MkdirAll(repo.SharedCacheDir(), 0o755)
+			_ = writeLeasesAtomic(filepath.Join(repo.SharedCacheDir(), leasesFileName), kept)
+			pruned = append(pruned, fmt.Sprintf("pruned %d stale lease(s)", dropped))
+		}
+	}
+	return pruned, nil
+}
+
+func dropLeasesForWorktree(repo *gitrepo.Repo, wtPath string) error {
+	if repo == nil || repo.SharedCacheDir() == "" {
+		return nil
+	}
+	existing := ListLeases(repo)
+	var kept []Lease
+	changed := false
+	for _, l := range existing {
+		if sameDir(l.Worktree, wtPath) {
+			changed = true
+			continue
+		}
+		kept = append(kept, l)
+	}
+	if !changed {
+		return nil
+	}
+	if err := os.MkdirAll(repo.SharedCacheDir(), 0o755); err != nil {
+		return err
+	}
+	return writeLeasesAtomic(filepath.Join(repo.SharedCacheDir(), leasesFileName), kept)
 }
 
 // Claim records a soft lease for the current worktree in `<git-common-dir>/loup/leases.json` (TTL default 2h).

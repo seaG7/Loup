@@ -24,8 +24,8 @@ func TestWave8SecretsAndSuppressionSpike(t *testing.T) {
 	if fs := CheckSecretsAndSuppressionSpike("internal/app/cfg_test.go", nil, prodWithSecret); len(fs) != 1 || fs[0].HardBlocker {
 		t.Fatalf("test file should emit waivable (non-HardBlocker) RAW_SECRET_IN_CODE, got: %+v", fs)
 	}
-	if fs := CheckSecretsAndSuppressionSpike("testdata/cfg.go", nil, prodWithSecret); len(fs) != 0 {
-		t.Fatalf("testdata fixture should be excluded from RAW_SECRET_IN_CODE: %+v", fs)
+	if fs := CheckSecretsAndSuppressionSpike("testdata/cfg.go", nil, prodWithSecret); len(fs) != 1 || fs[0].Severity != model.SevAdvisory || fs[0].HardBlocker {
+		t.Fatalf("testdata fixture should emit AdvisoryOnly RAW_SECRET_IN_CODE (not Blocker): %+v", fs)
 	}
 	if fs := CheckSecretsAndSuppressionSpike("internal/app/cfg.go", nil, []byte("const k = \"sk-proj-example1234567890placeholder\"\n")); len(fs) != 0 {
 		t.Fatalf("placeholder key false-positived: %+v", fs)

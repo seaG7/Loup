@@ -31,8 +31,8 @@ const (
 	StrengthUnknown AssertStrength = 9 // external matcher/golden/property helper (never treated as L0!)
 )
 
-// MinHashSig is a 16-lane MinHash fingerprint over normalized 3-gram shingles.
-type MinHashSig [16]uint64
+// MinHashSig is a compact 64-lane MinHash fingerprint (256 bytes) over normalized 5-gram shingles.
+type MinHashSig [64]uint32
 
 // ErrorSpan marks a syntax ERROR subtree (Node-level Error Containment).
 type ErrorSpan struct {
@@ -88,8 +88,8 @@ type SymbolDecl struct {
 	StartLine  int        `cbor:"5,keyasint"`
 	EndLine    int        `cbor:"6,keyasint"`
 	LineCount  int        `cbor:"7,keyasint"`
-	BodySig    MinHashSig `cbor:"8,keyasint"`
-	HasBodySig bool       `cbor:"9,keyasint"`
+	BodySig    *MinHashSig `cbor:"8,keyasint,omitempty"`
+	HasBodySig bool        `cbor:"9,keyasint"`
 	Calls      []string   `cbor:"10,keyasint,omitempty"`
 	// For test helpers (testutil/conftest): counts of hard-fail calls (t.Fatal/t.Error/assert/raise).
 	HelperFailCalls     int        `cbor:"11,keyasint,omitempty"`
@@ -116,7 +116,7 @@ type TestCaseAST struct {
 	MaxStrength      AssertStrength `cbor:"6,keyasint"`
 	AssertCount      int            `cbor:"7,keyasint"`
 	HasUnknownAssert bool           `cbor:"8,keyasint"`
-	BodySig          MinHashSig     `cbor:"9,keyasint"`
+	BodySig          *MinHashSig    `cbor:"9,keyasint,omitempty"`
 	Calls            []string       `cbor:"10,keyasint,omitempty"`
 	HasOnly          bool           `cbor:"11,keyasint"`
 	HasUncondSkip    bool           `cbor:"12,keyasint"`
@@ -124,14 +124,16 @@ type TestCaseAST struct {
 	HasEarlyReturn   bool           `cbor:"13,keyasint"`           // top-level return before first assert
 	HasSwallowed     bool           `cbor:"14,keyasint"` // assert inside try/catch{} or recover() without fail
 	HasEqualityCheat bool           `cbor:"15,keyasint"` // x == x (excluding .not & *Eq* tests)
-	Literals         []string       `cbor:"16,keyasint,omitempty"`
-	StrengthCounts   [5]int         `cbor:"18,keyasint,omitempty"` // [L0, L1, L2, L3, L4] histogram for ASDM weakening detection
+	Literals           []string `cbor:"16,keyasint,omitempty"`
+	StrengthCounts     [5]int   `cbor:"18,keyasint,omitempty"` // [L0, L1, L2, L3, L4] histogram for ASDM weakening detection
+	UnknownAssertCount int      `cbor:"19,keyasint,omitempty"` // count of unknown/snapshot/property asserts (prevents 1 unknown hiding dropped L4s!)
 }
 
 func recordAssertStrength(tc *TestCaseAST, st AssertStrength, isUnknown bool) {
 	tc.AssertCount++
 	if isUnknown {
 		tc.HasUnknownAssert = true
+		tc.UnknownAssertCount++
 		if tc.MaxStrength == StrengthL0 {
 			tc.MaxStrength = StrengthUnknown
 		}
@@ -212,6 +214,7 @@ type FileFacts struct {
 	JWTVerifyCount int                 `cbor:"18,keyasint,omitempty"`
 	Invariants     []InvariantNote     `cbor:"19,keyasint,omitempty"`
 	Refs           []SymbolRef         `cbor:"20,keyasint,omitempty"`
+	BuildTag       string              `cbor:"21,keyasint,omitempty"`
 }
 
 // Parser is the isolated AST parser boundary (mitigating single-library bus factor).

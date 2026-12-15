@@ -112,7 +112,11 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 			LineCount: max(1, endLine-startLine+1),
 		}
 		if sym.LineCount >= 5 && spanText != "" {
-			sym.BodySig, sym.HasBodySig = ComputeMinHash(spanText)
+			if isTest {
+				sym.BodySig, sym.HasBodySig = ComputeMinHash(spanText)
+			} else {
+				sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(spanText, facts.Lang)
+			}
 		}
 		facts.Symbols = append(facts.Symbols, sym)
 	}
@@ -144,14 +148,21 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		// 3a. Universal Imports (Java, C#, C/C++, PHP, Ruby, Kotlin, Swift, Dart, Elixir, Scala, Zig, Lua, Proto, etc.)
 		if isUniversalImportNode(kind) {
 			if target := extractUniversalImportTarget(kind, node, tsLang, src); target != "" {
-				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+				facts.Imports = append(facts.Imports, ImportSpec{
+					Target:   target,
+					Line:     line,
+					Bindings: universalImportBindings(target),
+				})
 			}
 			return gts.WalkSkipChildren
 		}
-		// Ruby/Lua/JS-like require("...") / require_relative("...") calls + universal TLS downgrade checks
+		// Ruby/Lua/JS-like require("...") / require_relative("...") calls + universal member-call refs + TLS checks
 		if isUniversalCallNode(kind) {
 			if target, ok := extractRequireCallTarget(node, tsLang, src); ok {
 				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+			}
+			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
+				tagRefs = append(tagRefs, ref)
 			}
 			if !isTest {
 				checkUniversalProdSignal(node, line, src, facts)
@@ -178,7 +189,11 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 						LineCount: max(1, endLine-line+1),
 					}
 					if sym.LineCount >= 5 {
-						sym.BodySig, sym.HasBodySig = ComputeMinHash(txt)
+						if isTest {
+							sym.BodySig, sym.HasBodySig = ComputeMinHash(txt)
+						} else {
+							sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(txt, facts.Lang)
+						}
 					}
 					facts.Symbols = append(facts.Symbols, sym)
 				}
@@ -209,6 +224,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		return gts.WalkContinue
 	})
 
+	assignUniversalParentSyms(facts.Symbols)
 	if len(tagRefs) > 0 {
 		for i := range tagRefs {
 			tagRefs[i].EnclosingSymIdx = findEnclosingSymIdx(facts.Symbols, tagRefs[i].Line)
@@ -427,5 +443,142 @@ func inferUniversalExported(langName, name, text string) bool {
 		return !strings.HasPrefix(lh, "defp ")
 	default:
 		return !strings.Contains(lh, "private ")
+	}
+}
+
+// universalImportBindings extracts the imported class/type leaf name from Java/C#/Kotlin/PHP/Swift/Scala imports
+// (e.g. `com.acme.billing.InvoiceService` -> Binding{Local: "InvoiceService", Imported: "InvoiceService"}).
+func universalImportBindings(target string) []ImportBinding {
+	t := strings.TrimSpace(target)
+	if t == "" || strings.HasSuffix(t, ".*") || strings.HasSuffix(t, "::*") {
+		return nil
+	}
+	// Strip alias if still present
+	local := ""
+	if before, after, ok := strings.Cut(t, " as "); ok {
+		t = strings.TrimSpace(before)
+		local = strings.TrimSpace(after)
+	}
+	leaf := t
+	for _, sep := range []string{".", "::", `\`, "/"} {
+		if idx := strings.LastIndex(leaf, sep); idx >= 0 && idx+len(sep) < len(leaf) {
+			leaf = leaf[idx+len(sep):]
+		}
+	}
+	leaf = strings.TrimSuffix(leaf, ".h")
+	leaf = strings.TrimSuffix(leaf, ".hpp")
+	if leaf == "" || !isIdentifierToken(leaf) {
+		return nil
+	}
+	if local == "" {
+		local = leaf
+	}
+	// Only bind PascalCase or explicitly dotted/namespaced leaf symbols (avoid binding bare C# namespace roots like `System`)
+	if strings.ContainsAny(t, `.:\`) && leaf[0] >= 'A' && leaf[0] <= 'Z' {
+		return []ImportBinding{{LocalName: local, ImportedName: leaf}}
+	}
+	return nil
+}
+
+func isIdentifierToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
+			return false
+		}
+		if i == 0 && c >= '0' && c <= '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// extractUniversalMemberCallRef extracts `Qualifier` + `Name` from Java/C#/Kotlin/PHP/Ruby/C++ member calls
+// like `billingService.charge(...)` or `BillingService::charge(...)`.
+func extractUniversalMemberCallRef(node *gts.Node, lang *gts.Language, src []byte, line int) (SymbolRef, bool) {
+	// Java method_invocation has `object` + `name` fields
+	if obj := node.ChildByFieldName("object", lang); obj != nil {
+		if name := node.ChildByFieldName("name", lang); name != nil {
+			q := lastIdentSegment(obj.Text(src))
+			n := strings.TrimSpace(name.Text(src))
+			if q != "" && n != "" && isIdentifierToken(n) {
+				return SymbolRef{Name: n, Qualifier: q, Kind: "call", Line: line, EnclosingSymIdx: -1}, true
+			}
+		}
+	}
+	// Generic call_expression / invocation_expression: check first child for member_access / field_expression / scoped
+	fn := node.ChildByFieldName("function", lang)
+	if fn == nil && node.NamedChildCount() > 0 {
+		fn = node.NamedChild(0)
+	}
+	if fn == nil {
+		return SymbolRef{}, false
+	}
+	txt := strings.TrimSpace(fn.Text(src))
+	if len(txt) > 120 || strings.ContainsAny(txt, "(\n") {
+		return SymbolRef{}, false
+	}
+	for _, sep := range []string{".", "->", "::"} {
+		if idx := strings.LastIndex(txt, sep); idx > 0 && idx+len(sep) < len(txt) {
+			q := lastIdentSegment(txt[:idx])
+			n := strings.TrimSpace(txt[idx+len(sep):])
+			if q != "" && n != "" && isIdentifierToken(n) {
+				return SymbolRef{Name: n, Qualifier: q, Kind: "call", Line: line, EnclosingSymIdx: -1}, true
+			}
+		}
+	}
+	return SymbolRef{}, false
+}
+
+func lastIdentSegment(s string) string {
+	s = strings.TrimSpace(s)
+	for _, sep := range []string{".", "->", "::"} {
+		if idx := strings.LastIndex(s, sep); idx >= 0 && idx+len(sep) < len(s) {
+			s = s[idx+len(sep):]
+		}
+	}
+	s = strings.TrimSpace(s)
+	if isIdentifierToken(s) {
+		return s
+	}
+	return ""
+}
+
+// assignUniversalParentSyms populates ParentSym for methods/functions nested inside a class/struct/interface/enum.
+func assignUniversalParentSyms(syms []SymbolDecl) {
+	for i := range syms {
+		if syms[i].ParentSym != "" {
+			continue
+		}
+		if syms[i].Kind == "class" || syms[i].Kind == "struct" || syms[i].Kind == "interface" || syms[i].Kind == "enum" {
+			continue
+		}
+		bestSpan := 1 << 30
+		bestParent := ""
+		for j := range syms {
+			if i == j {
+				continue
+			}
+			k := syms[j].Kind
+			if k != "class" && k != "struct" && k != "interface" && k != "enum" {
+				continue
+			}
+			if syms[j].StartLine <= syms[i].StartLine && syms[i].EndLine <= syms[j].EndLine {
+				span := syms[j].EndLine - syms[j].StartLine
+				if span < bestSpan {
+					bestSpan = span
+					bestParent = syms[j].Name
+				}
+			}
+		}
+		if bestParent != "" {
+			syms[i].ParentSym = bestParent
+			if syms[i].Kind == "func" || syms[i].Kind == "function" {
+				syms[i].Kind = "method"
+			}
+		}
 	}
 }

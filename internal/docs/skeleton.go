@@ -3,6 +3,9 @@ package docs
 import (
 	"cmp"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -15,12 +18,24 @@ import (
 // groups methods under their ParentSym container, surfaces DocSummary & [DEPRECATED] tags,
 // and elides bodies with line ranges so agents see class/struct structure without reading the whole file.
 func writeFileSkeletonBlock(b *strings.Builder, f *astcore.FileFacts, target string, charCap int, maxSyms int) {
+	writeFileSkeletonBlockLazy(b, "", f, target, charCap, maxSyms, nil)
+}
+
+// writeFileSkeletonBlockLazy renders the file skeleton AND (when repoRoot != "" and *memberBudget > 0)
+// lazily extracts Aider-style AST-elided struct/interface/enum/class member declarations directly from disk
+// via os.OpenRoot for the top primary files (zero facts.cbor.zst bloat, capped at <=8 members/type!).
+func writeFileSkeletonBlockLazy(b *strings.Builder, repoRoot string, f *astcore.FileFacts, target string, charCap int, maxSyms int, memberBudget *int) {
 	health := astcore.ComputeFileHealth(f)
 	healthTag := ""
 	if health.Score < 7.5 {
 		healthTag = fmt.Sprintf(", health=%.1f", health.Score)
 	}
 	fmt.Fprintf(b, "[File] %s (%d LOC, %s%s)\n", f.Path, f.LineCount, f.Lang, healthTag)
+
+	var lazyLines []string
+	if repoRoot != "" && memberBudget != nil && *memberBudget > 80 {
+		lazyLines = loadLazyFileLines(repoRoot, f.Path)
+	}
 
 	var exported, internal, exactInternal []astcore.SymbolDecl
 	for _, s := range f.Symbols {
@@ -73,6 +88,9 @@ func writeFileSkeletonBlock(b *strings.Builder, f *astcore.FileFacts, target str
 		}
 		writeSkeletonSymLine(b, "  ", label, s)
 		emitted++
+		if len(lazyLines) > 0 && memberBudget != nil && *memberBudget > 60 && b.Len() < charCap-60 && isElidableContainerKind(s.Kind) {
+			writeLazyContainerMembers(b, lazyLines, s, charCap, memberBudget)
+		}
 		if kids := methodsByParent[s.Name]; len(kids) > 0 {
 			for j, m := range kids {
 				if b.Len() >= charCap || (maxSyms > 0 && emitted >= maxSyms) {
@@ -132,6 +150,94 @@ func writeSkeletonSymLine(b *strings.Builder, indent, label string, s astcore.Sy
 		fmt.Fprintf(b, "%s%s [%s L%d-%d]%s: %s%s\n", indent, label, kind, s.StartLine, s.EndLine, depTag, sig, docTag)
 	} else {
 		fmt.Fprintf(b, "%s%s [%s]%s: %s%s\n", indent, label, kind, depTag, sig, docTag)
+	}
+}
+
+func isElidableContainerKind(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "struct", "interface", "enum", "trait", "class", "type":
+		return true
+	}
+	return false
+}
+
+func loadLazyFileLines(repoRoot, relPath string) []string {
+	rel := filepath.ToSlash(relPath)
+	if !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return nil
+	}
+	if info, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel))); err != nil || info.Mode()&os.ModeSymlink != 0 || info.Size() > 512*1024 {
+		return nil
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	raw, err := root.ReadFile(rel)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+}
+
+// writeLazyContainerMembers extracts up to 8 top-level member lines (struct fields, interface methods,
+// enum variants) from a container's StartLine..EndLine span with Aider-style body elision.
+func writeLazyContainerMembers(b *strings.Builder, lines []string, s astcore.SymbolDecl, charCap int, memberBudget *int) {
+	if s.StartLine <= 0 || s.EndLine <= s.StartLine || int(s.StartLine) >= len(lines) {
+		return
+	}
+	end := min(int(s.EndLine), len(lines))
+	var members []string
+	braceDepth := 0
+	for ln := int(s.StartLine); ln < end; ln++ {
+		raw := lines[ln]
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if t == "}" || t == "};" || t == "})" {
+			if braceDepth == 0 {
+				break
+			}
+			braceDepth--
+			continue
+		}
+		if braceDepth == 0 {
+			line := t
+			// Strip inline struct/method body blocks `{ ... }` -> `{ ... }`
+			if idx := strings.IndexByte(line, '{'); idx > 0 && !strings.HasSuffix(line, "}") {
+				line = strings.TrimSpace(line[:idx]) + " { ... }"
+			}
+			if len(line) > 96 {
+				line = truncateUTF8Doc(line, 93) + "..."
+			}
+			members = append(members, line)
+		}
+		braceDepth += strings.Count(t, "{") - strings.Count(t, "}")
+		if braceDepth < 0 {
+			braceDepth = 0
+		}
+	}
+	if len(members) == 0 {
+		return
+	}
+	const maxMembers = 8
+	shown := members[:min(maxMembers, len(members))]
+	for _, m := range shown {
+		entry := "    " + m + "\n"
+		if b.Len()+len(entry) >= charCap || *memberBudget-len(entry) < 0 {
+			return
+		}
+		b.WriteString(entry)
+		*memberBudget -= len(entry)
+	}
+	if len(members) > maxMembers {
+		tail := fmt.Sprintf("    // ...(+%d more)\n", len(members)-maxMembers)
+		if b.Len()+len(tail) < charCap && *memberBudget-len(tail) >= 0 {
+			b.WriteString(tail)
+			*memberBudget -= len(tail)
+		}
 	}
 }
 
@@ -296,19 +402,21 @@ func writeCoreAbstractionsSection(b *strings.Builder, g *graph.Graph, cleanFiles
 			if !s.Exported || s.ParentSym != "" {
 				continue
 			}
-			if s.Kind != "type" && s.Kind != "class" && s.Kind != "interface" && s.Kind != "func" {
+			if s.Kind != "type" && s.Kind != "struct" && s.Kind != "class" && s.Kind != "interface" && s.Kind != "trait" && s.Kind != "enum" && s.Kind != "func" {
 				continue
 			}
 			boost := 1.0
-			if s.Kind == "type" || s.Kind == "class" || s.Kind == "interface" {
-				boost = 1.25
+			if s.Kind == "type" || s.Kind == "struct" || s.Kind == "class" || s.Kind == "interface" || s.Kind == "trait" {
+				boost = 1.30
 			}
+			callers := len(g.CallersOfSymbol(f.Path, s.Name))
+			symScore := fc * boost * (1.0 + math.Log2(1.0+float64(callers)))
 			cands = append(cands, coreSym{
 				file:  f.Path,
 				name:  s.Name,
 				kind:  shortSymKind(s.Kind),
 				doc:   s.DocSummary,
-				score: fc * boost,
+				score: symScore,
 			})
 		}
 	}
@@ -338,10 +446,54 @@ func writeCoreAbstractionsSection(b *strings.Builder, g *graph.Graph, cleanFiles
 		}
 		seenFile[c.file]++
 		if c.doc != "" {
-			fmt.Fprintf(b, "- `%s`: `%s` [%s] — %s\n", c.file, c.name, c.kind, truncateUTF8Doc(c.doc, 65))
+			fmt.Fprintf(b, "- `%s`: `%s` [%s] — %s\n", c.file, c.name, c.kind, truncateWordSafeDoc(c.doc, 68))
 		} else {
 			fmt.Fprintf(b, "- `%s`: `%s` [%s]\n", c.file, c.name, c.kind)
 		}
 		shown++
 	}
+}
+
+func truncateWordSafeDoc(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	cut := maxRunes - 1
+	for cut > maxRunes/2 && r[cut] != ' ' {
+		cut--
+	}
+	return strings.TrimRight(string(r[:cut]), " ,;:-") + "…"
+}
+
+// formatPrimaryLeidenCluster returns a compact 1-line `[Subsystem Cluster]` summary for the
+// Leiden functional community containing `primaryFile` (when cluster has >=2 files).
+func formatPrimaryLeidenCluster(g *graph.Graph, primaryFile string) string {
+	if g == nil || primaryFile == "" {
+		return ""
+	}
+	clusters := g.FunctionalClusters()
+	for _, cl := range clusters {
+		if len(cl.Files) < 2 || !slices.Contains(cl.Files, primaryFile) {
+			continue
+		}
+		var peers []string
+		for _, pf := range cl.Files {
+			if pf != primaryFile {
+				peers = append(peers, pf)
+			}
+			if len(peers) >= 5 {
+				break
+			}
+		}
+		if len(peers) == 0 {
+			return ""
+		}
+		more := ""
+		if len(cl.Files)-1 > len(peers) {
+			more = fmt.Sprintf(", +%d more", len(cl.Files)-1-len(peers))
+		}
+		return fmt.Sprintf("[Subsystem Cluster] %s (%d files): %s%s\n", cl.Label, len(cl.Files), strings.Join(peers, ", "), more)
+	}
+	return ""
 }

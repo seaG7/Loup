@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 // NodeRole classifies a domain's structural position in the layered architecture.
@@ -21,9 +22,10 @@ const (
 
 // InputNode is a single vertex submitted to the Sugiyama layout engine.
 type InputNode struct {
-	ID     string
-	Label  string
-	Weight float64 // PageRank centrality or importance score
+	ID        string
+	Label     string
+	Weight    float64 // PageRank centrality or importance score
+	Subsystem string  // Optional functional subsystem label (for Barycenter cohesion)
 }
 
 // InputEdge is a directed weighted dependency between two InputNodes.
@@ -48,6 +50,7 @@ type LayoutNode struct {
 	ID        string   `json:"id"`
 	Label     string   `json:"label"`
 	Role      NodeRole `json:"role"`
+	Subsystem string   `json:"subsystem,omitempty"`
 	Layer     int      `json:"layer"`
 	Order     int      `json:"order"`
 	X         float64  `json:"x"`
@@ -81,6 +84,7 @@ type Result struct {
 	Width             float64      `json:"width"`
 	Height            float64      `json:"height"`
 	CollapsedCount    int          `json:"collapsed_count,omitzero"`
+	CollapsedDomains  []string     `json:"collapsed_domains,omitempty"`
 }
 
 // Compute executes the strict 5-stage deterministic layout pipeline:
@@ -144,19 +148,38 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		edgeMap[[2]string{e.From, e.To}] += w
 	}
 
-	// Stage 1: Scale Cap (collapse tail > maxDomains into unique synthetic `other (+N)` node).
+	// Stage 1: Scale Cap (protect Composition Roots & manifest entrypoints BEFORE collapsing tail into `other (+N)`!).
 	collapsedCount := 0
+	var collapsedDomains []string
 	if len(nodeMap) > maxDomains {
 		deg := make(map[string]int, len(nodeMap))
+		rawIn := make(map[string]int, len(nodeMap))
+		rawOut := make(map[string]int, len(nodeMap))
 		for pair, w := range edgeMap {
 			deg[pair[0]] += w
 			deg[pair[1]] += w
+			rawOut[pair[0]]++
+			rawIn[pair[1]]++
+		}
+		isProtectedRoot := func(id string) bool {
+			if rawIn[id] == 0 && rawOut[id] >= 3 {
+				return true
+			}
+			low := strings.ToLower(id)
+			return strings.HasPrefix(low, "cmd/") || strings.HasPrefix(low, "apps/") || low == "cmd" || low == "main"
 		}
 		ranked := make([]InputNode, 0, len(nodeMap))
 		for _, n := range nodeMap {
 			ranked = append(ranked, n)
 		}
 		slices.SortFunc(ranked, func(a, b InputNode) int {
+			pa, pb := isProtectedRoot(a.ID), isProtectedRoot(b.ID)
+			if pa != pb {
+				if pa {
+					return -1
+				}
+				return 1
+			}
 			if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
 				return c
 			}
@@ -169,7 +192,11 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		for _, n := range ranked[:maxDomains-1] {
 			keep[n.ID] = true
 		}
-		collapsedCount = len(ranked) - (maxDomains - 1)
+		for _, n := range ranked[maxDomains-1:] {
+			collapsedDomains = append(collapsedDomains, n.ID)
+		}
+		slices.Sort(collapsedDomains)
+		collapsedCount = len(collapsedDomains)
 		otherLabel := fmt.Sprintf("other (+%d)", collapsedCount)
 		otherID := otherLabel
 		for keep[otherID] {
@@ -212,19 +239,23 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		inDeg[pair[1]]++
 	}
 
-	// Stage 2: Dual Hub Separation (STRICTLY BEFORE Transitive Reduction!).
+	// Stage 2: Adaptive Component-Aware Dual Hub Separation (STRICTLY BEFORE Transitive Reduction!).
+	// Computes weakly connected components so multi-stack repos (e.g. frontend + backend) cleanly
+	// separate shared foundations & composition roots per stack without global-count dilution.
 	totalN := len(allIDs)
-	compRootThresh := max(4, int(math.Ceil(float64(totalN-1)*0.55)))
-	sharedThresh := max(3, int(math.Ceil(float64(totalN-1)*0.55)))
+	compSizeOf := computeWeakComponentSizes(allIDs, edgeMap)
 
 	roles := make(map[string]NodeRole, totalN)
 	var compRootIDs, sharedIDs, coreIDs []string
 	for _, id := range allIDs {
+		compN := compSizeOf[id]
+		sharedThresh := max(4, int(math.Ceil(float64(compN-1)*0.45)))
+		compRootThresh := max(4, int(math.Ceil(float64(compN-1)*0.45)))
 		switch {
-		case totalN >= 5 && inDeg[id] >= sharedThresh:
+		case compN >= 5 && inDeg[id] >= sharedThresh:
 			roles[id] = RoleSharedFoundation
 			sharedIDs = append(sharedIDs, id)
-		case totalN >= 6 && inDeg[id] == 0 && outDeg[id] >= compRootThresh:
+		case compN >= 6 && inDeg[id] == 0 && outDeg[id] >= compRootThresh:
 			roles[id] = RoleCompositionRoot
 			compRootIDs = append(compRootIDs, id)
 		default:
@@ -280,15 +311,68 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		}
 	}
 
-	// Stage 5: Sugiyama v2 Layered Layout:
-	//   5a. Tight-Span Layering (minimizes total weighted edge span)
-	//   5b. Virtual Dummy Nodes + Barycenter + Adjacent-Transpose with crossing-count checkpoint
-	//   5c. Row wrap + Brandes–Köpf 4-pass horizontal coordinate alignment
+	// Stage 5: Sugiyama v2 Compound-Aware Layered Layout:
+	//   5a. Pivot-capped Gansner Network Simplex Layering (minimizes total weighted edge span)
+	//   5b. Virtual Dummy Nodes + Subsystem-Cohesive Barycenter + Adjacent-Transpose
+	//   5c. Dynamic Side Gutter sizing + Brandes–Köpf horizontal alignment (keeping dummies alive when unwrapped!)
 	layers := assignTightSpanLayers(coreIDs, primaryDAG)
-	layers = orderSugiyamaWithDummies(layers, primaryDAG, 6)
-	layers = wrapWideLayers(layers, maxPerRow)
+	subsystemOf := make(map[string]string, len(coreIDs))
+	for _, id := range coreIDs {
+		if sub := nodeMap[id].Subsystem; sub != "" {
+			subsystemOf[id] = sub
+		}
+	}
+	orderedLayers, withDummies, stepEdges, dummySet := orderSugiyamaWithDummies(layers, primaryDAG, subsystemOf, 6)
+	wasWrapped := false
+	for _, row := range orderedLayers {
+		if len(row) > maxPerRow {
+			wasWrapped = true
+			break
+		}
+	}
+	layers = wrapWideLayers(orderedLayers, maxPerRow)
 
-	const padX = 36.0
+	// Precompute dynamic side-gutter width BEFORE finalizing padX & canvasW so bus tracks never wrap/collide!
+	allEdgeKeys := make([][2]string, 0, len(edgeMap))
+	for pair := range edgeMap {
+		allEdgeKeys = append(allEdgeKeys, pair)
+	}
+	slices.SortFunc(allEdgeKeys, func(a, b [2]string) int {
+		if c := cmp.Compare(a[0], b[0]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a[1], b[1])
+	})
+
+	layerOf := make(map[string]int, totalN)
+	posFracOf := make(map[string]float64, totalN)
+	for i, id := range compRootIDs {
+		layerOf[id] = -1
+		posFracOf[id] = (float64(i%maxPerRow) + 0.5) / float64(min(len(compRootIDs), maxPerRow))
+	}
+	for li, row := range layers {
+		for ord, id := range row {
+			layerOf[id] = li
+			posFracOf[id] = (float64(ord) + 0.5) / float64(max(1, len(row)))
+		}
+	}
+	for i, id := range sharedIDs {
+		layerOf[id] = len(layers)
+		posFracOf[id] = (float64(i%maxPerRow) + 0.5) / float64(min(len(sharedIDs), maxPerRow))
+	}
+	leftBusCount, rightBusCount := 0, 0
+	for _, pair := range allEdgeKeys {
+		lu, lv := layerOf[pair[0]], layerOf[pair[1]]
+		if lu != lv && absInt(lu-lv) > 1 {
+			if (posFracOf[pair[0]]+posFracOf[pair[1]])/2 < 0.5 {
+				leftBusCount++
+			} else {
+				rightBusCount++
+			}
+		}
+	}
+	maxSideBus := max(leftBusCount, rightBusCount)
+	padX := min(220.0, max(36.0, 18.0+float64(maxSideBus)*6.0))
 	const padY = 32.0
 	const dockGapY = 52.0
 
@@ -324,6 +408,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 					ID:        id,
 					Label:     n.Label,
 					Role:      role,
+					Subsystem: n.Subsystem,
 					Layer:     layerIdx,
 					Order:     i,
 					X:         math.Round(startX + float64(i)*(cardW+gapX)),
@@ -347,7 +432,12 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		curY += dockGapY - gapY*0.75
 	}
 
-	bkX := assignBKCoordinates(layers, primaryDAG, cardW, gapX, padX, canvasW)
+	var bkX map[string]float64
+	if !wasWrapped && len(dummySet) > 0 && dummiesFitCanvas(withDummies, dummySet, cardW, gapX, padX, canvasW) {
+		bkX = assignBKCoordinates(withDummies, stepEdges, dummySet, cardW, gapX, padX, canvasW)
+	} else {
+		bkX = assignBKCoordinates(layers, primaryDAG, nil, cardW, gapX, padX, canvasW)
+	}
 	coreLayoutNodes := make([]LayoutNode, 0, len(coreIDs))
 	for layerIdx, row := range layers {
 		if len(row) == 0 {
@@ -365,6 +455,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 				ID:        id,
 				Label:     n.Label,
 				Role:      RoleNormal,
+				Subsystem: n.Subsystem,
 				Layer:     layerIdx,
 				Order:     ord,
 				X:         nx,
@@ -388,60 +479,6 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 	canvasH := math.Round(curY + padY)
 
 	var primaryOut, allOut []LayoutEdge
-	allEdgeKeys := make([][2]string, 0, len(edgeMap))
-	for pair := range edgeMap {
-		allEdgeKeys = append(allEdgeKeys, pair)
-	}
-	slices.SortFunc(allEdgeKeys, func(a, b [2]string) int {
-		if c := cmp.Compare(a[0], b[0]); c != 0 {
-			return c
-		}
-		return cmp.Compare(a[1], b[1])
-	})
-
-	// Precompute per-node outgoing & incoming edge ordering for horizontal port spreading.
-	outOrder := make(map[string][]string, len(posMap))
-	inOrder := make(map[string][]string, len(posMap))
-	for _, pair := range allEdgeKeys {
-		u, v := pair[0], pair[1]
-		outOrder[u] = append(outOrder[u], v)
-		inOrder[v] = append(inOrder[v], u)
-	}
-	for u, list := range outOrder {
-		slices.SortFunc(list, func(a, b string) int {
-			ax := posMap[a].X + posMap[a].W/2
-			bx := posMap[b].X + posMap[b].W/2
-			if c := cmp.Compare(ax, bx); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
-		})
-		outOrder[u] = list
-	}
-	for v, list := range inOrder {
-		slices.SortFunc(list, func(a, b string) int {
-			ax := posMap[a].X + posMap[a].W/2
-			bx := posMap[b].X + posMap[b].W/2
-			if c := cmp.Compare(ax, bx); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
-		})
-		inOrder[v] = list
-	}
-	outPortIdx := make(map[[2]string][2]int, len(allEdgeKeys))
-	for u, list := range outOrder {
-		for i, v := range list {
-			outPortIdx[[2]string{u, v}] = [2]int{i, len(list)}
-		}
-	}
-	inPortIdx := make(map[[2]string][2]int, len(allEdgeKeys))
-	for v, list := range inOrder {
-		for i, u := range list {
-			inPortIdx[[2]string{u, v}] = [2]int{i, len(list)}
-		}
-	}
-
 	for _, pair := range allEdgeKeys {
 		u, v := pair[0], pair[1]
 		w := edgeMap[pair]
@@ -466,8 +503,8 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		allOut = append(allOut, le)
 	}
 
-	// Stage 6: True Orthogonal Polyline Routing + Left-Edge Channel Assignment (`8px` pitch, zero overlapping trunks!)
-	allOut = routeEdgesOrthogonal(allOut, posMap, outPortIdx, inPortIdx, canvasW, padX)
+	// Stage 6: True Orthogonal Polyline Routing + Left-Edge Channel Assignment (coordinated bus arms + dedicated U-ports!)
+	allOut = routeEdgesOrthogonal(allOut, posMap, canvasW, padX)
 	for _, le := range allOut {
 		if coreSet[le.From] && coreSet[le.To] && !le.Transitive {
 			primaryOut = append(primaryOut, le)
@@ -484,6 +521,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		Width:             math.Round(canvasW),
 		Height:            canvasH,
 		CollapsedCount:    collapsedCount,
+		CollapsedDomains:  collapsedDomains,
 	}
 }
 
@@ -511,4 +549,72 @@ func spreadPortX(n LayoutNode, idx, total int) float64 {
 	const margin = 18.0
 	span := max(0.0, n.W-2*margin)
 	return math.Round(n.X + margin + span*float64(idx)/float64(total-1))
+}
+
+func computeWeakComponentSizes(allIDs []string, edgeMap map[[2]string]int) map[string]int {
+	adj := make(map[string][]string, len(allIDs))
+	for pair := range edgeMap {
+		adj[pair[0]] = append(adj[pair[0]], pair[1])
+		adj[pair[1]] = append(adj[pair[1]], pair[0])
+	}
+	compSize := make(map[string]int, len(allIDs))
+	visited := make(map[string]bool, len(allIDs))
+	for _, start := range allIDs {
+		if visited[start] {
+			continue
+		}
+		visited[start] = true
+		comp := []string{start}
+		for head := 0; head < len(comp); head++ {
+			u := comp[head]
+			for _, v := range adj[u] {
+				if !visited[v] {
+					visited[v] = true
+					comp = append(comp, v)
+				}
+			}
+		}
+		sz := len(comp)
+		for _, id := range comp {
+			compSize[id] = sz
+		}
+	}
+	return compSize
+}
+
+func dummiesFitCanvas(layers [][]string, dummySet map[string]bool, cardW, gapX, padX, canvasW float64) bool {
+	avail := canvasW - 2*padX
+	dummyStep := max(12.0, gapX*0.35)
+	for _, row := range layers {
+		if len(row) == 0 {
+			continue
+		}
+		w := 0.0
+		if !dummySet[row[len(row)-1]] {
+			w = cardW
+		}
+		for i := 1; i < len(row); i++ {
+			prevD := dummySet[row[i-1]]
+			curD := dummySet[row[i]]
+			switch {
+			case prevD:
+				w += dummyStep
+			case curD:
+				w += cardW + dummyStep
+			default:
+				w += cardW + gapX
+			}
+		}
+		if w > avail+1.0 {
+			return false
+		}
+	}
+	return true
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }

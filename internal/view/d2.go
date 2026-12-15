@@ -1,7 +1,9 @@
 package view
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/layout"
@@ -116,18 +118,46 @@ func renderD2(res layout.Result, edges []layout.LayoutEdge) string {
 	for _, n := range res.SharedFoundations {
 		foundSet[n.ID] = true
 	}
-	hubEdges := 0
+	// Split hub edge budget fairly between CompositionRoots (<=8) and SharedFoundations (<=8),
+	// sorted by weight descending so neither band is ever left as a disconnected island!
+	var rootCands, foundCands []layout.LayoutEdge
 	for _, e := range res.AllEdges {
-		if hubEdges >= 16 {
-			break
+		if e.Transitive {
+			continue
 		}
-		if !e.Transitive && (rootSet[e.From] || foundSet[e.To]) {
+		if rootSet[e.From] {
+			rootCands = append(rootCands, e)
+		} else if foundSet[e.To] {
+			foundCands = append(foundCands, e)
+		}
+	}
+	sortHub := func(list []layout.LayoutEdge) {
+		slices.SortFunc(list, func(a, b layout.LayoutEdge) int {
+			if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.From, b.From); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.To, b.To)
+		})
+	}
+	sortHub(rootCands)
+	sortHub(foundCands)
+	emitCapped := func(list []layout.LayoutEdge, capN int) {
+		n := 0
+		for _, e := range list {
+			if n >= capN {
+				break
+			}
 			before := len(emitted)
 			writeEdge(e)
 			if len(emitted) > before {
-				hubEdges++
+				n++
 			}
 		}
 	}
+	emitCapped(rootCands, 8)
+	emitCapped(foundCands, 8)
 	return b.String()
 }

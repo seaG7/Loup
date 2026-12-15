@@ -3,7 +3,6 @@ package verify
 import (
 	"cmp"
 	"context"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -39,6 +38,9 @@ type Options struct {
 	HotspotScoreByFile  map[string]float64   // Optional analytics HotspotScore per file (passed by Layer 8)
 	TrustedPolicyLoaded bool                 // true when caller already loaded Config from BaseRef (skips duplicate git show!)
 	TrustedParserLoaded bool                 // true when caller already loaded parser from BaseRef (skips duplicate git ls-tree!)
+	ExternalFindings    []model.Finding      // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
+	SupersededRules     map[string]bool      // Built-in rule IDs cleanly superseded by healthy external adapters
+	IngestScope         string               // "" | "diff" (default) | "file" | "repo"
 }
 
 // Report is the structured output of `loup check`.
@@ -57,9 +59,10 @@ type Report struct {
 	AdvisoryCount       int               `json:"advisory_count"`
 	ExitCode            int               `json:"exit_code"`
 	ASTPairs            []FilePair        `json:"-"` // Reused by `loup review` to avoid double git-fetch + AST-parse!
-	BaseRawByPath       map[string][]byte `json:"-"` // Reused by `loup review` for behavioral deltas!
-	HeadRawByPath       map[string][]byte `json:"-"` // Reused by `loup review` for behavioral deltas!
-	NumStatByFile       map[string]int    `json:"-"` // Reused by `cmdCheck`/`cmdCI`/`cmdReview` (avoids 2x git diff --numstat!)
+	BaseRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
+	HeadRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
+	AddedLinesByPath    map[string]map[int]bool   `json:"-"` // Reused by GitHub PR Review formatter to guarantee zero HTTP 422!
+	NumStatByFile       map[string]int            `json:"-"` // Reused by `cmdCheck`/`cmdCI`/`cmdReview` (avoids 2x git diff --numstat!)
 }
 
 // CheckPostTextSinglePass runs all text/secret/slop/SQL/lockfile checks for a single edited file
@@ -184,6 +187,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	baseRawByPath := make(map[string][]byte, len(filtered))
 	headRawByPath := make(map[string][]byte, len(filtered))
 	addedLinesByPath := make(map[string]map[int]string, len(filtered))
+	removedLinesByPath := make(map[string]map[int]bool, len(filtered))
+	cstByPath := make(map[string]*astcore.ParsedCST, len(filtered))
+	defer releaseCSTMap(cstByPath)
 	var headFileBytes map[string][]byte
 	if opts.HeadRef != "" {
 		headFileBytes = make(map[string][]byte, len(filtered))
@@ -238,6 +244,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 		} else {
 			deletedFiles[ch.Path] = true
+			if len(baseBytes) > 0 && !isBinary(baseBytes) {
+				baseRawByPath[ch.Path] = baseBytes
+			}
 		}
 
 		// Text pipeline runs on ALL non-deleted text files (Makefile, .yml, .json, .md, code!)
@@ -246,11 +255,22 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 				baseRawByPath[ch.Path] = baseBytes
 			}
 			headRawByPath[ch.Path] = headBytes
-			// Single-pass LCS diff per file shared across text security, silent-fallbacks, secrets, SQL safety, and ast-grep!
+			// Single-pass LCS diff + single-parse pooled CST shared across slop_ast, taint, secrets, SQL safety, and structural rules!
 			headNorm := strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 			added := diffAddedLines(baseNorm, headNorm)
+			removed := diffRemovedHeadLines(baseNorm, headNorm)
 			addedLinesByPath[ch.Path] = added
+			if len(removed) > 0 {
+				removedLinesByPath[ch.Path] = removed
+			}
+			var sharedCST *astcore.ParsedCST
+			if len(headBytes) <= 2*1024*1024 {
+				sharedCST = astcore.ParseCST(ch.Path, headBytes)
+				if sharedCST != nil {
+					cstByPath[filepath.ToSlash(ch.Path)] = sharedCST
+				}
+			}
 			tf, supp := checkTextFileWithAdded(ch.Path, headNorm, added)
 			rep.Findings = append(rep.Findings, tf...)
 			for k, v := range supp {
@@ -260,9 +280,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 				rep.Findings = append(rep.Findings, *genF)
 			}
 			// Wave 4/14: diff-scoped silent error fallback & frontier slop detector (production code only)
-			rep.Findings = append(rep.Findings, checkSilentFallbacksWithAdded(ch.Path, headNorm, added)...)
-			// Loup v3: precision-gated intraprocedural taint analysis on added/modified functions
-			rep.Findings = append(rep.Findings, CheckIntrafileTaint(ch.Path, baseBytes, headBytes)...)
+			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, headNorm, added, removed, sharedCST)...)
+			// Loup v3: precision-gated intraprocedural taint analysis on added/modified functions (reusing precomputed added lines!)
+			rep.Findings = append(rep.Findings, checkIntrafileTaintWithAdded(ch.Path, headNorm, added, sharedCST)...)
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
@@ -385,11 +405,23 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.ASTPairs = astPairs
 	rep.BaseRawByPath = baseRawByPath
 	rep.HeadRawByPath = headRawByPath
+	if len(addedLinesByPath) > 0 {
+		rep.AddedLinesByPath = make(map[string]map[int]bool, len(addedLinesByPath))
+		for rel, am := range addedLinesByPath {
+			ls := make(map[int]bool, len(am))
+			for ln := range am {
+				ls[ln] = true
+			}
+			rep.AddedLinesByPath[filepath.ToSlash(rel)] = ls
+		}
+	}
 	repoRoot := ""
 	if repo != nil {
 		repoRoot = repo.TopLevel
 	}
-	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, opts.HeadRef, astPairs, opts.RepoFiles, opts.Graph)...)
+	// In --ci / A..B commit-range mode, overlay HeadRef changed files onto Graph so working-tree edits never leak!
+	evalGraph := buildHeadRefOverlayGraph(repoRoot, opts.HeadRef, opts.Graph, astPairs)
+	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, opts.HeadRef, astPairs, opts.RepoFiles, evalGraph)...)
 	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, opts.HeadRef, astPairs, opts.RepoFiles)...)
 	// Wave 6/12: Active KB note link/symbol/wikilink integrity (diff-scoped on PRs unless opts.AllKB!)
 	kbToCheck := opts.KBNotes
@@ -410,7 +442,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// Docs Integrity: DOC_SYMBOL_OR_PATH_DRIFT (files, exported symbols, diff-delta CLI flags, routes, SQL tables)
 	if len(deletedFiles) > 0 || len(deletedExportedSyms) > 0 || len(deletedCLIFlags) > 0 || len(deletedRoutes) > 0 || len(deletedTables) > 0 {
-		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, opts.HeadRef, policyCfg.Docs.Sources, opts.Graph, astPairs, opts.RepoFiles, docDriftDelta{
+		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, opts.HeadRef, policyCfg.Docs.Sources, evalGraph, astPairs, opts.RepoFiles, docDriftDelta{
 			deletedFiles:  deletedFiles,
 			deletedSyms:   deletedExportedSyms,
 			deletedCLIs:   deletedCLIFlags,
@@ -424,16 +456,22 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	trustedRules := loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
 	if len(trustedRules) > 0 {
 		rep.Findings = append(rep.Findings, rules.Evaluate(trustedRules, rules.EvalContext{
-			Graph:          opts.Graph,
-			RepoFiles:      opts.RepoFiles,
-			ChangedFiles:   changedPaths,
-			ChangedExports: changedExports,
-			SchemaChanged:  schemaChanged,
-			RawByPath:      headRawByPath,
+			Graph:            evalGraph,
+			RepoFiles:        opts.RepoFiles,
+			ChangedFiles:     changedPaths,
+			ChangedExports:   changedExports,
+			SchemaChanged:    schemaChanged,
+			RawByPath:        headRawByPath,
+			CSTByPath:        cstByPath,
+			AddedLinesByPath: rep.AddedLinesByPath,
 		})...)
 	}
 
 	rep.Findings = append(rep.Findings, checkCodeHealthRegression(astPairs, opts.HotspotScoreByFile)...)
+	// Spec 10 A5: Diff-scoped AST-anchored memory staleness check (loads .loup/memory.jsonl from HeadRef in --ci!)
+	rep.Findings = append(rep.Findings, CheckMemoryAnchorStaleness(ctx, repo, opts.HeadRef, changedPaths, opts.RepoFiles, astPairs)...)
+	// Spec 10 C2: Diff-aware toolchain/CI config anti-tampering (blocks weakening deltas; 0% FP on feature additions!)
+	rep.Findings = append(rep.Findings, CheckToolchainConfigTampering(filtered, baseRawByPath, headRawByPath, policyCfg)...)
 
 	// Optional ast-grep structural rules (.loup/sg-rules/*.yml) — loaded from BaseRef and scanned against
 	// HeadRef/working tree, strictly filtered to diff-added/modified lines so legacy files produce 0 noise!
@@ -520,6 +558,12 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 	}
 
+	// Spec 10 C1: Merge external Control Plane findings (--ingest / opt-in [[adapters]]) with diff-hunk filtering,
+	// crash-safe rule superseding, and canonical semantic dedup BEFORE stage/risk/baseline/finalization!
+	if len(opts.ExternalFindings) > 0 || len(opts.SupersededRules) > 0 {
+		rep.Findings = mergeExternalFindings(rep.Findings, opts.ExternalFindings, opts.SupersededRules, opts.IngestScope, rep.AddedLinesByPath, changedPaths)
+	}
+
 	// Apply Stage + Risk-Tiered enforcement policy, then trusted BaseRef baseline ratchet, then FinalizeFindings (+ UNUSED_LOUP_ALLOW)!
 	rep.Findings = applyStageAndRiskPolicy(rep.Findings, stage, mode, profile, risk)
 	if baseBL, bErr := LoadBaselineFromRef(ctx, repo, opts.BaseRef, policyCfg.Verify.BaselinePath); bErr == nil && baseBL != nil {
@@ -549,7 +593,8 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 
 	opts.Stage = string(stage)
-	rep.Findings = finalizeFindings(rep.Findings, astPairs, opts)
+	rep.Findings = finalizeFindingsWithRaw(rep.Findings, astPairs, headRawByPath, opts)
+	attachBuiltInFixes(rep.Findings, headRawByPath)
 
 	slices.SortFunc(rep.Findings, func(a, b model.Finding) int {
 		// Active (non-overridden) findings ALWAYS precede waived/baselined findings so waivers never bury real blockers!
@@ -589,164 +634,4 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		rep.ExitCode = model.ExitOK
 	}
 	return rep, nil
-}
-
-// FinalizeFindings applies trusted policy (strict mode, scopes, disabled_rules, LOUP_ALLOW_ONCE, and +/-1 line // loup:allow).
-func FinalizeFindings(in []model.Finding, pairs []FilePair, opts Options) []model.Finding {
-	return finalizeFindings(in, pairs, opts)
-}
-
-func finalizeFindings(in []model.Finding, pairs []FilePair, opts Options) []model.Finding {
-	disabled := make(map[string]bool, len(opts.Config.Verify.DisabledRules))
-	for _, id := range opts.Config.Verify.DisabledRules {
-		disabled[strings.ToUpper(id)] = true
-	}
-
-	// Line-scoped inline // loup:allow directives (applies ONLY to same line or immediately next line!).
-	type lineAllow struct {
-		ruleID string
-		line   int
-	}
-	inlineAllows := make(map[string][]lineAllow)
-	for _, p := range pairs {
-		if p.Head == nil {
-			continue
-		}
-		for _, d := range p.Head.Directives {
-			if d.Kind == "allow" && d.Reason != "" {
-				inlineAllows[p.Path] = append(inlineAllows[p.Path], lineAllow{
-					ruleID: strings.ToUpper(d.RuleID),
-					line:   d.Line,
-				})
-			}
-		}
-	}
-
-	allowOnceRule, allowOnceSHA := parseAllowOnce(cmp.Or(opts.AllowOnce, os.Getenv("LOUP_ALLOW_ONCE")))
-	stage := DetectStage(opts)
-	effMode := effectiveVerifyMode(opts.Config, opts.Mode)
-	disallowAllInline := stage == StageRelease && opts.Config.Verify.ZeroWaiversOnRelease
-	matchedAllows := make(map[inlineAllowKey]bool)
-
-	out := make([]model.Finding, 0, len(in))
-	for _, f := range in {
-		// Apply strict promotion ONLY when effective mode is "strict" (never clobbering --mode fast / StageLocal!).
-		if effMode == "strict" && stage != StageLocal &&
-			f.Severity == model.SevAdvisory && !f.AdvisoryOnly {
-			f.Severity = model.SevBlocker
-		}
-		// Apply monorepo [[scopes]] per-path enforcement mode ("advisory" downgrades Tier B/C rules; never Tier A HardBlocker!).
-		if scopeMode := matchScopeEnforcement(opts.Config.Scopes, f.File); scopeMode == "advisory" && !f.HardBlocker {
-			f.Severity = model.SevAdvisory
-		}
-
-		// SECURITY P0-1 FIX: Tier A HardBlocker rules can NEVER be silenced via disabled_rules!
-		if !f.HardBlocker && disabled[strings.ToUpper(f.RuleID)] {
-			continue
-		}
-		if allowOnceRule != "" && strings.EqualFold(allowOnceRule, f.RuleID) &&
-			allowOnceSHA != "" && opts.CurrentSHA != "" && strings.HasPrefix(opts.CurrentSHA, allowOnceSHA) {
-			f.OverriddenBy = "ci-allow-once"
-			out = append(out, f)
-			continue
-		}
-		// Inline // loup:allow works ONLY for Tier C rules (NOT Tier A HardBlocker or Tier B NoInlineWaiver!)
-		// AND strictly within +/-1 line (unless zero_waivers_on_release is enabled on Stage 3)!
-		if !f.HardBlocker && !f.NoInlineWaiver && !disallowAllInline && f.OverriddenBy == "" {
-			ruleUpper := strings.ToUpper(f.RuleID)
-			for _, la := range inlineAllows[f.File] {
-				if la.ruleID == ruleUpper && (la.line == f.Line || la.line == f.Line-1) {
-					f.OverriddenBy = "inline-advisory"
-					matchedAllows[inlineAllowKey{file: f.File, line: la.line, ruleID: la.ruleID}] = true
-					break
-				}
-			}
-		}
-		out = append(out, f)
-	}
-	// Ruff-RUF100-style stale inline waiver detection (skip on secondary partial passes; honor scopes & LOUP_ALLOW_ONCE!).
-	if !opts.SkipUnusedAllow && !disabled["UNUSED_LOUP_ALLOW"] {
-		for _, uf := range detectUnusedInlineAllows(pairs, matchedAllows, stage) {
-			if scopeMode := matchScopeEnforcement(opts.Config.Scopes, uf.File); scopeMode == "advisory" {
-				uf.Severity = model.SevAdvisory
-			}
-			if allowOnceRule != "" && strings.EqualFold(allowOnceRule, uf.RuleID) &&
-				allowOnceSHA != "" && opts.CurrentSHA != "" && strings.HasPrefix(opts.CurrentSHA, allowOnceSHA) {
-				uf.OverriddenBy = "ci-allow-once"
-			}
-			out = append(out, uf)
-		}
-	}
-	return out
-}
-
-func matchScopeEnforcement(scopes map[string]config.ScopeConfig, relPath string) string {
-	if len(scopes) == 0 || relPath == "" {
-		return ""
-	}
-	keys := make([]string, 0, len(scopes))
-	for k := range scopes {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	matched := ""
-	for _, k := range keys {
-		sc := scopes[k]
-		if len(sc.Paths) > 0 && rules.MatchAnyGlob(sc.Paths, relPath) {
-			// Deterministic & fail-safe: "blocker" ALWAYS takes precedence over "advisory"!
-			if sc.Enforcement == "blocker" {
-				return "blocker"
-			}
-			if matched == "" {
-				matched = sc.Enforcement
-			}
-		}
-	}
-	return matched
-}
-
-func parseAllowOnce(v string) (ruleID, sha string) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", ""
-	}
-	r, s, ok := strings.Cut(v, "@")
-	s = strings.TrimSpace(s)
-	if !ok || len(s) < 7 || !isHexString(s) {
-		return "", ""
-	}
-	return strings.TrimSpace(r), strings.ToLower(s)
-}
-
-func isHexString(s string) bool {
-	for i := range len(s) {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return len(s) > 0
-}
-
-func isSchemaPath(p string) bool {
-	l := strings.ToLower(p)
-	return strings.HasSuffix(l, ".sql") || strings.HasSuffix(l, ".prisma") ||
-		strings.HasSuffix(l, ".proto") || strings.HasSuffix(l, ".graphql") ||
-		strings.Contains(l, "openapi.")
-}
-
-// IsBinary reports whether a byte slice contains NUL bytes within its first 8 KB.
-func IsBinary(b []byte) bool {
-	return isBinary(b)
-}
-
-func isBinary(b []byte) bool {
-	limit := min(len(b), 8000)
-	for i := range limit {
-		if b[i] == 0 {
-			return true
-		}
-	}
-	return false
 }

@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -14,6 +15,10 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
 )
+
+func isImportEdgeKind(k model.EdgeKind) bool {
+	return k == model.EdgeImports || k == model.EdgeTypeImports
+}
 
 // Graph is an Export-Only Compressed Sparse Row (CSR) dependency graph preserving EdgeKind & Confidence.
 // loup:invariant: FileCentrality memoization assumes EdgeImports are immutable after graph.Build; AttachDocs only adds EdgeDocuments.
@@ -67,11 +72,19 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 		return cmp.Compare(a.Path, b.Path)
 	})
 
+	// Adaptive monorepo domain descent: if a single domain exceeds >35 prod files and has
+	// meaningful subdirectories (>=3 prod files after stripping noise segments src/lib/app/features/modules),
+	// descend one level so huge monorepo apps split cleanly (e.g. apps/web/src/features/billing -> apps/web/billing).
+	domByPath := computeAdaptiveDomains(sorted)
+
 	for _, f := range sorted {
 		if f == nil {
 			continue
 		}
-		domain := InferDomain(f.Path)
+		domain := domByPath[f.Path]
+		if domain == "" {
+			domain = InferDomain(f.Path)
+		}
 		fileID := g.addNode(model.Node{
 			CanonicalID: "file:" + f.Path,
 			Kind:        model.NodeFile,
@@ -82,13 +95,31 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 		g.byFile[f.Path] = fileID
 
 		for _, sym := range f.Symbols {
-			if !sym.Exported {
-				continue // Export-Only CSR
+			if sym.Name == "" {
+				continue
+			}
+			if sym.Exported {
+				g.addNode(model.Node{
+					CanonicalID: "sym:" + f.Path + "#" + sym.Name,
+					Kind:        model.NodeExportedSymbol,
+					Name:        sym.Name,
+					File:        f.Path,
+					StartLine:   uint32(sym.StartLine),
+					EndLine:     uint32(sym.EndLine),
+					Domain:      domain,
+				})
+				continue
+			}
+			// Index internal symbols under a distinct NodeInternalSymbol kind so Export-Only callers
+			// never leak private symbols while loup_symbol(refs|trace) works on cmd/* & private helpers!
+			qualName := sym.Name
+			if sym.ParentSym != "" && !strings.Contains(sym.Name, ".") {
+				qualName = sym.ParentSym + "." + sym.Name
 			}
 			g.addNode(model.Node{
-				CanonicalID: "sym:" + f.Path + "#" + sym.Name,
-				Kind:        model.NodeExportedSymbol,
-				Name:        sym.Name,
+				CanonicalID: "int:" + f.Path + "#" + qualName + "@" + strconv.Itoa(sym.StartLine),
+				Kind:        model.NodeInternalSymbol,
+				Name:        qualName,
 				File:        f.Path,
 				StartLine:   uint32(sym.StartLine),
 				EndLine:     uint32(sym.EndLine),
@@ -154,17 +185,19 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 			continue
 		}
 		for _, imp := range f.Imports {
+			edgeKind := model.EdgeImports
 			if imp.TypeOnly {
-				continue // TypeScript `import type` / `export type` is erased at compile time (zero runtime cycle!)
+				edgeKind = model.EdgeTypeImports // Included in blast radius/impact/domain edges, excluded from runtime cycles!
 			}
 			targets, conf := resolver.resolve(f.Path, f.Lang, imp.Target)
 			for _, toID := range targets {
-				addUniqueEdge(fromID, toID, model.EdgeImports, conf)
+				addUniqueEdge(fromID, toID, edgeKind, conf)
 			}
 		}
 	}
 
 	buildSymbolEdges(g, sorted, resolver, addUniqueEdge)
+	g.overlaySCIP(repoRoot)
 	g.buildCSR()
 	return g
 }
@@ -273,7 +306,10 @@ func (g *Graph) BlastRadius(changedFiles []string, maxHops int) []string {
 		if cur.hops >= maxHops {
 			continue
 		}
-		for _, e := range g.InEdges(cur.id, model.EdgeImports) {
+		for _, e := range g.InEdges(cur.id, 0) {
+			if !isImportEdgeKind(e.Kind) {
+				continue
+			}
 			prev := e.From
 			if visited[prev] {
 				continue
@@ -342,7 +378,10 @@ func (g *Graph) ReachesTargetPath(fromFile string, maxHops int, matchFn func(tar
 		if cur.hops >= maxHops {
 			continue
 		}
-		for _, e := range g.OutEdges(cur.id, model.EdgeImports) {
+		for _, e := range g.OutEdges(cur.id, 0) {
+			if !isImportEdgeKind(e.Kind) {
+				continue
+			}
 			nxt := e.To
 			if visited[nxt] {
 				continue
@@ -392,7 +431,7 @@ func (g *Graph) DomainEdges() (domains []string, edges map[[2]string]int) {
 	}
 	seenFileToDom := make(map[fileToDom]struct{})
 	for _, e := range g.Edges {
-		if e.Kind != model.EdgeImports {
+		if !isImportEdgeKind(e.Kind) {
 			continue
 		}
 		if astcore.IsTestFile(g.Nodes[e.From].File) || astcore.IsTestFile(g.Nodes[e.To].File) {
@@ -428,7 +467,10 @@ func (g *Graph) DirectDependencies(relPath string) []string {
 	}
 	seen := make(map[string]struct{})
 	var out []string
-	for _, e := range g.OutEdges(id, model.EdgeImports) {
+	for _, e := range g.OutEdges(id, 0) {
+		if !isImportEdgeKind(e.Kind) {
+			continue
+		}
 		if int(e.To) < len(g.Nodes) && g.Nodes[e.To].Kind == model.NodeFile {
 			f := g.Nodes[e.To].File
 			if _, dup := seen[f]; !dup {
@@ -452,7 +494,10 @@ func (g *Graph) DirectDependents(relPath string) []string {
 	}
 	seen := make(map[string]struct{})
 	var out []string
-	for _, e := range g.InEdges(id, model.EdgeImports) {
+	for _, e := range g.InEdges(id, 0) {
+		if !isImportEdgeKind(e.Kind) {
+			continue
+		}
 		if int(e.From) < len(g.Nodes) && g.Nodes[e.From].Kind == model.NodeFile {
 			f := g.Nodes[e.From].File
 			if _, dup := seen[f]; !dup {
@@ -496,7 +541,10 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 	fanIn := make([]int, n)
 	maxFanIn := 1
 	for i, nid := range prodIDs {
-		for _, e := range g.OutEdges(nid, model.EdgeImports) {
+		for _, e := range g.OutEdges(nid, 0) {
+			if !isImportEdgeKind(e.Kind) {
+				continue
+			}
 			if toIdx, ok := idxByNode[e.To]; ok && toIdx != i {
 				outAdj[i] = append(outAdj[i], toIdx)
 				fanIn[toIdx]++
@@ -541,10 +589,38 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 			maxPR = v
 		}
 	}
+	// Blend symbol-level caller fan-in and exported symbol density so Go/Java/C# files in the same package
+	// rank by real architectural importance instead of tying on package-level EdgeImports and falling back to A-Z!
+	symIn := make([]int, n)
+	maxSymIn := 1
+	expCnt := make([]int, n)
+	maxExp := 1
+	for _, node := range g.Nodes {
+		if node.Kind == model.NodeExportedSymbol {
+			if fid, ok := g.byFile[node.File]; ok {
+				if idx, ok2 := idxByNode[fid]; ok2 {
+					expCnt[idx]++
+					if expCnt[idx] > maxExp {
+						maxExp = expCnt[idx]
+					}
+				}
+			}
+		}
+	}
+	for i, nid := range prodIDs {
+		if callers := g.symFileIn[nid]; len(callers) > 0 {
+			symIn[i] = len(callers)
+			if symIn[i] > maxSymIn {
+				maxSymIn = symIn[i]
+			}
+		}
+	}
 	for i, nid := range prodIDs {
 		normPR := pr[i] / maxPR
 		normIn := float64(fanIn[i]) / float64(maxFanIn)
-		scores[g.Nodes[nid].File] = 0.7*normPR + 0.3*normIn
+		normSym := float64(symIn[i]) / float64(maxSymIn)
+		normExp := float64(expCnt[i]) / float64(maxExp)
+		scores[g.Nodes[nid].File] = 0.50*normPR + 0.25*normIn + 0.22*normSym + 0.03*normExp
 	}
 	return scores
 }
@@ -639,4 +715,80 @@ func readGoModulePath(repoRoot string) string {
 		return ""
 	}
 	return modfile.ModulePath(data)
+}
+
+// computeAdaptiveDomains refines domains that exceed >35 production files by descending one
+// meaningful directory segment (stripping noise segments src/lib/app/features/modules) when >=3 files share it.
+func computeAdaptiveDomains(files []*astcore.FileFacts) map[string]string {
+	out := make(map[string]string, len(files))
+	domProdCount := make(map[string]int)
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		d := InferDomain(f.Path)
+		out[f.Path] = d
+		if !astcore.IsTestFile(f.Path) {
+			domProdCount[d]++
+		}
+	}
+	oversized := make(map[string]bool)
+	for d, cnt := range domProdCount {
+		if cnt > 35 {
+			oversized[d] = true
+		}
+	}
+	if len(oversized) == 0 {
+		return out
+	}
+	subCandidate := func(fp, baseDom string) string {
+		rel := strings.TrimPrefix(filepath.ToSlash(fp), baseDom+"/")
+		if rel == fp {
+			return ""
+		}
+		parts := strings.Split(rel, "/")
+		if len(parts) <= 1 {
+			return ""
+		}
+		// Strip noise directories like src/, lib/, app/, features/, modules/
+		idx := 0
+		for idx < len(parts)-1 {
+			seg := strings.ToLower(parts[idx])
+			if seg == "src" || seg == "lib" || seg == "app" || seg == "features" || seg == "modules" {
+				idx++
+				continue
+			}
+			break
+		}
+		if idx < len(parts)-1 && parts[idx] != "" {
+			return baseDom + "/" + parts[idx]
+		}
+		return ""
+	}
+	subCounts := make(map[string]int)
+	for _, f := range files {
+		if f == nil || astcore.IsTestFile(f.Path) {
+			continue
+		}
+		base := out[f.Path]
+		if !oversized[base] {
+			continue
+		}
+		if sub := subCandidate(f.Path, base); sub != "" {
+			subCounts[sub]++
+		}
+	}
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		base := out[f.Path]
+		if !oversized[base] {
+			continue
+		}
+		if sub := subCandidate(f.Path, base); sub != "" && subCounts[sub] >= 3 {
+			out[f.Path] = sub
+		}
+	}
+	return out
 }

@@ -307,7 +307,11 @@ func parseCustomLanguageFile(path string, cl *compiledCustomLang, src []byte) (*
 					LineCount: max(1, endLine-lineNum+1),
 				}
 				if sym.LineCount >= 5 {
-					sym.BodySig, sym.HasBodySig = ComputeMinHash(body)
+					if IsTestFile(facts.Path) {
+						sym.BodySig, sym.HasBodySig = ComputeMinHash(body)
+					} else {
+						sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(body, facts.Lang)
+					}
 				}
 				facts.Symbols = append(facts.Symbols, sym)
 				break

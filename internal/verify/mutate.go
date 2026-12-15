@@ -389,8 +389,18 @@ func RunDiffMutationsWithSummary(ctx context.Context, repo *gitrepo.Repo, change
 		}
 	}
 
+	// Symlink repo node_modules read-only into temp worktree when JS/TS mutants exist (enables ESM Vitest/pnpm!)
+	for _, m := range allMutants {
+		ext := strings.ToLower(filepath.Ext(m.File))
+		if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {
+			linkNodeModulesIntoWorktree(repo.TopLevel, tmpDir)
+			break
+		}
+	}
+
 	baselineOK := make(map[string]bool)
 	baselineChecked := make(map[string]bool)
+	pyCoveredByCmd := make(map[string]map[string]bool)
 	var findings []model.Finding
 
 	// Fast path: Single-Compile Go Mutation Schemata (1 compile per package, parallel execution with isolated TMPDIR!)
@@ -420,8 +430,26 @@ func RunDiffMutationsWithSummary(ctx context.Context, repo *gitrepo.Repo, change
 			ok, out := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
 			// Skip 0-test runs across Go, Pytest, Rust, Vitest, Jest — never emit false MUTATION_SURVIVED!
 			baselineOK[cmdKey] = ok && !isZeroTestOutput(out)
+			if baselineOK[cmdKey] && strings.HasSuffix(strings.ToLower(m.File), ".py") {
+				pyCoveredByCmd[cmdKey] = collectPythonCoveredLines(runCtx, runDir, testCmd, extraEnv, m.File, timeout)
+			}
 		}
 		if !baselineOK[cmdKey] {
+			continue
+		}
+		if pyCov := pyCoveredByCmd[cmdKey]; len(pyCov) > 0 && !pyCov[fmt.Sprintf("%s:%d", filepath.ToSlash(m.File), m.Line)] && !pyCov[fmt.Sprintf("%s:%d", path.Base(m.File), m.Line)] {
+			summary.Uncovered++
+			summary.UncoveredDiffLines = append(summary.UncoveredDiffLines, fmt.Sprintf("%s:%d", m.File, m.Line))
+			summary.Survived++
+			findings = append(findings, model.Finding{
+				RuleID:   "MUTATION_SURVIVED",
+				Category: "test-integrity",
+				Severity: model.SevAdvisory,
+				File:     m.File,
+				Line:     m.Line,
+				Message:  fmt.Sprintf("Diff mutant survived tests (%s, uncovered line): `%s` -> `%s`", m.Description, m.Original, m.Mutated),
+				FixHint:  "Add a targeted unit test exercising this line and asserting behavior when this condition flips.",
+			})
 			continue
 		}
 
@@ -488,7 +516,31 @@ func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override
 				} else if dir != cur && strings.HasPrefix(dir, cur+"/") {
 					relPkg = "./" + strings.TrimPrefix(dir, cur+"/")
 				}
-				return modDir, []string{"go", "test", "-count=1", relPkg}, nil
+				pkgs := []string{relPkg}
+				// Spec 10 C5: When the mutated Go package has 0 local *_test.go files, include cross-package
+				// paired caller test packages so mutations are still verified by callers!
+				if !dirHasGoTestFiles(filepath.Join(workDir, filepath.FromSlash(dir))) && len(pairedTests) > 0 {
+					seenPkg := map[string]bool{relPkg: true}
+					for _, pt := range pairedTests {
+						if !strings.HasSuffix(strings.ToLower(pt), "_test.go") {
+							continue
+						}
+						pdir := path.Dir(filepath.ToSlash(pt))
+						cp := "."
+						if cur == "." || cur == "" {
+							if pdir != "." && pdir != "" {
+								cp = "./" + pdir
+							}
+						} else if pdir != cur && strings.HasPrefix(pdir, cur+"/") {
+							cp = "./" + strings.TrimPrefix(pdir, cur+"/")
+						}
+						if !seenPkg[cp] {
+							seenPkg[cp] = true
+							pkgs = append(pkgs, cp)
+						}
+					}
+				}
+				return modDir, append([]string{"go", "test", "-count=1"}, pkgs...), nil
 			}
 			if cur == "." || cur == "" {
 				break
@@ -580,6 +632,9 @@ func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override
 			targetDir = filepath.Join(cacheDir, "cargo-target")
 		}
 		extraEnv = append(extraEnv, "CARGO_TARGET_DIR="+targetDir)
+		if crateName := findRustCrateNameForFile(workDir, relFile); crateName != "" {
+			return workDir, []string{"cargo", "test", "-p", crateName, "--lib", "--quiet"}, extraEnv
+		}
 		return workDir, []string{"cargo", "test", "--quiet"}, extraEnv
 	}
 	return "", nil, nil
@@ -590,7 +645,7 @@ func resolveMutateTestExec(repoRoot, cacheDir, workDir, relFile string, override
 func pairedMutateTests(g *graph.Graph, repoFiles []*astcore.FileFacts, workDir, relFile string) []string {
 	ext := strings.ToLower(path.Ext(relFile))
 	switch ext {
-	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py":
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py":
 	default:
 		return nil
 	}
@@ -607,7 +662,11 @@ func pairedMutateTests(g *graph.Graph, repoFiles []*astcore.FileFacts, workDir, 
 		if astcore.IsTestHelperFile(tf) || strings.HasSuffix(tl, "__init__.py") {
 			continue
 		}
-		if ext == ".py" {
+		if ext == ".go" {
+			if !strings.HasSuffix(tl, "_test.go") {
+				continue
+			}
+		} else if ext == ".py" {
 			if !strings.HasSuffix(tl, ".py") {
 				continue
 			}

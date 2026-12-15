@@ -54,87 +54,13 @@ func normalizeIDEScheme(ide string) string {
 	}
 }
 
-// buildSubsystems groups laid-out core domains into collapsible compound containers.
-// Prefers clear directory-prefix groups (>= 2 domains); falls back to pure-Go Leiden clusters.
-func buildSubsystems(g *graph.Graph, res layout.Result) []SubsystemFrame {
-	if len(res.Nodes) < 3 {
-		return nil
-	}
-	coreSet := make(map[string]bool, len(res.Nodes))
-	for _, n := range res.Nodes {
-		coreSet[n.ID] = true
-	}
-
-	// 1. Try top-level prefix grouping (e.g., internal/*, cmd/*, pkg/*, services/*)
-	byPrefix := make(map[string][]string)
-	for _, n := range res.Nodes {
-		if idx := strings.IndexByte(n.ID, '/'); idx > 0 {
-			pre := n.ID[:idx]
-			byPrefix[pre] = append(byPrefix[pre], n.ID)
-		}
-	}
-	// If prefix grouping creates >= 2 distinct non-trivial groups (not just one giant `internal/`), use it.
-	var prefixFrames []SubsystemFrame
-	for pre, doms := range byPrefix {
-		if len(doms) >= 2 && len(doms) < len(res.Nodes) {
-			slices.Sort(doms)
-			prefixFrames = append(prefixFrames, SubsystemFrame{
-				ID:      "sub:" + pre,
-				Label:   pre + "/",
-				Domains: doms,
-			})
-		}
-	}
-	if len(prefixFrames) >= 2 {
-		slices.SortFunc(prefixFrames, func(a, b SubsystemFrame) int { return cmp.Compare(a.ID, b.ID) })
-		return prefixFrames
-	}
-
-	// 2. Otherwise project Leiden functional clusters onto core domains.
-	if g == nil {
-		return nil
-	}
-	clusters := g.FunctionalClusters()
-	var frames []SubsystemFrame
-	usedDom := make(map[string]bool)
-	for _, cl := range clusters {
-		domSet := make(map[string]bool)
-		for _, f := range cl.Files {
-			d := graph.InferDomain(f)
-			if coreSet[d] && !usedDom[d] {
-				domSet[d] = true
-			}
-		}
-		if len(domSet) < 2 || len(domSet) >= len(res.Nodes) {
-			continue
-		}
-		doms := make([]string, 0, len(domSet))
-		for d := range domSet {
-			doms = append(doms, d)
-			usedDom[d] = true
-		}
-		slices.Sort(doms)
-		lbl := cl.Label
-		if lbl == "" {
-			lbl = cl.ID
-		}
-		frames = append(frames, SubsystemFrame{
-			ID:      "cluster:" + cl.ID,
-			Label:   lbl,
-			Domains: doms,
-		})
-	}
-	slices.SortFunc(frames, func(a, b SubsystemFrame) int { return cmp.Compare(a.ID, b.ID) })
-	return frames
-}
-
-// buildSymbolEdgesByDomain extracts Level-2 call/inheritance edges per domain, scoped to
-// active scope/diff domains (or top 8 domains by centrality), hard-capped at 250 edges/domain.
+// buildSymbolEdgesByDomain extracts Level-2 call/inheritance edges for ALL visible domains
+// (removing the silent top-8 domain cliff; progressive shedding in capMapIRSize enforces the 2 MiB budget).
 func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[string]bool, domCent map[string]float64) map[string][]SymbolEdgeIR {
 	if g == nil {
 		return nil
 	}
-	allowed := make(map[string]bool)
+	allowed := make(map[string]bool, len(domCent))
 	if scope != "" {
 		sc := strings.Trim(strings.TrimSpace(scope), "/")
 		for d := range domCent {
@@ -142,28 +68,13 @@ func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[stri
 				allowed[d] = true
 			}
 		}
+	} else {
+		for d := range domCent {
+			allowed[d] = true
+		}
 	}
 	for d := range changedDoms {
 		allowed[d] = true
-	}
-	if len(allowed) == 0 {
-		type dc struct {
-			d string
-			c float64
-		}
-		var ranked []dc
-		for d, c := range domCent {
-			ranked = append(ranked, dc{d: d, c: c})
-		}
-		slices.SortFunc(ranked, func(a, b dc) int {
-			if c := cmp.Compare(b.c, a.c); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.d, b.d)
-		})
-		for _, r := range ranked[:min(len(ranked), 8)] {
-			allowed[r.d] = true
-		}
 	}
 
 	out := make(map[string][]SymbolEdgeIR)
@@ -221,8 +132,8 @@ func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[stri
 			}
 			return cmp.Compare(a.ToSym, b.ToSym)
 		})
-		if len(list) > 250 {
-			list = list[:250]
+		if len(list) > 120 {
+			list = list[:120]
 		}
 		out[d] = list
 	}
@@ -331,11 +242,12 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 		return [][]DomainCard{ir.Nodes, ir.CompositionRoots, ir.SharedFoundations}
 	}
 
-	// Stage 1: shed SymbolEdges on unchanged domains, then all SymbolEdges.
+	// Stage 1: shed SymbolEdges on unchanged domains, then all SymbolEdges (marking SymbolEdgesTrimmed for UI transparency!).
 	for _, sl := range allCardSlices() {
 		for i := range sl {
-			if sl[i].DiffStatus == "" {
+			if sl[i].DiffStatus == "" && len(sl[i].SymbolEdges) > 0 {
 				sl[i].SymbolEdges = nil
+				ir.SymbolEdgesTrimmed = true
 			}
 		}
 	}
@@ -344,7 +256,10 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 	}
 	for _, sl := range allCardSlices() {
 		for i := range sl {
-			sl[i].SymbolEdges = nil
+			if len(sl[i].SymbolEdges) > 0 {
+				sl[i].SymbolEdges = nil
+				ir.SymbolEdgesTrimmed = true
+			}
 		}
 	}
 	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
@@ -476,6 +391,35 @@ func buildFlowsForMap(g *graph.Graph, res layout.Result, limit int) []FlowTrace 
 		routes = routes[:limit]
 	}
 
+	// Build call-weighted domain transitions & file-level call adjacency so Flow Tracer
+	// follows real execution call chains (EdgeCalls prioritized over raw EdgeImports, never blind alphabetical BFS!).
+	callFileOut := make(map[uint32]map[uint32]int)
+	callDomWeight := make(map[[2]string]int)
+	for _, e := range g.Edges {
+		if e.Kind != model.EdgeCalls && e.Kind != model.EdgeExtends {
+			continue
+		}
+		u := g.Nodes[e.From]
+		v := g.Nodes[e.To]
+		if u.File == "" || v.File == "" || astcore.IsTestFile(u.File) || astcore.IsTestFile(v.File) {
+			continue
+		}
+		ufid, okU := g.FileNodeID(u.File)
+		vfid, okV := g.FileNodeID(v.File)
+		if !okU || !okV || ufid == vfid {
+			continue
+		}
+		if callFileOut[ufid] == nil {
+			callFileOut[ufid] = make(map[uint32]int)
+		}
+		callFileOut[ufid][vfid]++
+		du := g.Nodes[ufid].Domain
+		dv := g.Nodes[vfid].Domain
+		if du != "" && dv != "" && du != dv {
+			callDomWeight[[2]string{du, dv}]++
+		}
+	}
+	domCent := g.DomainCentrality()
 	domAdj := make(map[string][]string)
 	for _, e := range res.AllEdges {
 		if e.From != "" && e.To != "" && e.From != e.To && !slices.Contains(domAdj[e.From], e.To) {
@@ -483,7 +427,17 @@ func buildFlowsForMap(g *graph.Graph, res layout.Result, limit int) []FlowTrace 
 		}
 	}
 	for d := range domAdj {
-		slices.Sort(domAdj[d])
+		slices.SortFunc(domAdj[d], func(a, b string) int {
+			wa := callDomWeight[[2]string{d, a}]
+			wb := callDomWeight[[2]string{d, b}]
+			if c := cmp.Compare(wb, wa); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(domCent[b], domCent[a]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
 	}
 
 	traceFromFiles := func(seeds []uint32) ([]string, []string, []FlowStepEdge) {
@@ -512,6 +466,29 @@ func buildFlowsForMap(g *graph.Graph, res layout.Result, limit int) []FlowTrace 
 				for _, e := range g.OutEdges(u, model.EdgeQueries) {
 					if g.Nodes[e.To].Kind == model.NodeTable {
 						tbls[g.Nodes[e.To].Name] = true
+					}
+				}
+				// Prefer real EdgeCalls file targets first, falling back to EdgeImports when no direct call edges exist.
+				if callTargets := callFileOut[u]; len(callTargets) > 0 {
+					type tgt struct {
+						id uint32
+						w  int
+					}
+					ranked := make([]tgt, 0, len(callTargets))
+					for vid, w := range callTargets {
+						ranked = append(ranked, tgt{id: vid, w: w})
+					}
+					slices.SortFunc(ranked, func(a, b tgt) int {
+						if c := cmp.Compare(b.w, a.w); c != 0 {
+							return c
+						}
+						return cmp.Compare(g.Nodes[a.id].File, g.Nodes[b.id].File)
+					})
+					for _, t := range ranked {
+						if !visited[t.id] {
+							visited[t.id] = true
+							next = append(next, t.id)
+						}
 					}
 				}
 				for _, e := range g.OutEdges(u, model.EdgeImports) {

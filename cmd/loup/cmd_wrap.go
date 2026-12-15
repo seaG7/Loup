@@ -180,14 +180,14 @@ func cmdDigest(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 		if *record && !*noRecord {
-			recordDigestEvent(ctx, "digest", "", brief, rawBytes, string(jsonBytes), explicitRecord)
+			recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, string(jsonBytes), explicitRecord)
 		}
 		fmt.Println(string(jsonBytes))
 		return model.ExitOK
 	}
 	rendered := brief.FormatTextWithBudget(*budget)
 	if *record && !*noRecord {
-		recordDigestEvent(ctx, "digest", "", brief, rawBytes, rendered, explicitRecord)
+		recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, rendered, explicitRecord)
 	}
 	fmt.Print(rendered)
 	return model.ExitOK
@@ -341,10 +341,11 @@ func cmdWrap(ctx context.Context, args []string) int {
 			if logID != "" {
 				recallHint = " | recall: " + logID
 			}
-			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", cmdStr, rawLines, elapsed, recallHint)
+			diagHint := summarizeWrapPassDiagnostics(raw)
+			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
 		}
 		if *record && !*noRecord {
-			recordDigestEvent(ctx, "wrap", cmdClass, &digest.Brief{
+			recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, &digest.Brief{
 				RawLines:       max(rawLines, 1),
 				OutLines:       max(1, strings.Count(rendered, "\n")),
 				FailureClasses: map[model.FailureClass]int{},
@@ -412,7 +413,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		brief.RawLines = rawLines
 	}
 	if *record && !*noRecord {
-		recordDigestEvent(ctx, "wrap", cmdClass, brief, len(raw), rendered, explicitRecord)
+		recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, explicitRecord)
 	}
 	fmt.Print(rendered)
 	return exitCode
@@ -524,7 +525,7 @@ func cmdWrapDiscover(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-func recordDigestEvent(ctx context.Context, source, cmdClass string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool) {
+func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool) {
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil || !cfg.Analytics.Enabled {
 		return
@@ -543,6 +544,7 @@ func recordDigestEvent(ctx context.Context, source, cmdClass string, brief *dige
 		CommitSHA:      headSHA,
 		Source:         source,
 		CmdClass:       cmdClass,
+		CmdTarget:      cmdTarget,
 		Passed:         passed,
 		FailureClasses: brief.FailureClasses,
 		DigestRawLines: max(brief.RawLines, 1),
@@ -632,4 +634,42 @@ func (b *headTailBuffer) Bytes() []byte {
 	}
 	out.Write(b.tail)
 	return out.Bytes()
+}
+
+// summarizeWrapPassDiagnostics scans exit-0 Gate Mode output for silent regressions
+// (compiler warnings, skipped tests, or `[no test files]` / `0 passed`) so PASS never hides them.
+func summarizeWrapPassDiagnostics(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	warns, skips, noTests := 0, 0, 0
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		low := strings.ToLower(strings.TrimSpace(line))
+		if low == "" {
+			continue
+		}
+		if strings.Contains(low, "warning:") || strings.HasPrefix(low, "warning[") {
+			warns++
+		}
+		if strings.Contains(low, "--- skip:") || strings.Contains(low, " skipped") || strings.HasPrefix(low, "skipped ") {
+			skips++
+		}
+		if strings.Contains(low, "[no test files]") || strings.Contains(low, "0 passed") || strings.Contains(low, "no tests ran") || strings.Contains(low, "collected 0 items") {
+			noTests++
+		}
+	}
+	var parts []string
+	if warns > 0 {
+		parts = append(parts, fmt.Sprintf("%d warning(s)", warns))
+	}
+	if skips > 0 {
+		parts = append(parts, fmt.Sprintf("%d skipped", skips))
+	}
+	if noTests > 0 {
+		parts = append(parts, "0 tests ran!")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " | " + strings.Join(parts, ", ")
 }

@@ -104,4 +104,23 @@ func TestV3Block2ReviewWalkthroughDeltasSplitSARIFAndGitHub(t *testing.T) {
 	if strings.Contains(string(emptySarif), `"results":null`) || !strings.Contains(string(emptySarif), `"results":[]`) {
 		t.Fatalf("P1-12 regression: empty SARIF emitted null results: %s", string(emptySarif))
 	}
+
+	// 7. Block A Regression: BuildGitHubInlineReviewScoped moves out-of-hunk lines into Body (prevents HTTP 422!)
+	ghScoped := BuildGitHubInlineReviewScoped(findings, model.RiskSummary{Tier: "high", Score: 70}, 4,
+		map[string][]byte{"internal/a/proc.go": headSrc},
+		map[string]map[int]bool{"internal/a/proc.go": {50: true}}, // Finding is on L4 -> outside hunk L50±3!
+	)
+	if len(ghScoped.Comments) != 0 || !strings.Contains(ghScoped.Body, "Cross-File / Impacted Findings") {
+		t.Fatalf("out-of-hunk finding must move to Body instead of Comments[] (prevents HTTP 422), got: %+v", ghScoped)
+	}
+
+	// 8. Block A Regression: FormatText & FormatMarkdown render DeliveryRisk, SplitSuggestions & Walkthrough!
+	txt := pkt.FormatTextWithBudget(2000)
+	if !strings.Contains(txt, "Delivery Risk:") || !strings.Contains(txt, "[Suggested PR Splits]") || !strings.Contains(txt, "walkthrough:") {
+		t.Fatalf("expected FormatText to render DeliveryRisk, SplitSuggestions, and Walkthrough, got:\n%s", txt)
+	}
+	md := pkt.FormatMarkdownWithBudget(2000)
+	if !strings.Contains(md, "**Delivery Risk:**") || !strings.Contains(md, "### Suggested PR Splits") {
+		t.Fatalf("expected FormatMarkdown to render DeliveryRisk and SplitSuggestions, got:\n%s", md)
+	}
 }

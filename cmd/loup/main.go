@@ -69,6 +69,8 @@ func run(ctx context.Context, args []string) int {
 		return cmdMCP(ctx, args[1:])
 	case "ctx":
 		return cmdCtx(ctx, args[1:])
+	case "search":
+		return cmdSearch(ctx, args[1:])
 	case "view":
 		return cmdView(ctx, args[1:])
 	case "map":
@@ -101,51 +103,57 @@ func run(ctx context.Context, args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`loup — Shift-Left AI Context, Architecture Studio, Integrity Gate & Self-Tuning ($0 LLM)
+	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
-Core Workflow (5 Verbs):
-  loup init      [--ci auto|github|gitlab|none] [--hooks auto|all|none] [--skill] [--mcp] [--dry-run] [--uninstall]
+Core Workflow (7 Verbs):
+  loup init      [--team] [--full-hooks] [--ci auto|github|gitlab|none] [--hooks auto|all|none] [--skill] [--mcp] [--dry-run] [--uninstall]
   loup ctx       [--task "<intent>"] [--diff] [--budget N] [target1 target2 ...]
-  loup check     [range] [--uncommitted] [--review] [--advisories] [--format text|agent|json|sarif]
-  loup wrap      [--budget N] [--] <cmd> [args...]
+  loup search    [--limit N] [--include-tests] [--ast "<pattern>"] "<query>"
+  loup check     [range] [--ci] [--fast] [--uncommitted] [--ingest <fmt>:<path>] [--adapters] [--review] [--fix] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|github-review]
+  loup wrap      [recall <id>] [--budget N] [--sarif|--junit|--stdin] -- <cmd> [args...]
+  loup rule      <test | backtest [--last N]>
+  loup remember  "<decision>" --for <scope> [--kind ...] [--anchor <path#Sym>] | --reverify <id> | --list | --supersede <id> | --forget <id> | --prune
+
+Operations & Integrations:
+  loup doctor    [--format text|json]
+  loup mcp       [--allow-memory-write]  (6-tool NDJSON stdio MCP server)
+  loup hook      <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--profile minimal|standard|full]
   loup map       [--diff <working|range>] [--scope <domain>] [--open]
 
-Power Commands:
-  loup remember  "<decision>" --for <path|glob|domain> | --list | --prune
-  loup stats     [--days N] [--open] [--record] [--format text|json|markdown]
-  loup tune      [--proposals | --apply <id> | --dismiss <id> | rule test | rule backtest --last N]
-  loup doctor    [--format text|json]
-
-Run 'loup help --all' for all 20 commands (ci, review, mcp, docs, kb, view, digest, baseline, changed, rule, hook).
+Run 'loup help --all' for full flags and compatibility commands (ci, review, view, docs, kb, baseline, changed, digest, stats, tune, wt).
 `)
 }
 
 func printUsageAll() {
-	fmt.Print(`loup — Shift-Left AI Context, Architecture Studio, Integrity Gate & Self-Tuning ($0 LLM)
+	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
-Core Commands (5-Verb Workflow):
-  loup init     [--skill] [--mcp] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
+Core Workflow (7 Verbs):
+  loup init     [--team] [--local] [--full-hooks] [--skill] [--mcp] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
   loup ctx      [--task "<intent>"] [--diff] [--budget N] [--no-inline-kb] [target1 target2 ...]
-  loup check    [range] [--uncommitted] [--review] [--advisories] [--base <ref>] [--ci] [--stage local|pr|merge_queue|release] [--mode fast|balanced|strict] [--mutate] [--format text|agent|json|sarif|gitlab-codequality]
-  loup wrap     [--budget N] [--sarif|--junit|--go-test-json|--stdin|-] [--] <cmd> [args...]
-  loup map      [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
+  loup search   [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"
+  loup check    [range] [--uncommitted] [--review] [--advisories] [--base <ref>] [--ci] [--fast] [--stage local|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
+  loup wrap     [recall <id> | --budget N | --sarif|--junit|--go-test-json|--stdin|-] -- <cmd> [args...]
+  loup rule     <test | backtest [--last N]>
+  loup remember "<decision>" --for <path|glob|domain> [--kind invariant|decision|pitfall|convention] [--anchor <path#Sym>] | --reverify <id> | --list [--for <scope>] | --supersede <id> "<text>" | --forget <id> | --prune
 
-Workflow, Memory, CI & Ops Commands:
-  loup remember "<decision>" --for <path|glob|domain> | --list [--for <scope>] | --prune
-  loup mcp      (read-only 3-tool NDJSON stdio MCP server: loup_context, loup_impact, loup_verify)
-  loup ci       [range] [--base <ref>] [--stage ...] [--mode ...] [--annotations] [--summary-out <path>] [--docs-out <dir>] [--format text|json|sarif|gitlab-codequality]
-  loup review   [commit|range] [--base <ref>] [--ci] [--format text|json|markdown]
-  loup baseline <capture [--base <ref>] [--repo-kb] [--allow-dirty] | tighten>
-  loup docs     <update [--out <dir>]|show [map|overview|arch|data|metrics]|audit [--format text|json] [--strict]|check>
+Operations, MCP & Hooks:
+  loup doctor   [--format text|json]
+  loup mcp      [--allow-memory-write] (6-tool NDJSON stdio MCP: loup_context, loup_symbol, loup_search, loup_impact, loup_verify, loup_memory)
+  loup hook     <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|opencode|all] [--scope local|repo|global] [--profile minimal|standard|full]
+  loup map      [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
   loup kb       <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
-  loup view     [scope] [--flow <route|file|domain>] [--diff [range]] [--format auto|ascii|mermaid]
+
+Compatibility & Power Commands:
+  loup ci       [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--docs-out <dir>] [--format text|json|sarif|gitlab-codequality|github-review]
+  loup review   [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
+  loup view     [scope] [--flow <route|file|domain>] [--diff [range]] [--reaches <t>] [--deps-of <t>] [--path <a> <b>] [--format auto|ascii|mermaid|d2]
+  loup docs     <update [--out <dir>]|show [map|overview|arch|data|metrics]|audit [--format text|json] [--strict]|check>
+  loup baseline <capture [--base <ref>] [--ingest <fmt>:<path>] [--adapters] [--repo-kb] [--allow-dirty] | tighten>
+  loup changed  [--base <ref>] [--ci] [--tests] [--format text|json|github-outputs]
   loup digest   [--sarif|--junit|--go-test-json|--squawk|--oasdiff|--ast-grep|--trufflehog|--biome <file> | --from-gh <owner/repo:run_id> | stdin] [--budget N]
   loup stats    [merge <runs.jsonl...> | --days N --open --record --format text|json|markdown]
   loup tune     [--proposals | --apply <id> [--force] | --dismiss <id> --reason <why> | rule test | rule backtest --last N]
-  loup doctor   [--format text|json]
-  loup changed  [--base <ref>] [--ci] [--tests] [--format text|json|github-outputs]
-  loup rule     test
-  loup hook     <install|uninstall|pre|post|stop> [--agent claude|codex|cursor|opencode|all]
+  loup wt       <list | new <branch> [--base <ref>] [--copy-ignored] [--exec "<cmd>"] | merge <branch> | rm <branch> | prune | claim | release>
   loup version
 `)
 }

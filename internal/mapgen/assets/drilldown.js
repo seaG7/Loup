@@ -57,13 +57,17 @@ function renderDrillDown(domainID){
   state.contentW = contentW;
   state.contentH = contentH;
 
-  function renderChipRow(list, yPos, prefix){
+  const chipPosIn = Object.create(null);
+  const chipPosOut = Object.create(null);
+  function renderChipRow(list, yPos, prefix, store){
     if (!list.length) return;
     const chipW = 148, chipH = 26, gap = 10;
     const rowW = list.length * chipW + (list.length - 1) * gap;
     let cx = Math.max(pad, (contentW - rowW) / 2);
     list.forEach(extID => {
-      const cg = svgEl("g", {transform:"translate(" + Math.round(cx) + "," + Math.round(yPos) + ")", style:"cursor:pointer"});
+      const rx = Math.round(cx), ry = Math.round(yPos);
+      store[extID] = {x: rx, y: ry, w: chipW, h: chipH};
+      const cg = svgEl("g", {transform:"translate(" + rx + "," + ry + ")", style:"cursor:pointer"});
       cg.appendChild(svgEl("rect", {width:chipW, height:chipH, rx:13, fill:cssVar("--panel"), stroke:cssVar("--accent"), "stroke-dasharray":"4 3", "stroke-width":1.2}));
       cg.appendChild(svgEl("text", {x:chipW / 2, y:17, "text-anchor":"middle", fill:cssVar("--accent"), "font-size":"10.5", "font-family":"ui-monospace,monospace"}, trunc(prefix + extID, 20)));
       cg.appendChild(svgEl("title", null, "External boundary domain " + extID + " — click to jump"));
@@ -72,35 +76,105 @@ function renderDrillDown(domainID){
       cx += chipW + gap;
     });
   }
-  renderChipRow(extIn, pad, "\u2193 ");
-  renderChipRow(extOut, contentH - pad - 28, "\u2191 ");
+  renderChipRow(extIn, pad, "\u2193 ", chipPosIn);
+  renderChipRow(extOut, contentH - pad - 28, "\u2191 ", chipPosOut);
 
   const pos = Object.create(null);
   rows.forEach((row, ri) => {
     const rowW = row.length * cw + Math.max(0, row.length - 1) * gx;
     const startX = (contentW - rowW) / 2;
     const y = pad + topChipBand + ri * (ch + gy);
-    row.forEach((f, ci) => { pos[f.path] = {x: Math.round(startX + ci * (cw + gx)), y: Math.round(y), w: cw, h: ch}; });
+    row.forEach((f, ci) => { pos[f.path] = {x: Math.round(startX + ci * (cw + gx)), y: Math.round(y), w: cw, h: ch, row: ri}; });
   });
 
   const selFile = state.selectedFile;
   const edgeG = svgEl("g");
+
+  // External Ghost Boundary Edges (real connections from/to External Ghost Chips!)
+  (dom.ext_in_edges || []).forEach(([extID, localPath]) => {
+    const c = chipPosIn[extID], b = pos[localPath];
+    if (!c || !b) return;
+    const isHi = selFile === localPath;
+    const fx = Math.round(c.x + c.w / 2), fy = c.y + c.h;
+    const tx = Math.round(b.x + b.w / 2), ty = b.y;
+    const midY = Math.round(fy + Math.min(20, (ty - fy) * 0.35));
+    const p = svgEl("path", {
+      d: buildRoundedOrthoPath([[fx, fy], [fx, midY], [tx, midY], [tx, ty]], 6),
+      fill: "none", stroke: isHi ? cssVar("--accent") : cssVar("--edge"),
+      "stroke-width": isHi ? 1.9 : 1.1, "stroke-dasharray": "4 3",
+      "marker-end": isHi ? "url(#arrow-dd-hi)" : "url(#arrow-dd)",
+      opacity: selFile ? (isHi ? 0.92 : 0.08) : 0.32
+    });
+    p.appendChild(svgEl("title", null, extID + " -> " + localPath));
+    edgeG.appendChild(p);
+  });
+  (dom.ext_out_edges || []).forEach(([localPath, extID]) => {
+    const a = pos[localPath], c = chipPosOut[extID];
+    if (!a || !c) return;
+    const isHi = selFile === localPath;
+    const fx = Math.round(a.x + a.w / 2), fy = a.y + a.h;
+    const tx = Math.round(c.x + c.w / 2), ty = c.y;
+    const midY = Math.round(ty - Math.min(20, (ty - fy) * 0.35));
+    const p = svgEl("path", {
+      d: buildRoundedOrthoPath([[fx, fy], [fx, midY], [tx, midY], [tx, ty]], 6),
+      fill: "none", stroke: isHi ? cssVar("--accent") : cssVar("--edge"),
+      "stroke-width": isHi ? 1.9 : 1.1, "stroke-dasharray": "4 3",
+      "marker-end": isHi ? "url(#arrow-dd-hi)" : "url(#arrow-dd)",
+      opacity: selFile ? (isHi ? 0.92 : 0.08) : 0.32
+    });
+    p.appendChild(svgEl("title", null, localPath + " -> " + extID));
+    edgeG.appendChild(p);
+  });
+
+  // Left-Edge Channel Assignment for intra-domain edges (zero overlapping horizontal trunks!)
+  const chanBuckets = Object.create(null);
+  const ddItems = [];
   intEdges.forEach((pair, idx) => {
     const a = pos[pair[0]], b = pos[pair[1]];
     if (!a || !b) return;
-    const isHi = selFile && (pair[0] === selFile || pair[1] === selFile);
     const fx = Math.round(a.x + a.w / 2), tx = Math.round(b.x + b.w / 2);
-    const trackOff = ((idx % 4) - 1.5) * 8;
+    const key = a.y === b.y ? ("same:" + a.row) : (a.y < b.y ? ("dn:" + a.row + ":" + b.row) : ("up:" + b.row + ":" + a.row));
+    if (!chanBuckets[key]) chanBuckets[key] = [];
+    const rec = {idx, pair, a, b, fx, tx, key, x1: Math.min(fx, tx), x2: Math.max(fx, tx), track: 0};
+    chanBuckets[key].push(rec);
+    ddItems.push(rec);
+  });
+  Object.keys(chanBuckets).forEach(k => {
+    const list = chanBuckets[k].sort((u, v) => u.x1 - v.x1 || u.x2 - v.x2);
+    const ends = [];
+    list.forEach(it => {
+      let t = ends.findIndex(e => it.x1 >= e + 10);
+      if (t < 0) { t = ends.length; ends.push(it.x2); }
+      else ends[t] = it.x2;
+      it.track = t;
+    });
+    chanBuckets[k].tracks = ends.length;
+  });
+
+  ddItems.forEach(it => {
+    const {pair, a, b, fx, tx, key, track} = it;
+    const isHi = selFile && (pair[0] === selFile || pair[1] === selFile);
+    const nTracks = Math.max(1, chanBuckets[key].tracks || 1);
     let pts;
     if (a.y === b.y) {
-      const yBus = a.y + a.h + 18 + (idx % 3) * 8;
+      const yBus = a.y + a.h + 12 + track * 7;
       pts = [[fx, a.y + a.h], [fx, yBus], [tx, yBus], [tx, b.y + b.h]];
+    } else if (Math.abs(a.row - b.row) > 1) {
+      const goLeft = (fx + tx) / 2 < contentW / 2;
+      const sideX = goLeft ? Math.max(8, pad - 10 - (it.idx % 4) * 6) : Math.min(contentW - 8, contentW - pad + 10 + (it.idx % 4) * 6);
+      const fy = a.y < b.y ? a.y + a.h : a.y;
+      const ty = a.y < b.y ? b.y : b.y + b.h;
+      const exitY = a.y < b.y ? fy + 10 + (track % 4) * 7 : fy - 10 - (track % 4) * 7;
+      const enterY = a.y < b.y ? ty - 10 - (track % 4) * 7 : ty + 10 + (track % 4) * 7;
+      pts = [[fx, fy], [fx, exitY], [sideX, exitY], [sideX, enterY], [tx, enterY], [tx, ty]];
     } else if (a.y < b.y) {
-      const midY = Math.round((a.y + a.h + b.y) / 2 + trackOff);
-      pts = [[fx, a.y + a.h], [fx, midY], [tx, midY], [tx, b.y]];
+      const span = Math.max(8, (b.y - 10) - (a.y + a.h + 10));
+      const midY = Math.round(a.y + a.h + 10 + span * ((track + 1) / (nTracks + 1)));
+      pts = Math.abs(fx - tx) <= 4 ? [[fx, a.y + a.h], [tx, b.y]] : [[fx, a.y + a.h], [fx, midY], [tx, midY], [tx, b.y]];
     } else {
-      const midY = Math.round((a.y + b.y + b.h) / 2 + trackOff);
-      pts = [[fx, a.y], [fx, midY], [tx, midY], [tx, b.y + b.h]];
+      const span = Math.max(8, (a.y - 10) - (b.y + b.h + 10));
+      const midY = Math.round(b.y + b.h + 10 + span * ((track + 1) / (nTracks + 1)));
+      pts = Math.abs(fx - tx) <= 4 ? [[fx, a.y], [tx, b.y + b.h]] : [[fx, a.y], [fx, midY], [tx, midY], [tx, b.y + b.h]];
     }
     const p = svgEl("path", {
       d: buildRoundedOrthoPath(pts, 6), fill: "none",
@@ -120,7 +194,8 @@ function renderDrillDown(domainID){
     const g = svgEl("g", {transform:"translate(" + p.x + "," + p.y + ")", class:"node-g"});
     const stroke = isSel ? cssVar("--accent") : (f.changed ? cssVar("--changed") : (f.oversized || (f.code_health || 10) < 5 ? cssVar("--danger") : cssVar("--border")));
     g.appendChild(svgEl("rect", {width:p.w, height:p.h, rx:8, ry:8, fill:cssVar("--card"), stroke, "stroke-width": isSel ? 2.6 : 1.6}));
-    g.appendChild(svgEl("text", {x:10, y:22, fill:cssVar("--fg"), "font-size":"12", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(f.path.split("/").pop(), 22)));
+    // Reserve right-side badge space (`H:x.x` ~42px) so filename NEVER collides with health badge!
+    g.appendChild(svgEl("text", {x:10, y:22, fill:cssVar("--fg"), "font-size":"12", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(f.path.split("/").pop(), 17)));
     const hVal = f.code_health !== undefined ? f.code_health.toFixed(1) : "10.0";
     const hCol = (f.code_health || 10) < 5 ? cssVar("--danger") : ((f.code_health || 10) < 8 ? cssVar("--changed") : cssVar("--ok"));
     g.appendChild(svgEl("text", {x:p.w - 8, y:22, "text-anchor":"end", fill:hCol, "font-size":"10", "font-weight":"700"}, "H:" + hVal));

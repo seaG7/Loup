@@ -10,7 +10,7 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 )
 
-const maxCachedRefsPerFile = 256
+const maxCachedRefsPerFile = 512
 
 var (
 	tsNamedImportRe = regexp.MustCompile(`(?s)\{([^}]*)\}`)
@@ -297,6 +297,33 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 					ArgCount:        argCount,
 					HasSpread:       hasSpread,
 				})
+			}
+		case "jsx_opening_element", "jsx_self_closing_element":
+			if nameNode := node.ChildByFieldName("name", lang); nameNode != nil {
+				q, name := tsCalleeQualName(nameNode, lang, src)
+				if name != "" && name[0] >= 'A' && name[0] <= 'Z' {
+					rawRefs = append(rawRefs, SymbolRef{
+						Name:            name,
+						Qualifier:       q,
+						Kind:            "call",
+						EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+						Line:            ln,
+					})
+				}
+			}
+		case "type_identifier":
+			if name := strings.TrimSpace(node.Text(src)); len(name) >= 2 && name[0] >= 'A' && name[0] <= 'Z' {
+				if p := node.Parent(); p != nil {
+					pk := p.Type(lang)
+					if pk != "interface_declaration" && pk != "type_alias_declaration" && pk != "class_declaration" && pk != "enum_declaration" {
+						rawRefs = append(rawRefs, SymbolRef{
+							Name:            name,
+							Kind:            "type",
+							EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+							Line:            ln,
+						})
+					}
+				}
 			}
 		case "extends_clause", "implements_clause":
 			refKind := "extends"

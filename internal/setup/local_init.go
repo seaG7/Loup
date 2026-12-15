@@ -35,7 +35,7 @@ func InitLocal(cacheDir string, dryRun bool) ([]string, error) {
 output_mode = "ephemeral"
 
 [hooks]
-auto_wrap = true
+auto_wrap = false
 jit_context = true
 `
 	relList := []string{filepath.Join(cacheDir, localConfigFileName)}

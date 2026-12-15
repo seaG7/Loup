@@ -24,10 +24,10 @@ import (
 )
 
 const (
-	maxPostFactsCacheBytes = 512 * 1024 // Skip full-repo cache load in hot PostToolUse if > 512 KiB compressed (defer to Stop)
-	maxPostFactsFiles      = 500        // Hard cap on files scanned in hot PostToolUse (<20ms budget)
-	maxJITDocFiles         = 200        // Hard cap on HEAD markdown files inspected during first-edit JIT scan
-	maxJITDocBytes         = 256 * 1024 // Hard cap per markdown file during JIT scan
+	maxPostFactsCacheBytes = 8 * 1024 * 1024 // Skip full-repo cache load in hot PostToolUse only if > 8 MiB compressed (defer to Stop)
+	maxPostFactsFiles      = 2000            // Hard cap on files scanned in hot PostToolUse (<20ms budget)
+	maxJITDocFiles         = 200             // Hard cap on HEAD markdown files inspected during first-edit JIT scan
+	maxJITDocBytes         = 256 * 1024      // Hard cap per markdown file during JIT scan
 	hookSeenTTL            = 2 * time.Hour
 )
 
@@ -68,18 +68,33 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		}
 	}
 
+	// Strip benign trailing `2>&1` stderr-to-stdout redirect (since `loup wrap` already merges stdout+stderr!).
+	cleanTarget := strings.TrimSpace(targetCmd)
+	if strings.HasSuffix(cleanTarget, " 2>&1") {
+		cleanTarget = strings.TrimSpace(strings.TrimSuffix(cleanTarget, " 2>&1"))
+	}
+
 	// Never wrap compound shell pipelines, redirects, subshells, expansions ($VAR), or multi-line scripts!
-	if strings.ContainsAny(targetCmd, "|&;><`\n\r(){}$") {
+	if strings.ContainsAny(cleanTarget, "|&;><`\n\r(){}$") {
 		return "", false
 	}
-	segs := tokenizePOSIXShell(targetCmd)
+	segs := tokenizePOSIXShell(cleanTarget)
 	if len(segs) != 1 || segs[0].hasExpansion || segs[0].hasRedir || segs[0].hasSubprocess {
 		return "", false
 	}
 
-	fields := strings.Fields(targetCmd)
+	// Strip leading `ENV=val` assignments (`CGO_ENABLED=0 go test ./...`, `CI=1 pnpm test`) via commandTokens!
+	rawTokens := strings.Fields(cleanTarget)
+	fields := commandTokens(segs[0].tokens)
 	if len(fields) == 0 {
 		return "", false
+	}
+	envPrefixCount := len(segs[0].tokens) - len(fields)
+	envPrefix := ""
+	cmdBody := cleanTarget
+	if envPrefixCount > 0 && envPrefixCount < len(rawTokens) {
+		envPrefix = strings.Join(rawTokens[:envPrefixCount], " ") + " "
+		cmdBody = strings.Join(rawTokens[envPrefixCount:], " ")
 	}
 	base0 := strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`)))
 	if base0 == "loup" || base0 == "loup.exe" {
@@ -113,7 +128,7 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 			lf == "-fuzz" || strings.HasPrefix(lf, "-fuzz=") || lf == "--fuzz" || strings.HasPrefix(lf, "--fuzz=") ||
 			lf == "-cover" || strings.HasPrefix(lf, "-cover") || lf == "--cover" || strings.HasPrefix(lf, "--cover"):
 			return "", false
-		case lf == "-json" || lf == "--json" || strings.HasPrefix(lf, "--junitxml") ||
+		case lf == "-json" || strings.HasPrefix(lf, "--json") || strings.HasPrefix(lf, "--junitxml") ||
 			strings.HasPrefix(lf, "--reporter=json") || strings.HasPrefix(lf, "--format=json") ||
 			strings.HasPrefix(lf, "--output-format") || lf == "--nocapture" || lf == "--capture=no" || lf == "-s":
 			return "", false
@@ -132,9 +147,9 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 	if cdPrefix != "" {
-		return cdPrefix + " && loup wrap -- " + targetCmd, true
+		return cdPrefix + " && " + envPrefix + "loup wrap -- " + cmdBody, true
 	}
-	return "loup wrap -- " + targetCmd, true
+	return envPrefix + "loup wrap -- " + cmdBody, true
 }
 
 func isSecretBearingShellArgs(fields []string) bool {
@@ -646,127 +661,4 @@ func detectExportedSignatureDelta(bf, hf *astcore.FileFacts) []string {
 	}
 	slices.Sort(changed)
 	return slices.Compact(changed)
-}
-
-// loadPreEditHubAndCoChange reads strictly from bounded local caches (facts.cbor.zst <= 512 KiB
-// and analytics-cache.json <= 512 KiB, ZERO git spawns!) to warn once per session when editing
-// a high-fan-in hub file (>= 5 direct dependents) or a file with a strong hidden co-change partner (lift >= 2.5).
-func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coChangeLine string) {
-	if repo == nil || relPath == "" || astcore.IsTestFile(relPath) {
-		return "", ""
-	}
-	var g *graph.Graph
-	if facts := loadBoundedPostFacts(repo, astcore.NewParserWithRepo(repo.TopLevel), ""); len(facts) > 0 {
-		g = graph.Build(repo.TopLevel, facts)
-		callers := g.RankedBlastRadius([]string{relPath}, 1)
-		if len(callers) >= 5 {
-			top := callers[:min(3, len(callers))]
-			hubLine = fmt.Sprintf("%d direct dependents (top: %s) — preserve exported contracts", len(callers), strings.Join(top, ", "))
-		}
-	}
-
-	// Read cached commit changesets from analytics-cache.json without importing internal/analytics (preserves DAG!).
-	acPath := filepath.Join(repo.CacheDir(), "analytics-cache.json")
-	info, err := os.Stat(acPath)
-	if err != nil || info.Size() == 0 || info.Size() > maxPostFactsCacheBytes {
-		return hubLine, ""
-	}
-	raw, err := os.ReadFile(acPath)
-	if err != nil {
-		return hubLine, ""
-	}
-	var disk struct {
-		SchemaVersion int `json:"schema_version"`
-		Changesets    map[string][]struct {
-			Files []string `json:"Files"`
-		} `json:"changesets"`
-	}
-	if json.Unmarshal(raw, &disk) != nil || disk.SchemaVersion != 1 || len(disk.Changesets) == 0 {
-		return hubLine, ""
-	}
-	var bestKey string
-	for k := range disk.Changesets {
-		if k == "300" || bestKey == "" || k > bestKey {
-			bestKey = k
-			if k == "300" {
-				break
-			}
-		}
-	}
-	cs := disk.Changesets[bestKey]
-	if len(cs) < 15 {
-		return hubLine, ""
-	}
-
-	normRel := filepath.ToSlash(relPath)
-	fileCnt := make(map[string]int)
-	sharedCnt := make(map[string]int)
-	validCommits := 0
-	for _, c := range cs {
-		if len(c.Files) < 2 || len(c.Files) > 20 {
-			continue
-		}
-		validCommits++
-		seen := make(map[string]bool, len(c.Files))
-		hasTarget := false
-		for _, f := range c.Files {
-			nf := filepath.ToSlash(f)
-			if seen[nf] {
-				continue
-			}
-			seen[nf] = true
-			fileCnt[nf]++
-			if nf == normRel {
-				hasTarget = true
-			}
-		}
-		if hasTarget {
-			for nf := range seen {
-				if nf != normRel {
-					sharedCnt[nf]++
-				}
-			}
-		}
-	}
-	cntA := fileCnt[normRel]
-	if validCommits < 15 || cntA < 3 {
-		return hubLine, ""
-	}
-
-	// Exclude direct static import neighbors when graph is available (only flag HIDDEN co-change!).
-	directLinked := make(map[string]bool)
-	if g != nil {
-		if fid, ok := g.FileNodeID(normRel); ok {
-			for _, e := range g.OutEdges(fid, model.EdgeImports) {
-				directLinked[g.Nodes[e.To].File] = true
-			}
-		}
-		for _, caller := range g.BlastRadius([]string{normRel}, 1) {
-			directLinked[caller] = true
-		}
-	}
-
-	bestPartner := ""
-	bestLift := 0.0
-	bestProb := 0.0
-	for partner, shared := range sharedCnt {
-		if shared < 3 || directLinked[partner] || astcore.IsTestFile(partner) {
-			continue
-		}
-		cntB := fileCnt[partner]
-		if cntB == 0 {
-			continue
-		}
-		condP := float64(shared) / float64(cntA)
-		lift := (float64(shared) * float64(validCommits)) / (float64(cntA) * float64(cntB))
-		if lift >= 2.5 && condP >= 0.45 && (lift > bestLift || (lift == bestLift && partner < bestPartner)) {
-			bestPartner = partner
-			bestLift = lift
-			bestProb = condP
-		}
-	}
-	if bestPartner != "" {
-		coChangeLine = fmt.Sprintf("often edited with `%s` (%.0f%%, lift=%.1fx)", bestPartner, bestProb*100, bestLift)
-	}
-	return hubLine, coChangeLine
 }

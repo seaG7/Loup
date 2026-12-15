@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	metaVarRe = regexp.MustCompile(`\$\$\$[A-Z0-9_]+|\$[A-Z0-9_]+`)
+	metaVarRe = regexp.MustCompile(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
 )
 
 // CompiledPattern holds a pre-parsed, error-free gotreesitter CST pattern with meta-variable bindings.
@@ -275,13 +275,19 @@ func extractWrappedPatternNode(root *gts.Node, lang *gts.Language, startByte, en
 		if !n.IsNamed() {
 			return gts.WalkContinue
 		}
-		// Find the deepest/tightest named node spanning [startByte, endByte] (unwrapping expression_statement wrappers)
+		// Find the deepest/tightest named node spanning [startByte, endByte].
+		// Skip ONLY synthetic wrapper containers (strictly wider than [startByte, endByte]!)
+		// so user patterns that ARE function/class/method declarations match cleanly!
 		if n.StartByte() <= startByte && n.EndByte() >= endByte {
 			k := n.Type(lang)
-			if k != "source_file" && k != "program" && k != "module" && k != "block" && k != "statement_block" && k != "function_declaration" && k != "function_item" && k != "class_declaration" && k != "method_declaration" && k != "expression_statement" {
-				best = n
-			} else if best == nil && k == "expression_statement" && n.NamedChildCount() == 1 {
-				best = n.NamedChild(0)
+			isSyntheticWrapper := n.StartByte() < startByte || n.EndByte() > endByte
+			isRootContainer := k == "source_file" || k == "program" || k == "module"
+			if !isRootContainer && !(isSyntheticWrapper && (k == "block" || k == "statement_block" || k == "function_declaration" || k == "function_item" || k == "class_declaration" || k == "method_declaration")) {
+				if k == "expression_statement" && n.NamedChildCount() == 1 {
+					best = n.NamedChild(0)
+				} else {
+					best = n
+				}
 			}
 			return gts.WalkContinue
 		}
@@ -299,7 +305,7 @@ type StructMatch struct {
 	Bindings  map[string]string
 }
 
-// MatchStructuralSource runs a compiled pattern (plus optional relational predicates) on source bytes.
+// MatchStructuralSource runs a compiled pattern (plus optional relational predicates & regex constraints) on source bytes.
 func MatchStructuralSource(r model.RuleSpec, relPath string, src []byte) ([]StructMatch, error) {
 	if len(src) == 0 {
 		return nil, nil
@@ -312,88 +318,11 @@ func MatchStructuralSource(r model.RuleSpec, relPath string, src []byte) ([]Stru
 	if tsLang == nil {
 		return nil, nil
 	}
-
-	// Primary pattern(s): either r.Pattern, or r.All[0], or any of r.Any
-	var primaries []*CompiledPattern
-	defer func() {
-		for _, cp := range primaries {
-			cp.Close()
-		}
-	}()
-
-	compileOne := func(p string) (*CompiledPattern, error) {
-		if strings.TrimSpace(p) == "" {
-			return nil, nil
-		}
-		return CompileStructuralPattern(langName, p)
-	}
-
-	if r.Pattern != "" {
-		cp, err := compileOne(r.Pattern)
-		if err != nil {
-			return nil, err
-		}
-		primaries = append(primaries, cp)
-	} else if len(r.All) > 0 {
-		cp, err := compileOne(r.All[0])
-		if err != nil {
-			return nil, err
-		}
-		primaries = append(primaries, cp)
-	} else if len(r.Any) > 0 {
-		for _, ap := range r.Any {
-			cp, err := compileOne(ap)
-			if err != nil {
-				return nil, err
-			}
-			primaries = append(primaries, cp)
-		}
-	} else {
-		return nil, fmt.Errorf("ast_pattern rule %q requires pattern, all, or any", r.ID)
-	}
-
-	var allExtra []*CompiledPattern
-	var notPat, insidePat, hasPat, followsPat, precedesPat *CompiledPattern
-	defer func() {
-		for _, cp := range allExtra {
-			cp.Close()
-		}
-		notPat.Close()
-		insidePat.Close()
-		hasPat.Close()
-		followsPat.Close()
-		precedesPat.Close()
-	}()
-
-	if len(r.All) > 0 && (r.Pattern != "" || len(r.All) > 1) {
-		startIdx := 1
-		if r.Pattern != "" {
-			startIdx = 0
-		}
-		for _, p := range r.All[startIdx:] {
-			cp, err := compileOne(p)
-			if err != nil {
-				return nil, err
-			}
-			allExtra = append(allExtra, cp)
-		}
-	}
-	var err error
-	if notPat, err = compileOne(r.Not); err != nil {
+	rs, err := compileRuleSet(r, langName)
+	if err != nil {
 		return nil, err
 	}
-	if insidePat, err = compileOne(r.Inside); err != nil {
-		return nil, err
-	}
-	if hasPat, err = compileOne(r.Has); err != nil {
-		return nil, err
-	}
-	if followsPat, err = compileOne(r.Follows); err != nil {
-		return nil, err
-	}
-	if precedesPat, err = compileOne(r.Precedes); err != nil {
-		return nil, err
-	}
+	defer rs.Close()
 
 	parser := gts.NewParser(tsLang)
 	tree, err := parser.Parse(src)
@@ -405,73 +334,7 @@ func MatchStructuralSource(r model.RuleSpec, relPath string, src []byte) ([]Stru
 	}
 	defer tree.Release()
 
-	var matches []StructMatch
-	seenSpan := make(map[[2]uint32]bool)
-
-	gts.Walk(tree.RootNode(), func(node *gts.Node, _ int) gts.WalkAction {
-		if node.IsError() || node.IsMissing() {
-			return gts.WalkSkipChildren
-		}
-		for _, cp := range primaries {
-			binds := make(map[string]string)
-			budget := 4096
-			if !matchCSTNode(cp, cp.Root, node, tsLang, src, binds, &budget) {
-				continue
-			}
-			// Check `all` extra patterns against same node
-			okAll := true
-			for _, extra := range allExtra {
-				b2 := 4096
-				if !matchCSTNode(extra, extra.Root, node, tsLang, src, binds, &b2) {
-					okAll = false
-					break
-				}
-			}
-			if !okAll {
-				continue
-			}
-			// Check `not` (must NOT match this node or any descendant)
-			if notPat != nil && subtreeMatchesPattern(notPat, node, tsLang, src) {
-				continue
-			}
-			// Check `inside` (at least one ancestor matches insidePat)
-			if insidePat != nil && !ancestorMatchesPattern(insidePat, node, tsLang, src) {
-				continue
-			}
-			// Check `has` (at least one descendant matches hasPat)
-			if hasPat != nil && !subtreeMatchesPattern(hasPat, node, tsLang, src) {
-				continue
-			}
-			// Check `follows` (some preceding sibling of node or its statement wrapper matches followsPat)
-			if followsPat != nil && !siblingMatchesPattern(followsPat, node, tsLang, src, true) {
-				continue
-			}
-			// Check `precedes` (some following sibling matches precedesPat)
-			if precedesPat != nil && !siblingMatchesPattern(precedesPat, node, tsLang, src, false) {
-				continue
-			}
-
-			span := [2]uint32{node.StartByte(), node.EndByte()}
-			if seenSpan[span] {
-				continue
-			}
-			seenSpan[span] = true
-			matches = append(matches, StructMatch{
-				StartByte: int(node.StartByte()),
-				EndByte:   int(node.EndByte()),
-				StartLine: int(node.StartPoint().Row) + 1,
-				EndLine:   int(node.EndPoint().Row) + 1,
-				Bindings:  binds,
-			})
-			break
-		}
-		return gts.WalkContinue
-	})
-
-	slices.SortFunc(matches, func(a, b StructMatch) int {
-		return cmp.Compare(a.StartByte, b.StartByte)
-	})
-	return matches, nil
+	return rs.matchTree(tree.RootNode(), tsLang, src), nil
 }
 
 func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Language, src []byte, binds map[string]string, budget *int) bool {
@@ -483,8 +346,11 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 		return patNode == cand
 	}
 	patText := strings.TrimSpace(patNode.Text(cp.PatternSrc))
-	// Single-node meta-variable capture (`$VAR` or `$$$ARGS`)
+	// Single-node meta-variable capture (`$VAR`, `$$$ARGS`, or anonymous `$$$`)
 	if mv, isMeta := cp.MetaBySent[patText]; isMeta {
+		if mv.Name == "$$$" {
+			return true
+		}
 		candText := cand.Text(src)
 		if prev, bound := binds[mv.Name]; bound {
 			return prev == candText
@@ -591,132 +457,6 @@ func matchNamedChildren(cp *CompiledPattern, pKids, cKids []*gts.Node, lang *gts
 		return false
 	}
 	return matchNamedChildren(cp, pKids[1:], cKids[1:], lang, src, binds, budget)
-}
-
-func subtreeMatchesPattern(cp *CompiledPattern, root *gts.Node, lang *gts.Language, src []byte) bool {
-	found := false
-	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-		if found {
-			return gts.WalkStop
-		}
-		b := 2048
-		if matchCSTNode(cp, cp.Root, n, lang, src, make(map[string]string), &b) {
-			found = true
-			return gts.WalkStop
-		}
-		return gts.WalkContinue
-	})
-	return found
-}
-
-func ancestorMatchesPattern(cp *CompiledPattern, node *gts.Node, lang *gts.Language, src []byte) bool {
-	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
-		b := 2048
-		if matchCSTNode(cp, cp.Root, cur, lang, src, make(map[string]string), &b) {
-			return true
-		}
-	}
-	return false
-}
-
-func siblingMatchesPattern(cp *CompiledPattern, node *gts.Node, lang *gts.Language, src []byte, preceding bool) bool {
-	// Lift expression up to enclosing statement if parent is an expression_statement
-	cur := node
-	if p := cur.Parent(); p != nil && p.Type(lang) == "expression_statement" {
-		cur = p
-	}
-	parent := cur.Parent()
-	if parent == nil {
-		return false
-	}
-	myIdx := -1
-	for i := range parent.NamedChildCount() {
-		if parent.NamedChild(i) == cur {
-			myIdx = i
-			break
-		}
-	}
-	if myIdx < 0 {
-		return false
-	}
-	if preceding {
-		for i := myIdx - 1; i >= 0; i-- {
-			if subtreeMatchesPattern(cp, parent.NamedChild(i), lang, src) {
-				return true
-			}
-		}
-	} else {
-		for i := myIdx + 1; i < parent.NamedChildCount(); i++ {
-			if subtreeMatchesPattern(cp, parent.NamedChild(i), lang, src) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ExpandFixTemplate substitutes captured `$VAR` / `$$$ARGS` meta-variables into a rule's `fix` template.
-func ExpandFixTemplate(tmpl string, binds map[string]string) string {
-	if tmpl == "" {
-		return ""
-	}
-	return metaVarRe.ReplaceAllStringFunc(tmpl, func(tok string) string {
-		if val, ok := binds[tok]; ok {
-			return val
-		}
-		return tok
-	})
-}
-
-// EvaluateStructuralRules executes `kind = "ast_pattern"` rules against changed source files,
-// populating `Finding.Fix` (`*model.TextEdit`) whenever the rule specifies a `fix` template.
-func EvaluateStructuralRules(specs []model.RuleSpec, ctx EvalContext) []model.Finding {
-	if len(ctx.RawByPath) == 0 {
-		return nil
-	}
-	var findings []model.Finding
-	for _, r := range specs {
-		if r.Kind != model.RuleASTPattern {
-			continue
-		}
-		for _, rawF := range ctx.ChangedFiles {
-			f := filepath.ToSlash(rawF)
-			if len(r.Scope) > 0 && !MatchAnyGlob(r.Scope, f) {
-				continue
-			}
-			src := ctx.RawByPath[f]
-			if len(src) == 0 {
-				continue
-			}
-			matches, err := MatchStructuralSource(r, f, src)
-			if err != nil || len(matches) == 0 {
-				continue
-			}
-			for _, m := range matches {
-				finding := model.Finding{
-					RuleID:         "CUSTOM:" + r.ID,
-					Category:       "custom-rule",
-					Severity:       r.Severity,
-					NoInlineWaiver: r.Severity == model.SevBlocker,
-					File:           f,
-					Line:           m.StartLine,
-					EndLine:        m.EndLine,
-					Message:        cmp.Or(r.Message, r.Description, fmt.Sprintf("Matched structural rule %s", r.ID)),
-				}
-				if r.Fix != "" && m.StartByte >= 0 && m.EndByte <= len(src) && m.StartByte < m.EndByte {
-					finding.Fix = &model.TextEdit{
-						File:        f,
-						StartByte:   m.StartByte,
-						EndByte:     m.EndByte,
-						Replacement: ExpandFixTemplate(r.Fix, m.Bindings),
-						RuleID:      "CUSTOM:" + r.ID,
-					}
-				}
-				findings = append(findings, finding)
-			}
-		}
-	}
-	return findings
 }
 
 func inferLangNameFromExt(relPath string) string {

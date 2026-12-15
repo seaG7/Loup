@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-var loupInvariantRe = regexp.MustCompile(`(?i)\bloup:invariant\s*:\s*(.+)`)
+var loupInvariantRe = regexp.MustCompile(`(?i)^(?://|#|--)\s*loup:invariant\s*:\s*(.+)`)
 
 // ExtractInvariantsRaw performs a zero-parser fast-path scan for `// loup:invariant:` comments
 // (ideal for sub-20ms PreToolUse hooks without instantiating astcore.NewParser!).

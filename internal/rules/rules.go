@@ -25,12 +25,14 @@ type ruleFile struct {
 
 // EvalContext holds commit/diff inputs needed to evaluate declarative project rules.
 type EvalContext struct {
-	Graph          *graph.Graph
-	RepoFiles      []*astcore.FileFacts
-	ChangedFiles   []string
-	ChangedExports map[string]bool   // file path -> true if exported signatures changed
-	SchemaChanged  map[string]bool   // file path -> true if SQL/OpenAPI/Proto/GraphQL changed
-	RawByPath      map[string][]byte // head source bytes for native ast_pattern rules
+	Graph            *graph.Graph
+	RepoFiles        []*astcore.FileFacts
+	ChangedFiles     []string
+	ChangedExports   map[string]bool               // file path -> true if exported signatures changed
+	SchemaChanged    map[string]bool               // file path -> true if SQL/OpenAPI/Proto/GraphQL changed
+	RawByPath        map[string][]byte             // head source bytes for native ast_pattern rules
+	CSTByPath        map[string]*astcore.ParsedCST // optional pre-parsed pooled CSTs (single-parse verify pipeline!)
+	AddedLinesByPath map[string]map[int]bool       // optional diff-added lines (nil in `loup rule test` -> whole-file!)
 }
 
 // ParseBytes parses and validates a single TOML rule file buffer.
@@ -89,8 +91,8 @@ func Validate(r model.RuleSpec) error {
 		if len(r.Scope) == 0 {
 			return errors.New("scope globs are required")
 		}
-		if len(r.DenyTargets) == 0 {
-			return errors.New("boundary_deny requires deny_targets")
+		if len(r.DenyTargets) == 0 && len(r.DenyExternal) == 0 {
+			return errors.New("boundary_deny requires deny_targets or deny_external")
 		}
 	case model.RuleBoundaryAllow:
 		if len(r.Scope) == 0 {
@@ -367,15 +369,57 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 	return false
 }
 
-// MatchAnyGlob matches POSIX paths with support for `**` recursive globs.
+// MatchAnyGlob matches POSIX paths with support for `**` recursive globs, `{a,b}` brace expansion,
+// and `!pattern` negation globs (if any negation matches, returns false).
 func MatchAnyGlob(globs []string, relPath string) bool {
 	p := filepath.ToSlash(relPath)
-	for _, g := range globs {
-		if matchGlob(filepath.ToSlash(g), p) {
-			return true
+	matchedPos := false
+	hasPos := false
+	for _, raw := range globs {
+		g := strings.TrimSpace(raw)
+		if g == "" {
+			continue
+		}
+		if after, neg := strings.CutPrefix(g, "!"); neg {
+			for _, exp := range expandBraceGlob(filepath.ToSlash(after)) {
+				if matchGlob(exp, p) {
+					return false
+				}
+			}
+			continue
+		}
+		hasPos = true
+		if !matchedPos {
+			for _, exp := range expandBraceGlob(filepath.ToSlash(g)) {
+				if matchGlob(exp, p) {
+					matchedPos = true
+					break
+				}
+			}
 		}
 	}
-	return false
+	return hasPos && matchedPos
+}
+
+// expandBraceGlob expands single-level `{a,b,c}` brace groups in globs (e.g. `src/**/*.{ts,tsx}`).
+func expandBraceGlob(pat string) []string {
+	open := strings.IndexByte(pat, '{')
+	if open < 0 {
+		return []string{pat}
+	}
+	closeIdx := strings.IndexByte(pat[open:], '}')
+	if closeIdx < 0 {
+		return []string{pat}
+	}
+	closeIdx += open
+	prefix := pat[:open]
+	suffix := pat[closeIdx+1:]
+	alts := strings.Split(pat[open+1:closeIdx], ",")
+	out := make([]string, 0, len(alts))
+	for _, a := range alts {
+		out = append(out, expandBraceGlob(prefix+strings.TrimSpace(a)+suffix)...)
+	}
+	return out
 }
 
 // matchGlob implements proper segment-level glob matching with arbitrary `**` and `*` segments.

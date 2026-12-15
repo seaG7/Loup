@@ -11,52 +11,77 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// checkSilentErrorFallbackAST uses `go/ast` (for Go) and `gotreesitter` CST (for TS/JS, Python, Rust,
-// Java, C#, Kotlin, PHP, Ruby, Swift) to detect empty catch/except/match-Err/if-err-nil blocks strictly
-// on newly added lines — immune to string literals, comments, and multi-line formatting!
-func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string) ([]model.Finding, bool) {
+// checkSilentErrorFallbackAST uses `go/ast` (for Go) and shared/pooled `gotreesitter` CST (for TS/JS,
+// Python, Rust, Java, C#, Kotlin, PHP, Ruby, Swift) to detect empty catch/except/match-Err/if-err-nil
+// blocks on added OR gutted (deleted-body) spans — immune to string literals & comments!
+func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string, removed map[int]bool, sharedCST *astcore.ParsedCST) ([]model.Finding, bool) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	src := []byte(headNorm)
 
 	if ext == ".go" {
-		return checkGoSilentErrAST(relPath, src, added)
+		return checkGoSilentErrAST(relPath, src, added, removed)
 	}
 
-	tsLang := slopGrammarForExt(ext)
-	if tsLang == nil {
-		return nil, false
-	}
-	p := gts.NewParser(tsLang)
-	tree, err := p.Parse(src)
-	if err != nil || tree == nil || tree.RootNode() == nil {
-		if tree != nil {
-			tree.Release()
+	var tsLang *gts.Language
+	var tree *gts.Tree
+	var owned bool
+	if sharedCST != nil && sharedCST.Tree != nil && sharedCST.Tree.RootNode() != nil && sharedCST.Lang != nil {
+		tsLang = sharedCST.Lang
+		tree = sharedCST.Tree
+		src = sharedCST.Src
+	} else {
+		tsLang = slopGrammarForExt(ext)
+		if tsLang == nil {
+			return nil, false
 		}
-		return nil, false
+		p := gts.NewParser(tsLang)
+		var err error
+		tree, err = p.Parse(src)
+		if err != nil || tree == nil || tree.RootNode() == nil {
+			if tree != nil {
+				tree.Release()
+			}
+			return nil, false
+		}
+		owned = true
 	}
-	defer tree.Release()
+	if owned {
+		defer tree.Release()
+	}
 
 	var findings []model.Finding
 	seenLine := make(map[int]bool)
-	emit := func(ln int, msg string) {
-		if ln <= 0 || seenLine[ln] {
+	spanTouched := func(startLn, endLn int) bool {
+		if endLn < startLn {
+			endLn = startLn
+		}
+		for ln := startLn; ln <= endLn; ln++ {
+			if _, ok := added[ln]; ok {
+				return true
+			}
+			if removed[ln] {
+				return true
+			}
+		}
+		return false
+	}
+	emit := func(startLn, endLn int, msg string) {
+		if startLn <= 0 || seenLine[startLn] || !spanTouched(startLn, endLn) {
 			return
 		}
-		if _, isAdded := added[ln]; !isAdded {
-			return
-		}
-		seenLine[ln] = true
+		seenLine[startLn] = true
 		findings = append(findings, model.Finding{
 			RuleID:   "SILENT_ERROR_FALLBACK",
 			Category: "prod-integrity",
 			Severity: model.SevAdvisory,
 			File:     relPath,
-			Line:     ln,
+			Line:     startLn,
 			Message:  msg,
-			FixHint:  "Handle, propagate, or explicitly log the error instead of silently swallowing it (or document with `// loup:allow SILENT_ERROR_FALLBACK <reason>`).",
+			FixHint:  "Handle, propagate, or explicitly log the error instead of silently swallowing it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
 		})
 	}
 
@@ -85,6 +110,7 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string)
 			}
 		}
 		ln := int(node.StartPoint().Row) + 1
+		endLn := int(node.EndPoint().Row) + 1
 
 		switch k {
 		case "catch_clause", "rescue":
@@ -100,15 +126,15 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string)
 					}
 				}
 			}
-			if body != nil && cstBlockIsEmptyOrTrivial(body, tsLang, src) {
-				emit(ln, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
+			if body != nil && cstBlockIsEmpty(body, tsLang) {
+				emit(ln, endLn, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
 			}
 
 		case "except_clause":
 			// Python: `except ...: pass` or `except ...: ...`
 			body := findPyExceptBody(node, tsLang)
-			if body != nil && pyBlockIsPassOnly(node, body, tsLang, src) {
-				emit(ln, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
+			if body != nil && pyBlockIsPassOnly(body, tsLang, src) {
+				emit(ln, endLn, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
 			}
 
 		case "match_arm":
@@ -118,8 +144,8 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string)
 				val := node.ChildByFieldName("value", tsLang)
 				if pat != nil && val != nil && strings.HasPrefix(strings.TrimSpace(pat.Text(src)), "Err(") {
 					vk := val.Type(tsLang)
-					if (vk == "block" && cstBlockIsEmptyOrTrivial(val, tsLang, src)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()") {
-						emit(ln, "Rust `Err(...) => {}` arm silently discards error")
+					if (vk == "block" && cstBlockIsEmpty(val, tsLang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()") {
+						emit(ln, endLn, "Rust `Err(...) => {}` arm silently discards error")
 					}
 				}
 			}
@@ -134,8 +160,8 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string)
 						cb := args.NamedChild(0)
 						cbk := cb.Type(tsLang)
 						if cbk == "arrow_function" || cbk == "function_expression" || cbk == "function" {
-							if body := cb.ChildByFieldName("body", tsLang); body != nil && body.Type(tsLang) == "statement_block" && cstBlockIsEmptyOrTrivial(body, tsLang, src) {
-								emit(ln, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
+							if body := cb.ChildByFieldName("body", tsLang); body != nil && body.Type(tsLang) == "statement_block" && cstBlockIsEmpty(body, tsLang) {
+								emit(ln, endLn, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
 							}
 						}
 					}
@@ -148,7 +174,7 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string)
 	return findings, true
 }
 
-func checkGoSilentErrAST(relPath string, src []byte, added map[int]string) ([]model.Finding, bool) {
+func checkGoSilentErrAST(relPath string, src []byte, added map[int]string, removed map[int]bool) ([]model.Finding, bool) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, relPath, src, parser.ParseComments)
 	if err != nil || file == nil {
@@ -164,27 +190,19 @@ func checkGoSilentErrAST(relPath string, src []byte, added map[int]string) ([]mo
 		if !goCondIsErrNotNil(ifs.Cond) {
 			return true
 		}
-		// Respect substantive explanatory comments inside `if err != nil { // explanation }` (consistent with TS/Py/Rust!)
-		lbrace, rbrace := ifs.Body.Lbrace, ifs.Body.Rbrace
-		hasSubstantiveComment := false
-		for _, cg := range file.Comments {
-			if cg.Pos() > lbrace && cg.End() < rbrace {
-				for _, c := range cg.List {
-					if !isTrivialSwallowComment(c.Text) {
-						hasSubstantiveComment = true
-						break
-					}
-				}
-			}
-			if hasSubstantiveComment {
+		ln := fset.Position(ifs.If).Line
+		endLn := fset.Position(ifs.Body.Rbrace).Line
+		if endLn < ln {
+			endLn = ln
+		}
+		touched := false
+		for cur := ln; cur <= endLn; cur++ {
+			if _, isAdded := added[cur]; isAdded || removed[cur] {
+				touched = true
 				break
 			}
 		}
-		if hasSubstantiveComment {
-			return true
-		}
-		ln := fset.Position(ifs.If).Line
-		if _, isAdded := added[ln]; !isAdded || seen[ln] {
+		if !touched || seen[ln] {
 			return true
 		}
 		seen[ln] = true
@@ -195,7 +213,7 @@ func checkGoSilentErrAST(relPath string, src []byte, added map[int]string) ([]mo
 			File:     relPath,
 			Line:     ln,
 			Message:  "Empty `if err != nil {}` block silently swallows errors",
-			FixHint:  "Return, wrap, or explicitly handle the error instead of ignoring it (or document with `// loup:allow SILENT_ERROR_FALLBACK <reason>`).",
+			FixHint:  "Return, wrap, or explicitly handle the error instead of ignoring it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
 		})
 		return true
 	})
@@ -218,16 +236,12 @@ func goCondIsErrNotNil(expr ast.Expr) bool {
 	return (isErrIdent(bin.X) && isNilIdent(bin.Y)) || (isNilIdent(bin.X) && isErrIdent(bin.Y))
 }
 
-// cstBlockIsEmptyOrTrivial returns true when a catch/block has zero executable statements
-// and either zero comments or ONLY trivial `// ignore` / `// todo` comments!
-func cstBlockIsEmptyOrTrivial(block *gts.Node, lang *gts.Language, src []byte) bool {
+// cstBlockIsEmpty returns true when a catch/block has zero executable statements (comments require explicit loup:allow!).
+func cstBlockIsEmpty(block *gts.Node, lang *gts.Language) bool {
 	for i := range block.NamedChildCount() {
 		ch := block.NamedChild(i)
 		ck := ch.Type(lang)
 		if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
-			if !isTrivialSwallowComment(ch.Text(src)) {
-				return false
-			}
 			continue
 		}
 		return false
@@ -245,23 +259,12 @@ func findPyExceptBody(exceptNode *gts.Node, lang *gts.Language) *gts.Node {
 	return nil
 }
 
-func pyBlockIsPassOnly(exceptNode, block *gts.Node, lang *gts.Language, src []byte) bool {
-	// If the except clause contains a non-trivial `# explanation` comment between `except:` and `pass`, respect it!
-	for line := range strings.SplitSeq(exceptNode.Text(src), "\n") {
-		if _, after, ok := strings.Cut(line, "#"); ok {
-			if !isTrivialSwallowComment("// " + strings.TrimSpace(after)) {
-				return false
-			}
-		}
-	}
+func pyBlockIsPassOnly(block *gts.Node, lang *gts.Language, src []byte) bool {
 	stmts := 0
 	for i := range block.NamedChildCount() {
 		ch := block.NamedChild(i)
 		k := ch.Type(lang)
 		if k == "comment" {
-			if !isTrivialSwallowComment("// " + strings.TrimPrefix(strings.TrimSpace(ch.Text(src)), "#")) {
-				return false
-			}
 			continue
 		}
 		stmts++

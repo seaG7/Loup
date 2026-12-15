@@ -33,14 +33,18 @@ func cmdCI(ctx context.Context, args []string) int {
 	summaryOut := fs.String("summary-out", os.Getenv("GITHUB_STEP_SUMMARY"), "Write Markdown review summary to this file (default: $GITHUB_STEP_SUMMARY)")
 	docsOut := fs.String("docs-out", "", "Optional directory to emit derived docs/architecture artifacts (zero git churn)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry")
-	format := fs.String("format", "text", "Output format: text | json | sarif | gitlab-codequality")
+	var ingestFlags stringSliceFlag
+	fs.Var(&ingestFlags, "ingest", "Ingest external scanner report (<format>:<path> or <path>, repeatable)")
+	ingestScope := fs.String("ingest-scope", "diff", "External finding scope: diff | file | repo")
+	adaptersFlag := fs.Bool("adapters", false, "Execute BaseRef-trusted [[adapters]] commands (opt-in; also via LOUP_ALLOW_ADAPTERS=1)")
+	format := fs.String("format", "text", "Output format: text | json | sarif | gitlab-codequality | github-review")
 	args = reorderFlags(args, map[string]bool{
-		"base": true, "stage": true, "mode": true, "summary-out": true, "docs-out": true, "format": true,
+		"base": true, "stage": true, "mode": true, "summary-out": true, "docs-out": true, "format": true, "ingest": true, "ingest-scope": true,
 	})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
-	if err := validateFormat(*format, "text", "json", "sarif", "gitlab-codequality"); err != nil {
+	if err := validateFormat(*format, "text", "json", "sarif", "gitlab-codequality", "github-review"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -53,7 +57,49 @@ func cmdCI(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
-	// 1. Validate custom rules & embedded fixtures first!
+	// 1. Resolve diff changes in CI mode (base..HEAD) FIRST so RULE_TAMPERING_IN_CODE_COMMIT runs
+	//    BEFORE untrusted HEAD rule fixtures can fail or mask policy tampering!
+	var changes []gitrepo.FileChange
+	var diffBase, headRef, headSHA string
+	var code int
+	if fs.NArg() > 0 {
+		changes, diffBase, headRef, headSHA, code = resolveExplicitRange(ctx, repo, fs.Arg(0))
+	} else {
+		changes, diffBase, headRef, headSHA, code = resolveDiffChanges(ctx, repo, cfg, *baseFlag, true)
+	}
+	if code != -1 {
+		return code
+	}
+
+	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	if len(changes) > 0 {
+		rawPaths := make([]string, 0, len(changes)*2)
+		var baseTOML, headTOML []byte
+		for _, ch := range changes {
+			rawPaths = append(rawPaths, ch.Path)
+			if ch.OldPath != "" {
+				rawPaths = append(rawPaths, ch.OldPath)
+			}
+			if strings.EqualFold(filepath.ToSlash(ch.Path), "loup.toml") || strings.EqualFold(filepath.ToSlash(ch.OldPath), "loup.toml") {
+				if diffBase != "" {
+					baseTOML, _ = repo.ShowFile(ctx, diffBase, "loup.toml")
+				}
+				if headRef == "" {
+					headTOML, _ = repo.ReadWorkingFile("loup.toml")
+				} else {
+					headTOML, _ = repo.ShowFile(ctx, headRef, "loup.toml")
+				}
+			}
+		}
+		if tamp := verify.CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, trustedCfg.Verify.BaselinePath); len(tamp) > 0 {
+			for _, f := range tamp {
+				fmt.Fprintf(os.Stderr, "loup ci: [BLOCKER] %s (%s): %s\n", f.RuleID, f.File, f.Message)
+			}
+			return model.ExitBlocker
+		}
+	}
+
+	// 2. Validate custom rules & embedded fixtures (strictly after tampering check!)
 	customRules, err := rules.LoadDir(repo.TopLevel)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: load rules: %v\n", err)
@@ -68,19 +114,6 @@ func cmdCI(ctx context.Context, args []string) int {
 	if sgErr := rules.RunAstGrepTests(ctx, repo.TopLevel); sgErr != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: ast-grep fixture FAIL: %v\n", sgErr)
 		return model.ExitBlocker
-	}
-
-	// 2. Resolve diff changes in CI mode (base..HEAD)
-	var changes []gitrepo.FileChange
-	var diffBase, headRef, headSHA string
-	var code int
-	if fs.NArg() > 0 {
-		changes, diffBase, headRef, headSHA, code = resolveExplicitRange(ctx, repo, fs.Arg(0))
-	} else {
-		changes, diffBase, headRef, headSHA, code = resolveDiffChanges(ctx, repo, cfg, *baseFlag, true)
-	}
-	if code != -1 {
-		return code
 	}
 
 	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
@@ -106,12 +139,19 @@ func cmdCI(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
 	kbCfg := cfg
 	kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
 	kbNotes, _ := indexDocsAtRef(ctx, repo, kbCfg, cmp.Or(headRef, "HEAD"))
 	effectiveStage := verify.DetectStage(verify.Options{CI: true, Stage: *stageFlag, Config: trustedCfg})
 	allKB := effectiveStage == verify.StageMergeQueue || effectiveStage == verify.StageRelease
+
+	extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
+	if ingErr != nil {
+		fmt.Fprintf(os.Stderr, "loup ci: %v\n", ingErr)
+		return model.ExitRuntimeError
+	}
+	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCfg, changes, diffBase, headRef, *adaptersFlag)
+	extFindings = append(extFindings, adapterFindings...)
 
 	// 3. Single-pass verification engine (reusing trustedCfg + workingFiles!)
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
@@ -130,6 +170,9 @@ func cmdCI(ctx context.Context, args []string) int {
 		KBNotes:             kbNotes,
 		TrustedPolicyLoaded: true,
 		TrustedParserLoaded: true,
+		ExternalFindings:    extFindings,
+		SupersededRules:     supersededRules,
+		IngestScope:         *ingestScope,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
@@ -266,7 +309,10 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		baseFlag := fs.String("base", "", "Base git ref for capturing current diff findings")
 		repoKB := fs.Bool("repo-kb", false, "Capture existing repo-wide KB integrity issues into baseline")
 		allowDirty := fs.Bool("allow-dirty", false, "Allow capturing baseline while working tree has uncommitted changes")
-		if err := fs.Parse(reorderFlags(args[1:], map[string]bool{"base": true})); err != nil {
+		var ingestFlags stringSliceFlag
+		fs.Var(&ingestFlags, "ingest", "Also capture findings from external scanner report (<format>:<path>, repeatable)")
+		adaptersFlag := fs.Bool("adapters", false, "Also capture findings from BaseRef-trusted [[adapters]]")
+		if err := fs.Parse(reorderFlags(args[1:], map[string]bool{"base": true, "ingest": true})); err != nil {
 			return model.ExitRuntimeError
 		}
 		repo, cfg, err := openRepoAndConfig(ctx)
@@ -291,28 +337,40 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		if *repoKB {
 			findings = append(findings, verify.CheckKBIntegrity(kbNotes, files, workingFiles, nil)...)
 		} else {
+			extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
+			if ingErr != nil {
+				fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", ingErr)
+				return model.ExitRuntimeError
+			}
 			changes, diffBase, headRef, headSHA, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, true)
 			if code != -1 {
 				return code
 			}
 			if len(changes) > 0 {
+				adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, cfg, changes, diffBase, headRef, *adaptersFlag)
+				extFindings = append(extFindings, adapterFindings...)
 				rep, rErr := verify.Run(ctx, repo, parser, changes, verify.Options{
-					BaseRef:     diffBase,
-					HeadRef:     headRef,
-					CI:          true,
-					AllKB:       true,
-					CurrentSHA:  headSHA,
-					Config:      cfg,
-					CustomRules: customRules,
-					Graph:       g,
-					RepoFiles:   files,
-					KBNotes:     kbNotes,
+					BaseRef:          diffBase,
+					HeadRef:          headRef,
+					CI:               true,
+					AllKB:            true,
+					CurrentSHA:       headSHA,
+					Config:           cfg,
+					CustomRules:      customRules,
+					Graph:            g,
+					RepoFiles:        files,
+					KBNotes:          kbNotes,
+					ExternalFindings: extFindings,
+					SupersededRules:  supersededRules,
+					IngestScope:      "repo",
 				})
 				if rErr != nil {
 					fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", rErr)
 					return model.ExitRuntimeError
 				}
 				findings = append(findings, rep.Findings...)
+			} else if len(extFindings) > 0 {
+				findings = append(findings, extFindings...)
 			}
 		}
 		for _, f := range findings {
@@ -333,7 +391,13 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		if bl == nil {
 			bl = &verify.BaselineFile{SchemaVersion: 1, Fingerprints: make(map[string]int)}
 		}
-		newBL := verify.BuildBaselineFromFindings(findings, rawByPath)
+		factsByPath := make(map[string]*astcore.FileFacts, len(files))
+		for _, ff := range files {
+			if ff != nil {
+				factsByPath[filepath.ToSlash(ff.Path)] = ff
+			}
+		}
+		newBL := verify.BuildBaselineFromFindings(findings, rawByPath, factsByPath)
 		added := 0
 		for fp, cnt := range newBL.Fingerprints {
 			if cnt > bl.Fingerprints[fp] {
@@ -396,6 +460,20 @@ func cmdBaseline(ctx context.Context, args []string) int {
 				}
 			}
 		}
+		factsByPath := make(map[string]*astcore.FileFacts, len(files))
+		repoHasPostgres := false
+		for _, ff := range files {
+			if ff == nil {
+				continue
+			}
+			factsByPath[filepath.ToSlash(ff.Path)] = ff
+			for _, imp := range ff.Imports {
+				li := strings.ToLower(imp.Target)
+				if strings.Contains(li, "pgx") || strings.Contains(li, "postgres") || strings.Contains(li, "lib/pq") || strings.Contains(li, "psycopg") {
+					repoHasPostgres = true
+				}
+			}
+		}
 		for rel := range statelessFiles {
 			raw, rErr := repo.ReadWorkingFile(rel)
 			if rErr != nil || len(raw) == 0 {
@@ -405,7 +483,7 @@ func cmdBaseline(ctx context.Context, args []string) int {
 			tf, _ := verify.CheckTextFile(rel, nil, raw)
 			liveFindings = append(liveFindings, tf...)
 			liveFindings = append(liveFindings, verify.CheckSilentFallbacks(rel, nil, raw)...)
-			liveFindings = append(liveFindings, verify.CheckSQLMigrationSafety(rel, nil, raw, cfg.Verify.SQLDialect, false)...)
+			liveFindings = append(liveFindings, verify.CheckSQLMigrationSafety(rel, nil, raw, cfg.Verify.SQLDialect, repoHasPostgres)...)
 		}
 		if len(boundaryOnly) > 0 && g != nil && len(statelessFiles) > 0 {
 			var changedList []string
@@ -414,7 +492,7 @@ func cmdBaseline(ctx context.Context, args []string) int {
 			}
 			liveFindings = append(liveFindings, rules.Evaluate(boundaryOnly, rules.EvalContext{Graph: g, ChangedFiles: changedList})...)
 		}
-		liveBL := verify.BuildBaselineFromFindings(liveFindings, rawByPath)
+		liveBL := verify.BuildBaselineFromFindings(liveFindings, rawByPath, factsByPath)
 
 		before := len(bl.Fingerprints)
 		diffPreserved := 0

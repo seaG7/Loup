@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	// DefaultMaxChangesetFiles excludes bulk auto-formatter / mass-rename commits (CodeScene filter).
-	DefaultMaxChangesetFiles = 30
+	// DefaultMaxChangesetFiles excludes bulk auto-formatter / mass-rename commits while still
+	// accommodating realistic squash-merged PRs (non-generated/non-vendor files only).
+	DefaultMaxChangesetFiles = 80
 	// DefaultMaxSurvivalCommits caps git log streaming on huge 5k+ commit repos to bound latency & memory.
 	DefaultMaxSurvivalCommits = 1500
 	// SurvivalWindowDays is the canonical 14-day code survival horizon (GitClear methodology).
@@ -140,7 +141,16 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 			rep.BotCommitsSkipped++
 			continue
 		}
-		if c.fileCnt > DefaultMaxChangesetFiles {
+		nonBulkFiles := 0
+		for fp := range c.files {
+			if !isGeneratedOrVendorSurvivalPath(fp) {
+				nonBulkFiles++
+			}
+		}
+		if nonBulkFiles == 0 {
+			nonBulkFiles = c.fileCnt
+		}
+		if nonBulkFiles > DefaultMaxChangesetFiles {
 			rep.BulkCommitsSkipped++
 			continue
 		}
@@ -459,6 +469,21 @@ func overlapLen(aStart, aEnd, bStart, bEnd int) int {
 		return 0
 	}
 	return hi - lo + 1
+}
+
+func isGeneratedOrVendorSurvivalPath(rel string) bool {
+	l := strings.ToLower(filepath.ToSlash(rel))
+	if strings.HasPrefix(l, "vendor/") || strings.Contains(l, "/vendor/") ||
+		strings.HasPrefix(l, "node_modules/") || strings.Contains(l, "/node_modules/") ||
+		strings.HasPrefix(l, "docs/loup/") || strings.HasPrefix(l, ".loup/context/") {
+		return true
+	}
+	for _, suf := range []string{".lock", ".sum", ".pb.go", "_gen.go", ".generated.go", ".min.js", ".min.css", ".snap"} {
+		if strings.HasSuffix(l, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func isBotAuthor(name string) bool {

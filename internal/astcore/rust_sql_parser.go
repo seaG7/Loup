@@ -62,6 +62,19 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 		endLine := int(node.EndPoint().Row) + 1
 
 		switch kind {
+		case "mod_item":
+			// External module declarations (`mod foo;` with no inline `{ ... }` body) link lib.rs/mod.rs to submodule files!
+			if node.ChildByFieldName("body", tsLang) == nil {
+				if nameNode := node.ChildByFieldName("name", tsLang); nameNode != nil {
+					if modName := strings.TrimSpace(nameNode.Text(src)); modName != "" {
+						facts.Imports = append(facts.Imports, ImportSpec{
+							Target: "mod::" + modName,
+							Line:   line,
+						})
+					}
+				}
+			}
+
 		case "use_declaration":
 			// Strip optional visibility (`pub `, `pub(crate) `) and expand brace groups `use crate::{a, b};`!
 			rawTxt := strings.TrimSpace(strings.TrimSuffix(node.Text(src), ";"))
@@ -88,6 +101,11 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 				return gts.WalkContinue
 			}
 			name := nameNode.Text(src)
+			parentImpl := rustEnclosingImplType(node, tsLang, src)
+			symKind := "func"
+			if parentImpl != "" {
+				symKind = "method"
+			}
 			fnText := node.Text(src)
 			trimmedFn := strings.TrimSpace(fnText)
 			exported := strings.HasPrefix(trimmedFn, "pub ") || strings.HasPrefix(trimmedFn, "pub(")
@@ -97,15 +115,23 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 
 			sym := SymbolDecl{
 				Name:      name,
-				Kind:      "func",
+				Kind:      symKind,
 				Exported:  exported && !inCfgTest,
+				ParentSym: parentImpl,
 				Signature: firstLineTrimmed(fnText),
 				StartLine: line,
 				EndLine:   endLine,
 				LineCount: endLine - line + 1,
 			}
 			if sym.LineCount >= 5 {
-				sym.BodySig, sym.HasBodySig = ComputeMinHash(fnText)
+				if inCfgTest {
+					sym.BodySig, sym.HasBodySig = ComputeMinHash(fnText)
+				} else {
+					sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(fnText, LangRust)
+				}
+			}
+			if (isTestFile || inCfgTest) && !hasTestAttr {
+				sym.HelperFailCalls = countRustHelperFailCalls(node, tsLang, src)
 			}
 			facts.Symbols = append(facts.Symbols, sym)
 
@@ -113,7 +139,7 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 				facts.Tests = append(facts.Tests, analyzeRustTestAST(node, name, attrs, line, endLine, tsLang, src))
 			}
 
-		case "struct_item", "enum_item", "trait_item":
+		case "struct_item", "enum_item", "trait_item", "type_item", "const_item", "static_item":
 			nameNode := node.ChildByFieldName("name", tsLang)
 			if nameNode == nil {
 				return gts.WalkContinue
@@ -129,6 +155,15 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 				EndLine:   endLine,
 				LineCount: endLine - line + 1,
 			})
+
+		case "match_arm":
+			if !isTestFile && !rustInsideCfgTest(node, tsLang, src) {
+				if pat := node.ChildByFieldName("pattern", tsLang); pat != nil {
+					for _, lit := range collectRustStringLiterals(pat, tsLang, src) {
+						facts.ProdBranches = append(facts.ProdBranches, ProdBranchLiteral{Value: lit, Line: line})
+					}
+				}
+			}
 
 		case "if_expression":
 			if !isTestFile && !rustInsideCfgTest(node, tsLang, src) {
@@ -172,6 +207,7 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 		facts.EnvKeys = extractEnvKeysForLang(LangRust, prodSrc)
 		extractRustRoutes(prodSrc, facts)
 	}
+	extractRustASTRefs(root, tsLang, src, facts)
 
 	return facts, nil
 }
@@ -281,12 +317,24 @@ func analyzeRustTestAST(fnNode *gts.Node, name, attrs string, startLine, endLine
 		}
 	}
 
+	rustAliases := make(map[string]string)
 	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
 		k := n.Type(lang)
 		if k == "line_comment" || k == "block_comment" || k == "string_literal" || k == "raw_string_literal" {
 			return gts.WalkSkipChildren
 		}
 		switch k {
+		case "let_declaration":
+			pat := n.ChildByFieldName("pattern", lang)
+			val := n.ChildByFieldName("value", lang)
+			if pat != nil && val != nil && pat.Type(lang) == "identifier" {
+				lName := strings.TrimSpace(pat.Text(src))
+				if val.Type(lang) == "identifier" {
+					rustAliases[lName] = strings.TrimSpace(val.Text(src))
+				} else {
+					delete(rustAliases, lName)
+				}
+			}
 		case "macro_invocation":
 			if mac := n.ChildByFieldName("macro", lang); mac != nil {
 				mName := mac.Text(src)
@@ -303,7 +351,7 @@ func analyzeRustTestAST(fnNode *gts.Node, name, attrs string, startLine, endLine
 						st = StrengthL3
 					}
 					recordAssertStrength(&tc, st, false)
-					if !isEqTest && isRustEqualityCheat(n, shortMac, lang, src) {
+					if !isEqTest && (isRustEqualityCheat(n, shortMac, lang, src) || isRustAliasedEqualityCheat(n, shortMac, rustAliases, lang, src)) {
 						tc.HasEqualityCheat = true
 					}
 				case strings.Contains(shortMac, "assert_snapshot") || shortMac == "proptest":
@@ -524,6 +572,25 @@ func rustInsideCfgTest(node *gts.Node, lang *gts.Language, src []byte) bool {
 		}
 	}
 	return false
+}
+
+// rustEnclosingImplType returns the target type name of an enclosing `impl [Trait for] Type { ... }` block.
+func rustEnclosingImplType(node *gts.Node, lang *gts.Language, src []byte) string {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "impl_item" {
+			if ty := cur.ChildByFieldName("type", lang); ty != nil {
+				tName := strings.TrimSpace(ty.Text(src))
+				if idx := strings.IndexByte(tName, '<'); idx > 0 {
+					tName = tName[:idx]
+				}
+				if idx := strings.LastIndex(tName, "::"); idx >= 0 {
+					tName = tName[idx+2:]
+				}
+				return strings.TrimSpace(tName)
+			}
+		}
+	}
+	return ""
 }
 
 func firstLineTrimmed(s string) string {

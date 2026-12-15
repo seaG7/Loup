@@ -53,10 +53,14 @@ func IsExcludedDocPath(relPath string) bool {
 	return false
 }
 
-// IsRetrievableDoc returns true for human/KB/ADR markdown files searchable in `loup ctx`
-// (deliberately includes docs/kb/ and docs/adr/, excludes auto-generated docs/loup/ and .loup/).
+// IsRetrievableDoc returns true for human/KB/ADR markdown files and native agent rules
+// (`.claude/rules/*.md`, `.cursor/rules/*.mdc`) searchable in `loup ctx`
+// (deliberately excludes auto-generated docs/loup/ and .loup/).
 func IsRetrievableDoc(relPath string) bool {
 	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	if strings.HasPrefix(p, ".cursor/rules/") && strings.HasSuffix(p, ".mdc") {
+		return true
+	}
 	if !strings.HasSuffix(p, ".md") {
 		return false
 	}

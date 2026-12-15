@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestBuildExportOnlyCSRAndBlastRadius(t *testing.T) {
@@ -37,11 +38,20 @@ func TestBuildExportOnlyCSRAndBlastRadius(t *testing.T) {
 
 	g := Build(dir, files)
 
-	// Export-only CSR must NOT include privateHelper
+	// Private symbol must NEVER leak into NodeExportedSymbol, and must be isolated as NodeInternalSymbol
+	foundInternal := false
 	for _, n := range g.Nodes {
 		if n.Name == "privateHelper" {
-			t.Fatalf("private symbol leaked into Export-Only CSR graph")
+			if n.Kind == model.NodeExportedSymbol {
+				t.Fatalf("private symbol leaked into NodeExportedSymbol")
+			}
+			if n.Kind == model.NodeInternalSymbol {
+				foundInternal = true
+			}
 		}
+	}
+	if !foundInternal {
+		t.Fatalf("expected privateHelper to be indexed as NodeInternalSymbol for intra-file refs/trace")
 	}
 
 	br1 := g.BlastRadius([]string{"internal/model/model.go"}, 1)

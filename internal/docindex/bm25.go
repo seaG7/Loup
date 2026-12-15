@@ -26,32 +26,31 @@ type bm25Doc struct {
 	length  float64
 }
 
-// SearchBM25 ranks KBNotes and DocSections against a free-text concept query (e.g. "token rotation")
-// using pure-Go Okapi BM25 (k1=1.2, b=0.75) with CamelCase/snake_case splitting and weighted fields.
-func SearchBM25(query string, notes []model.KBNote, sections []model.DocSection, topK int) []BM25Hit {
-	qTerms := tokenizeBM25(query)
-	if len(qTerms) == 0 {
-		return nil
-	}
-	if topK <= 0 {
-		topK = 8
-	}
+// DocSearchIndex caches pre-tokenized KBNotes and DocSections so repeated queries
+// (e.g. inside `loup mcp` or multi-pass `loup ctx`) never re-tokenize every Markdown note from scratch.
+type DocSearchIndex struct {
+	docs  []bm25Doc
+	df    map[string]int
+	avgDL float64
+}
 
-	docs := make([]bm25Doc, 0, len(notes)+len(sections))
-	df := make(map[string]int)
+// BuildDocSearchIndex pre-tokenizes KB notes and doc sections into a reusable BM25 index.
+func BuildDocSearchIndex(notes []model.KBNote, sections []model.DocSection) *DocSearchIndex {
+	idx := &DocSearchIndex{
+		docs: make([]bm25Doc, 0, len(notes)+len(sections)),
+		df:   make(map[string]int),
+	}
 	var totalLen float64
-
 	addDoc := func(d bm25Doc) {
 		if d.length == 0 {
 			return
 		}
-		docs = append(docs, d)
+		idx.docs = append(idx.docs, d)
 		totalLen += d.length
 		for tok := range d.tf {
-			df[tok]++
+			idx.df[tok]++
 		}
 	}
-
 	for _, n := range notes {
 		tf := make(map[string]float64)
 		addWeightedTokens(tf, n.Title, 3.0)
@@ -82,47 +81,56 @@ func SearchBM25(query string, notes []model.KBNote, sections []model.DocSection,
 		addWeightedTokens(tf, sec.Body, 1.0)
 		addDoc(bm25Doc{isNote: false, section: sec, tf: tf, length: sumWeights(tf)})
 	}
+	if len(idx.docs) > 0 {
+		idx.avgDL = max(1.0, totalLen/float64(len(idx.docs)))
+	} else {
+		idx.avgDL = 1.0
+	}
+	return idx
+}
 
-	if len(docs) == 0 {
+// Search queries a pre-built DocSearchIndex without re-tokenizing notes or sections.
+func (d *DocSearchIndex) Search(query string, topK int) []BM25Hit {
+	if d == nil || len(d.docs) == 0 {
 		return nil
 	}
-	avgDL := totalLen / float64(len(docs))
-	if avgDL <= 0 {
-		avgDL = 1
+	qTerms := tokenizeBM25(query)
+	if len(qTerms) == 0 {
+		return nil
 	}
-
+	if topK <= 0 {
+		topK = 8
+	}
 	const (
 		k1 = 1.2
 		b  = 0.75
 	)
-	nDocs := float64(len(docs))
+	nDocs := float64(len(d.docs))
 	var hits []BM25Hit
-	for _, d := range docs {
+	for _, doc := range d.docs {
 		score := 0.0
 		for _, qt := range qTerms {
-			f := d.tf[qt]
+			f := doc.tf[qt]
 			if f <= 0 {
 				continue
 			}
-			docFreq := float64(df[qt])
+			docFreq := float64(d.df[qt])
 			idf := math.Log(1.0 + (nDocs-docFreq+0.5)/(docFreq+0.5))
-			denom := f + k1*(1.0-b+b*(d.length/avgDL))
+			denom := f + k1*(1.0-b+b*(doc.length/d.avgDL))
 			score += idf * ((f * (k1 + 1.0)) / denom)
 		}
 		if score > 0 {
-			// Slight preference for active KB notes over raw sections on equal textual match.
-			if d.isNote && d.note.Status == "active" {
+			if doc.isNote && doc.note.Status == "active" {
 				score *= 1.15
 			}
 			hits = append(hits, BM25Hit{
-				IsNote:  d.isNote,
-				Note:    d.note,
-				Section: d.section,
+				IsNote:  doc.isNote,
+				Note:    doc.note,
+				Section: doc.section,
 				Score:   score,
 			})
 		}
 	}
-
 	slices.SortFunc(hits, func(a, b BM25Hit) int {
 		if c := cmp.Compare(b.Score, a.Score); c != 0 {
 			return c
@@ -141,6 +149,12 @@ func SearchBM25(query string, notes []model.KBNote, sections []model.DocSection,
 		hits = hits[:topK]
 	}
 	return hits
+}
+
+// SearchBM25 ranks KBNotes and DocSections against a free-text concept query (e.g. "token rotation")
+// using pure-Go Okapi BM25 (k1=1.2, b=0.75) with CamelCase/snake_case splitting and weighted fields.
+func SearchBM25(query string, notes []model.KBNote, sections []model.DocSection, topK int) []BM25Hit {
+	return BuildDocSearchIndex(notes, sections).Search(query, topK)
 }
 
 func addWeightedTokens(tf map[string]float64, text string, weight float64) {

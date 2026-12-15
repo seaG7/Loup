@@ -27,7 +27,8 @@ func cmdHook(ctx context.Context, args []string) int {
 	case "install":
 		fs := flag.NewFlagSet("hook install", flag.ContinueOnError)
 		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | all")
-		scope := fs.String("scope", "local", "Config scope: local (.claude/settings.local.json) | repo | global")
+		scope := fs.String("scope", "local", "Config scope: local | repo | global")
+		profile := fs.String("profile", "minimal", "Hook profile: minimal (PreToolUse+Stop) | standard | full")
 		dryRun := fs.Bool("dry-run", false, "Preview files without writing")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
@@ -37,7 +38,7 @@ func cmdHook(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup hook install: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		res, err := hooks.InstallWithScope(root, *agent, *scope, *dryRun)
+		res, err := hooks.InstallWithProfile(root, *agent, *scope, *profile, *dryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup hook install: %v\n", err)
 			return model.ExitRuntimeError
@@ -46,7 +47,10 @@ func cmdHook(ctx context.Context, args []string) int {
 		if *dryRun {
 			verb = "would install"
 		}
-		fmt.Printf("loup hook install: %s native hooks (%s)\n", verb, strings.Join(res.Files, ", "))
+		fmt.Printf("loup hook install (%s): %s native hooks (%s)\n", *profile, verb, strings.Join(res.Files, ", "))
+		for _, sk := range res.Skipped {
+			fmt.Printf("  ! skipped %s (%s): %s -> run `%s`\n", sk.Agent, sk.Path, sk.Reason, sk.SuggestedCmd)
+		}
 		return model.ExitOK
 
 	case "uninstall":
@@ -124,9 +128,20 @@ func cmdHook(ctx context.Context, args []string) int {
 			if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 {
 				if changes, cErr := repo.DiffWorkingTree(ctx, "HEAD"); cErr == nil && len(changes) > 0 {
 					files, g, workingFiles := indexRepo(ctx, repo, parser)
-					kbCfg := cfg
-					kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, "HEAD", cfg.Docs.KBDirs)
-					kbNotes, _ := indexDocs(ctx, repo, kbCfg, workingFiles)
+					var kbNotes []model.KBNote
+					hasDocChange := false
+					for _, ch := range changes {
+						low := strings.ToLower(ch.Path)
+						if strings.HasSuffix(low, ".md") || strings.HasSuffix(low, ".mdc") {
+							hasDocChange = true
+							break
+						}
+					}
+					if hasDocChange {
+						kbCfg := cfg
+						kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, "HEAD", cfg.Docs.KBDirs)
+						kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+					}
 					dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, kbNotes, changes, ev)
 				}
 			}

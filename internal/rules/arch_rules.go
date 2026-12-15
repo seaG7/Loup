@@ -80,34 +80,68 @@ func collectAffectedSources(g *graph.Graph, changed []string, maxHops int) []str
 }
 
 func evalBoundaryDeny(r model.RuleSpec, ctx EvalContext) []model.Finding {
-	if ctx.Graph == nil {
+	if ctx.Graph == nil && len(r.DenyExternal) == 0 {
 		return nil
 	}
 	hops := cmp.Or(r.MaxHops, 1)
 	sources := collectAffectedSources(ctx.Graph, ctx.ChangedFiles, hops)
+	factsByPath := make(map[string]*astcore.FileFacts, len(ctx.RepoFiles))
+	if len(r.DenyExternal) > 0 {
+		for _, ff := range ctx.RepoFiles {
+			if ff != nil {
+				factsByPath[filepath.ToSlash(ff.Path)] = ff
+			}
+		}
+	}
 	var findings []model.Finding
 	for _, src := range sources {
+		if r.ExcludeTests && (astcore.IsTestFile(src) || astcore.IsTestHelperFile(src)) {
+			continue
+		}
 		if !MatchAnyGlob(r.Scope, src) {
 			continue
 		}
-		chain, ok := ctx.Graph.ReachesTargetPath(src, hops, func(t string) bool {
-			return MatchAnyGlob(r.DenyTargets, t)
-		})
-		if !ok || len(chain) < 2 {
-			continue
+		if ctx.Graph != nil && len(r.DenyTargets) > 0 {
+			chain, ok := ctx.Graph.ReachesTargetPath(src, hops, func(t string) bool {
+				return MatchAnyGlob(r.DenyTargets, t)
+			})
+			if ok && len(chain) >= 2 {
+				witness := strings.Join(chain, " -> ")
+				line := findImportLine(ctx, src, chain[1])
+				findings = append(findings, model.Finding{
+					RuleID:         "CUSTOM:" + r.ID,
+					Category:       "custom-rule",
+					Severity:       r.Severity,
+					NoInlineWaiver: r.Severity == model.SevBlocker,
+					File:           src,
+					Line:           line,
+					Message:        cmp.Or(r.Message, fmt.Sprintf("Forbidden dependency %s", witness)),
+					Evidence:       witness,
+				})
+			}
 		}
-		witness := strings.Join(chain, " -> ")
-		line := findImportLine(ctx, src, chain[1])
-		findings = append(findings, model.Finding{
-			RuleID:         "CUSTOM:" + r.ID,
-			Category:       "custom-rule",
-			Severity:       r.Severity,
-			NoInlineWaiver: r.Severity == model.SevBlocker,
-			File:           src,
-			Line:           line,
-			Message:        cmp.Or(r.Message, fmt.Sprintf("Forbidden dependency %s", witness)),
-			Evidence:       witness,
-		})
+		// Optional deny_external: ban third-party external package imports inside scoped layers!
+		if len(r.DenyExternal) > 0 {
+			if ff := factsByPath[src]; ff != nil {
+				for _, imp := range ff.Imports {
+					if r.AllowTypeOnly && imp.TypeOnly {
+						continue
+					}
+					if MatchAnyGlob(r.DenyExternal, imp.Target) {
+						findings = append(findings, model.Finding{
+							RuleID:         "CUSTOM:" + r.ID,
+							Category:       "custom-rule",
+							Severity:       r.Severity,
+							NoInlineWaiver: r.Severity == model.SevBlocker,
+							File:           src,
+							Line:           max(1, imp.Line),
+							Message:        cmp.Or(r.Message, fmt.Sprintf("Forbidden external package import %q in %s", imp.Target, src)),
+							Evidence:       src + " -> " + imp.Target,
+						})
+					}
+				}
+			}
+		}
 	}
 	return findings
 }
@@ -254,15 +288,56 @@ func evalPublicInterface(r model.RuleSpec, ctx EvalContext) []model.Finding {
 	var findings []model.Finding
 	for _, rawF := range ctx.ChangedFiles {
 		f := filepath.ToSlash(rawF)
+		if r.ExcludeTests && (astcore.IsTestFile(f) || astcore.IsTestHelperFile(f)) {
+			continue
+		}
 		if MatchAnyGlob(r.Scope, f) {
 			continue // intra-module imports are allowed
 		}
-		for _, dep := range ctx.Graph.DirectDependencies(f) {
-			if !MatchAnyGlob(r.Scope, dep) {
+		fromID, ok := ctx.Graph.FileNodeID(f)
+		if !ok {
+			continue
+		}
+		isGoFile := strings.HasSuffix(strings.ToLower(f), ".go")
+		var deps []string
+		seenDep := make(map[string]bool)
+		entrypointDirs := make(map[string]bool)
+		for _, e := range ctx.Graph.OutEdges(fromID, 0) {
+			if e.Kind != model.EdgeImports && (r.AllowTypeOnly || e.Kind != model.EdgeTypeImports) {
 				continue
 			}
-			if MatchAnyGlob(r.Entrypoints, dep) {
+			if int(e.To) >= len(ctx.Graph.Nodes) || ctx.Graph.Nodes[e.To].Kind != model.NodeFile {
 				continue
+			}
+			dep := filepath.ToSlash(ctx.Graph.Nodes[e.To].File)
+			if dep == "" || seenDep[dep] {
+				continue
+			}
+			seenDep[dep] = true
+			if MatchAnyGlob(r.Scope, dep) {
+				if MatchAnyGlob(r.Entrypoints, dep) {
+					entrypointDirs[filepath.ToSlash(filepath.Dir(dep))] = true
+				} else {
+					deps = append(deps, dep)
+				}
+			}
+		}
+		if len(deps) == 0 {
+			continue
+		}
+		slices.Sort(deps)
+		// For Go files, package-level imports fan out EdgeImports to every .go file in the imported directory.
+		// If a non-entrypoint file shares the exact Go package directory of an allowed entrypoint, only flag it
+		// when the caller actually references a symbol defined in that file (zero false positives on Go package imports!).
+		var symRefFiles map[string]bool
+		if isGoFile && len(entrypointDirs) > 0 {
+			symRefFiles = collectFileReferencedTargetFiles(ctx.Graph, fromID)
+		}
+		for _, dep := range deps {
+			if isGoFile && entrypointDirs[filepath.ToSlash(filepath.Dir(dep))] {
+				if !symRefFiles[dep] {
+					continue
+				}
 			}
 			findings = append(findings, model.Finding{
 				RuleID:         "CUSTOM:" + r.ID,
@@ -277,4 +352,25 @@ func evalPublicInterface(r model.RuleSpec, ctx EvalContext) []model.Finding {
 		}
 	}
 	return findings
+}
+
+// collectFileReferencedTargetFiles returns all target file paths whose symbols are directly called/extended
+// by `fromFileID` or any symbol defined inside `fromFileID`.
+func collectFileReferencedTargetFiles(g *graph.Graph, fromFileID uint32) map[string]bool {
+	out := make(map[string]bool)
+	scan := func(uid uint32) {
+		for _, e := range g.OutEdges(uid, 0) {
+			if e.Kind != model.EdgeCalls && e.Kind != model.EdgeExtends {
+				continue
+			}
+			if int(e.To) < len(g.Nodes) && g.Nodes[e.To].File != "" {
+				out[filepath.ToSlash(g.Nodes[e.To].File)] = true
+			}
+		}
+	}
+	scan(fromFileID)
+	for _, e := range g.OutEdges(fromFileID, model.EdgeDefines) {
+		scan(e.To)
+	}
+	return out
 }

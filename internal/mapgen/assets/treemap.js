@@ -84,6 +84,22 @@ function treemapTileColor(n, colorMode){
   return cssVar("--ok");
 }
 
+function treemapFileColor(f, dom, colorMode){
+  if (colorMode === "complexity") {
+    const c = f.complexity || 0;
+    if (c >= 25) return cssVar("--danger");
+    if (c >= 15) return cssVar("--changed");
+    return cssVar("--ok");
+  }
+  if (colorMode === "rework" || colorMode === "bus_factor") {
+    return treemapTileColor(dom, colorMode);
+  }
+  const h = f.code_health !== undefined ? f.code_health : 10;
+  if (h < 5.0 || f.oversized) return cssVar("--danger");
+  if (h < 8.0) return cssVar("--changed");
+  return cssVar("--ok");
+}
+
 function renderTreemap(){
   clearEl(svg);
   overviewCache = null;
@@ -110,6 +126,16 @@ function renderTreemap(){
   }));
   const tiles = squarifyLayout(items, 20, 52, cw, ch);
   const tileCenter = Object.create(null);
+  const coArcEls = [];
+
+  function setHoverDomain(domID){
+    coArcEls.forEach(item => {
+      const show = (state.selectedCoChange && state.selectedCoChange.file_a === item.cc.file_a && state.selectedCoChange.file_b === item.cc.file_b)
+        || (state.selectedID && (item.cc.from === state.selectedID || item.cc.to === state.selectedID))
+        || (domID && (item.cc.from === domID || item.cc.to === domID));
+      item.g.style.display = show ? "" : "none";
+    });
+  }
 
   tiles.forEach(t => {
     const n = t.node;
@@ -120,36 +146,80 @@ function renderTreemap(){
     const pad = 3;
     const rw = Math.max(4, t.w - pad * 2);
     const rh = Math.max(4, t.h - pad * 2);
+    const ox = t.x + pad, oy = t.y + pad;
+
     g.appendChild(svgEl("rect", {
-      x: t.x + pad, y: t.y + pad, width: rw, height: rh, rx: 6, ry: 6,
-      fill: cssVar("--card"), stroke: isSel ? cssVar("--accent") : fillCol,
-      "stroke-width": isSel ? 3 : 2
+      x: ox, y: oy, width: rw, height: rh, rx: 6, ry: 6,
+      fill: cssVar("--panel"), stroke: isSel ? cssVar("--accent") : fillCol,
+      "stroke-width": isSel ? 2.8 : 1.8
     }));
+    const hdrH = Math.min(rh, 22);
     g.appendChild(svgEl("rect", {
-      x: t.x + pad, y: t.y + pad, width: rw, height: Math.min(rh, 7), rx: 3, ry: 3,
-      fill: fillCol, opacity: 0.85
+      x: ox, y: oy, width: rw, height: Math.min(rh, 5), rx: 3, ry: 3,
+      fill: fillCol, opacity: 0.9
     }));
-    if (rw >= 72 && rh >= 32) {
-      const maxChars = Math.max(6, Math.floor((rw - 14) / 7));
+    if (rw >= 64 && rh >= 22) {
+      const maxChars = Math.max(6, Math.floor((rw - 14) / 6.8));
       g.appendChild(svgEl("text", {
-        x: t.x + pad + 8, y: t.y + pad + 24, fill: cssVar("--fg"),
-        "font-size": "12", "font-weight": "600", "font-family": "ui-monospace,monospace"
+        x: ox + 7, y: oy + 17, fill: cssVar("--fg"),
+        "font-size": "11", "font-weight": "700", "font-family": "ui-monospace,monospace"
       }, trunc(n.label, maxChars)));
     }
-    if (rw >= 90 && rh >= 52) {
+
+    // 2-Level Nested CodeCity File Sub-Tiles inside each Domain tile!
+    const files = n.files || [];
+    const innerX = ox + 4, innerY = oy + hdrH + 2;
+    const innerW = rw - 8, innerH = rh - hdrH - 6;
+    if (files.length > 0 && innerW >= 46 && innerH >= 28) {
+      const fItems = files.map(f => ({node: f, val: Math.max(10, f.loc || 10)}));
+      const subTiles = squarifyLayout(fItems, innerX, innerY, innerW, innerH);
+      subTiles.forEach(st => {
+        const f = st.node;
+        const sw = Math.max(2, st.w - 2), sh = Math.max(2, st.h - 2);
+        const fCol = treemapFileColor(f, n, colorMode);
+        const isSelF = state.selectedFile === f.path;
+        const fg = svgEl("g", {style:"cursor:pointer"});
+        fg.appendChild(svgEl("rect", {
+          x: st.x + 1, y: st.y + 1, width: sw, height: sh, rx: 3, ry: 3,
+          fill: fCol, "fill-opacity": isSelF ? 0.45 : 0.24,
+          stroke: isSelF ? cssVar("--accent") : fCol, "stroke-width": isSelF ? 1.8 : 0.9
+        }));
+        if (sw >= 54 && sh >= 18) {
+          const fname = f.path.split("/").pop();
+          fg.appendChild(svgEl("text", {
+            x: st.x + 5, y: st.y + 13, fill: cssVar("--fg"),
+            "font-size": "9.5", "font-family": "ui-monospace,monospace"
+          }, trunc(fname, Math.max(4, Math.floor((sw - 8) / 5.8)))));
+        }
+        fg.appendChild(svgEl("title", null, f.path + " | " + f.loc + " LOC | health " + (f.code_health !== undefined ? f.code_health.toFixed(1) : "10.0") + " | CC " + (f.complexity || 0)));
+        fg.addEventListener("click", ev => {
+          ev.stopPropagation();
+          state.selectedEdge = null;
+          state.selectedCoChange = null;
+          state.selectedID = n.id;
+          state.selectedFile = (state.selectedFile === f.path ? null : f.path);
+          render();
+        });
+        g.appendChild(fg);
+      });
+    } else if (rw >= 90 && rh >= 48) {
       let metricTxt = "health " + (n.code_health !== undefined ? n.code_health.toFixed(1) : "10.0");
       if (colorMode === "rework") metricTxt = "rework " + Math.round((n.rework_rate || 0) * 100) + "%";
       else if (colorMode === "complexity") metricTxt = "max CC " + (n.max_complexity || 0);
       else if (colorMode === "bus_factor") metricTxt = "bus " + (n.bus_factor || "n/a");
       g.appendChild(svgEl("text", {
-        x: t.x + pad + 8, y: t.y + pad + 42, fill: cssVar("--muted"), "font-size": "10.5"
+        x: ox + 7, y: oy + 36, fill: cssVar("--muted"), "font-size": "10"
       }, n.total_loc + " LOC | " + metricTxt));
     }
+
     g.appendChild(svgEl("title", null, n.id + " (" + n.file_count + " files, " + n.total_loc + " LOC, health " + (n.code_health || 10) + ")"));
+    g.addEventListener("mouseenter", () => setHoverDomain(n.id));
+    g.addEventListener("mouseleave", () => setHoverDomain(null));
     g.addEventListener("click", ev => {
       ev.stopPropagation();
       state.selectedEdge = null;
       state.selectedCoChange = null;
+      state.selectedFile = null;
       state.selectedID = (state.selectedID === n.id ? null : n.id);
       render();
     });
@@ -160,20 +230,21 @@ function renderTreemap(){
     vp.appendChild(g);
   });
 
-  // Clickable Hidden Co-Change arcs overlaid on treemap
+  // Co-change arcs appear cleanly on hover or selection (never cluttering treemap labels by default!)
   (IR.co_changes || []).forEach(cc => {
     const a = tileCenter[cc.from], b = tileCenter[cc.to];
     if (!a || !b || cc.from === cc.to) return;
     const mx = (a.x + b.x) / 2 + 28, my = (a.y + b.y) / 2 - 26;
     const d = "M " + a.x.toFixed(1) + " " + a.y.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + b.x.toFixed(1) + " " + b.y.toFixed(1);
     const isSelCC = state.selectedCoChange && state.selectedCoChange.file_a === cc.file_a && state.selectedCoChange.file_b === cc.file_b;
+    const ag = svgEl("g");
     const p = svgEl("path", {
       d, fill: "none", stroke: cssVar("--cochange"),
       "stroke-width": isSelCC ? 3.2 : 2, "stroke-dasharray": "5 4",
-      "marker-end": "url(#arrow-tm-co)", opacity: isSelCC ? 1 : 0.82
+      "marker-end": "url(#arrow-tm-co)", opacity: isSelCC ? 1 : 0.88
     });
     p.appendChild(svgEl("title", null, "Hidden Co-Change: " + cc.file_a + " <-> " + cc.file_b + " (lift " + cc.lift.toFixed(1) + "x) — click to generate co_change_guard"));
-    vp.appendChild(p);
+    ag.appendChild(p);
     const hit = svgEl("path", {d, fill:"none", stroke:"transparent", "stroke-width":14, style:"cursor:pointer"});
     hit.addEventListener("click", ev => {
       ev.stopPropagation();
@@ -182,7 +253,10 @@ function renderTreemap(){
       state.selectedCoChange = cc;
       render();
     });
-    vp.appendChild(hit);
+    ag.appendChild(hit);
+    vp.appendChild(ag);
+    coArcEls.push({cc, g: ag});
   });
+  setHoverDomain(null);
   renderMinimap();
 }

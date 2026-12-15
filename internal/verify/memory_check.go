@@ -1,0 +1,90 @@
+package verify
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/docindex"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+// CheckMemoryAnchorStaleness verifies AST-anchored `.loup/memory.jsonl` entries whose anchored file
+// was touched in the current diff. Emits `MEMORY_ANCHOR_STALE` (SevAdvisory, AdvisoryOnly: true).
+// In `--ci` / commit-range mode, loads `.loup/memory.jsonl` from HeadRef so a PR that updates/reverifies
+// the memory in the same commit clears cleanly!
+func CheckMemoryAnchorStaleness(ctx context.Context, repo *gitrepo.Repo, headRef string, changedPaths []string, repoFiles []*astcore.FileFacts, pairs []FilePair) []model.Finding {
+	if repo == nil || len(changedPaths) == 0 {
+		return nil
+	}
+	records := loadMemoryRecordsAtRef(ctx, repo, headRef)
+	if len(records) == 0 {
+		return nil
+	}
+	changedSet := make(map[string]bool, len(changedPaths))
+	for _, p := range changedPaths {
+		changedSet[filepath.ToSlash(p)] = true
+	}
+
+	filesByPath := make(map[string]*astcore.FileFacts, len(repoFiles)+len(pairs))
+	for _, rf := range repoFiles {
+		if rf != nil {
+			filesByPath[filepath.ToSlash(rf.Path)] = rf
+		}
+	}
+	for _, pair := range pairs {
+		p := filepath.ToSlash(pair.Path)
+		if pair.Head != nil {
+			filesByPath[p] = pair.Head
+		} else {
+			delete(filesByPath, p)
+		}
+	}
+
+	var out []model.Finding
+	for _, rec := range records {
+		if len(rec.Anchors) == 0 {
+			continue
+		}
+		touchesAnchor := false
+		for _, a := range rec.Anchors {
+			if fp, _, ok := strings.Cut(a, "#"); ok && changedSet[filepath.ToSlash(fp)] {
+				touchesAnchor = true
+				break
+			}
+		}
+		if !touchesAnchor {
+			continue
+		}
+		if stale, reason := docindex.MemoryAnchorDriftStatus(rec, filesByPath); stale {
+			out = append(out, model.Finding{
+				RuleID:       "MEMORY_ANCHOR_STALE",
+				Category:     "doc-integrity",
+				Severity:     model.SevAdvisory,
+				AdvisoryOnly: true,
+				File:         docindex.MemoryJSONLRelPath,
+				Line:         1,
+				Message:      fmt.Sprintf("Memory %s (%s): %s — review whether invariant still holds", rec.ID, rec.Scope, reason),
+				FixHint:      fmt.Sprintf("Verify the invariant still holds and run `loup remember --reverify %s` (or `--supersede %s`).", rec.ID, rec.ID),
+			})
+		}
+	}
+	return out
+}
+
+func loadMemoryRecordsAtRef(ctx context.Context, repo *gitrepo.Repo, headRef string) []model.MemoryRecord {
+	if headRef == "" {
+		return docindex.LoadMemoryRecords(repo.TopLevel)
+	}
+	var all []model.MemoryRecord
+	if raw, err := repo.ShowFile(ctx, headRef, docindex.MemoryJSONLRelPath); err == nil && len(raw) > 0 {
+		all = append(all, docindex.ParseMemoryJSONL(raw)...)
+	}
+	if raw, err := repo.ShowFile(ctx, headRef, docindex.MemoryMDRelPath); err == nil && len(raw) > 0 {
+		all = append(all, docindex.ParseMemoryMD(raw)...)
+	}
+	return docindex.DeduplicateActiveMemories(all)
+}

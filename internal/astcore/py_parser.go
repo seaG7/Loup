@@ -35,16 +35,22 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			}
 		}
 		sym := SymbolDecl{
-			Name:      name,
-			Kind:      symKind,
-			Exported:  !strings.HasPrefix(name, "_"),
-			Signature: pyDeclSignature(node, lang, src),
-			StartLine: line,
-			EndLine:   endLine,
-			LineCount: endLine - line + 1,
+			Name:       name,
+			Kind:       symKind,
+			Exported:   !strings.HasPrefix(name, "_"),
+			ParentSym:  clsName,
+			DocSummary: extractPyDocstring(node, lang, src),
+			Signature:  pyDeclSignature(node, lang, src),
+			StartLine:  line,
+			EndLine:    endLine,
+			LineCount:  endLine - line + 1,
 		}
 		if sym.LineCount >= 5 {
-			sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
+			if isTest {
+				sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
+			} else {
+				sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(node.Text(src), LangPython)
+			}
 		}
 		if isHelper || isTest {
 			sym.HelperFailCalls = countPyASTAssertions(node, lang, src)
@@ -73,8 +79,9 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				callee == "unittest.mock.patch" || callee == "mocker.patch"
 			if strings.HasSuffix(callee, "patch.object") {
 				if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
-					first := strings.ToLower(args.NamedChild(0).Text(src))
-					if first == "sut" || strings.HasPrefix(first, "sut.") {
+					first := strings.TrimSpace(args.NamedChild(0).Text(src))
+					lowFirst := strings.ToLower(first)
+					if lowFirst == "sut" || strings.HasPrefix(lowFirst, "sut.") || pyTargetMatchesLocalImport(first, facts) {
 						isSUTPatch = true
 					}
 				}
@@ -128,14 +135,16 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 					Target:   firstStringArgAST(left, lang, src),
 					Severity: "blocker",
 				})
-			} else if strings.HasPrefix(strings.ToLower(lt), "sut.") && right != nil && (right.Type(lang) == "lambda" || strings.Contains(right.Text(src), "Mock")) {
-				facts.Signals = append(facts.Signals, SecuritySignal{
-					Kind:     "sut_mocked",
-					Line:     line,
-					Detail:   "SUT attribute overwritten directly in test: " + lt,
-					Target:   lt,
-					Severity: "blocker",
-				})
+			} else if right != nil && (right.Type(lang) == "lambda" || strings.Contains(right.Text(src), "Mock")) {
+				if strings.HasPrefix(strings.ToLower(lt), "sut.") || pyTargetMatchesLocalImport(lt, facts) {
+					facts.Signals = append(facts.Signals, SecuritySignal{
+						Kind:     "sut_mocked",
+						Line:     line,
+						Detail:   "SUT attribute overwritten directly in test: " + lt,
+						Target:   lt,
+						Severity: "blocker",
+					})
+				}
 			}
 		}
 		if !isTest && right != nil && strings.Contains(right.Text(src), "ssl.CERT_NONE") {
@@ -146,6 +155,13 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				Target:   "ssl.CERT_NONE",
 				Severity: "blocker",
 			})
+		}
+
+	case "case_pattern":
+		if !isTest {
+			for _, lit := range collectASTStringLiterals(node, lang, src) {
+				facts.ProdBranches = append(facts.ProdBranches, ProdBranchLiteral{Value: lit, Line: line})
+			}
 		}
 
 	case "if_statement":
@@ -211,16 +227,28 @@ func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int,
 		}
 	}
 
+	aliases := make(map[string]string) // single-assignment alias copy-propagation (`expected = actual`)
 	gts.Walk(fnNode, func(n *gts.Node, _ int) gts.WalkAction {
 		k := n.Type(lang)
 		if k == "comment" || k == "string" {
 			return gts.WalkSkipChildren
 		}
 		switch k {
+		case "assignment":
+			lhs := n.ChildByFieldName("left", lang)
+			rhs := n.ChildByFieldName("right", lang)
+			if lhs != nil && rhs != nil && lhs.Type(lang) == "identifier" {
+				lName := strings.TrimSpace(lhs.Text(src))
+				if rhs.Type(lang) == "identifier" {
+					aliases[lName] = strings.TrimSpace(rhs.Text(src))
+				} else {
+					delete(aliases, lName)
+				}
+			}
 		case "assert_statement":
 			st := classifyPyAssertNode(n, lang, src)
 			recordAssertStrength(&tc, st, false)
-			if !isEqTest && isPyEqualityCheatAST(n, lang, src) {
+			if !isEqTest && (isPyEqualityCheatAST(n, lang, src) || isPyAliasedEqualityCheat(n, aliases, lang, src)) {
 				tc.HasEqualityCheat = true
 			}
 		case "call":

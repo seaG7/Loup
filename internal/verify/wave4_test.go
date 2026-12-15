@@ -74,10 +74,10 @@ func CleanAddr(input string) string {
 	}{
 		{"ts_empty_catch", "src/app.ts", "try { run(); } catch (e) {}\n", true},
 		{"ts_multiline_empty_catch", "src/app.ts", "try { run(); } catch (e) {\n}\n", true},
-		{"ts_commented_catch_ok", "src/app.ts", "try { run(); } catch (e) {\n  // intentional best-effort cleanup\n}\n", false},
+		{"ts_commented_catch_still_flagged", "src/app.ts", "try { run(); } catch (e) {\n  // intentional best-effort cleanup\n}\n", true},
 		{"go_empty_if_err", "pkg/run.go", "package pkg\nfunc f() {\n\tif err != nil {}\n}\n", true},
 		{"py_except_pass", "app/run.py", "try:\n    run()\nexcept Exception:\n    pass\n", true},
-		{"py_except_commented_ok", "app/run.py", "try:\n    run()\nexcept FileNotFoundError:\n    # ok if missing\n    pass\n", false},
+		{"py_except_commented_still_flagged", "app/run.py", "try:\n    run()\nexcept FileNotFoundError:\n    # ok if missing\n    pass\n", true},
 		{"rust_empty_err_arm", "src/lib.rs", "match res { Ok(v) => v, Err(_) => {} }\n", true},
 	} {
 		fs := CheckSilentFallbacks(tc.path, nil, []byte(tc.head))

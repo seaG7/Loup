@@ -306,8 +306,26 @@ func cmdCtx(ctx context.Context, args []string) int {
 
 	activeRules, _ := rules.LoadDir(repo.TopLevel)
 	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+	// Lazily load CodeSearchIndex only when --task is set OR any target is a free-text concept (not an exact known file/dir)!
+	needSearchIdx := *taskFlag != "" || len(posArgs) == 0
+	if !needSearchIdx && !*diffMode {
+		for _, t := range posArgs {
+			cleanT := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(t)), "./"), "/")
+			matchedExact := false
+			for _, f := range files {
+				if f != nil && (f.Path == cleanT || strings.HasPrefix(f.Path, cleanT+"/") || graph.InferDomain(f.Path) == cleanT) {
+					matchedExact = true
+					break
+				}
+			}
+			if !matchedExact {
+				needSearchIdx = true
+				break
+			}
+		}
+	}
 	var searchIdx *docindex.CodeSearchIndex
-	if *taskFlag != "" || len(posArgs) == 0 || !*diffMode {
+	if needSearchIdx {
 		searchIdx = loadRepoSearchIndex(repo, files, memRecs)
 	}
 	headSHA, _ := repo.HeadSHA(ctx)
@@ -468,6 +486,9 @@ func buildDiffContextBundle(
 				}
 			}
 		}
+	}
+	for _, sn := range readBoundedSessionHandoff(repo.CacheDir(), repo.CurrentBranch(ctx), 3) {
+		handoff = append(handoff, "Session handoff: "+sn)
 	}
 	return diffTargets, extraSeeds, diffNote, handoff, true
 }

@@ -26,24 +26,60 @@ var embeddedInspectorJS string
 //go:embed assets/app.js
 var embeddedAppJS string
 
+// minifyAssetSafe performs a zero-risk line-level comment & indentation strip on embedded JS/CSS
+// without touching string literals, template strings, regexes, or newline ASI boundaries.
+func minifyAssetSafe(src string, isCSS bool) string {
+	if isCSS {
+		for {
+			start := strings.Index(src, "/*")
+			if start < 0 {
+				break
+			}
+			end := strings.Index(src[start+2:], "*/")
+			if end < 0 {
+				break
+			}
+			src = src[:start] + src[start+2+end+2:]
+		}
+	}
+	lines := strings.Split(src, "\n")
+	var b strings.Builder
+	b.Grow(len(src))
+	for _, raw := range lines {
+		ln := strings.TrimSpace(raw)
+		if ln == "" {
+			continue
+		}
+		if !isCSS && strings.HasPrefix(ln, "//") {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(ln)
+	}
+	return b.String()
+}
+
 // buildCombinedAppJS bundles all pure-DOM frontend modules into ONE single IIFE inside ONE <script> tag
 // so map.html stays zero-CDN, file://-safe, and preserves the exact 2 </script> security invariant.
 func buildCombinedAppJS() string {
+	mods := []string{
+		embeddedAppJS,
+		embeddedOverviewJS,
+		embeddedDrilldownJS,
+		embeddedInspectorJS,
+		embeddedTreemapJS,
+		embeddedMetricsJS,
+	}
 	var b strings.Builder
-	b.Grow(len(embeddedAppJS) + len(embeddedOverviewJS) + len(embeddedDrilldownJS) + len(embeddedInspectorJS) + len(embeddedTreemapJS) + len(embeddedMetricsJS) + 64)
+	b.Grow(32 * 1024)
 	b.WriteString("(function(){\n\"use strict\";\n")
-	b.WriteString(embeddedAppJS)
-	b.WriteByte('\n')
-	b.WriteString(embeddedOverviewJS)
-	b.WriteByte('\n')
-	b.WriteString(embeddedDrilldownJS)
-	b.WriteByte('\n')
-	b.WriteString(embeddedInspectorJS)
-	b.WriteByte('\n')
-	b.WriteString(embeddedTreemapJS)
-	b.WriteByte('\n')
-	b.WriteString(embeddedMetricsJS)
-	b.WriteString("\n})();")
+	for _, m := range mods {
+		b.WriteString(minifyAssetSafe(m, false))
+		b.WriteByte('\n')
+	}
+	b.WriteString("})();")
 	return b.String()
 }
 

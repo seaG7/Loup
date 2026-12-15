@@ -20,9 +20,11 @@ import (
 type AutoFixOptions struct {
 	RepoRoot       string
 	FixTests       bool // default false: test files are hard-denied from autofix
+	FixExternal    bool // default false: external SARIF fixes[] require explicit --fix-external opt-in
 	DryRun         bool
 	Parser         astcore.Parser
 	ExpectedHashes map[string]string // optional relPath -> sha256(bytes at parse time) for TOCTOU defense
+	AllowedFiles   map[string]bool   // optional diff-scoped allowlist enforced strictly on external SARIF fixes
 }
 
 // AutoFixResult summarizes applied or previewed edits.
@@ -51,10 +53,20 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 		if f.Fix == nil || f.OverriddenBy != "" {
 			continue
 		}
+		if f.External && !opts.FixExternal {
+			res.SkippedEdits++
+			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: external SARIF fix denied (pass --fix-external to opt in)", f.Fix.File))
+			continue
+		}
 		rel := gitrepo.ToRepoRel(opts.RepoRoot, f.Fix.File)
 		if rel == "" || strings.HasPrefix(rel, "..") || !filepath.IsLocal(filepath.FromSlash(rel)) {
 			res.SkippedEdits++
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: outside repo root", f.Fix.File))
+			continue
+		}
+		if f.External && len(opts.AllowedFiles) > 0 && !opts.AllowedFiles[rel] {
+			res.SkippedEdits++
+			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: external SARIF fix targets file outside git diff", rel))
 			continue
 		}
 		if reason := autofixDenyReason(rel, opts.FixTests); reason != "" {
@@ -140,7 +152,8 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 
 		overlap := false
 		for i, ed := range edits {
-			if ed.StartByte < 0 || ed.EndByte > len(normOrig) || ed.StartByte >= ed.EndByte {
+			// Support BOTH replacements (StartByte < EndByte) AND pure insertions (StartByte == EndByte && Replacement != "")!
+			if ed.StartByte < 0 || ed.EndByte > len(normOrig) || ed.StartByte > ed.EndByte || (ed.StartByte == ed.EndByte && ed.Replacement == "") {
 				overlap = true
 				break
 			}
@@ -160,7 +173,7 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 		for _, ed := range edits {
 			rawStart := lfToRaw[ed.StartByte]
 			rawEnd := lfToRaw[ed.EndByte]
-			if rawStart < 0 || rawEnd > len(patched) || rawStart >= rawEnd {
+			if rawStart < 0 || rawEnd > len(patched) || rawStart > rawEnd {
 				overlap = true
 				break
 			}
@@ -241,6 +254,9 @@ func autofixDenyReason(rel string, fixTests bool) string {
 	}
 	if isAIInstructionFile(rel) {
 		return "AI instruction file denied from autofix"
+	}
+	if IsToolchainConfigFile(rel, nil) {
+		return "CI/linter/build config file denied from autofix"
 	}
 	if !fixTests && (astcore.IsTestFile(rel) || astcore.IsTestHelperFile(rel)) {
 		return "test file denied (pass --fix-tests to opt in)"

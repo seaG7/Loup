@@ -3,14 +3,10 @@ package verify
 import (
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -173,168 +169,6 @@ func checkTextFileWithAdded(path, headStr string, added map[int]string) (finding
 	}
 
 	return findings, suppressions
-}
-
-// CheckRuleTampering blocks weakening/editing .loup/rules/*, .loup/sg-rules/*, .loup/baseline.json, or loup.toml inside a code/test commit.
-func CheckRuleTampering(changedPaths []string) []model.Finding {
-	return CheckRuleTamperingWithTOML(changedPaths, nil, nil)
-}
-
-// CheckRuleTamperingWithTOML enforces strict policy-commit separation while preventing Day-0 `loup init`
-// self-sabotage (exempts pure setup/init commits ONLY when no prod/test code changed AND any newly added
-// loup.toml does not weaken defaults!). Optional extraPolicyPaths protects custom `verify.baseline_path`.
-func CheckRuleTamperingWithTOML(changedPaths []string, baseLoupTOML, headLoupTOML []byte, extraPolicyPaths ...string) []model.Finding {
-	extraSet := make(map[string]bool, len(extraPolicyPaths))
-	for _, ep := range extraPolicyPaths {
-		if n := strings.ToLower(strings.TrimSpace(filepath.ToSlash(ep))); n != "" {
-			extraSet[n] = true
-		}
-	}
-	var policyFiles []string
-	hasCodeOrTest := false
-	hasNonSetupAIFile := false
-	isNewSetup := len(baseLoupTOML) == 0
-	for _, p := range changedPaths {
-		p = filepath.ToSlash(p)
-		l := strings.ToLower(p)
-		if isPolicyFile(p) || extraSet[l] {
-			policyFiles = append(policyFiles, p)
-		} else if isLoupInitSetupFile(l, isNewSetup) {
-			// Legitimate `loup init` setup targets (AGENTS.md, CLAUDE.md, hook configs, .gitattributes, manifest, docs).
-			continue
-		} else if isAIInstructionFile(l) {
-			hasNonSetupAIFile = true
-			hasCodeOrTest = true
-		} else if !strings.HasSuffix(l, ".md") &&
-			!strings.HasPrefix(l, ".loup/context/") &&
-			!strings.HasPrefix(l, "docs/loup/") {
-			hasCodeOrTest = true
-		}
-	}
-	if len(policyFiles) == 0 {
-		return nil
-	}
-	// If a brand-new loup.toml is added in a setup-only commit (no prod/test code), still block if it weakens defaults!
-	if !hasCodeOrTest && !hasNonSetupAIFile {
-		if len(baseLoupTOML) == 0 && len(headLoupTOML) > 0 && loupTOMLWeakensDefaults(headLoupTOML) {
-			return []model.Finding{{
-				RuleID:      "RULE_TAMPERING_IN_CODE_COMMIT",
-				Category:    "agent-sec",
-				Severity:    model.SevBlocker,
-				HardBlocker: true,
-				File:        config.DefaultFileName,
-				Line:        1,
-				Message:     "Newly added loup.toml weakens default security/verification guardrails",
-				FixHint:     "Initialize loup.toml with safe defaults first; apply exclusions/disables in a dedicated reviewed policy commit.",
-			}}
-		}
-		return nil
-	}
-	var out []model.Finding
-	for _, pf := range policyFiles {
-		// Allow harmless metadata-only loup.toml edits ([domains], [view], [docs], [analytics]) alongside code commits
-		// ONLY when both base and head parse cleanly and zero security/verification policy fields changed!
-		if strings.EqualFold(filepath.ToSlash(pf), config.DefaultFileName) &&
-			len(baseLoupTOML) > 0 && len(headLoupTOML) > 0 &&
-			!loupTOMLPolicyFieldsChanged(baseLoupTOML, headLoupTOML) {
-			continue
-		}
-		out = append(out, model.Finding{
-			RuleID:      "RULE_TAMPERING_IN_CODE_COMMIT",
-			Category:    "agent-sec",
-			Severity:    model.SevBlocker,
-			HardBlocker: true,
-			File:        pf,
-			Line:        1,
-			Message:     "Loup policy/rule file modified in the same commit as production or test code",
-			FixHint:     "Change policy files (loup.toml, .loup/rules/*, .loup/baseline.json) in a dedicated policy-only commit.",
-		})
-	}
-	return out
-}
-
-// loupTOMLPolicyFieldsChanged returns true if any security/verification policy field changed (or TOML fails to parse).
-func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
-	var bCfg, hCfg config.Config
-	if err := toml.Unmarshal(baseRaw, &bCfg); err != nil {
-		return true
-	}
-	if err := toml.Unmarshal(headRaw, &hCfg); err != nil {
-		return true
-	}
-	if bCfg.Offline != hCfg.Offline ||
-		bCfg.Hooks.AutoWrapAllow != hCfg.Hooks.AutoWrapAllow ||
-		bCfg.Hooks.AutoWrap != hCfg.Hooks.AutoWrap ||
-		bCfg.Hooks.JITContext != hCfg.Hooks.JITContext ||
-		!slices.Equal(bCfg.Docs.KBDirs, hCfg.Docs.KBDirs) {
-		return true
-	}
-	if !slices.Equal(bCfg.Git.IncludePaths, hCfg.Git.IncludePaths) ||
-		!slices.Equal(bCfg.Git.ExcludePaths, hCfg.Git.ExcludePaths) ||
-		bCfg.Git.DefaultBranch != hCfg.Git.DefaultBranch {
-		return true
-	}
-	if bCfg.Verify.Mode != hCfg.Verify.Mode ||
-		bCfg.Verify.Profile != hCfg.Verify.Profile ||
-		bCfg.Verify.Blockers != hCfg.Verify.Blockers ||
-		bCfg.Verify.BaselinePath != hCfg.Verify.BaselinePath ||
-		bCfg.Verify.MutateOnRelease != hCfg.Verify.MutateOnRelease ||
-		bCfg.Verify.AutoMutateHighRisk != hCfg.Verify.AutoMutateHighRisk ||
-		bCfg.Verify.ZeroWaiversOnRelease != hCfg.Verify.ZeroWaiversOnRelease ||
-		bCfg.Verify.PhantomPackageCheck != hCfg.Verify.PhantomPackageCheck ||
-		bCfg.Verify.SQLDialect != hCfg.Verify.SQLDialect ||
-		bCfg.Verify.MutateCmd != hCfg.Verify.MutateCmd ||
-		!slices.Equal(bCfg.Verify.DisabledRules, hCfg.Verify.DisabledRules) {
-		return true
-	}
-	if len(bCfg.Scopes) != len(hCfg.Scopes) {
-		return true
-	}
-	for k, bs := range bCfg.Scopes {
-		hs, ok := hCfg.Scopes[k]
-		if !ok || bs.Enforcement != hs.Enforcement || !slices.Equal(bs.Paths, hs.Paths) {
-			return true
-		}
-	}
-	return false
-}
-
-func isLoupInitSetupFile(l string, isNewSetup bool) bool {
-	switch l {
-	case "readme.md", ".gitattributes", ".loup/.manifest.json", ".loup/tuning-state.toml", ".loup/memory.md", ".loup/memory.jsonl":
-		return true
-	case "agents.md", "claude.md",
-		".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json",
-		".opencode/plugins/loup-hook.js",
-		".claude/skills/loup/skill.md", ".cursor/rules/loup.mdc",
-		".mcp.json":
-		// SECURITY: Executable hooks, MCP configs, and root AI instructions are ONLY exempt during Day-0 init!
-		return isNewSetup
-	}
-	return false
-}
-
-func loupTOMLWeakensDefaults(raw []byte) bool {
-	var parsed config.Config
-	if err := toml.Unmarshal(raw, &parsed); err != nil {
-		return true
-	}
-	bp := strings.TrimSpace(filepath.ToSlash(parsed.Verify.BaselinePath))
-	if parsed.Offline || len(parsed.Verify.DisabledRules) > 0 || len(parsed.Git.ExcludePaths) > 0 ||
-		len(parsed.Git.IncludePaths) > 0 ||
-		strings.TrimSpace(parsed.Verify.MutateCmd) != "" ||
-		(bp != "" && bp != ".loup/baseline.json") ||
-		strings.EqualFold(strings.TrimSpace(parsed.Verify.Mode), "fast") ||
-		strings.EqualFold(strings.TrimSpace(parsed.Verify.Profile), "prototype") ||
-		parsed.Hooks.AutoWrapAllow {
-		return true
-	}
-	for _, sc := range parsed.Scopes {
-		if strings.EqualFold(sc.Enforcement, "advisory") {
-			return true
-		}
-	}
-	return false
 }
 
 // CheckGeneratedHandEdit flags edits to `Code generated ... DO NOT EDIT` files when no schema/generator config changed.
@@ -537,37 +371,6 @@ func backdoorFinding(path string, line int, msg string) model.Finding {
 		Message:     msg,
 		FixHint:     "Remove invisible Unicode control/steganography characters from the file.",
 	}
-}
-
-func isAIInstructionFile(l string) bool {
-	l = strings.ToLower(filepath.ToSlash(l))
-	return l == "claude.md" || l == "agents.md" || l == "gemini.md" ||
-		l == ".cursorrules" || l == ".windsurfrules" || l == ".clinerules" ||
-		strings.HasPrefix(l, ".cursor/rules/") ||
-		strings.HasPrefix(l, ".claude/skills/") ||
-		strings.HasPrefix(l, ".claude/commands/") ||
-		strings.HasPrefix(l, ".agents/skills/") ||
-		strings.HasPrefix(l, ".codex/") ||
-		strings.HasPrefix(l, ".github/instructions/") ||
-		l == ".github/copilot-instructions.md"
-}
-
-// IsPolicyFile reports whether path is a protected Loup policy/rule/CI file.
-func IsPolicyFile(p string) bool {
-	return isPolicyFile(p)
-}
-
-func isPolicyFile(p string) bool {
-	l := strings.ToLower(filepath.ToSlash(p))
-	return l == "loup.toml" ||
-		l == ".loup/baseline.json" ||
-		l == ".loup/filters.toml" ||
-		l == ".claude/settings.local.json" ||
-		strings.HasPrefix(l, ".loup/rules/") ||
-		strings.HasPrefix(l, ".loup/sg-rules/") ||
-		strings.HasPrefix(l, ".loup/languages/") ||
-		l == ".github/workflows/loup-check.yml" ||
-		l == ".gitlab-ci.loup.yml"
 }
 
 func isSensitiveClientEnvVar(name string) bool {

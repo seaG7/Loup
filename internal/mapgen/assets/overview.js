@@ -150,14 +150,17 @@ function buildOverviewDOM(){
     const g = svgEl("g", {transform:"translate(" + n.x + "," + n.y + ")", class:"node-g"});
     const rect = svgEl("rect", {width:n.w, height:n.h, rx:10, ry:10, fill:cssVar("--card"), filter:"url(#card-shadow)"});
     g.appendChild(rect);
-    g.appendChild(svgEl("text", {x:12, y:24, fill:cssVar("--fg"), "font-size":"13", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(n.label, 22)));
+    const hasToxic = !!(n.toxic_files && n.toxic_files.length);
+    const hasKB = !!(n.kb_notes && n.kb_notes.length);
+    const lblMax = hasToxic ? 16 : 22;
+    g.appendChild(svgEl("text", {x:12, y:24, fill:cssVar("--fg"), "font-size":"13", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(n.label, lblMax)));
     g.appendChild(svgEl("text", {x:12, y:43, fill:cssVar("--muted"), "font-size":"11"}, n.file_count + " files | " + n.total_loc + " LOC"));
     const tagEl = svgEl("text", {x:12, y:62, "font-size":"10.5", "font-weight":"600"}, "");
     g.appendChild(tagEl);
-    if (n.kb_notes && n.kb_notes.length) {
+    if (hasKB) {
       g.appendChild(svgEl("text", {x:n.w - 10, y:62, "text-anchor":"end", fill:cssVar("--accent"), "font-size":"10.5"}, "KB:" + n.kb_notes.length));
     }
-    if (n.toxic_files && n.toxic_files.length) {
+    if (hasToxic) {
       g.appendChild(svgEl("text", {x:n.w - 10, y:24, "text-anchor":"end", fill:cssVar("--danger"), "font-size":"10.5", "font-weight":"700"}, ">800"));
     }
     g.addEventListener("click", ev => {
@@ -201,19 +204,27 @@ function updateOverviewStyles(){
   const flowObj = activeFlowObj();
   const flowSet = flowObj ? new Set(flowObj.domains || []) : null;
   const activeStep = (flowObj && flowObj.steps && state.flowStepIdx >= 0) ? flowObj.steps[state.flowStepIdx] : null;
-  const focusSet = state.pathNodes || computeFocusSet();
+  const focusInfo = state.pathNodes ? null : computeFocusSet();
+  const focusSet = state.pathNodes || (focusInfo ? focusInfo.nodes : null);
   const q = state.query.trim().toLowerCase();
 
   c.diffRemG.style.display = state.lens === "diff" ? "" : "none";
   c.coG.style.display = state.lens === "health" ? "" : "none";
 
+  const edgeByKey = Object.create(null);
   c.edgeRecords.forEach(rec => {
+    edgeByKey[rec.key] = rec;
     const e = rec.edge;
     const isSelEdge = state.selectedEdge && state.selectedEdge.from === e.from && state.selectedEdge.to === e.to;
     const inPath = state.pathEdges && state.pathEdges.has(rec.key);
-    const dirMatch = state.focusDir === "all"
-      ? (e.from === state.selectedID || e.to === state.selectedID || state.focusHops > 1)
-      : (state.focusDir === "down" ? (e.from === state.selectedID || (state.focusHops > 1 && e.to !== state.selectedID)) : (e.to === state.selectedID || (state.focusHops > 1 && e.from !== state.selectedID)));
+    let dirMatch = false;
+    if (focusInfo) {
+      const df = focusInfo.distDown[e.from], dt = focusInfo.distDown[e.to];
+      const uf = focusInfo.distUp[e.from], ut = focusInfo.distUp[e.to];
+      const downEdge = df !== undefined && dt !== undefined && dt === df + 1;
+      const upEdge = ut !== undefined && uf !== undefined && uf === ut + 1;
+      dirMatch = state.focusDir === "down" ? downEdge : (state.focusDir === "up" ? upEdge : (downEdge || upEdge));
+    }
     const inFocus = focusSet && focusSet.has(e.from) && focusSet.has(e.to) && (state.pathNodes ? inPath : dirMatch);
     const inFlow = flowSet && flowSet.has(e.from) && flowSet.has(e.to);
     const isActiveStep = activeStep && activeStep.from === e.from && activeStep.to === e.to;
@@ -260,6 +271,7 @@ function updateOverviewStyles(){
     else if (state.lens === "diff" && n.diff_status) tagTxt = n.diff_status.toUpperCase();
     else if (n.role === "composition_root") tagTxt = "ROOT";
     else if (n.role === "shared_foundation") tagTxt = "FOUNDATION";
+    if (n.kb_notes && n.kb_notes.length) tagTxt = trunc(tagTxt, 18);
     rec.tagEl.textContent = tagTxt;
     rec.tagEl.setAttribute("fill", stroke);
   });
@@ -269,8 +281,11 @@ function updateOverviewStyles(){
     flowObj.steps.forEach((st, idx) => {
       const a = nodeByID[st.from], b = nodeByID[st.to];
       if (!a || !b) return;
-      const mx = (a.x + a.w / 2 + b.x + b.w / 2) / 2;
-      const my = (a.y + a.h / 2 + b.y + b.h / 2) / 2;
+      const er = edgeByKey[st.from + "\0" + st.to];
+      const mid = (er && er.edge && er.edge.points && er.edge.points.length >= 2)
+        ? polylineMidpoint(er.edge.points)
+        : [(a.x + a.w / 2 + b.x + b.w / 2) / 2, (a.y + a.h / 2 + b.y + b.h / 2) / 2];
+      const mx = mid[0], my = mid[1];
       const isCur = idx === state.flowStepIdx;
       const pg = svgEl("g", {style:"cursor:pointer"});
       pg.appendChild(svgEl("circle", {cx:mx, cy:my, r: isCur ? 13 : 10, fill: isCur ? cssVar("--changed") : cssVar("--accent"), stroke:cssVar("--bg"), "stroke-width":2}));

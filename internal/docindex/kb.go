@@ -22,13 +22,16 @@ const (
 )
 
 type kbFrontmatter struct {
-	ID        string      `yaml:"id"`
-	Title     string      `yaml:"title"`
-	Summary   string      `yaml:"summary"`
-	Status    string      `yaml:"status"`
-	KB        bool        `yaml:"kb"`
-	AppliesTo kbAppliesTo `yaml:"applies_to"`
-	Tags      []string    `yaml:"tags"`
+	ID          string      `yaml:"id"`
+	Title       string      `yaml:"title"`
+	Summary     string      `yaml:"summary"`
+	Description string      `yaml:"description"` // Cursor .mdc / Claude rule description
+	Status      string      `yaml:"status"`
+	KB          bool        `yaml:"kb"`
+	AppliesTo   kbAppliesTo `yaml:"applies_to"`
+	Paths       []string    `yaml:"paths"` // Claude Code `.claude/rules/*.md` paths frontmatter
+	Globs       any         `yaml:"globs"` // Cursor `.cursor/rules/*.mdc` globs (string or []string)
+	Tags        []string    `yaml:"tags"`
 }
 
 type kbAppliesTo struct {
@@ -42,8 +45,19 @@ type kbAppliesTo struct {
 // DefaultKBDirs are the zero-config Obsidian-style knowledge directories.
 var DefaultKBDirs = []string{"docs/kb", "docs/adr"}
 
-// IsKBPath reports whether relPath lives inside one of the configured kbDirs.
+// IsNativeAgentRulePath reports whether relPath is a native Claude Code (`.claude/rules/*.md`)
+// or Cursor (`.cursor/rules/*.mdc`) scoped rule file.
+func IsNativeAgentRulePath(relPath string) bool {
+	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	return (strings.HasPrefix(p, ".claude/rules/") && strings.HasSuffix(p, ".md")) ||
+		(strings.HasPrefix(p, ".cursor/rules/") && strings.HasSuffix(p, ".mdc"))
+}
+
+// IsKBPath reports whether relPath lives inside one of the configured kbDirs or native agent rule dirs.
 func IsKBPath(relPath string, kbDirs []string) bool {
+	if IsNativeAgentRulePath(relPath) {
+		return true
+	}
 	if len(kbDirs) == 0 {
 		kbDirs = DefaultKBDirs
 	}
@@ -92,6 +106,24 @@ func ParseKBNote(relPath string, src []byte, kbDirs []string) (model.KBNote, boo
 				parseErr = fmt.Sprintf("malformed YAML frontmatter: %v", err)
 			}
 		} else {
+			nativePaths := append([]string(nil), fm.Paths...)
+			switch gVal := fm.Globs.(type) {
+			case string:
+				for part := range strings.SplitSeq(gVal, ",") {
+					if pt := strings.TrimSpace(part); pt != "" {
+						nativePaths = append(nativePaths, pt)
+					}
+				}
+			case []any:
+				for _, item := range gVal {
+					if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+						nativePaths = append(nativePaths, strings.TrimSpace(s))
+					}
+				}
+			}
+			if len(nativePaths) > 0 {
+				fm.AppliesTo.Paths = append(fm.AppliesTo.Paths, nativePaths...)
+			}
 			hasExplicitApplies = len(fm.AppliesTo.Paths) > 0 ||
 				len(fm.AppliesTo.Symbols) > 0 || len(fm.AppliesTo.Routes) > 0 ||
 				len(fm.AppliesTo.Tables) > 0 || len(fm.AppliesTo.Env) > 0
@@ -106,7 +138,7 @@ func ParseKBNote(relPath string, src []byte, kbDirs []string) (model.KBNote, boo
 	baseStem := strings.TrimSuffix(path.Base(relPath), path.Ext(relPath))
 	id := cmp.Or(strings.TrimSpace(fm.ID), slugify(baseStem), baseStem)
 	title := cmp.Or(strings.TrimSpace(fm.Title), firstH1Heading(bodyStr), baseStem)
-	summary := cmp.Or(strings.TrimSpace(fm.Summary), firstParagraphSummary(bodyStr, 160))
+	summary := cmp.Or(strings.TrimSpace(fm.Summary), strings.TrimSpace(fm.Description), firstParagraphSummary(bodyStr, 160))
 
 	status := strings.ToLower(strings.TrimSpace(fm.Status))
 	if status == "" {

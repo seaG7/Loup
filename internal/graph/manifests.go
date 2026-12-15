@@ -144,8 +144,8 @@ func discoverRustCrates(repoRoot string) map[string]string {
 	return crates
 }
 
-func readTSConfigPaths(repoRoot string) (string, []tsPathRule) {
-	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", 0)
+func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, []tsPathRule) {
+	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, 0)
 	// Also discover nested tsconfig*.json files up to depth 4 across monorepo packages/apps/services!
 	walkManifestDirs(repoRoot, 4, func(relDir string) {
 		if relDir == "" {
@@ -153,10 +153,20 @@ func readTSConfigPaths(repoRoot string) (string, []tsPathRule) {
 		}
 		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.base.json"} {
 			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(relDir), name)); err == nil {
-				_, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, 0)
+				_, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, 0)
 				rules = append(rules, subRules...)
 			}
 		}
+	})
+	// Most specific scopeDir first so nested `apps/web/tsconfig.json` ALWAYS overrides root `tsconfig.json`!
+	slices.SortStableFunc(rules, func(a, b tsPathRule) int {
+		if c := cmp.Compare(len(b.scopeDir), len(a.scopeDir)); c != 0 {
+			return c
+		}
+		if a.scopeDir != b.scopeDir {
+			return cmp.Compare(a.scopeDir, b.scopeDir)
+		}
+		return cmp.Compare(len(b.prefix), len(a.prefix))
 	})
 	return baseURL, rules
 }
@@ -195,7 +205,7 @@ func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) 
 	walk("", 1)
 }
 
-func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, depth int) (string, []tsPathRule) {
+func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, depth int) (string, []tsPathRule) {
 	if depth > 4 {
 		return "", nil
 	}
@@ -206,7 +216,7 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, depth int) 
 	}
 	clean := stripJSONCToValidJSON(string(raw))
 	var cfg struct {
-		Extends         string `json:"extends"`
+		Extends         json.RawMessage `json:"extends"`
 		CompilerOptions struct {
 			BaseURL string              `json:"baseUrl"`
 			Paths   map[string][]string `json:"paths"`
@@ -254,21 +264,34 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, depth int) 
 	}
 
 	var parentBase string
-	if ext := strings.TrimSpace(cfg.Extends); ext != "" && (strings.HasPrefix(ext, "./") || strings.HasPrefix(ext, "../")) {
-		if !strings.HasSuffix(ext, ".json") {
-			ext += ".json"
-		}
-		extRel := path.Clean(path.Join(relDir, filepath.ToSlash(ext)))
-		if !strings.HasPrefix(extRel, "..") {
-			extDir := path.Dir(extRel)
-			if extDir == "." {
-				extDir = ""
+	var extList []string
+	if len(cfg.Extends) > 0 {
+		var single string
+		if json.Unmarshal(cfg.Extends, &single) == nil && strings.TrimSpace(single) != "" {
+			extList = []string{strings.TrimSpace(single)}
+		} else {
+			var multi []string
+			if json.Unmarshal(cfg.Extends, &multi) == nil {
+				// TS 5.0+ array extends: later entries override earlier ones, so walk right-to-left!
+				for i := len(multi) - 1; i >= 0; i-- {
+					if s := strings.TrimSpace(multi[i]); s != "" {
+						extList = append(extList, s)
+					}
+				}
 			}
-			pBase, pRules := readSingleTSConfig(repoRoot, extDir, path.Base(extRel), scopeDir, depth+1)
-			parentBase = pBase
-			// Keep parent rules' own resolveDir (relative to defining parent tsconfig!), ONLY scoping to scopeDir!
-			rules = append(rules, pRules...)
 		}
+	}
+	for _, ext := range extList {
+		extDir, extFile, ok := resolveTSConfigExtends(relDir, ext, workspaces)
+		if !ok {
+			continue
+		}
+		pBase, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, depth+1)
+		if parentBase == "" {
+			parentBase = pBase
+		}
+		// Keep parent rules' own resolveDir (relative to defining parent tsconfig!), ONLY scoping to scopeDir!
+		rules = append(rules, pRules...)
 	}
 
 	baseURL := ownBaseURL
@@ -276,6 +299,145 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, depth int) 
 		baseURL = parentBase
 	}
 	return baseURL, rules
+}
+
+func resolveTSConfigExtends(relDir, ext string, workspaces map[string]tsWorkspacePkg) (extDir, extFile string, ok bool) {
+	ext = strings.TrimSpace(ext)
+	if ext == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(ext, "./") || strings.HasPrefix(ext, "../") {
+		if !strings.HasSuffix(ext, ".json") {
+			ext += ".json"
+		}
+		extRel := path.Clean(path.Join(relDir, filepath.ToSlash(ext)))
+		if strings.HasPrefix(extRel, "..") {
+			return "", "", false
+		}
+		d := path.Dir(extRel)
+		if d == "." {
+			d = ""
+		}
+		return d, path.Base(extRel), true
+	}
+	// Workspace package extends (e.g. `@acme/tsconfig/nextjs.json` or `@acme/tsconfig/base`)
+	for pkgName, ws := range workspaces {
+		if ext == pkgName {
+			return ws.dir, "tsconfig.json", true
+		}
+		if sub, match := strings.CutPrefix(ext, pkgName+"/"); match && sub != "" {
+			if !strings.HasSuffix(sub, ".json") {
+				sub += ".json"
+			}
+			extRel := path.Clean(path.Join(ws.dir, filepath.ToSlash(sub)))
+			if strings.HasPrefix(extRel, "..") {
+				return "", "", false
+			}
+			d := path.Dir(extRel)
+			if d == "." {
+				d = ""
+			}
+			return d, path.Base(extRel), true
+		}
+	}
+	return "", "", false
+}
+
+// discoverPythonSourceRoots finds Python import source roots from pyproject.toml and __init__.py layouts.
+func discoverPythonSourceRoots(repoRoot string, byFile map[string]uint32) []string {
+	seen := map[string]bool{"": true, "src/": true}
+	roots := []string{"", "src/"}
+	addRoot := func(dir string) {
+		dir = strings.Trim(filepath.ToSlash(strings.TrimSpace(dir)), "/")
+		if dir == "" || dir == "." {
+			return
+		}
+		pref := dir + "/"
+		if !seen[pref] && len(roots) < 24 {
+			seen[pref] = true
+			roots = append(roots, pref)
+		}
+	}
+	if repoRoot != "" {
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, "pyproject.toml")); err == nil {
+			var py struct {
+				Tool struct {
+					Poetry struct {
+						Packages []struct {
+							From string `toml:"from"`
+						} `toml:"packages"`
+					} `toml:"poetry"`
+					Setuptools struct {
+						Packages struct {
+							Find struct {
+								Where []string `toml:"where"`
+							} `toml:"find"`
+						} `toml:"packages"`
+					} `toml:"setuptools"`
+					UV struct {
+						Workspace struct {
+							Members []string `toml:"members"`
+						} `toml:"workspace"`
+					} `toml:"uv"`
+					Pytest struct {
+						IniOptions struct {
+							Pythonpath []string `toml:"pythonpath"`
+						} `toml:"ini_options"`
+					} `toml:"pytest"`
+				} `toml:"tool"`
+			}
+			if toml.Unmarshal(raw, &py) == nil {
+				for _, p := range py.Tool.Poetry.Packages {
+					addRoot(p.From)
+				}
+				for _, w := range py.Tool.Setuptools.Packages.Find.Where {
+					addRoot(w)
+				}
+				for _, pp := range py.Tool.Pytest.IniOptions.Pythonpath {
+					addRoot(pp)
+				}
+				for _, mem := range py.Tool.UV.Workspace.Members {
+					m := strings.Trim(filepath.ToSlash(strings.TrimSpace(mem)), "/")
+					if m == "" || strings.HasPrefix(m, "!") {
+						continue
+					}
+					if strings.ContainsAny(m, "*?[") {
+						if matches, err := filepath.Glob(filepath.Join(repoRoot, filepath.FromSlash(m))); err == nil {
+							for _, match := range matches {
+								if rel, rErr := filepath.Rel(repoRoot, match); rErr == nil && filepath.IsLocal(rel) {
+									relSlash := filepath.ToSlash(rel)
+									addRoot(relSlash)
+									addRoot(path.Join(relSlash, "src"))
+								}
+							}
+						}
+					} else {
+						addRoot(m)
+						addRoot(path.Join(m, "src"))
+					}
+				}
+			}
+		}
+	}
+	// Auto-discover parent dirs of top-level Python packages containing __init__.py (e.g. backend/app/__init__.py -> backend/)
+	var initFiles []string
+	for fp := range byFile {
+		if path.Base(fp) == "__init__.py" {
+			initFiles = append(initFiles, fp)
+		}
+	}
+	slices.Sort(initFiles)
+	for _, fp := range initFiles {
+		pkgDir := path.Dir(fp)
+		parent := path.Dir(pkgDir)
+		if parent != "." && parent != "" {
+			// Only add parent if parent itself is NOT a Python package (i.e. it's a source root like backend/ or packages/api/src)
+			if _, parentIsPkg := byFile[path.Join(parent, "__init__.py")]; !parentIsPkg {
+				addRoot(parent)
+			}
+		}
+	}
+	return roots
 }
 
 // discoverJSWorkspaces resolves monorepo workspace package names (`@acme/auth` -> `packages/auth`)

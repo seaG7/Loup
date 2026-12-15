@@ -12,24 +12,9 @@ import (
 )
 
 var (
-	secretTokenPatterns = []struct {
-		name string
-		re   *regexp.Regexp
-	}{
-		{"OpenAI/Anthropic API key", regexp.MustCompile(`\b(?:sk-proj-|sk-ant-)[A-Za-z0-9_-]{20,}(?:[A-Za-z0-9])`)},
-		{"Stripe Live Secret Key", regexp.MustCompile(`\bsk_live_[A-Za-z0-9]{20,}\b`)},
-		{"Secret API key (sk-*)", regexp.MustCompile(`\bsk-[A-Za-z0-9]{32,}\b`)},
-		{"GitHub token", regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{59,})\b`)},
-		{"AWS Access Key ID", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-		{"Slack token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{16,}\b`)},
-		{"Google API key", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
-		{"GitLab token", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
-		{"SendGrid API key", regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b`)},
-		{"HuggingFace token", regexp.MustCompile(`\bhf_[A-Za-z0-9]{30,}\b`)},
-	}
-	// Dedicated DB URL matcher capturing (user, password, host) so entropy/placeholders check STRICTLY the password
+	// Dedicated DB + HTTP Basic Auth URL matcher capturing (user, password, host) so entropy/placeholders check STRICTLY the password
 	// (handling `@` inside real passwords and NEVER false-blocking `postgres://postgres:postgres@localhost:5432`!).
-	dbURLCredRe = regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://([^:\s/@"'${}]*):([^\s"'${}]{8,})@([A-Za-z0-9._:-]+)`)
+	dbURLCredRe = regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?)://([^:\s/@"'${}]+):([^\s"'${}]{8,})@([A-Za-z0-9._:-]+)`)
 	pemHeaderRe = regexp.MustCompile(`-----BEGIN (?:ENCRYPTED |RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)
 	pemBodyRe   = regexp.MustCompile(`[A-Za-z0-9+/=]{32,}`)
 
@@ -60,8 +45,9 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 	if headNorm == "" || len(added) == 0 || isSecretHardExcludedPath(relPath) {
 		return nil
 	}
+	isFixturePath := isSecretFixturePath(relPath)
 	isSoftTestOrDoc := isSecretExcludedPath(relPath)
-	hardBlock := !isSoftTestOrDoc
+	hardBlock := !isSoftTestOrDoc && !isFixturePath
 	lines := strings.Split(headNorm, "\n")
 
 	var findings []model.Finding
@@ -98,23 +84,38 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 			}
 		}
 
-		// 2. O(N) Aho-Corasick prefiltered 60+ Gitleaks-grade vendor rules + Base64 PEM probe!
-		if ruleName, matched := scanLineVendorSecretsAC(line); matched {
+		// 2. O(N) Aho-Corasick prefiltered 60+ Gitleaks-grade vendor rules + Base64 PEM probe + GitHub CRC32 checksum!
+		if ruleName, matched, verifiedLive := scanLineVendorSecretsAC(line); matched {
+			sev := model.SevBlocker
+			advOnly := false
+			hb := hardBlock
+			if isFixturePath {
+				if verifiedLive {
+					// Verified live GitHub CRC32 key even inside fixtures/testdata/mocks MUST hard-block!
+					sev = model.SevBlocker
+					hb = true
+				} else {
+					sev = model.SevAdvisory
+					advOnly = true
+					hb = false
+				}
+			}
 			findings = append(findings, model.Finding{
-				RuleID:      "RAW_SECRET_IN_CODE",
-				Category:    "agent-sec",
-				Severity:    model.SevBlocker,
-				HardBlocker: hardBlock,
-				File:        relPath,
-				Line:        ln,
-				Message:     fmt.Sprintf("Hardcoded %s detected in added code", ruleName),
-				FixHint:     "Revoke/rotate this key and inject it via environment variable instead of committing it.",
+				RuleID:       "RAW_SECRET_IN_CODE",
+				Category:     "agent-sec",
+				Severity:     sev,
+				HardBlocker:  hb,
+				AdvisoryOnly: advOnly,
+				File:         relPath,
+				Line:         ln,
+				Message:      fmt.Sprintf("Hardcoded %s detected in added code", ruleName),
+				FixHint:      "Revoke/rotate this key and inject it via environment variable instead of committing it.",
 			})
 			continue
 		}
 
-		// Skip DB URL & generic secret & suppression checks on test/doc files to guarantee 0% FP on test suites/docs!
-		if isSoftTestOrDoc {
+		// Skip DB URL & generic secret & suppression checks on test/doc/fixture files to guarantee 0% FP on test suites/docs!
+		if isSoftTestOrDoc || isFixturePath {
 			continue
 		}
 
@@ -191,13 +192,20 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 	return findings
 }
 
-// isSecretHardExcludedPath fully excludes fixtures, testdata, evals, mocks, and example templates.
+// isSecretHardExcludedPath fully excludes evals and example templates.
 func isSecretHardExcludedPath(relPath string) bool {
 	l := strings.ToLower(relPath)
 	if strings.HasSuffix(l, ".example") || strings.HasSuffix(l, ".sample") || strings.HasSuffix(l, ".env.template") {
 		return true
 	}
-	for _, seg := range []string{"testdata/", "fixtures/", "eval/", "mocks/"} {
+	return strings.HasPrefix(l, "eval/") || strings.Contains(l, "/eval/")
+}
+
+// isSecretFixturePath identifies testdata/fixtures/mocks where vendor secrets downgrade to Advisory
+// (unless a live cryptographic checksum like GitHub CRC32 proves it is a real key!).
+func isSecretFixturePath(relPath string) bool {
+	l := strings.ToLower(relPath)
+	for _, seg := range []string{"testdata/", "fixtures/", "mocks/"} {
 		if strings.HasPrefix(l, seg) || strings.Contains(l, "/"+seg) {
 			return true
 		}

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	gts "github.com/odvcencio/gotreesitter"
+
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
@@ -171,30 +173,110 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 			continue
 		}
 
-		// 3. guard_removed: significant drop in early-return/guard statements
-		if bStr != "" {
-			bGuards := len(astGuardStmtRe.FindAllString(bStr, -1))
-			hGuards := len(astGuardStmtRe.FindAllString(hStr, -1))
-			if bGuards >= 2 && hGuards < bGuards-1 {
-				add(norm, 1, "guard_removed", fmt.Sprintf("Guard/early-return checks decreased (%d -> %d)", bGuards, hGuards))
-			}
-		}
+		// 3-5. CST-based behavioral counts (skips comments and string literals -> 0% comment/string FP!)
+		bC := countBehavioralCST(norm, []byte(bStr))
+		hC := countBehavioralCST(norm, []byte(hStr))
 
-		// 4. concurrency_delta: new goroutines/mutexes/channels/workers introduced
-		bConc := len(astConcurrencyRe.FindAllString(bStr, -1))
-		hConc := len(astConcurrencyRe.FindAllString(hStr, -1))
-		if hConc > bConc {
-			add(norm, 1, "concurrency_delta", fmt.Sprintf("Concurrency primitives increased (%d -> %d)", bConc, hConc))
+		if bStr != "" && bC.guards >= 2 && hC.guards < bC.guards-1 {
+			add(norm, 1, "guard_removed", fmt.Sprintf("Guard/early-return checks decreased (%d -> %d)", bC.guards, hC.guards))
 		}
-
-		// 5. side_effect_added: new I/O, network, subprocess, or DB write calls introduced
-		bSE := len(astSideEffectRe.FindAllString(bStr, -1))
-		hSE := len(astSideEffectRe.FindAllString(hStr, -1))
-		if hSE > bSE {
-			add(norm, 1, "side_effect_added", fmt.Sprintf("External I/O / mutation side-effects increased (%d -> %d)", bSE, hSE))
+		if hC.concurrency > bC.concurrency {
+			add(norm, max(1, hC.firstConcLine), "concurrency_delta", fmt.Sprintf("Concurrency primitives increased (%d -> %d)", bC.concurrency, hC.concurrency))
+		}
+		if hC.sideEffects > bC.sideEffects {
+			add(norm, max(1, hC.firstSELine), "side_effect_added", fmt.Sprintf("External I/O / mutation side-effects increased (%d -> %d)", bC.sideEffects, hC.sideEffects))
 		}
 	}
 	return out
+}
+
+type cstBehaviorCounts struct {
+	guards        int
+	concurrency   int
+	sideEffects   int
+	firstConcLine int
+	firstSELine   int
+}
+
+func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
+	var c cstBehaviorCounts
+	if len(src) == 0 {
+		return c
+	}
+	cst := astcore.ParseCST(relPath, src)
+	if cst == nil || cst.Tree == nil || cst.Tree.RootNode() == nil {
+		// Fallback for non-CST text files
+		s := string(src)
+		c.guards = len(astGuardStmtRe.FindAllString(s, -1))
+		c.concurrency = len(astConcurrencyRe.FindAllString(s, -1))
+		c.sideEffects = len(astSideEffectRe.FindAllString(s, -1))
+		return c
+	}
+	defer cst.Release()
+	lang := cst.Lang
+	raw := cst.Src
+
+	gts.Walk(cst.Tree.RootNode(), func(n *gts.Node, _ int) gts.WalkAction {
+		if n.IsError() || n.IsMissing() {
+			return gts.WalkSkipChildren
+		}
+		k := n.Type(lang)
+		// Strictly skip comments & string literals so comments/docs/log strings NEVER trigger behavioral deltas!
+		switch k {
+		case "comment", "line_comment", "block_comment",
+			"string", "string_literal", "interpreted_string_literal", "raw_string_literal", "template_string":
+			return gts.WalkSkipChildren
+		}
+		ln := int(n.StartPoint().Row) + 1
+		switch k {
+		case "go_statement":
+			c.concurrency++
+			if c.firstConcLine == 0 {
+				c.firstConcLine = ln
+			}
+		case "if_statement", "if_expression", "assert_statement":
+			if k == "assert_statement" {
+				c.guards++
+			} else if body := n.ChildByFieldName("consequence", lang); body != nil {
+				bt := body.Text(raw)
+				if strings.Contains(bt, "return") || strings.Contains(bt, "throw") || strings.Contains(bt, "raise") || strings.Contains(bt, "panic") {
+					c.guards++
+				}
+			}
+		case "call_expression", "call", "method_invocation", "invocation_expression", "new_expression":
+			fn := n.ChildByFieldName("function", lang)
+			if fn == nil {
+				fn = n.ChildByFieldName("constructor", lang)
+			}
+			if fn == nil && n.NamedChildCount() > 0 {
+				fn = n.NamedChild(0)
+			}
+			if fn != nil {
+				ft := strings.TrimSpace(fn.Text(raw))
+				if astConcurrencyRe.MatchString(ft) || (ft == "make" && strings.Contains(n.Text(raw), "chan ")) {
+					c.concurrency++
+					if c.firstConcLine == 0 {
+						c.firstConcLine = ln
+					}
+				}
+				if astSideEffectRe.MatchString(ft) || astSideEffectRe.MatchString(ft+"(") {
+					c.sideEffects++
+					if c.firstSELine == 0 {
+						c.firstSELine = ln
+					}
+				}
+			}
+		case "type_identifier", "qualified_type":
+			if astConcurrencyRe.MatchString(n.Text(raw)) {
+				c.concurrency++
+				if c.firstConcLine == 0 {
+					c.firstConcLine = ln
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return c
 }
 
 // buildPRSplitSuggestions produces deterministic sub-PR grouping suggestions when BehavioralLOC > 400

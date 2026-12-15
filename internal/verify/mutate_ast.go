@@ -67,6 +67,9 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 		return nil
 	}
 	if strings.ToLower(filepath.Ext(relPath)) != ".go" {
+		if cstMuts := generateCSTDiffMutants(relPath, baseSrc, headSrc, limit); len(cstMuts) > 0 {
+			return cstMuts
+		}
 		return GenerateDiffMutants(relPath, baseSrc, headSrc, limit)
 	}
 
@@ -157,7 +160,16 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 				return false
 			}
 			switch x := n.(type) {
+			case *ast.CallExpr:
+				// Skip equivalent logging/printing calls (`log.*`, `fmt.Print*`, `fmt.Fprintf`)!
+				if isGoLoggingCall(x) {
+					return false
+				}
 			case *ast.BinaryExpr:
+				// Skip boilerplate Go `err != nil` / `err == nil` checks (high equivalent-mutant noise in error-handling paths!)
+				if isGoErrNilComparison(x) {
+					return true
+				}
 				opStr := x.Op.String()
 				mutOp, isBool := goBinaryMutantOp(x.Op)
 				if mutOp == "" {

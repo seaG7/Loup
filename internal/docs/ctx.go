@@ -338,6 +338,11 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 	blastCap := min(b.Len()+max(budgetChars*20/100, 260), preFileCeiling)
 	if len(focusPaths) > 0 {
 		if g != nil && b.Len() < blastCap-60 {
+			if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0]); clusLine != "" {
+				b.WriteString(clusLine)
+			}
+		}
+		if g != nil && b.Len() < blastCap-60 {
 			br := g.RankedBlastRadius(focusPaths, 1)
 			if len(br) > 0 {
 				if len(br) > 12 {
@@ -389,16 +394,30 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		} else if len(matchedFiles) > 3 {
 			maxSymsPerFile = 8
 		}
+		primaryFileCap := filesCharCap
+		neighborBudget := 0
+		if g != nil && filesCharCap-b.Len() >= 600 {
+			neighborBudget = (filesCharCap - b.Len()) * 20 / 100
+			primaryFileCap = filesCharCap - neighborBudget
+		}
+		lazyMemberBudget := budgetChars * 40 / 100
 		for i, f := range matchedFiles {
-			if i > 0 && b.Len() >= filesCharCap {
+			if i > 0 && b.Len() >= primaryFileCap {
 				truncatedFiles = len(matchedFiles) - i
 				break
 			}
 			shownPaths = append(shownPaths, f.Path)
-			writeFileSkeletonBlock(&b, f, primaryTarget, filesCharCap, maxSymsPerFile)
+			if i < 3 && repoRoot != "" {
+				writeFileSkeletonBlockLazy(&b, repoRoot, f, primaryTarget, primaryFileCap, maxSymsPerFile, &lazyMemberBudget)
+			} else {
+				writeFileSkeletonBlock(&b, f, primaryTarget, primaryFileCap, maxSymsPerFile)
+			}
 		}
 		if truncatedFiles > 0 {
 			fmt.Fprintf(&b, "... (+%d more files truncated to fit --budget %d; narrow target path)\n", truncatedFiles, budgetTokens)
+		}
+		if neighborBudget > 0 {
+			renderPPRNeighborContracts(&b, filesCharCap, g, byFileMap, shownPaths, ppr)
 		}
 
 		// 7. Outgoing internal imports ONLY for actually-shown files, with Go package fan-out collapsing!
@@ -490,30 +509,6 @@ func pathMatchesScope(relPath, scope string) bool {
 	return prefix != "" && (p == prefix || strings.HasPrefix(p, prefix+"/"))
 }
 
-func compactKBBody(body string, maxBytes int) string {
-	var lines []string
-	inFence := false
-	for line := range strings.SplitSeq(body, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			inFence = !inFence
-			continue
-		}
-		if inFence || t == "" || strings.HasPrefix(t, "# ") || strings.HasPrefix(t, "<!--") {
-			continue
-		}
-		lines = append(lines, t)
-		if len(strings.Join(lines, " | ")) >= maxBytes {
-			break
-		}
-	}
-	joined := strings.Join(lines, " | ")
-	if len(joined) > maxBytes {
-		return truncateUTF8Doc(joined, max(0, maxBytes-3)) + "..."
-	}
-	return joined
-}
-
 func truncateUTF8Doc(s string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
@@ -555,86 +550,6 @@ func fileMatchesCtxTarget(f *astcore.FileFacts, target, targetLower string) bool
 	return false
 }
 
-func writeFileContextBlock(b *strings.Builder, f *astcore.FileFacts, target string, charCap int, maxSyms int) {
-	fmt.Fprintf(b, "[File] %s (%d LOC, %s)\n", f.Path, f.LineCount, f.Lang)
-
-	var exported, internal, exactInternal []astcore.SymbolDecl
-	for _, s := range f.Symbols {
-		if s.Exported {
-			exported = append(exported, s)
-		} else {
-			internal = append(internal, s)
-			if s.Name == target || strings.HasSuffix(s.Name, "."+target) {
-				exactInternal = append(exactInternal, s)
-			}
-		}
-	}
-
-	// If querying a specific internal symbol in a file that also has exports, ALWAYS show it first!
-	for _, s := range exactInternal {
-		if b.Len() >= charCap {
-			break
-		}
-		writeSymLine(b, "internal", s)
-	}
-
-	shown := exported
-	label := "export"
-	if len(shown) == 0 && len(exactInternal) == 0 && len(internal) > 0 {
-		// Non-exported fallback (e.g., cmd/loup/cmd_verify.go or private helpers) — NEVER return empty output!
-		shown = internal
-		label = "internal"
-	}
-	for i, s := range shown {
-		if b.Len() >= charCap || (maxSyms > 0 && i >= maxSyms) {
-			fmt.Fprintf(b, "  ...(+%d more %s symbols)\n", len(shown)-i, label)
-			break
-		}
-		writeSymLine(b, label, s)
-	}
-
-	for _, r := range f.Routes {
-		if b.Len() >= charCap {
-			break
-		}
-		fmt.Fprintf(b, "  route %s %s (L%d)\n", r.Method, r.Path, r.Line)
-	}
-	for _, tbl := range f.Tables {
-		if b.Len() >= charCap {
-			break
-		}
-		if len(tbl.Columns) > 0 {
-			cols := tbl.Columns
-			if len(cols) > 10 {
-				cols = append(cols[:10:10], fmt.Sprintf("+%d", len(cols)-10))
-			}
-			fmt.Fprintf(b, "  table %s (L%d): %s\n", tbl.Name, tbl.Line, strings.Join(cols, ", "))
-		} else {
-			fmt.Fprintf(b, "  table %s (L%d)\n", tbl.Name, tbl.Line)
-		}
-	}
-	if len(f.EnvKeys) > 0 && b.Len() < charCap {
-		shownEnv := f.EnvKeys
-		if len(shownEnv) > 10 {
-			shownEnv = append(shownEnv[:10:10], fmt.Sprintf("+%d", len(f.EnvKeys)-10))
-		}
-		fmt.Fprintf(b, "  env: %s\n", strings.Join(shownEnv, ", "))
-	}
-}
-
-func writeSymLine(b *strings.Builder, label string, s astcore.SymbolDecl) {
-	sig := s.Signature
-	if sig == "" {
-		sig = s.Kind + " " + s.Name
-	}
-	kind := shortSymKind(s.Kind)
-	if s.StartLine > 0 && s.EndLine >= s.StartLine {
-		fmt.Fprintf(b, "  %s [%s L%d-%d]: %s\n", label, kind, s.StartLine, s.EndLine, sig)
-	} else {
-		fmt.Fprintf(b, "  %s [%s]: %s\n", label, kind, sig)
-	}
-}
-
 func collectUniqueDeps(g *graph.Graph, paths []string) []string {
 	selfSet := make(map[string]bool, len(paths))
 	for _, p := range paths {
@@ -646,7 +561,10 @@ func collectUniqueDeps(g *graph.Graph, paths []string) []string {
 		if !ok {
 			continue
 		}
-		for _, e := range g.OutEdges(fid, model.EdgeImports) {
+		for _, e := range g.OutEdges(fid, 0) {
+			if e.Kind != model.EdgeImports && e.Kind != model.EdgeTypeImports {
+				continue
+			}
 			n := g.Nodes[e.To]
 			if n.Kind == model.NodeFile && !selfSet[n.File] {
 				depSet[n.File] = struct{}{}

@@ -58,7 +58,7 @@ func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any 
 				},
 			}},
 		}
-		if f.Fix != nil && f.Fix.StartByte >= 0 && f.Fix.EndByte > f.Fix.StartByte {
+		if f.Fix != nil && f.Fix.StartByte >= 0 && f.Fix.EndByte >= f.Fix.StartByte && (f.Fix.EndByte > f.Fix.StartByte || f.Fix.Replacement != "") {
 			res["fixes"] = []map[string]any{{
 				"description": map[string]any{"text": fmt.Sprintf("Apply deterministic autofix for %s", f.RuleID)},
 				"artifactChanges": []map[string]any{{
@@ -111,14 +111,33 @@ type GitHubReviewPayload struct {
 	Comments []GitHubReviewComment `json:"comments"`
 }
 
-// BuildGitHubInlineReview formats active findings into a GitHub Pull Request Review payload
-// with per-line inline comments strictly scoped to changed right-side files (moving out-of-diff
-// findings into Body so GitHub's PR Review API never rejects with HTTP 422!), and full-line spliced
-// GitHub suggestion blocks when `headRawByPath` supplies the source line.
+// BuildGitHubInlineReview formats active findings into a GitHub Pull Request Review payload.
 func BuildGitHubInlineReview(findings []model.Finding, risk model.RiskSummary, filesChecked int, headRawByPath ...map[string][]byte) GitHubReviewPayload {
 	var rawMap map[string][]byte
 	if len(headRawByPath) > 0 {
 		rawMap = headRawByPath[0]
+	}
+	return BuildGitHubInlineReviewScoped(findings, risk, filesChecked, rawMap, nil)
+}
+
+// BuildGitHubInlineReviewScoped formats active findings into a GitHub Pull Request Review payload,
+// strictly checking right-side diff hunk membership (`addedLinesByPath` with ±3 context lines) so
+// GitHub's PR Review API NEVER rejects out-of-hunk lines with HTTP 422!
+func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSummary, filesChecked int, rawMap map[string][]byte, addedLinesByPath map[string]map[int]bool) GitHubReviewPayload {
+	lineInDiffHunk := func(normPath string, line int) bool {
+		if addedLinesByPath == nil {
+			return true
+		}
+		lines, ok := addedLinesByPath[normPath]
+		if !ok || len(lines) == 0 {
+			return false
+		}
+		for d := -3; d <= 3; d++ {
+			if lines[line+d] {
+				return true
+			}
+		}
+		return false
 	}
 	blockers := 0
 	advisories := 0
@@ -139,9 +158,9 @@ func BuildGitHubInlineReview(findings []model.Finding, risk model.RiskSummary, f
 		if f.Severity == model.SevBlocker {
 			tag = "BLOCKER"
 		}
-		// Only attach inline comments to files actually present in the diff right-side (or when rawMap not supplied in unit tests).
+		// Only attach inline comments to files AND lines actually present in the right-side diff hunk!
 		_, inRightDiff := rawMap[normPath]
-		if normPath == "" || f.Line <= 0 || (rawMap != nil && !inRightDiff) || len(comments) >= 30 {
+		if normPath == "" || f.Line <= 0 || (rawMap != nil && !inRightDiff) || !lineInDiffHunk(normPath, f.Line) || len(comments) >= 30 {
 			if len(outOfDiffNotes) < 15 {
 				outOfDiffNotes = append(outOfDiffNotes, fmt.Sprintf("- **[%s] `%s`** `%s:%d` — %s", tag, f.RuleID, normPath, max(1, f.Line), f.Message))
 			}
@@ -188,7 +207,7 @@ func BuildGitHubInlineReview(findings []model.Finding, risk model.RiskSummary, f
 // spliceFixIntoFullLine splices a single-line byte-span TextEdit into its enclosing source line
 // so GitHub's full-line suggestion block preserves indentation and surrounding tokens!
 func spliceFixIntoFullLine(raw []byte, fix *model.TextEdit) (string, bool) {
-	if len(raw) == 0 || fix == nil || fix.StartByte < 0 || fix.EndByte > len(raw) || fix.StartByte >= fix.EndByte {
+	if len(raw) == 0 || fix == nil || fix.StartByte < 0 || fix.EndByte > len(raw) || fix.StartByte > fix.EndByte || (fix.StartByte == fix.EndByte && fix.Replacement == "") {
 		return "", false
 	}
 	// Reject multi-line span replacements for single-line suggestion blocks

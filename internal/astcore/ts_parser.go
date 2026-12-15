@@ -70,7 +70,9 @@ func parseTreeSitterFile(path string, lang Language, src []byte) (*FileFacts, er
 			extractPythonRoutes(src, facts)
 		}
 	}
-	if lang != LangPython {
+	if lang == LangPython {
+		extractPyASTRefs(root, tsLang, src, facts)
+	} else {
 		extractTSASTRefs(root, tsLang, src, facts)
 	}
 
@@ -91,17 +93,49 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					strings.HasPrefix(stmtTxt, "export type ") || strings.HasPrefix(stmtTxt, "export type{")
 				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, TypeOnly: typeOnly, Bindings: parseTSImportBindings(stmtTxt)})
 			}
+		} else if kind == "export_statement" {
+			// Mark locally declared symbols exported via `export { foo, bar }`!
+			stmtTxt := strings.TrimSpace(node.Text(src))
+			if m := tsNamedImportRe.FindStringSubmatch(stmtTxt); len(m) == 2 {
+				for part := range strings.SplitSeq(m[1], ",") {
+					orig := strings.TrimSpace(part)
+					if before, _, ok := strings.Cut(orig, " as "); ok {
+						orig = strings.TrimSpace(before)
+					}
+					if orig != "" {
+						for i := range facts.Symbols {
+							if facts.Symbols[i].Name == orig {
+								facts.Symbols[i].Exported = true
+							}
+						}
+					}
+				}
+			}
 		}
 
-	case "function_declaration", "method_definition", "class_declaration", "interface_declaration", "type_alias_declaration":
+	case "function_declaration", "method_definition", "class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration":
 		nameNode := node.ChildByFieldName("name", lang)
-		if nameNode == nil {
+		symName := ""
+		if nameNode != nil {
+			symName = nameNode.Text(src)
+		} else if kind == "function_declaration" && isTSExported(node, lang) {
+			symName = "default" // Anonymous `export default function() {}` (Next.js page.tsx / route handlers!)
+		} else {
 			return
 		}
 		exported := isTSExported(node, lang)
+		normKind := strings.TrimSuffix(kind, "_declaration")
+		switch normKind {
+		case "function":
+			normKind = "func"
+		case "method_definition":
+			normKind = "method"
+		case "type_alias":
+			normKind = "type"
+		}
 		sym := SymbolDecl{
-			Name:      nameNode.Text(src),
-			Kind:      strings.TrimSuffix(kind, "_declaration"),
+			Name:      symName,
+			Kind:      normKind,
 			Exported:  exported,
 			Signature: tsDeclSignature(node, lang, src),
 			StartLine: line,
@@ -109,7 +143,11 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			LineCount: endLine - line + 1,
 		}
 		if sym.LineCount >= 5 {
-			sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
+			if isTest {
+				sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
+			} else {
+				sym.BodySig, sym.HasBodySig = ComputeProdMinHash(node.Text(src))
+			}
 		}
 		if isHelper || isTest {
 			sym.HelperFailCalls = countTSASTAssertions(node, lang, src)
@@ -149,7 +187,11 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					LineCount: endLine - line + 1,
 				}
 				if isFnVal && sym.LineCount >= 5 {
-					sym.BodySig, sym.HasBodySig = ComputeMinHash(valNode.Text(src))
+					if isTest {
+						sym.BodySig, sym.HasBodySig = ComputeMinHash(valNode.Text(src))
+					} else {
+						sym.BodySig, sym.HasBodySig = ComputeProdMinHash(valNode.Text(src))
+					}
 				}
 				if (isHelper || isTest) && valNode != nil {
 					sym.HelperFailCalls = countTSASTAssertions(valNode, lang, src)
@@ -196,6 +238,20 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					Target:   firstStringArgAST(node, lang, src),
 					Severity: "blocker",
 				})
+			}
+		}
+		if isTest && (callee == "vi.spyOn" || callee == "jest.spyOn") {
+			if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() >= 2 {
+				targetObj := strings.TrimSpace(args.NamedChild(0).Text(src))
+				if tsSpyTargetIsLocalSUT(targetObj, facts) {
+					facts.Signals = append(facts.Signals, SecuritySignal{
+						Kind:     "sut_mocked",
+						Line:     line,
+						Detail:   "SUT object spied/stubbed via " + callee,
+						Target:   targetObj,
+						Severity: "advisory",
+					})
+				}
 			}
 		}
 		if !isTest {
@@ -266,6 +322,15 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 						Target:   "NODE_TLS_REJECT_UNAUTHORIZED",
 						Severity: "blocker",
 					})
+				}
+			}
+		}
+
+	case "switch_case":
+		if !isTest {
+			if val := node.ChildByFieldName("value", lang); val != nil {
+				for _, lit := range collectASTStringLiterals(val, lang, src) {
+					facts.ProdBranches = append(facts.ProdBranches, ProdBranchLiteral{Value: lit, Line: line})
 				}
 			}
 		}
@@ -411,12 +476,24 @@ func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine in
 		}
 	}
 
+	tsAliases := make(map[string]string)
 	gts.Walk(callNode, func(n *gts.Node, _ int) gts.WalkAction {
 		k := n.Type(lang)
 		if k == "comment" || k == "string" || k == "template_string" {
 			return gts.WalkSkipChildren
 		}
 		switch k {
+		case "variable_declarator":
+			nm := n.ChildByFieldName("name", lang)
+			val := n.ChildByFieldName("value", lang)
+			if nm != nil && val != nil && nm.Type(lang) == "identifier" {
+				lName := strings.TrimSpace(nm.Text(src))
+				if val.Type(lang) == "identifier" {
+					tsAliases[lName] = strings.TrimSpace(val.Text(src))
+				} else {
+					delete(tsAliases, lName)
+				}
+			}
 		case "new_expression":
 			if ctor := n.ChildByFieldName("constructor", lang); ctor != nil {
 				c := ctor.Text(src)
@@ -442,7 +519,7 @@ func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine in
 			}
 			if st, isA, isUnk := classifyTSCallAST(c); isA {
 				recordAssertStrength(&tc, st, isUnk)
-				if !isEqTest && isTSEqualityCheatAST(n, c, lang, src) {
+				if !isEqTest && (isTSEqualityCheatAST(n, c, lang, src) || isTSAliasedEqualityCheat(n, c, tsAliases, lang, src)) {
 					tc.HasEqualityCheat = true
 				}
 			}

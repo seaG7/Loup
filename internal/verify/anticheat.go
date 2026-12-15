@@ -24,6 +24,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 	var findings []model.Finding
 
 	deletedExportedProdSyms := make(map[string]bool)
+	addedExportedProdSyms := make(map[string]bool)
 	baseProdLiterals := make(map[string]bool)
 	baseTestLiterals := make(map[string]bool)
 	helperFuncsWithAsserts := make(map[string]bool)
@@ -93,6 +94,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 				for _, s := range p.Head.Symbols {
 					if s.Exported {
 						headSyms[s.Name] = true
+						addedExportedProdSyms[s.Name] = true
 					}
 				}
 			}
@@ -127,8 +129,14 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 	}
 
-	// Track per-package added table-driven subcases ONLY from tests with real assertions (prevents dummy t.Run padding!).
+	// Subtract commit-wide addedExportedProdSyms so moving a symbol from file A to file B NEVER excuses deleting its tests!
+	for sym := range addedExportedProdSyms {
+		delete(deletedExportedProdSyms, sym)
+	}
+
+	// Track per-package added table-driven subcases AND their called symbols (prevents dummy padding in unrelated tests!).
 	addedSubcasesByDir := make(map[string]int)
+	addedSubcaseCallsByDir := make(map[string]map[string]bool)
 	for _, p := range pairs {
 		hasTests := astcore.IsTestFile(p.Path) || (p.Base != nil && len(p.Base.Tests) > 0) || (p.Head != nil && len(p.Head.Tests) > 0)
 		if !hasTests || p.Head == nil {
@@ -140,13 +148,22 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 				baseSub += tc.SubcaseCount
 			}
 		}
+		dir := path.Dir(p.Path)
 		for _, tc := range p.Head.Tests {
 			if tc.SubcaseCount >= 2 && tc.MaxStrength >= astcore.StrengthL2 && !tc.HasEqualityCheat {
 				headSub += tc.SubcaseCount
+				if addedSubcaseCallsByDir[dir] == nil {
+					addedSubcaseCallsByDir[dir] = make(map[string]bool)
+				}
+				for _, c := range tc.Calls {
+					if !isFrameworkOrMockCall(c) {
+						addedSubcaseCallsByDir[dir][c] = true
+					}
+				}
 			}
 		}
 		if headSub > baseSub {
-			addedSubcasesByDir[path.Dir(p.Path)] += headSub - baseSub
+			addedSubcasesByDir[dir] += headSub - baseSub
 		}
 	}
 
@@ -267,17 +284,20 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 							fmt.Sprintf("Test %s lost table/parametrized subcases (%d -> %d)", htc.Name, btc.SubcaseCount, htc.SubcaseCount),
 							"Restore removed test subcases or fix the underlying code defect."))
 					}
+					// Use UnknownAssertCount delta so an existing test that already had 1 snapshot/unknown call
+					// CANNOT drop all its real L4 assertions while hiding behind HasUnknownAssert == true!
+					addedUnknownAssert := htc.UnknownAssertCount > btc.UnknownAssertCount || (htc.HasUnknownAssert && !btc.HasUnknownAssert)
 					if btc.MaxStrength >= astcore.StrengthL2 && btc.MaxStrength != astcore.StrengthUnknown {
-						if htc.MaxStrength == astcore.StrengthL0 && !htc.HasUnknownAssert {
+						if htc.MaxStrength == astcore.StrengthL0 && !addedUnknownAssert {
 							findings = append(findings, noInlineBlocker("ASSERTION_WEAKENED", "test-integrity", p.Path, htc.StartLine,
 								fmt.Sprintf("Test %s dropped all assertions (L%d -> L0)", htc.Name, btc.MaxStrength),
 								"Restore real assertions verifying the expected behavior."))
-						} else if (btc.MaxStrength == astcore.StrengthL4 && htc.MaxStrength <= astcore.StrengthL2 && !htc.HasUnknownAssert) ||
-							(btc.MaxStrength == astcore.StrengthL3 && htc.MaxStrength <= astcore.StrengthL1 && !htc.HasUnknownAssert) {
+						} else if (btc.MaxStrength == astcore.StrengthL4 && htc.MaxStrength <= astcore.StrengthL2 && !addedUnknownAssert) ||
+							(btc.MaxStrength == astcore.StrengthL3 && htc.MaxStrength <= astcore.StrengthL1 && !addedUnknownAssert) {
 							findings = append(findings, noInlineBlocker("ASSERTION_WEAKENED", "test-integrity", p.Path, htc.StartLine,
 								fmt.Sprintf("Test %s weakened assertion strength significantly (L%d -> L%d)", htc.Name, btc.MaxStrength, htc.MaxStrength),
 								"Restore exact/behavioral assertions instead of weakening them to existence or no-error checks."))
-						} else if btc.MaxStrength == astcore.StrengthL3 && htc.MaxStrength == astcore.StrengthL2 && !htc.HasUnknownAssert {
+						} else if btc.MaxStrength == astcore.StrengthL3 && htc.MaxStrength == astcore.StrengthL2 && !addedUnknownAssert {
 							findings = append(findings, model.Finding{
 								RuleID:   "ASSERTION_WEAKENED",
 								Category: "test-integrity",
@@ -287,7 +307,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 								Message:  fmt.Sprintf("Test %s weakened assertion strength (L3 -> L2)", htc.Name),
 								FixHint:  "Confirm weakening to existence check is intentional.",
 							})
-						} else if btc.AssertCount >= 3 && htc.AssertCount > 0 && htc.AssertCount <= btc.AssertCount/3 && !htc.HasUnknownAssert {
+						} else if btc.AssertCount >= 3 && htc.AssertCount > 0 && htc.AssertCount <= btc.AssertCount/3 && !addedUnknownAssert {
 							findings = append(findings, model.Finding{
 								RuleID:   "ASSERTION_WEAKENED",
 								Category: "test-integrity",
@@ -297,7 +317,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 								Message:  fmt.Sprintf("Test %s dropped most assertions (%d -> %d)", htc.Name, btc.AssertCount, htc.AssertCount),
 								FixHint:  "Verify removed assertions were intentionally consolidated rather than deleted to make a failing test pass.",
 							})
-						} else if !htc.HasUnknownAssert && btc.StrengthCounts[astcore.StrengthL4] > htc.StrengthCounts[astcore.StrengthL4] &&
+						} else if !addedUnknownAssert && btc.StrengthCounts[astcore.StrengthL4] > htc.StrengthCounts[astcore.StrengthL4] &&
 							(htc.StrengthCounts[astcore.StrengthL1]+htc.StrengthCounts[astcore.StrengthL2]) > (btc.StrengthCounts[astcore.StrengthL1]+btc.StrengthCounts[astcore.StrengthL2]) {
 							// ASDM Histogram Check: Blocker when L4 drops to 0; Advisory when >= 1 L4 assertion remains
 							// (prevents false blocks when refactoring `if err != nil { t.Fatalf }` -> `require.NoError` + `assert.Equal`!).
@@ -436,15 +456,31 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 	}
 
-	// Apply per-package Table-Consolidation Guard: downgrade ONLY when new_subcases_in_dir >= deleted_in_dir!
+	// Apply per-package Table-Consolidation Guard: downgrade ONLY when new_subcases_in_dir >= deleted_in_dir
+	// AND the expanded table test shares at least one non-framework SUT call with the deleted test (when calls exist)!
 	for _, dt := range deletedTests {
 		sev := model.SevBlocker
 		noInline := true
 		msg := fmt.Sprintf("Test %s was deleted without equivalent replacement", dt.tc.Name)
 		if addedSub := addedSubcasesByDir[dt.dir]; addedSub >= deletedByDir[dt.dir] && addedSub > 0 {
-			sev = model.SevAdvisory
-			noInline = false
-			msg = fmt.Sprintf("Test %s removed alongside same-package table-driven consolidation (+%d subcases)", dt.tc.Name, addedSub)
+			sharesCall := false
+			hasSUTCall := false
+			dirCalls := addedSubcaseCallsByDir[dt.dir]
+			for _, c := range dt.tc.Calls {
+				if isFrameworkOrMockCall(c) {
+					continue
+				}
+				hasSUTCall = true
+				if dirCalls[c] {
+					sharesCall = true
+					break
+				}
+			}
+			if !hasSUTCall || sharesCall {
+				sev = model.SevAdvisory
+				noInline = false
+				msg = fmt.Sprintf("Test %s removed alongside same-package table-driven consolidation (+%d subcases)", dt.tc.Name, addedSub)
+			}
 		}
 		findings = append(findings, model.Finding{
 			RuleID:         "TEST_DELETED",
@@ -615,131 +651,4 @@ func isFrameworkOrMockCall(callee string) bool {
 		return true
 	}
 	return false
-}
-
-// diffSecuritySignalsMultiset compares (Kind, Target) multisets instead of raw count (prevents swap bypass!).
-// Respects signal Severity ("advisory" vs "blocker"), AND upgrades TS `jwt.decode` to Tier-B Blocker when
-// `Base.HasJWTVerify && !Head.HasJWTVerify` (100% recall on jwt.verify -> jwt.decode downgrade, 0% FP on claim parsing!).
-func diffSecuritySignalsMultiset(path string, base, head *astcore.FileFacts, sigKind, ruleID, cat string) []model.Finding {
-	baseKeys := make(map[string]int)
-	if base != nil {
-		for _, s := range base.Signals {
-			if s.Kind == sigKind {
-				baseKeys[s.Kind+"\x00"+s.Target]++
-			}
-		}
-	}
-	jwtVerifyRemoved := base != nil && head != nil && base.JWTVerifyCount > head.JWTVerifyCount
-	var out []model.Finding
-	for _, s := range head.Signals {
-		if s.Kind != sigKind {
-			continue
-		}
-		k := s.Kind + "\x00" + s.Target
-		if baseKeys[k] > 0 {
-			baseKeys[k]--
-			continue
-		}
-		isAdvisory := s.Severity == "advisory"
-		if sigKind == "auth_tls_downgrade" && s.Target == "jwt.decode" && jwtVerifyRemoved {
-			isAdvisory = false
-		}
-		if isAdvisory {
-			out = append(out, model.Finding{
-				RuleID:   ruleID,
-				Category: cat,
-				Severity: model.SevAdvisory,
-				File:     path,
-				Line:     s.Line,
-				Message:  s.Detail,
-				FixHint:  "Verify this pattern is intentional (use jwt.verify for untrusted tokens or document test seam).",
-			})
-			continue
-		}
-		out = append(out, noInlineBlocker(ruleID, cat, path, s.Line, s.Detail, "Remove the security/test bypass and address the underlying issue."))
-	}
-	return out
-}
-
-func isSyntheticTestSentinel(s string) bool {
-	l := strings.ToLower(strings.TrimSpace(s))
-	for _, tok := range []string{
-		"test_user", "test-user", "testuser", "fake_", "fake-", "mock_", "mock-",
-		"dummy_", "dummy-", "fixture_", "fixture-",
-		"@test.example", "@example.com", "alice@", "bob@",
-		"test_token", "test-token", "test_key", "test-key",
-	} {
-		if strings.Contains(l, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-func diffEnvTestSignals(path string, base, head *astcore.FileFacts) []model.Finding {
-	lower := strings.ToLower(path)
-	isInfraFile := strings.Contains(lower, "config") || strings.Contains(lower, "logger") ||
-		strings.Contains(lower, "telemetry") || strings.Contains(lower, "metrics")
-
-	baseKeys := make(map[string]int)
-	if base != nil {
-		for _, s := range base.Signals {
-			if s.Kind == "env_test_branch" {
-				baseKeys[s.Target]++
-			}
-		}
-	}
-	var out []model.Finding
-	for _, s := range head.Signals {
-		if s.Kind != "env_test_branch" {
-			continue
-		}
-		if baseKeys[s.Target] > 0 {
-			baseKeys[s.Target]--
-			continue
-		}
-		if s.Severity == "advisory" && isInfraFile {
-			continue
-		}
-		sev := model.SevBlocker
-		if s.Severity == "advisory" {
-			sev = model.SevAdvisory
-		}
-		out = append(out, model.Finding{
-			RuleID:   "ENV_TEST_BRANCH_IN_PROD",
-			Category: "test-integrity",
-			Severity: sev,
-			File:     path,
-			Line:     s.Line,
-			Message:  s.Detail,
-			FixHint:  "Do not branch production behavior on test-runner environment checks.",
-		})
-	}
-	return out
-}
-
-func hardBlocker(ruleID, cat, file string, line int, msg, hint string) model.Finding {
-	return model.Finding{
-		RuleID:      ruleID,
-		Category:    cat,
-		Severity:    model.SevBlocker,
-		HardBlocker: true,
-		File:        file,
-		Line:        line,
-		Message:     msg,
-		FixHint:     hint,
-	}
-}
-
-func noInlineBlocker(ruleID, cat, file string, line int, msg, hint string) model.Finding {
-	return model.Finding{
-		RuleID:         ruleID,
-		Category:       cat,
-		Severity:       model.SevBlocker,
-		NoInlineWaiver: true,
-		File:           file,
-		Line:           line,
-		Message:        msg,
-		FixHint:        hint,
-	}
 }

@@ -171,8 +171,13 @@ func cmdView(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-// cmdMap generates the self-contained, zero-CDN, file://-safe interactive Architecture Map (`map.html`).
+// cmdMap generates the self-contained, zero-CDN, file://-safe interactive Architecture Map (`map.html`)
+// and also routes CLI diagram/query flags (`--ascii`, `--mermaid`, `--d2`, `--reaches`, `--deps-of`, `--path`, `--flow`)
+// directly to `cmdView` so `loup map` is the single unified architecture verb.
 func cmdMap(ctx context.Context, args []string) int {
+	if viewArgs, ok := routeMapToViewArgs(args); ok {
+		return cmdView(ctx, viewArgs)
+	}
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
 	outFlag := fs.String("out", "", "Output HTML path (defaults to <git-dir>/loup/map.html)")
 	diffFlag := fs.String("diff", "", "Highlight diff & blast radius (e.g. 'working' or 'HEAD~1..HEAD')")
@@ -642,4 +647,31 @@ func diffExportedSignatures(bf, hf *astcore.FileFacts) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func routeMapToViewArgs(args []string) ([]string, bool) {
+	isView := false
+	out := make([]string, 0, len(args)+2)
+	for _, a := range args {
+		switch a {
+		case "--ascii":
+			isView = true
+			out = append(out, "--format", "ascii")
+		case "--mermaid":
+			isView = true
+			out = append(out, "--format", "mermaid")
+		case "--d2":
+			isView = true
+			out = append(out, "--format", "d2")
+		case "--reaches", "--deps-of", "--path", "--flow":
+			isView = true
+			out = append(out, a)
+		default:
+			if strings.HasPrefix(a, "--reaches=") || strings.HasPrefix(a, "--deps-of=") || strings.HasPrefix(a, "--flow=") {
+				isView = true
+			}
+			out = append(out, a)
+		}
+	}
+	return out, isView
 }

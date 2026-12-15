@@ -12,10 +12,10 @@ const (
 
 // CacheSchemaVersion bumps whenever the on-disk CBOR facts cache format changes.
 // Older caches are silently rebuilt rather than failing.
-const CacheSchemaVersion = 8
+const CacheSchemaVersion = 10
 
 // SearchCacheSchemaVersion bumps whenever the on-disk BM25F+Trigram search index format changes.
-const SearchCacheSchemaVersion = 1
+const SearchCacheSchemaVersion = 3
 
 // DocsCacheSchemaVersion bumps whenever the on-disk CBOR docs/KB cache format changes.
 const DocsCacheSchemaVersion = 1
@@ -27,6 +27,7 @@ const (
 	NodeFile NodeKind = iota + 1
 	NodeModule
 	NodeExportedSymbol
+	NodeInternalSymbol
 	NodeRoute
 	NodeTable
 	NodeDocSection
@@ -37,6 +38,7 @@ type EdgeKind uint8
 
 const (
 	EdgeImports EdgeKind = iota + 1
+	EdgeTypeImports // Compile-time-only type import (e.g. TS `import type`): included in blast radius, excluded from runtime cycles!
 	EdgeCalls
 	EdgeHandles   // Route -> File/Symbol
 	EdgeQueries   // File/Symbol -> Table
@@ -53,11 +55,14 @@ const (
 	ConfAST       EdgeConfidence = 2 // local AST call / barrel pass-through / Markdown reference
 	ConfManifest  EdgeConfidence = 3 // go.mod, tsconfig paths, relative import
 	ConfExact     EdgeConfidence = 4 // go/parser same-package, explicit import binding, schema
+	ConfCompiler  EdgeConfidence = 5 // static SCIP compiler-emitted cross-file definition/reference
 )
 
 // Weight returns the normalized [0..1] confidence weight for ranking & impact scoring.
 func (c EdgeConfidence) Weight() float64 {
 	switch c {
+	case ConfCompiler:
+		return 1.0
 	case ConfExact:
 		return 0.95
 	case ConfManifest:
@@ -72,6 +77,8 @@ func (c EdgeConfidence) Weight() float64 {
 // Label returns a human-readable confidence tier tag.
 func (c EdgeConfidence) Label() string {
 	switch c {
+	case ConfCompiler:
+		return "compiler"
 	case ConfExact:
 		return "exact"
 	case ConfManifest:
@@ -192,6 +199,8 @@ type Finding struct {
 	FixHint        string    `json:"fix_hint,omitzero"`
 	Fix            *TextEdit `json:"fix,omitzero"`
 	OverriddenBy   string    `json:"overridden_by,omitzero"` // "" | "inline-advisory" | "ci-allow-once" | "baseline" | "tty-waive"
+	External       bool      `json:"external,omitzero"`      // true when ingested from an external linter/scanner (--ingest / [[adapters]])
+	DedupDomain    string    `json:"dedup_domain,omitzero"`  // canonical semantic domain for Control Plane dedup: secret | sql | openapi | sast | lint
 }
 
 // RuleKind defines the native declarative rule primitives in .loup/rules/*.toml.
@@ -229,6 +238,11 @@ type RuleSpec struct {
 	Has              string            `toml:"has,omitempty" json:"has,omitzero"`
 	Follows          string            `toml:"follows,omitempty" json:"follows,omitzero"`
 	Precedes         string            `toml:"precedes,omitempty" json:"precedes,omitzero"`
+	Constraints      map[string]string `toml:"constraints,omitempty" json:"constraints,omitzero"` // $VAR -> regex constraint
+	ScopeMode        string            `toml:"scope_mode,omitempty" json:"scope_mode,omitzero"`   // "" (diff-added lines) | "file"
+	ExcludeTests     bool              `toml:"exclude_tests,omitempty" json:"exclude_tests,omitzero"`
+	DenyExternal     []string          `toml:"deny_external,omitempty" json:"deny_external,omitzero"`
+	AllowTypeOnly    bool              `toml:"allow_type_only,omitempty" json:"allow_type_only,omitzero"`
 	Fix              string            `toml:"fix,omitempty" json:"fix,omitzero"` // autofix template with $VAR substitution
 	MaxHops          int               `toml:"max_hops,omitempty" json:"max_hops,omitzero"`
 	Target           []string          `toml:"target,omitempty" json:"target,omitzero"`
@@ -281,6 +295,7 @@ type CommitRunEvent struct {
 	DigestOutLines      int                  `json:"digest_out,omitzero"`
 	Source              string               `json:"src,omitzero"`          // check | ci | wrap | digest | hook
 	CmdClass            string               `json:"cmd_class,omitzero"`    // Normalized command class for `loup stats --gain` & `loup wrap discover`
+	CmdTarget           string               `json:"cmd_target,omitzero"`   // Exact command target for causal Digest1ShotFixed matching
 	TokensSavedEst      int                  `json:"tokens_saved,omitzero"` // Estimated tokens saved via wrap/digest/ctx
 	HookBlocked         int                  `json:"hook_blocked,omitzero"` // Count of pre-CI hook blocks
 	LoopBreaks          int                  `json:"loop_breaks,omitzero"`  // Count of 3-strike hook retry-loop escalations
@@ -312,14 +327,16 @@ type TuningProposal struct {
 // (with transparent backwards-compatible loading from legacy `.loup/memory.md`).
 // Lives in Layer 0 so Layer 4 docindex, Layer 5 docs/review, Layer 6 hooks, and Layer 8 cmd share one schema cleanly.
 type MemoryRecord struct {
-	ID         string   `cbor:"1,keyasint" json:"id"`
-	Kind       string   `cbor:"2,keyasint" json:"kind"` // invariant | decision | pitfall | convention
-	Scope      string   `cbor:"3,keyasint" json:"scope"`
-	Text       string   `cbor:"4,keyasint" json:"text"`
-	Tags       []string `cbor:"5,keyasint,omitempty" json:"tags,omitzero"`
-	CreatedAt  string   `cbor:"6,keyasint,omitempty" json:"created_at,omitzero"`
-	Supersedes string   `cbor:"7,keyasint,omitempty" json:"supersedes,omitzero"`
-	Status     string   `cbor:"8,keyasint,omitempty" json:"status,omitzero"` // active | superseded | decayed
+	ID           string            `cbor:"1,keyasint" json:"id"`
+	Kind         string            `cbor:"2,keyasint" json:"kind"` // invariant | decision | pitfall | convention
+	Scope        string            `cbor:"3,keyasint" json:"scope"`
+	Text         string            `cbor:"4,keyasint" json:"text"`
+	Tags         []string          `cbor:"5,keyasint,omitempty" json:"tags,omitzero"`
+	CreatedAt    string            `cbor:"6,keyasint,omitempty" json:"created_at,omitzero"`
+	Supersedes   string            `cbor:"7,keyasint,omitempty" json:"supersedes,omitzero"`
+	Status       string            `cbor:"8,keyasint,omitempty" json:"status,omitzero"` // active | superseded | decayed
+	Anchors      []string          `cbor:"9,keyasint,omitempty" json:"anchors,omitzero"`
+	AnchorHashes map[string]string `cbor:"10,keyasint,omitempty" json:"anchor_hashes,omitzero"`
 }
 
 // TextEdit represents a deterministic byte-span replacement for `loup check --fix` and SARIF fixes[].

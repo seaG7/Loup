@@ -3,9 +3,11 @@ package view
 import (
 	"cmp"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -97,8 +99,35 @@ func RenderFlow(g *graph.Graph, query, format string) string {
 		return fmt.Sprintf("loup view --flow: no route, file, symbol, or domain matched %q\n", q)
 	}
 
-	// Sort and cap handler seed files at 3 BEFORE BFS so every BFS edge originates from an emitted node!
-	slices.SortFunc(seedFiles, func(a, b uint32) int { return cmp.Compare(g.Nodes[a].File, g.Nodes[b].File) })
+	// Rank handler seed files by real entrypoint/outgoing-flow score (NEVER pure A-Z, which picks helper files like args.go over main.go!).
+	seedScore := func(fid uint32) int {
+		fp := strings.ToLower(g.Nodes[fid].File)
+		base := path.Base(fp)
+		sc := 0
+		if base == "main.go" || base == "index.ts" || base == "index.js" || base == "app.py" || base == "main.rs" {
+			sc += 50
+		}
+		if strings.Contains(base, "handler") || strings.Contains(base, "route") || strings.Contains(base, "controller") || strings.HasPrefix(base, "cmd_") {
+			sc += 20
+		}
+		curDom := g.Nodes[fid].Domain
+		for _, e := range g.OutEdges(fid, model.EdgeImports) {
+			if to := g.Nodes[e.To]; to.Kind == model.NodeFile && !astcore.IsTestFile(to.File) {
+				if to.Domain != curDom {
+					sc += 5
+				} else {
+					sc += 1
+				}
+			}
+		}
+		return sc
+	}
+	slices.SortFunc(seedFiles, func(a, b uint32) int {
+		if c := cmp.Compare(seedScore(b), seedScore(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(g.Nodes[a].File, g.Nodes[b].File)
+	})
 	if len(seedFiles) > 3 {
 		seedFiles = seedFiles[:3]
 	}

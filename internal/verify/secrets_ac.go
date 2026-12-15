@@ -3,6 +3,7 @@ package verify
 import (
 	"encoding/base64"
 	"fmt"
+	"hash/crc32"
 	"regexp"
 	"strings"
 	"sync"
@@ -66,10 +67,10 @@ func buildAhoCorasick(keywords []acKeyword) *ahoCorasick {
 }
 
 // matchRuleIndices scans `text` case-insensitively in O(len(text)) and returns the deduplicated set of triggered rule indices.
-func (ac *ahoCorasick) matchRuleIndices(text string) []int {
+func (ac *ahoCorasick) matchRuleIndices(text string, numRules int) []int {
 	cur := 0
 	var hits []int
-	var seen [128]bool
+	seen := make([]bool, numRules)
 	for i := 0; i < len(text); i++ {
 		ch := text[i]
 		if ch >= 'A' && ch <= 'Z' {
@@ -133,6 +134,10 @@ func initSecretRulesAC() {
 			{"Cohere / Fireworks key", []string{"fw_"}, regexp.MustCompile(`\b(fw_[A-Za-z0-9]{24,})\b`), 1, 3.6},
 			// Cloud Providers (AWS, GCP, Azure, DigitalOcean, Cloudflare, Fly, Vercel, Render, Supabase)
 			{"AWS Access Key ID", []string{"akia", "asia"}, regexp.MustCompile(`\b((?:AKIA|ASIA)[0-9A-Z]{16})\b`), 1, 3.2},
+			{"AWS Secret Access Key", []string{"aws_secret_access_key", "aws_secret_key"}, regexp.MustCompile(`(?i)(?:aws_secret_access_key|aws_secret_key)["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?`), 1, 3.8},
+			{"Azure Storage / SAS secret", []string{"accountkey=", "sharedaccesssignature"}, regexp.MustCompile(`(?i)(?:AccountKey=|SharedAccessSignature=[^\s"']*sig=)([A-Za-z0-9+/=%]{32,})`), 1, 3.6},
+			{"GCP Service Account private key ID", []string{"\"private_key_id\""}, regexp.MustCompile(`"private_key_id"\s*:\s*"([a-f0-9]{40})"`), 1, 3.3},
+			{"NPM _authToken", []string{":_authtoken="}, regexp.MustCompile(`(?i):_authToken=([A-Za-z0-9_.-]{24,})`), 1, 3.5},
 			{"Google API key", []string{"aiza"}, regexp.MustCompile(`\b(AIza[0-9A-Za-z_-]{35})\b`), 1, 3.6},
 			{"GCP OAuth token", []string{"ya29."}, regexp.MustCompile(`\b(ya29\.[0-9A-Za-z_-]{30,})\b`), 1, 3.6},
 			{"DigitalOcean PAT", []string{"dop_v1_", "doo_v1_", "dor_v1_"}, regexp.MustCompile(`\b(do[por]_v1_[a-f0-9]{64})\b`), 1, 3.4},
@@ -174,16 +179,16 @@ func initSecretRulesAC() {
 			{"SendGrid API key", []string{"sg."}, regexp.MustCompile(`\b(SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})\b`), 1, 3.8},
 			{"Resend API key", []string{"re_"}, regexp.MustCompile(`\b(re_[A-Za-z0-9]{24,})\b`), 1, 3.6},
 			{"Mailgun API key", []string{"key-"}, regexp.MustCompile(`\b(key-[0-9a-f]{32})\b`), 1, 3.4},
-			{"Mailchimp API key", []string{"-us"}, regexp.MustCompile(`\b([0-9a-f]{32}-us[0-9]{1,2})\b`), 1, 3.4},
+			{"Mailchimp API key", []string{"-us1", "-us2", "-us3", "-us4", "-us5", "-us6", "-us7", "-us8", "-us9"}, regexp.MustCompile(`\b([0-9a-f]{32}-us[0-9]{1,2})\b`), 1, 3.4},
 			{"Postmark server token", []string{"x-postmark-server-token"}, regexp.MustCompile(`(?i)x-postmark-server-token["']?\s*[:=]\s*["']([0-9a-f-]{36})["']`), 1, 3.2},
-			{"Twilio API key", []string{"sk"}, regexp.MustCompile(`\b(SK[0-9a-fA-F]{32})\b`), 1, 3.4},
+			{"Twilio API key", []string{"twilio"}, regexp.MustCompile(`\b(SK[0-9a-fA-F]{32})\b`), 1, 3.4},
 			{"Sentry auth token", []string{"sntrys_", "sntryu_"}, regexp.MustCompile(`\b(sntry[su]_[A-Za-z0-9_+/=]{40,})\b`), 1, 3.6},
 			{"Datadog API/App key", []string{"dd_api_key", "dd_app_key"}, regexp.MustCompile(`(?i)dd_(?:api|app)_key["']?\s*[:=]\s*["']([a-f0-9]{32,40})["']`), 1, 3.3},
 			{"Grafana Cloud token", []string{"glc_", "glsa_"}, regexp.MustCompile(`\b((?:glc|glsa)_[A-Za-z0-9_+/=-]{32,})\b`), 1, 3.6},
 			{"New Relic key", []string{"nrak-", "nraa-"}, regexp.MustCompile(`\b(NRA[KA]-[A-Z0-9]{27})\b`), 1, 3.5},
 			{"Linear API key", []string{"lin_api_"}, regexp.MustCompile(`\b(lin_api_[A-Za-z0-9]{36,})\b`), 1, 3.6},
 			{"Notion integration token", []string{"ntn_", "secret_"}, regexp.MustCompile(`\b((?:ntn_[A-Za-z0-9]{40,}|secret_[A-Za-z0-9]{43}))\b`), 1, 3.6},
-			{"Airtable PAT", []string{"pat"}, regexp.MustCompile(`\b(pat[A-Za-z0-9]{14}\.[a-f0-9]{64})\b`), 1, 3.5},
+			{"Airtable PAT", []string{"airtable", "pat"}, regexp.MustCompile(`\b(pat[A-Za-z0-9]{14}\.[a-f0-9]{64})\b`), 1, 3.5},
 			{"Clerk secret key", []string{"sk_live_"}, regexp.MustCompile(`\b(sk_live_[A-Za-z0-9]{40,})\b`), 1, 3.6},
 			{"Figma PAT", []string{"figd_"}, regexp.MustCompile(`\b(figd_[A-Za-z0-9_-]{40})\b`), 1, 3.6},
 			{"Mapbox secret token", []string{"sk.eyj"}, regexp.MustCompile(`\b(sk\.eyJ[A-Za-z0-9_-]{60,})\b`), 1, 3.8},
@@ -202,21 +207,21 @@ func initSecretRulesAC() {
 }
 
 // scanLineVendorSecretsAC uses the O(N) Aho-Corasick prefilter + secretGroup-only entropy check
-// + Base64 PEM probe, returning (matchedRuleName, isHighConfidence) for line.
-func scanLineVendorSecretsAC(line string) (string, bool) {
+// + Base64 PEM probe + GitHub CRC32 checksum verification, returning (matchedRuleName, isHighConfidence, verifiedLiveChecksum).
+func scanLineVendorSecretsAC(line string) (string, bool, bool) {
 	initSecretRulesAC()
 
 	// 1. Base64-encoded PEM private key probe (`-----BEGIN` -> `LS0tLS1CRUdJTi`)
 	for _, b64m := range b64PEMProbeRe.FindAllString(line, -1) {
 		if decoded, err := base64.StdEncoding.DecodeString(padB64(b64m[:min(len(b64m), 64)])); err == nil {
 			if strings.Contains(string(decoded), "PRIVATE KEY") {
-				return "Base64-encoded PEM private key", true
+				return "Base64-encoded PEM private key", true, false
 			}
 		}
 	}
 
 	// 2. Aho-Corasick O(N) prefilter -> run ONLY matching regexes!
-	ruleIDs := secretACAutomaton.matchRuleIndices(line)
+	ruleIDs := secretACAutomaton.matchRuleIndices(line, len(vendorSecretRules))
 	for _, rid := range ruleIDs {
 		r := vendorSecretRules[rid]
 		matches := r.re.FindAllStringSubmatch(line, -1)
@@ -233,11 +238,43 @@ func scanLineVendorSecretsAC(line string) (string, bool) {
 				minEnt = 3.5
 			}
 			if shannonEntropy(tok) >= minEnt && hasMixedCharClasses(tok) {
-				return r.name, true
+				verifiedChecksum := isVerifiedGitHubTokenCRC32(tok)
+				return r.name, true, verifiedChecksum
 			}
 		}
 	}
-	return "", false
+	return "", false, false
+}
+
+// isVerifiedGitHubTokenCRC32 validates the official GitHub classic token CRC32 checksum
+// on `gh[pousr]_<30 base62 chars><6 base62 checksum chars>`.
+func isVerifiedGitHubTokenCRC32(tok string) bool {
+	if len(tok) != 40 || tok[3] != '_' {
+		return false
+	}
+	prefix := tok[:4]
+	if prefix != "ghp_" && prefix != "gho_" && prefix != "ghu_" && prefix != "ghs_" && prefix != "ghr_" {
+		return false
+	}
+	body := tok[4:34]
+	chkStr := tok[34:40]
+	var decoded uint64
+	for i := range len(chkStr) {
+		c := chkStr[i]
+		var v uint64
+		switch {
+		case c >= '0' && c <= '9':
+			v = uint64(c - '0')
+		case c >= 'A' && c <= 'Z':
+			v = uint64(c-'A') + 10
+		case c >= 'a' && c <= 'z':
+			v = uint64(c-'a') + 36
+		default:
+			return false
+		}
+		decoded = decoded*62 + v
+	}
+	return uint64(crc32.ChecksumIEEE([]byte(body))) == decoded
 }
 
 // scanLineGenericSecretAdvisory checks for generic hardcoded secret variable assignments

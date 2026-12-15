@@ -48,7 +48,7 @@ func CheckAlgorithmicReviewV2AtRef(ctx context.Context, repo *gitrepo.Repo, repo
 	findings = append(findings, checkOrphanedNewPrivateSymbols(ctx, repo, repoRoot, headRef, pairs, headFiles)...)
 	findings = append(findings, checkOrphanedInternalExports(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
 	findings = append(findings, checkOrphanedNewFiles(pairs, headFiles, headGraph)...)
-	findings = append(findings, checkDeprecatedSymbolUsage(pairs, headFiles)...)
+	findings = append(findings, checkDeprecatedSymbolUsage(pairs, headFiles, headGraph)...)
 
 	// 4. Diff-delta Cognitive Complexity, Deep Nesting & God Function Growth (strictly AdvisoryOnly, polyglot!)
 	findings = append(findings, checkComplexityDelta(pairs)...)
@@ -127,12 +127,21 @@ func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, base
 	if len(headFiles) == 0 || !anyImportAdded(pairs) {
 		return nil
 	}
-	// Reuse already-built working-tree graph when headRef == "" to eliminate redundant full-repo graph.Build!
-	baseGraph := graph.Build(repoRoot, baseFiles)
 	headGraph := existingHeadGraph
-	if headRef != "" || headGraph == nil {
+	if headGraph == nil {
 		headGraph = graph.Build(repoRoot, headFiles)
 	}
+	// Incremental O(Delta) overlay onto headGraph to reconstruct baseGraph without full-repo graph.Build!
+	var baseOverrides []*astcore.FileFacts
+	var addedOnly []string
+	for _, p := range pairs {
+		if p.Base != nil {
+			baseOverrides = append(baseOverrides, p.Base)
+		} else {
+			addedOnly = append(addedOnly, p.Path)
+		}
+	}
+	baseGraph := graph.NewHistoricalOverlayBuilder(repoRoot, headGraph, nil).OverlayWithDeletes(baseOverrides, addedOnly)
 
 	baseSCCs := graphPkgDirSCCs(baseGraph)
 	headSCCs := graphPkgDirSCCs(headGraph)

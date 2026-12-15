@@ -2,7 +2,7 @@
 
 # Loup
 
-**Commit-First AI Integrity Gate, Zero-Token Living Docs, Polyglot Architecture Graph & Universal Agent Hooks**
+**Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)**
 
 [![CI](https://github.com/seaG7/Loup/actions/workflows/ci.yml/badge.svg)](https://github.com/seaG7/Loup/actions/workflows/ci.yml)
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -34,12 +34,12 @@ Modern AI coding agents are fast, but empirical 2025–2026 engineering benchmar
 
 | Module | What It Does | Key Output / Guarantee |
 | :--- | :--- | :--- |
-| **Commit Integrity Gate** (`loup check`, `loup changed`) | Polyglot AST anti-cheat (`TEST_DELETED`, `ASSERTION_WEAKENED`, `TEST_SKIP_ADDED`, `SUT_MOCKED`, `AUTH_OR_TLS_DOWNGRADED`), algorithmic review (`RAW_SECRET_IN_CODE`, `SQL_*`, `ENV_VAR_*`, `OPENAPI_ROUTE_DRIFT`, `CIRCULAR_DEP_INTRODUCED`, `PARTIAL_REFACTOR_BROKEN_CALLER`, `ORPHANED_NEW_SYMBOL`, `SUPPRESSION_SPIKE`, advisory complexity/nesting), clone-reuse hints (`MinHash >= 0.80`), `LOCKFILE_HASH_TAMPERING`, polyglot diff micro-mutator (`--mutate [--mutate-cmd]`), and diff-scoped paired test selection (`loup changed --tests`). | `HardBlocker` rules cannot be silenced by `// loup:allow`, `disabled_rules`, or `exclude_paths`; policies are loaded strictly from `BaseRef`. |
-| **1-Shot AI Context, Obsidian KB & Living Docs** (`loup ctx`, `loup kb`, `loup docs`) | Zero-config Obsidian Markdown KB (`docs/kb/`, `docs/adr/`, optional YAML frontmatter, `[[wikilinks]]`, pure-Go BM25, CSR-attached docs in `docs.cbor.zst`), PageRank `.loup/context/REPO_MAP.md`, 1-shot `loup ctx [--diff] [--budget N]` (signatures, line ranges, paired tests, inline KB rules, routes, SQL columns, env keys), and CI-checked KB link/drift verification. | **$0 LLM tokens**, deterministic `loup docs check` & `loup kb check` in CI, zero prompt bloat in `AGENTS.md`. |
-| **Clustered CI Digest & Wrapper** (`loup digest`, `loup wrap`) | Compresses raw test/CI logs by **60–90%**: clusters duplicate failures (`x200 occurrences`), deduplicates Go parent/subtest noise, attaches kernel-confined 5-line source snippets (`os.OpenRoot`), classifies all 6 `FailureClass` types, and normalizes SARIF, JUnit, `go test -json`, Biome v1/v2, Squawk, OASDiff, `ast-grep`, and Trufflehog. | `loup wrap -- <cmd>` prints 1 line on PASS and a bounded Repair Brief on failure while preserving exact exit codes. |
-| **Universal Agent Native Hooks** (`loup hook`) | One-command setup (`loup hook install`) for **Claude Code, Codex CLI, Cursor, and OpenCode** (`PreToolUse`, `PostToolUse`, `Stop`): safe `PreToolUse` Auto-Wrap for noisy test/build commands, `HEAD`-only JIT pre-edit rule/doc injection (`additionalContext`), and `PostToolUse` signature-change & clone notices. | Sub-20ms Go binary, `exit 2` + `stderr` feedback loop, loop-safe (`stop_hook_active` & Cursor `loop_count`), `HEAD`-trusted config. |
-| **Polyglot Architecture, Flow & Offline Map** (`loup view`, `loup map`, `loup review`) | Export-only CSR dependency graph across 202+ languages + pure-Go Sugiyama layered layout (`internal/layout`), hub-decluttered ASCII/Mermaid diagrams (`loup view`, `--flow`, `--diff`), standalone offline `file://`-safe interactive HTML/SVG map (`loup map` with Architecture, Diff & Blast, Health & Hotspots lenses, Flow Tracer, Drill-Down, SVG/PNG export), and self-contained `loup review` packets. | Renders cleanly in terminal chats, GitHub Markdown, and offline browsers with zero CDN/server dependencies. |
-| **Local Brutal Analytics & Self-Tuning** (`loup stats`, `loup tune`) | 100% local `<git-dir>/loup/` telemetry with auto-recorded runs (`--no-record` opt-out): 14-day code survival, AST clone ratio, hidden co-change, 8-week ROI trends, `loup stats merge`, offline SVG HTML dashboard, `METRICS.md` sparklines, and safe atomic rule tuning (`tuned.toml` only). | Zero external telemetry, PII-scrubbed, never mutates hand-written rules or `AGENTS.md`. |
+| **AI Verification Control Plane** (`loup check`, `loup ci`, `loup baseline`) | Polyglot AST anti-cheat (`TEST_DELETED`, `ASSERTION_WEAKENED`, `TEST_SKIP_ADDED`, `SUT_MOCKED`, `AUTH_OR_TLS_DOWNGRADED`), diff-aware `BaseRef` policy & toolchain-config anti-tampering (`RULE_TAMPERING_IN_CODE_COMMIT`, `TOOLCHAIN_CONFIG_TAMPERING`), external specialist ingestion (`--ingest` SARIF/Gitleaks/TruffleHog/Squawk/OASDiff/Biome/`ast-grep` + opt-in BaseRef `[[adapters]]` with crash-safe superseding & semantic dedup), `$0` GitHub inline PR reviews (`--format github-review`), AST-anchored `.loup/baseline.json`, and diff micro-mutation (`--mutate`). | `HardBlocker` rules cannot be silenced by `// loup:allow`, `disabled_rules`, or `exclude_paths`; policies & `[[adapters]]` are loaded strictly from `BaseRef`. |
+| **On-Demand Graph Context & Compact Search** (`loup ctx`, `loup search`, `loup remember`) | Pull-based, token-budgeted code-graph context (`loup ctx --task`, `--diff`, lazy AST-elided skeletons, Leiden clusters, optional static SCIP compiler-precision overlay), compact posting-list BM25F + trigram + `--ast` structural search (`loup search`), and AST-anchored self-verifying memory (`loup remember --anchor <path#Sym>` / `--reverify`) in `.loup/memory.jsonl` alongside native `.claude/rules/`, `.cursor/rules/`, and `docs/kb/`. | **$0 LLM tokens**, CLI-first + `<250`-token `SKILL.md` progressive disclosure (plus optional 6-tool Micro-MCP server), zero prompt walls in `AGENTS.md`. |
+| **Clustered Failure Digest & Wrapper** (`loup wrap`, `loup digest`) | Compresses raw test/CI logs by **60–90%**: clusters duplicate failures (`x200 occurrences`), deduplicates Go parent/subtest noise, attaches kernel-confined 5-line source snippets (`os.OpenRoot`), classifies all 6 `FailureClass` types, and normalizes SARIF, JUnit, `go test -json`, Biome v1/v2, Squawk, OASDiff, `ast-grep`, Gitleaks, and Trufflehog. | `loup wrap -- <cmd>` prints 1 line on PASS and a bounded Repair Brief on failure while preserving exact exit codes. |
+| **Universal Agent Native Hooks** (`loup hook`) | Zero-footprint local or `--team` setup for **Claude Code, Codex CLI, Cursor, and OpenCode** (`minimal` fast default: `PreToolUse` + `Stop`; opt-in `--full-hooks` for `PostToolUse`, `SubagentStop`, `PreCompact`, `SessionStart[compact]`): `<1ms` JIT rule/invariant injection, worktree-safe `<CommonDir>/info/exclude`, tamper guard, and 3-strike loop breaker. | Sub-20ms Go binary, `exit 2` + `stderr` feedback loop, loop-safe, `HEAD`-trusted config. |
+| **Declarative Architecture Rules & Visual Map** (`loup rule`, `loup map`, `loup view`) | Declarative `.loup/rules/*.toml` (`boundary_deny`, `public_interface`, `layers`, `independence`, `co_change_guard`, `ast_pattern` with autofix + embedded unit tests & 30-commit `backtest`) plus offline `file://`-safe HTML/SVG & ASCII/Mermaid diagrams (`loup map`, `loup view`). | Enforces layered DAGs across 202+ languages with zero CDN or server dependencies. |
+| **Local Brutal Analytics & Self-Tuning** (`loup stats`, `loup tune`) | 100% local `<git-common-dir>/loup/` telemetry: 14-day code survival (squash-merge aware), 64-lane MinHash AST clone ratio, hidden co-change, causal Digest 1-Shot Fix Rate, deduplicated First-Green Rate, and evidence-gated rule tuning (`tuned.toml` only). | Zero external telemetry, PII-scrubbed, never mutates hand-written rules or `AGENTS.md`. |
 
 ---
 
@@ -108,35 +108,39 @@ CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -ldflags="-s -w" -o loup .
 ### 2. Initialize once in any repository
 
 ```bash
-# Auto-detects stack, writes loup.toml + CI workflow + 2-line AGENTS.md pointer + native hooks
-# Optional: --skill installs <250-tok lazy agent skill; --mcp wires read-only 3-tool MCP server
-loup init --skill --mcp
+# Zero-footprint local init (default: 0 tracked files, minimal fast hooks, auto-detects installed linters)
+loup init
+
+# Or full team setup (tracked loup.toml + CI workflow + <250-tok CLI-first SKILL.md + optional 6-tool MCP)
+loup init --team --skill --mcp
 ```
 
-### 3. Five-Verb Daily AI & CI workflow (`init`, `ctx`, `check`, `wrap`, `map`)
+### 3. Seven-Verb Daily AI & CI Workflow (`init`, `ctx`, `search`, `check`, `wrap`, `rule`, `remember`)
 
 ```bash
-# 1. Pre-flight shift-left context (BM25 code + KB + rules + invariants + reusable helpers)
+# 1. Pre-flight on-demand graph context (lazy skeletons, Leiden clusters, rules, invariants, paired tests)
 loup ctx --task "fix cache invalidation"
-loup ctx internal/graph --budget 1800
 loup ctx --diff --budget 2000
 
-# 2. Zero-YAML project memory (also supports `// loup:invariant: ...` directly in code!)
-loup remember "Never skip BaseRef policy loading in CI verification" --for "internal/verify/**"
+# 2. Compact posting-list code, memory & structural AST search
+loup search "SymbolBlastRadius"
+loup search --ast "fmt.Errorf($MSG)"
 
-# 3. Wrap noisy test/build commands (1 line on PASS, clustered Repair Brief + snippets on FAIL)
+# 3. AST-anchored self-verifying project memory (auto-detects signature drift in CI!)
+loup remember "Never skip BaseRef policy loading" --for "internal/verify/**" --anchor "internal/verify/trusted.go#LoadTrustedPolicyConfig"
+
+# 4. Wrap noisy test/build commands (1 line on PASS, clustered Repair Brief + snippets on FAIL)
 loup wrap -- go test ./...
 
-# 4. Run Commit Integrity Gate locally (add --review for full review packet, --mutate for diff mutation)
+# 5. Run AI Integrity Control Plane (ingest SARIF/Gitleaks/Squawk/OASDiff, emit $0 GitHub inline PR reviews)
 loup check
-loup check --review
-loup check --mutate
+loup check --ci --ingest sarif:gosec.sarif --ingest gitleaks:leaks.json --format github-review
 
-# 5. Open unified offline Architecture & Studio Map (3 lenses, KPIs, 1-click TOML/tune copy)
-loup map --open
+# 6. Validate declarative architecture rules & embedded fixtures
+loup rule test
 ```
 
-Power & Ops commands (`loup ci`, `loup review`, `loup baseline`, `loup kb`, `loup docs`, `loup view`, `loup digest`, `loup stats`, `loup tune`, `loup doctor`, `loup mcp`, `loup hook`, `loup changed`, `loup rule test`) remain first-class commands for CI pipelines and team governance.
+Operations & power commands (`loup doctor`, `loup mcp`, `loup hook`, `loup map`, `loup ci`, `loup review`, `loup baseline`, `loup kb`, `loup docs`, `loup view`, `loup digest`, `loup stats`, `loup tune`, `loup changed`, `loup wt`) remain first-class commands under `loup help --all`.
 
 ---
 
@@ -144,13 +148,13 @@ Power & Ops commands (`loup ci`, `loup review`, `loup baseline`, `loup kb`, `lou
 
 | Command | Purpose |
 | :--- | :--- |
-| `loup init [--skill] [--mcp] [--hooks auto\|all\|none] [--ci github\|gitlab\|none] [--dry-run] [--uninstall [--purge]]` | One-time zero-daemon repository setup, optional lazy skill / `.mcp.json` wiring, and clean reversible uninstall. |
-| `loup ctx [--task "<intent>"] [--diff] [--budget N] [--no-inline-kb] [file\|module\|symbol\|route\|table...]` | 1-shot bounded shift-left context (BM25 code search, signatures, active rules, reusable helpers, invariants, `.loup/memory.md`, inline KB notes, cached hotspots, paired tests). |
-| `loup check [range] [--review] [--base ref] [--ci] [--stage ...] [--mode ...] [--history N] [--worktrees] [--mutate] [--format text\|json\|sarif\|gitlab-codequality]` | Commit Integrity Gate (anti-cheat, secrets, SQL/env/OpenAPI, frontier slop advisories, call-graph & cycle checks, orphaned internal exports, clone reuse, lockfile integrity, custom rules, diff mutation). |
+| `loup init [--team] [--full-hooks] [--skill] [--mcp] [--hooks auto\|all\|none] [--ci github\|gitlab\|none] [--dry-run] [--uninstall [--purge]]` | Zero-footprint local (default) or `--team` setup, linter auto-detection, optional lazy `SKILL.md` / `.mcp.json`, and clean uninstall. |
+| `loup ctx [--task "<intent>"] [--diff] [--budget N] [--no-inline-kb] [file\|module\|symbol\|route\|table...]` | On-demand bounded code-graph context (lazy AST-elided skeletons, Leiden clusters, active rules, AST-verified memory, inline KB notes, paired tests). |
+| `loup search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"` | Compact posting-list BM25F + trigram code/memory/doc search + `--ast` structural CST search (plus opt-in local loopback embeddings). |
+| `loup check [range] [--ingest <fmt>:<path>] [--ingest-scope diff\|file\|repo] [--adapters] [--fix] [--fix-external] [--review] [--ci] [--mutate] [--worktrees] [--format text\|agent\|json\|sarif\|gitlab-codequality\|github-review]` | Deterministic AI Verification Control Plane (anti-cheat, policy & toolchain-config anti-tampering, external linter ingestion/dedup/baseline, `$0` GitHub inline PR reviews, diff mutation). |
 | `loup wrap [--budget N] [--sarif\|--junit\|--go-test-json\|--stdin\|-] -- <cmd> [args...]` | Runs any command with 60–90% token compression, 10s heartbeat on long runs, and exact exit codes (or digests explicit flags/`-`). |
-| `loup map [--open] [--out path] [--diff working\|range] [--scope domain]` | Unified offline `file://`-safe Architecture & Studio HTML/SVG map (3 lenses, Flow Tracer, Drill-Down, Studio KPIs, 1-click `boundary_deny` TOML & `loup tune --apply` copy, SVG/PNG export). |
-| `loup remember "<decision>" --for <path\|glob\|domain>` | Zero-YAML decision memory appended to `.loup/memory.md` and surfaced in `loup ctx` & HEAD-trusted `PreToolUse` JIT. |
-| `loup mcp` | Read-only 3-tool NDJSON stdio MCP server (`loup_context`, `loup_impact`, `loup_verify`) with ~400-token schema and zero daemon. |
+| `loup remember "<decision>" --for <path\|glob\|domain> [--kind ...] [--anchor <path#Sym>] \| --reverify <id> \| --supersede <id> \| --forget <id> \| --list \| --prune` | AST-anchored, merge-safe institutional memory in `.loup/memory.jsonl` with automatic `[STALE]` signature-drift detection in `ctx`, `mcp`, and `check`. |
+| `loup mcp [--allow-memory-write]` | Read-only 6-tool NDJSON stdio Micro-MCP server (`loup_context`, `loup_symbol`, `loup_search`, `loup_impact`, `loup_verify`, `loup_memory`) with zero background daemon. |
 | `loup ci [range] [--base ref] [--stage ...] [--mode ...] [--annotations] [--summary-out path] [--docs-out dir]` | Single-pass CI gate emitting annotations, PR review packet, behavioral deltas, and optional artifact docs. |
 | `loup baseline <capture [--base ref] [--repo-kb] \| tighten>` | Snapshots existing advisories into `.loup/baseline.json` (ratchet-only) and safely prunes resolved stateless entries. |
 | `loup changed [--tests] [--base ref] [--format text\|json\|github-outputs]` | Diff-scoped paired test file and test-command selection for fast CI and local verification. |

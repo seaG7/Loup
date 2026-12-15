@@ -1,0 +1,423 @@
+package rules
+
+import (
+	"cmp"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	gts "github.com/odvcencio/gotreesitter"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+type compiledRuleSet struct {
+	primaries   []*CompiledPattern
+	allExtra    []*CompiledPattern
+	notPat      *CompiledPattern
+	insidePat   *CompiledPattern
+	hasPat      *CompiledPattern
+	followsPat  *CompiledPattern
+	precedesPat *CompiledPattern
+	constraints map[string]*regexp.Regexp
+}
+
+func compileRuleSet(r model.RuleSpec, langName string) (*compiledRuleSet, error) {
+	rs := &compiledRuleSet{}
+	cleanup := func() { rs.Close() }
+
+	compileOne := func(p string) (*CompiledPattern, error) {
+		if strings.TrimSpace(p) == "" {
+			return nil, nil
+		}
+		return CompileStructuralPattern(langName, p)
+	}
+
+	if r.Pattern != "" {
+		cp, err := compileOne(r.Pattern)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		rs.primaries = append(rs.primaries, cp)
+	} else if len(r.All) > 0 {
+		cp, err := compileOne(r.All[0])
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		rs.primaries = append(rs.primaries, cp)
+	} else if len(r.Any) > 0 {
+		for _, ap := range r.Any {
+			cp, err := compileOne(ap)
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			rs.primaries = append(rs.primaries, cp)
+		}
+	} else {
+		return nil, fmt.Errorf("ast_pattern rule %q requires pattern, all, or any", r.ID)
+	}
+
+	if len(r.All) > 0 && (r.Pattern != "" || len(r.All) > 1) {
+		startIdx := 1
+		if r.Pattern != "" {
+			startIdx = 0
+		}
+		for _, p := range r.All[startIdx:] {
+			cp, err := compileOne(p)
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			rs.allExtra = append(rs.allExtra, cp)
+		}
+	}
+
+	var err error
+	if rs.notPat, err = compileOne(r.Not); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if rs.insidePat, err = compileOne(r.Inside); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if rs.hasPat, err = compileOne(r.Has); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if rs.followsPat, err = compileOne(r.Follows); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if rs.precedesPat, err = compileOne(r.Precedes); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if len(r.Constraints) > 0 {
+		rs.constraints = make(map[string]*regexp.Regexp, len(r.Constraints))
+		for k, expr := range r.Constraints {
+			re, rErr := regexp.Compile(expr)
+			if rErr != nil {
+				cleanup()
+				return nil, fmt.Errorf("invalid constraint regex for %s: %w", k, rErr)
+			}
+			if !strings.HasPrefix(k, "$") {
+				k = "$" + k
+			}
+			rs.constraints[k] = re
+		}
+	}
+	return rs, nil
+}
+
+func (rs *compiledRuleSet) Close() {
+	if rs == nil {
+		return
+	}
+	for _, cp := range rs.primaries {
+		cp.Close()
+	}
+	for _, cp := range rs.allExtra {
+		cp.Close()
+	}
+	rs.notPat.Close()
+	rs.insidePat.Close()
+	rs.hasPat.Close()
+	rs.followsPat.Close()
+	rs.precedesPat.Close()
+}
+
+func (rs *compiledRuleSet) matchTree(root *gts.Node, tsLang *gts.Language, src []byte) []StructMatch {
+	var matches []StructMatch
+	seenSpan := make(map[[2]uint32]bool)
+
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		if node.IsError() || node.IsMissing() {
+			return gts.WalkSkipChildren
+		}
+		for _, cp := range rs.primaries {
+			binds := make(map[string]string)
+			budget := 4096
+			if !matchCSTNode(cp, cp.Root, node, tsLang, src, binds, &budget) {
+				continue
+			}
+			okAll := true
+			for _, extra := range rs.allExtra {
+				b2 := 4096
+				if !matchCSTNode(extra, extra.Root, node, tsLang, src, binds, &b2) {
+					okAll = false
+					break
+				}
+			}
+			if !okAll {
+				continue
+			}
+			// Thread `binds` through every relational predicate so shared `$VAR` bindings are enforced!
+			if rs.notPat != nil && subtreeMatchesPatternWithBinds(rs.notPat, node, tsLang, src, binds) {
+				continue
+			}
+			if rs.insidePat != nil && !ancestorMatchesPatternWithBinds(rs.insidePat, node, tsLang, src, binds) {
+				continue
+			}
+			if rs.hasPat != nil && !subtreeMatchesPatternWithBinds(rs.hasPat, node, tsLang, src, binds) {
+				continue
+			}
+			if rs.followsPat != nil && !siblingMatchesPatternWithBinds(rs.followsPat, node, tsLang, src, binds, true) {
+				continue
+			}
+			if rs.precedesPat != nil && !siblingMatchesPatternWithBinds(rs.precedesPat, node, tsLang, src, binds, false) {
+				continue
+			}
+			// Check optional regex constraints on captured meta-variables
+			if !constraintsSatisfied(rs.constraints, binds) {
+				continue
+			}
+
+			span := [2]uint32{node.StartByte(), node.EndByte()}
+			if seenSpan[span] {
+				continue
+			}
+			seenSpan[span] = true
+			matches = append(matches, StructMatch{
+				StartByte: int(node.StartByte()),
+				EndByte:   int(node.EndByte()),
+				StartLine: int(node.StartPoint().Row) + 1,
+				EndLine:   int(node.EndPoint().Row) + 1,
+				Bindings:  binds,
+			})
+			break
+		}
+		return gts.WalkContinue
+	})
+
+	slices.SortFunc(matches, func(a, b StructMatch) int {
+		return cmp.Compare(a.StartByte, b.StartByte)
+	})
+	return matches
+}
+
+func constraintsSatisfied(constraints map[string]*regexp.Regexp, binds map[string]string) bool {
+	for k, re := range constraints {
+		val, ok := binds[k]
+		if !ok || !re.MatchString(val) {
+			return false
+		}
+	}
+	return true
+}
+
+func subtreeMatchesPatternWithBinds(cp *CompiledPattern, root *gts.Node, lang *gts.Language, src []byte, outerBinds map[string]string) bool {
+	found := false
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if found {
+			return gts.WalkStop
+		}
+		b := 2048
+		trial := cloneStringMap(outerBinds)
+		if matchCSTNode(cp, cp.Root, n, lang, src, trial, &b) {
+			found = true
+			return gts.WalkStop
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func ancestorMatchesPatternWithBinds(cp *CompiledPattern, node *gts.Node, lang *gts.Language, src []byte, outerBinds map[string]string) bool {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		b := 2048
+		trial := cloneStringMap(outerBinds)
+		if matchCSTNode(cp, cp.Root, cur, lang, src, trial, &b) {
+			return true
+		}
+	}
+	return false
+}
+
+func siblingMatchesPatternWithBinds(cp *CompiledPattern, node *gts.Node, lang *gts.Language, src []byte, outerBinds map[string]string, preceding bool) bool {
+	cur := node
+	if p := cur.Parent(); p != nil && p.Type(lang) == "expression_statement" {
+		cur = p
+	}
+	parent := cur.Parent()
+	if parent == nil {
+		return false
+	}
+	myIdx := -1
+	for i := range parent.NamedChildCount() {
+		if parent.NamedChild(i) == cur {
+			myIdx = i
+			break
+		}
+	}
+	if myIdx < 0 {
+		return false
+	}
+	if preceding {
+		for i := myIdx - 1; i >= 0; i-- {
+			if subtreeMatchesPatternWithBinds(cp, parent.NamedChild(i), lang, src, outerBinds) {
+				return true
+			}
+		}
+	} else {
+		for i := myIdx + 1; i < parent.NamedChildCount(); i++ {
+			if subtreeMatchesPatternWithBinds(cp, parent.NamedChild(i), lang, src, outerBinds) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExpandFixTemplate substitutes captured `$VAR` / `$$$ARGS` meta-variables into a rule's `fix` template.
+func ExpandFixTemplate(tmpl string, binds map[string]string) string {
+	if tmpl == "" {
+		return ""
+	}
+	return metaVarRe.ReplaceAllStringFunc(tmpl, func(tok string) string {
+		if val, ok := binds[tok]; ok {
+			return val
+		}
+		return tok
+	})
+}
+
+// EvaluateStructuralRules executes `kind = "ast_pattern"` rules against changed source files,
+// pre-compiling each rule ONCE, reusing shared pooled CSTs when available, filtering to diff-added
+// lines ONLY when `ctx.AddedLinesByPath != nil` (and `r.ScopeMode != "file"`), and populating `Finding.Fix`.
+func EvaluateStructuralRules(specs []model.RuleSpec, ctx EvalContext) []model.Finding {
+	if len(ctx.RawByPath) == 0 {
+		return nil
+	}
+	var findings []model.Finding
+	for _, r := range specs {
+		if r.Kind != model.RuleASTPattern {
+			continue
+		}
+		// Pre-compile patterns ONCE per rule when r.Lang is explicit (the common case)!
+		var sharedRS *compiledRuleSet
+		if r.Lang != "" {
+			if rs, err := compileRuleSet(r, r.Lang); err == nil {
+				sharedRS = rs
+				defer sharedRS.Close()
+			} else {
+				continue
+			}
+		}
+		for _, rawF := range ctx.ChangedFiles {
+			f := filepath.ToSlash(rawF)
+			if r.ExcludeTests && (astcore.IsTestFile(f) || astcore.IsTestHelperFile(f)) {
+				continue
+			}
+			if len(r.Scope) > 0 && !MatchAnyGlob(r.Scope, f) {
+				continue
+			}
+			src := ctx.RawByPath[f]
+			if len(src) == 0 {
+				continue
+			}
+			_, tsLang := resolveStructLangForFile(f, r.Lang)
+			if tsLang == nil {
+				continue
+			}
+
+			rs := sharedRS
+			var localRS *compiledRuleSet
+			if rs == nil {
+				langName := inferLangNameFromExt(f)
+				if langName == "" {
+					continue
+				}
+				var err error
+				localRS, err = compileRuleSet(r, langName)
+				if err != nil {
+					continue
+				}
+				rs = localRS
+			}
+
+			// Reuse pre-parsed pooled CST from verify.Run whenever language matches!
+			var root *gts.Node
+			var ownedTree *gts.Tree
+			matchSrc := src
+			if cst := ctx.CSTByPath[f]; cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil && cst.Lang == tsLang {
+				root = cst.Tree.RootNode()
+				matchSrc = cst.Src
+			} else {
+				p := gts.NewParser(tsLang)
+				tree, pErr := p.Parse(src)
+				if pErr == nil && tree != nil && tree.RootNode() != nil {
+					ownedTree = tree
+					root = tree.RootNode()
+				} else if tree != nil {
+					tree.Release()
+				}
+			}
+
+			var matches []StructMatch
+			if root != nil {
+				matches = rs.matchTree(root, tsLang, matchSrc)
+			}
+			if ownedTree != nil {
+				ownedTree.Release()
+			}
+			if localRS != nil {
+				localRS.Close()
+			}
+
+			// Diff-line filter ONLY when ctx.AddedLinesByPath != nil and rule is not whole-file (`scope_mode = "file"`).
+			var addedLines map[int]bool
+			filterToDiff := ctx.AddedLinesByPath != nil && !strings.EqualFold(strings.TrimSpace(r.ScopeMode), "file")
+			if filterToDiff {
+				addedLines = ctx.AddedLinesByPath[f]
+			}
+			for _, m := range matches {
+				if filterToDiff && !matchOverlapsLines(m.StartLine, m.EndLine, addedLines) {
+					continue
+				}
+				finding := model.Finding{
+					RuleID:         "CUSTOM:" + r.ID,
+					Category:       "custom-rule",
+					Severity:       r.Severity,
+					NoInlineWaiver: r.Severity == model.SevBlocker,
+					File:           f,
+					Line:           m.StartLine,
+					EndLine:        m.EndLine,
+					Message:        cmp.Or(r.Message, r.Description, fmt.Sprintf("Matched structural rule %s", r.ID)),
+				}
+				if r.Fix != "" && m.StartByte >= 0 && m.EndByte <= len(matchSrc) && m.StartByte <= m.EndByte {
+					finding.Fix = &model.TextEdit{
+						File:        f,
+						StartByte:   m.StartByte,
+						EndByte:     m.EndByte,
+						Replacement: ExpandFixTemplate(r.Fix, m.Bindings),
+						RuleID:      "CUSTOM:" + r.ID,
+					}
+				}
+				findings = append(findings, finding)
+			}
+		}
+	}
+	return findings
+}
+
+func matchOverlapsLines(startLn, endLn int, lines map[int]bool) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	if endLn < startLn {
+		endLn = startLn
+	}
+	for ln := startLn; ln <= endLn; ln++ {
+		if lines[ln] {
+			return true
+		}
+	}
+	return false
+}

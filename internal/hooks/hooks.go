@@ -456,7 +456,7 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		if batchBase != nil {
 			baseBytes = batchBase["HEAD:"+filepath.ToSlash(rel)]
 		} else {
-			baseBytes, _ = repo.ShowFile(ctx, "HEAD", rel)
+			baseBytes = loadHeadBlobCached(ctx, repo, rel)
 		}
 
 		excluded := (len(cfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(cfg.Git.IncludePaths, rel)) ||

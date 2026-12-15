@@ -15,12 +15,17 @@ import (
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
-	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-func mcpToolSchemas() []map[string]any {
+func mcpToolSchemas(allowMemoryWrite bool) []map[string]any {
 	ro := map[string]any{"readOnlyHint": true, "idempotentHint": true, "destructiveHint": false}
+	memActions := []string{"search", "handoff"}
+	memDesc := "Search institutional memory or record ephemeral session handoff notes."
+	if allowMemoryWrite {
+		memActions = append(memActions, "save")
+		memDesc = "Search institutional memory, record ephemeral session handoff notes, or save a typed invariant."
+	}
 	return []map[string]any{
 		{
 			"name":        "loup_context",
@@ -54,14 +59,16 @@ func mcpToolSchemas() []map[string]any {
 		},
 		{
 			"name":        "loup_search",
-			"description": "2-stage BM25F + trigram search across code bodies, KB notes, docs, and project memory.",
+			"description": "Posting-list BM25F + trigram + structural CST (--ast) search across code, KB notes, docs, and project memory.",
 			"annotations": ro,
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"query"},
+				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"limit": map[string]any{"type": "integer"},
+					"query":         map[string]any{"type": "string"},
+					"ast_pattern":   map[string]any{"type": "string"},
+					"lang":          map[string]any{"type": "string"},
+					"include_tests": map[string]any{"type": "boolean"},
+					"limit":         map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -91,13 +98,13 @@ func mcpToolSchemas() []map[string]any {
 		},
 		{
 			"name":        "loup_memory",
-			"description": "Search institutional memory, record ephemeral session handoff notes, or (with --allow-memory-write) save a typed invariant.",
+			"description": memDesc,
 			"annotations": map[string]any{"readOnlyHint": false, "idempotentHint": true, "destructiveHint": false},
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
 				"properties": map[string]any{
-					"action": map[string]any{"type": "string", "enum": []string{"search", "handoff", "save"}},
+					"action": map[string]any{"type": "string", "enum": memActions},
 					"query":  map[string]any{"type": "string"},
 					"scope":  map[string]any{"type": "string"},
 					"kind":   map[string]any{"type": "string"},
@@ -257,7 +264,8 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	var b strings.Builder
 	switch strings.ToLower(strings.TrimSpace(args.Mode)) {
 	case "find":
-		q := strings.ToLower(strings.TrimSpace(cmp.Or(args.Query, args.Name)))
+		rawQ := strings.TrimSpace(cmp.Or(args.Query, args.Name))
+		q := strings.ToLower(rawQ)
 		if q == "" {
 			return "", fmt.Errorf("query or name is required for mode=find")
 		}
@@ -276,10 +284,12 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 				r := 0
 				switch {
 				case low == q:
-					r = 3
+					r = 4
 				case strings.HasPrefix(low, q) || strings.HasSuffix(low, "."+q):
-					r = 2
+					r = 3
 				case strings.Contains(low, q):
+					r = 2
+				case matchesCamelSubsequence(s.Name, rawQ):
 					r = 1
 				}
 				if r > 0 {
@@ -318,8 +328,11 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		if symName == "" {
 			return "", fmt.Errorf("name is required for mode=read")
 		}
-		var targetFile *astcore.FileFacts
-		var targetSym *astcore.SymbolDecl
+		type symMatch struct {
+			file *astcore.FileFacts
+			sym  *astcore.SymbolDecl
+		}
+		var matches []symMatch
 		for _, f := range snap.files {
 			if f == nil || (relFile != "" && f.Path != relFile) {
 				continue
@@ -327,18 +340,23 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 			for i := range f.Symbols {
 				s := &f.Symbols[i]
 				if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
-					targetFile = f
-					targetSym = s
-					break
+					matches = append(matches, symMatch{file: f, sym: s})
 				}
 			}
-			if targetSym != nil {
-				break
-			}
 		}
-		if targetFile == nil || targetSym == nil {
+		if len(matches) == 0 {
 			return fmt.Sprintf("Symbol %q not found.", symName), nil
 		}
+		// Disambiguate when file is omitted and >1 symbol matches instead of silently picking an arbitrary file!
+		if relFile == "" && len(matches) > 1 {
+			fmt.Fprintf(&b, "Multiple symbols match %q (%d matches); re-call with `file`:\n", symName, len(matches))
+			for _, m := range matches[:min(15, len(matches))] {
+				fmt.Fprintf(&b, "- %s#L%d-L%d [%s]: %s\n", m.file.Path, m.sym.StartLine, m.sym.EndLine, m.sym.Kind, cmp.Or(m.sym.Signature, m.sym.Name))
+			}
+			return b.String(), nil
+		}
+		targetFile := matches[0].file
+		targetSym := matches[0].sym
 		// SECURITY: strictly confined via os.OpenRoot (rejects symlink escapes!)
 		root, rErr := os.OpenRoot(snap.repoRoot)
 		if rErr != nil {
@@ -375,7 +393,7 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 			matchedCanonical := false
 			if ff, ok := snap.filesByPath[relFile]; ok && ff != nil {
 				for _, s := range ff.Symbols {
-					if s.Exported && (s.Name == symName || strings.HasSuffix(s.Name, "."+symName)) {
+					if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
 						targets = append(targets, refTarget{file: relFile, sym: s.Name})
 						matchedCanonical = true
 					}
@@ -390,14 +408,14 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 					continue
 				}
 				for _, s := range f.Symbols {
-					if s.Exported && (s.Name == symName || strings.HasSuffix(s.Name, "."+symName)) {
+					if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
 						targets = append(targets, refTarget{file: f.Path, sym: s.Name})
 					}
 				}
 			}
 		}
 		if len(targets) == 0 {
-			return fmt.Sprintf("No exported symbol %q found.", symName), nil
+			return fmt.Sprintf("No symbol %q found.", symName), nil
 		}
 		total := 0
 		for _, mt := range targets[:min(5, len(targets))] {
@@ -453,58 +471,6 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	default:
 		return "", fmt.Errorf("unknown mode %q (expected find | read | refs | trace)", args.Mode)
 	}
-}
-
-func runMCPSearch(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
-	var args struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Query) == "" {
-		return "", fmt.Errorf("query is required")
-	}
-	snap, err := cache.getSnapshot(ctx)
-	if err != nil {
-		return "", err
-	}
-	limit := min(max(cmp.Or(args.Limit, 10), 1), 25)
-	var b strings.Builder
-	fmt.Fprintf(&b, "=== LOUP SEARCH: %s ===\n", args.Query)
-
-	if snap.searchIdx != nil {
-		codeHits := snap.searchIdx.Search(args.Query, limit)
-		if len(codeHits) > 0 {
-			b.WriteString("[Code Files]\n")
-			for _, h := range codeHits {
-				loc := 0
-				if ff := snap.filesByPath[h.Path]; ff != nil {
-					loc = ff.LineCount
-				}
-				fmt.Fprintf(&b, "- %s (%d LOC, score=%.4f) -> use loup_context or loup_symbol(read)\n", h.Path, loc, h.Score)
-			}
-		}
-		memHits := snap.searchIdx.SearchMemories(args.Query, 5)
-		if len(memHits) > 0 {
-			b.WriteString("[Project Memory]\n")
-			for _, m := range memHits {
-				fmt.Fprintf(&b, "- [%s:%s] (%s) %s\n", m.Kind, m.Scope, m.ID, m.Text)
-			}
-		}
-	}
-	if len(snap.notes) > 0 || len(snap.sections) > 0 {
-		docHits := docindex.SearchBM25(args.Query, snap.notes, snap.sections, 6)
-		if len(docHits) > 0 {
-			b.WriteString("[KB & Docs]\n")
-			for _, dh := range docHits {
-				if dh.IsNote {
-					fmt.Fprintf(&b, "- [KB] %s (%s, ~%d tok)\n", dh.Note.Title, dh.Note.File, dh.Note.TokenCount)
-				} else {
-					fmt.Fprintf(&b, "- [Doc] %s#L%d-L%d (%s, ~%d tok)\n", dh.Section.SourceFile, dh.Section.StartLine, dh.Section.EndLine, dh.Section.Heading, dh.Section.TokenCount)
-				}
-			}
-		}
-	}
-	return b.String(), nil
 }
 
 func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
@@ -695,71 +661,32 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	return b.String(), nil
 }
 
-func runMCPMemory(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
-	var args struct {
-		Action string `json:"action"`
-		Query  string `json:"query"`
-		Scope  string `json:"scope"`
-		Kind   string `json:"kind"`
-		Text   string `json:"text"`
+// matchesCamelSubsequence matches CamelCase/snake_case initialisms like "SBR" -> "SymbolBlastRadius".
+func matchesCamelSubsequence(sym, query string) bool {
+	if len(query) < 2 || len(query) > len(sym) {
+		return false
 	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return "", fmt.Errorf("invalid loup_memory arguments")
+	var initials []byte
+	for i := 0; i < len(sym); i++ {
+		c := sym[i]
+		isWordStart := i == 0 || sym[i-1] == '_' || sym[i-1] == '.' ||
+			(c >= 'A' && c <= 'Z' && (sym[i-1] >= 'a' && sym[i-1] <= 'z'))
+		if isWordStart && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			initials = append(initials, c)
+		}
 	}
-	snap, err := cache.getSnapshot(ctx)
-	if err != nil {
-		return "", err
+	ql := strings.ToLower(query)
+	qi := 0
+	for _, ch := range initials {
+		if ch == ql[qi] {
+			qi++
+			if qi == len(ql) {
+				return true
+			}
+		}
 	}
-	switch strings.ToLower(strings.TrimSpace(args.Action)) {
-	case "search":
-		q := strings.TrimSpace(args.Query)
-		var hits []model.MemoryRecord
-		if q != "" && snap.searchIdx != nil {
-			hits = snap.searchIdx.SearchMemories(q, 10)
-		} else {
-			hits = docindex.SortMemoriesBySpecificity(snap.memRecords)
-		}
-		if len(hits) == 0 {
-			return "(no matching memory records)", nil
-		}
-		var b strings.Builder
-		for _, m := range hits[:min(12, len(hits))] {
-			fmt.Fprintf(&b, "- [%s:%s] (%s) %s\n", m.Kind, m.Scope, m.ID, m.Text)
-		}
-		return b.String(), nil
-
-	case "handoff":
-		note := docindex.SanitizeMemoryText(args.Text)
-		if note == "" || docindex.HasUnsafePromptRunes([]byte(args.Text)) {
-			return "", fmt.Errorf("safe non-empty text is required for handoff")
-		}
-		if runes := []rune(note); len(runes) > 240 {
-			note = string(runes[:237]) + "..."
-		}
-		if err := appendBoundedSessionHandoff(snap.repo.CacheDir(), note); err != nil {
-			return "", err
-		}
-		return "Saved ephemeral session handoff note.", nil
-
-	case "save":
-		// SECURITY: repo writes via MCP are strictly opt-in (--allow-memory-write)!
-		if !cache.allowMemoryWrite {
-			return "", fmt.Errorf("loup_memory(action:\"save\") is disabled in default read-only MCP mode; restart with `loup mcp --allow-memory-write` or run `loup remember`")
-		}
-		saved, dup, aErr := docindex.AppendMemoryRecord(snap.repoRoot, model.MemoryRecord{
-			Kind:  args.Kind,
-			Scope: args.Scope,
-			Text:  args.Text,
-		})
-		if aErr != nil {
-			return "", aErr
-		}
-		if dup {
-			return fmt.Sprintf("Memory already recorded (%s for `%s`).", saved.ID, saved.Scope), nil
-		}
-		return fmt.Sprintf("Saved %s %s for `%s` in %s.", saved.Kind, saved.ID, saved.Scope, docindex.MemoryJSONLRelPath), nil
-
-	default:
-		return "", fmt.Errorf("unknown action %q (expected search | handoff | save)", args.Action)
-	}
+	return false
 }

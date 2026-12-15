@@ -10,11 +10,12 @@ import (
 const dummyPrefix = "__loup_dummy__"
 
 // orderSugiyamaWithDummies inserts virtual dummy nodes on multi-layer edges (`span > 1`),
-// runs Barycenter + Adjacent-Transpose crossing minimization with best-crossing checkpointing,
-// and strips virtual dummy nodes while preserving the optimal ordering of real nodes.
-func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, passes int) [][]string {
+// runs Barycenter (with gentle subsystem cohesion bias) + Adjacent-Transpose crossing minimization
+// with best-crossing checkpointing, and returns BOTH the stripped real-node layers AND the
+// dummy-enriched layers/stepEdges so Brandes–Köpf can align long edges cleanly when unwrapped.
+func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, subsystemOf map[string]string, passes int) ([][]string, [][]string, []InputEdge, map[string]bool) {
 	if len(layers) <= 1 {
-		return layers
+		return layers, layers, dagEdges, nil
 	}
 	rankOf := make(map[string]int)
 	work := make([][]string, len(layers))
@@ -65,6 +66,7 @@ func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, passes in
 
 	best := cloneLayers(work)
 	bestCross := countTotalCrossings(work, stepEdges)
+	bestSubBreaks := countSubsystemBreaks(work, subsystemOf, dummySet)
 
 	buildPos := func(row []string) map[string]int {
 		m := make(map[string]int, len(row))
@@ -75,7 +77,9 @@ func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, passes in
 	}
 	sortRow := func(rowIdx int, nbrs map[string][]string, refPos map[string]int) {
 		row := work[rowIdx]
-		bary := make(map[string]float64, len(row))
+		rawBary := make(map[string]float64, len(row))
+		subSum := make(map[string]float64)
+		subCnt := make(map[string]int)
 		for i, id := range row {
 			sum, cnt := 0.0, 0
 			for _, nb := range nbrs[id] {
@@ -84,15 +88,32 @@ func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, passes in
 					cnt++
 				}
 			}
+			b := float64(i)
 			if cnt > 0 {
-				bary[id] = sum / float64(cnt)
-			} else {
-				bary[id] = float64(i)
+				b = sum / float64(cnt)
 			}
+			rawBary[id] = b
+			if sub := subsystemOf[id]; sub != "" && !dummySet[id] {
+				subSum[sub] += b
+				subCnt[sub]++
+			}
+		}
+		bary := make(map[string]float64, len(row))
+		for _, id := range row {
+			b := rawBary[id]
+			if sub := subsystemOf[id]; sub != "" && !dummySet[id] && subCnt[sub] > 1 {
+				// Gentle subsystem cohesion pull keeps same-subsystem domains contiguous on ties/near-ties
+				subAvg := subSum[sub] / float64(subCnt[sub])
+				b = 0.85*b + 0.15*subAvg
+			}
+			bary[id] = b
 		}
 		slices.SortFunc(row, func(a, b string) int {
 			if c := cmp.Compare(bary[a], bary[b]); c != 0 {
 				return c
+			}
+			if sa, sb := subsystemOf[a], subsystemOf[b]; sa != sb {
+				return cmp.Compare(sa, sb)
 			}
 			return cmp.Compare(a, b)
 		})
@@ -103,20 +124,26 @@ func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, passes in
 		for r := 1; r < len(work); r++ {
 			sortRow(r, parents, buildPos(work[r-1]))
 		}
-		transposeSweep(work, stepEdges)
-		if c := countTotalCrossings(work, stepEdges); c < bestCross {
+		transposeSweep(work, stepEdges, subsystemOf, dummySet)
+		c := countTotalCrossings(work, stepEdges)
+		sb := countSubsystemBreaks(work, subsystemOf, dummySet)
+		if c < bestCross || (c == bestCross && sb < bestSubBreaks) {
 			bestCross = c
+			bestSubBreaks = sb
 			best = cloneLayers(work)
 		}
 		for r := len(work) - 2; r >= 0; r-- {
 			sortRow(r, children, buildPos(work[r+1]))
 		}
-		transposeSweep(work, stepEdges)
-		if c := countTotalCrossings(work, stepEdges); c < bestCross {
+		transposeSweep(work, stepEdges, subsystemOf, dummySet)
+		c = countTotalCrossings(work, stepEdges)
+		sb = countSubsystemBreaks(work, subsystemOf, dummySet)
+		if c < bestCross || (c == bestCross && sb < bestSubBreaks) {
 			bestCross = c
+			bestSubBreaks = sb
 			best = cloneLayers(work)
 		}
-		if bestCross == 0 {
+		if bestCross == 0 && bestSubBreaks == 0 {
 			break
 		}
 	}
@@ -130,10 +157,37 @@ func orderSugiyamaWithDummies(layers [][]string, dagEdges []InputEdge, passes in
 			}
 		}
 	}
-	return out
+	return out, best, stepEdges, dummySet
 }
 
-func transposeSweep(layers [][]string, stepEdges []InputEdge) {
+func countSubsystemBreaks(layers [][]string, subsystemOf map[string]string, dummySet map[string]bool) int {
+	if len(subsystemOf) == 0 {
+		return 0
+	}
+	breaks := 0
+	for _, row := range layers {
+		seen := make(map[string]bool)
+		prevSub := ""
+		for _, id := range row {
+			if dummySet[id] {
+				continue
+			}
+			sub := subsystemOf[id]
+			if sub == "" {
+				prevSub = ""
+				continue
+			}
+			if sub != prevSub && seen[sub] {
+				breaks++
+			}
+			seen[sub] = true
+			prevSub = sub
+		}
+	}
+	return breaks
+}
+
+func transposeSweep(layers [][]string, stepEdges []InputEdge, subsystemOf map[string]string, dummySet map[string]bool) {
 	// Pre-group edges by upper layer index for fast O(row) local crossing deltas
 	edgesByLayer := make([][]InputEdge, len(layers))
 	rankOf := make(map[string]int)
@@ -159,14 +213,41 @@ func transposeSweep(layers [][]string, stepEdges []InputEdge) {
 		return tot
 	}
 
+	rowSubBreaks := func(row []string) int {
+		if len(subsystemOf) == 0 {
+			return 0
+		}
+		seen := make(map[string]bool)
+		prev := ""
+		b := 0
+		for _, id := range row {
+			if dummySet[id] {
+				continue
+			}
+			sub := subsystemOf[id]
+			if sub == "" {
+				prev = ""
+				continue
+			}
+			if sub != prev && seen[sub] {
+				b++
+			}
+			seen[sub] = true
+			prev = sub
+		}
+		return b
+	}
+
 	for pass := 0; pass < 3; pass++ {
 		improved := false
 		for r, row := range layers {
 			for i := 0; i < len(row)-1; i++ {
 				before := layerCross(r)
+				beforeSub := rowSubBreaks(row)
 				row[i], row[i+1] = row[i+1], row[i]
 				after := layerCross(r)
-				if after < before {
+				afterSub := rowSubBreaks(row)
+				if after < before || (after == before && afterSub < beforeSub) {
 					improved = true
 				} else {
 					row[i], row[i+1] = row[i+1], row[i]
@@ -240,13 +321,16 @@ func cloneLayers(layers [][]string) [][]string {
 }
 
 // assignBKCoordinates implements Brandes–Köpf 4-pass biased horizontal alignment (UL, UR, DL, DR)
-// combined via balanced average-of-medians, keeping every row overlap-free (`>= cardW + gapX`)
+// combined via balanced average-of-medians, keeping every real node overlap-free (`>= cardW + gapX`)
 // and centered cleanly within `canvasW` so parent-child edges run straight vertically!
-func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, cardW, gapX, padX, canvasW float64) map[string]float64 {
+// When dummySet is non-nil (unwrapped layers), virtual dummy nodes stay alive as lightweight spacers
+// so long multi-layer edges keep straight alignment without pushing real cards off canvas.
+func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, dummySet map[string]bool, cardW, gapX, padX, canvasW float64) map[string]float64 {
 	if len(layers) == 0 {
 		return nil
 	}
 	step := cardW + gapX
+	dummyStep := max(12.0, gapX*0.35)
 	parents := make(map[string][]string)
 	children := make(map[string][]string)
 	for _, e := range dagEdges {
@@ -254,15 +338,45 @@ func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, cardW, gapX, p
 		parents[e.To] = append(parents[e.To], e.From)
 	}
 
+	nodeGapAfter := func(prevID, curID string) float64 {
+		prevDummy := dummySet[prevID]
+		curDummy := dummySet[curID]
+		if prevDummy && curDummy {
+			return dummyStep
+		}
+		if prevDummy {
+			return dummyStep
+		}
+		if curDummy {
+			return cardW + dummyStep
+		}
+		return step
+	}
+	nodeWidth := func(id string) float64 {
+		if dummySet[id] {
+			return 0
+		}
+		return cardW
+	}
+
 	// Build 4 biased passes: (topDown, leftToRight)
 	runPass := func(topDown, leftToRight bool) map[string]float64 {
 		xs := make(map[string]float64)
 		// Seed initial grid x positions
 		for _, row := range layers {
-			rowW := float64(len(row))*cardW + float64(max(0, len(row)-1))*gapX
-			startX := (canvasW - rowW) / 2
+			if len(row) == 0 {
+				continue
+			}
+			totalW := nodeWidth(row[len(row)-1])
+			for i := 1; i < len(row); i++ {
+				totalW += nodeGapAfter(row[i-1], row[i])
+			}
+			cur := max(padX, (canvasW-totalW)/2)
 			for i, id := range row {
-				xs[id] = startX + float64(i)*step
+				xs[id] = cur
+				if i+1 < len(row) {
+					cur += nodeGapAfter(id, row[i+1])
+				}
 			}
 		}
 		// Sweep layers pulling each node toward the median X of its aligned neighbors while preserving order & spacing!
@@ -297,29 +411,26 @@ func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, cardW, gapX, p
 					for i := range row {
 						minX := padX
 						if i > 0 {
-							minX = desired[i-1] + step
+							minX = desired[i-1] + nodeGapAfter(row[i-1], row[i])
 						}
 						if desired[i] < minX {
 							desired[i] = minX
 						}
 					}
-					// Clamp right edge inside canvasW
-					maxRight := canvasW - padX - cardW
 					for i := len(row) - 1; i >= 0; i-- {
-						limit := maxRight
+						limit := canvasW - padX - nodeWidth(row[i])
 						if i < len(row)-1 {
-							limit = desired[i+1] - step
+							limit = desired[i+1] - nodeGapAfter(row[i], row[i+1])
 						}
 						if desired[i] > limit {
 							desired[i] = limit
 						}
 					}
 				} else {
-					maxRight := canvasW - padX - cardW
 					for i := len(row) - 1; i >= 0; i-- {
-						limit := maxRight
+						limit := canvasW - padX - nodeWidth(row[i])
 						if i < len(row)-1 {
-							limit = desired[i+1] - step
+							limit = desired[i+1] - nodeGapAfter(row[i], row[i+1])
 						}
 						if desired[i] > limit {
 							desired[i] = limit
@@ -328,7 +439,7 @@ func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, cardW, gapX, p
 					for i := range row {
 						minX := padX
 						if i > 0 {
-							minX = desired[i-1] + step
+							minX = desired[i-1] + nodeGapAfter(row[i-1], row[i])
 						}
 						if desired[i] < minX {
 							desired[i] = minX
@@ -348,14 +459,20 @@ func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, cardW, gapX, p
 	pDL := runPass(false, true)
 	pDR := runPass(false, false)
 
-	// Combine 4 passes via average of the 2 inner medians, then enforce strict min-spacing per row!
+	// Combine 4 passes via average of the 2 inner medians, then enforce strict min-spacing on REAL nodes!
 	finalX := make(map[string]float64)
 	for _, row := range layers {
-		if len(row) == 0 {
+		var realIDs []string
+		for _, id := range row {
+			if !dummySet[id] {
+				realIDs = append(realIDs, id)
+			}
+		}
+		if len(realIDs) == 0 {
 			continue
 		}
-		vals := make([]float64, len(row))
-		for i, id := range row {
+		vals := make([]float64, len(realIDs))
+		for i, id := range realIDs {
 			v := []float64{pUL[id], pUR[id], pDL[id], pDR[id]}
 			slices.Sort(v)
 			vals[i] = math.Round((v[1] + v[2]) / 2.0)
@@ -379,7 +496,7 @@ func assignBKCoordinates(layers [][]string, dagEdges []InputEdge, cardW, gapX, p
 				vals[i] = limit
 			}
 		}
-		for i, id := range row {
+		for i, id := range realIDs {
 			finalX[id] = math.Round(max(padX, vals[i]))
 		}
 	}

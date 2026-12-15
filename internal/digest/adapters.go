@@ -92,12 +92,15 @@ func ParseSARIF(raw []byte) ([]model.Finding, error) {
 				line = max(1, r.Locations[0].PhysicalLocation.Region.StartLine)
 			}
 			out = append(out, model.Finding{
-				RuleID:   cmp.Or(r.RuleID, toolName),
-				Category: "tool:" + cmp.Or(toolName, "sarif"),
-				Severity: sev,
-				File:     file,
-				Line:     line,
-				Message:  strings.TrimSpace(r.Message.Text),
+				RuleID:       cmp.Or(r.RuleID, toolName),
+				Category:     "tool:" + cmp.Or(toolName, "sarif"),
+				Severity:     sev,
+				AdvisoryOnly: sev == model.SevAdvisory,
+				External:     true,
+				DedupDomain:  inferSARIFDedupDomain(toolName, r.RuleID),
+				File:         file,
+				Line:         line,
+				Message:      strings.TrimSpace(r.Message.Text),
 			})
 		}
 	}
@@ -123,12 +126,15 @@ func ParseSquawkJSON(raw []byte) ([]model.Finding, error) {
 			sev = model.SevBlocker
 		}
 		out = append(out, model.Finding{
-			RuleID:   "squawk:" + r.Rule,
-			Category: "tool:squawk",
-			Severity: sev,
-			File:     normalizeSARIFURI(r.File),
-			Line:     max(1, r.Line),
-			Message:  r.Message,
+			RuleID:       "squawk:" + r.Rule,
+			Category:     "tool:squawk",
+			Severity:     sev,
+			AdvisoryOnly: sev == model.SevAdvisory,
+			External:     true,
+			DedupDomain:  "sql",
+			File:         normalizeSARIFURI(r.File),
+			Line:         max(1, r.Line),
+			Message:      r.Message,
 		})
 	}
 	return out, nil
@@ -152,12 +158,15 @@ func ParseOASDiffJSON(raw []byte) ([]model.Finding, error) {
 			sev = model.SevBlocker
 		}
 		out = append(out, model.Finding{
-			RuleID:   "oasdiff:" + r.ID,
-			Category: "tool:oasdiff",
-			Severity: sev,
-			File:     cmp.Or(normalizeSARIFURI(r.Source), "openapi.yaml"),
-			Line:     1,
-			Message:  r.Text,
+			RuleID:       "oasdiff:" + r.ID,
+			Category:     "tool:oasdiff",
+			Severity:     sev,
+			AdvisoryOnly: sev == model.SevAdvisory,
+			External:     true,
+			DedupDomain:  "openapi",
+			File:         cmp.Or(normalizeSARIFURI(r.Source), "openapi.yaml"),
+			Line:         1,
+			Message:      r.Text,
 		})
 	}
 	return out, nil
@@ -186,12 +195,15 @@ func ParseAstGrepJSON(raw []byte) ([]model.Finding, error) {
 			sev = model.SevBlocker
 		}
 		out = append(out, model.Finding{
-			RuleID:   "ast-grep:" + r.RuleID,
-			Category: "custom-rule",
-			Severity: sev,
-			File:     normalizeSARIFURI(r.File),
-			Line:     r.Range.Start.Line + 1,
-			Message:  r.Message,
+			RuleID:       "ast-grep:" + r.RuleID,
+			Category:     "custom-rule",
+			Severity:     sev,
+			AdvisoryOnly: sev == model.SevAdvisory,
+			External:     true,
+			DedupDomain:  "lint",
+			File:         normalizeSARIFURI(r.File),
+			Line:         r.Range.Start.Line + 1,
+			Message:      r.Message,
 		})
 	}
 	return out, nil
@@ -238,12 +250,16 @@ func ParseTrufflehogJSON(raw []byte) ([]model.Finding, error) {
 			sev = model.SevBlocker
 		}
 		out = append(out, model.Finding{
-			RuleID:   "trufflehog:" + r.DetectorName,
-			Category: "tool:trufflehog",
-			Severity: sev,
-			File:     normalizeSARIFURI(file),
-			Line:     ln,
-			Message:  fmt.Sprintf("Potential %s secret detected (verified=%v)", r.DetectorName, r.Verified),
+			RuleID:       "trufflehog:" + r.DetectorName,
+			Category:     "tool:trufflehog",
+			Severity:     sev,
+			HardBlocker:  r.Verified,
+			AdvisoryOnly: !r.Verified,
+			External:     true,
+			DedupDomain:  "secret",
+			File:         normalizeSARIFURI(file),
+			Line:         ln,
+			Message:      fmt.Sprintf("Potential %s secret detected (verified=%v)", r.DetectorName, r.Verified),
 		})
 	}
 	return out, nil
@@ -292,12 +308,15 @@ func ParseBiomeJSON(raw []byte) ([]model.Finding, error) {
 			line = strings.Count(d.Location.SourceCode[:off], "\n") + 1
 		}
 		out = append(out, model.Finding{
-			RuleID:   "biome:" + cmp.Or(d.Category, "diagnostic"),
-			Category: "tool:biome",
-			Severity: sev,
-			File:     normalizeSARIFURI(filePath),
-			Line:     line,
-			Message:  cmp.Or(msg, d.Category),
+			RuleID:       "biome:" + cmp.Or(d.Category, "diagnostic"),
+			Category:     "tool:biome",
+			Severity:     sev,
+			AdvisoryOnly: sev == model.SevAdvisory,
+			External:     true,
+			DedupDomain:  "lint",
+			File:         normalizeSARIFURI(filePath),
+			Line:         line,
+			Message:      cmp.Or(msg, d.Category),
 		})
 	}
 	return out, nil
@@ -326,12 +345,71 @@ func parseBiomeLocationPath(raw json.RawMessage) string {
 }
 
 func normalizeSARIFURI(uri string) string {
-	u := strings.TrimPrefix(uri, "file:///")
-	u = strings.TrimPrefix(u, "file://")
+	return normalizeSARIFURIInRepo(uri, "")
+}
+
+// normalizeSARIFURIInRepo normalizes a SARIF/external artifact URI to a safe repo-relative POSIX path,
+// rejecting parent traversal (`..`), NUL bytes, and absolute paths outside repoRoot!
+func normalizeSARIFURIInRepo(uri, repoRoot string) string {
+	u := strings.TrimSpace(uri)
+	if u == "" || strings.ContainsRune(u, 0) {
+		return ""
+	}
+	if strings.HasPrefix(u, "file:///") {
+		rest := strings.TrimPrefix(u, "file:///")
+		normRest := strings.ReplaceAll(rest, `\`, "/")
+		// Distinguish POSIX absolute file:///etc/passwd or file:///home/... (and file:///C:/...)
+		// from repo-relative SARIF URIs like zizmor's `file:///.github\workflows\ci.yml`!
+		if isPOSIXSystemPrefix(normRest) {
+			u = "/" + rest
+		} else {
+			u = rest
+		}
+	} else if strings.HasPrefix(u, "file://") {
+		u = strings.TrimPrefix(u, "file://")
+	}
 	if unesc, err := url.PathUnescape(u); err == nil {
 		u = unesc
 	}
+	if strings.ContainsRune(u, 0) {
+		return ""
+	}
 	u = strings.ReplaceAll(u, `\`, "/")
-	u = strings.TrimPrefix(u, "./")
-	return filepath.ToSlash(u)
+	if repoRoot != "" {
+		rootNorm := strings.TrimRight(strings.ReplaceAll(filepath.ToSlash(filepath.Clean(repoRoot)), `\`, "/"), "/")
+		if rootNorm != "" {
+			if strings.HasPrefix(u, rootNorm+"/") {
+				u = strings.TrimPrefix(u, rootNorm+"/")
+			} else if len(rootNorm) >= 2 && rootNorm[1] == ':' && strings.HasPrefix(strings.ToLower(u), strings.ToLower(rootNorm)+"/") {
+				u = u[len(rootNorm)+1:]
+			}
+		}
+	}
+	// Reject remaining absolute paths (POSIX `/etc/passwd` or Windows `C:/...` or UNC `//host/...`).
+	if strings.HasPrefix(u, "/") || (len(u) >= 2 && u[1] == ':') {
+		return ""
+	}
+	for strings.HasPrefix(u, "./") {
+		u = strings.TrimPrefix(u, "./")
+	}
+	// Reject any `..` traversal segment before cleaning!
+	for seg := range strings.SplitSeq(u, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(u))
+	if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "..") || strings.HasPrefix(cleaned, "/") {
+		return ""
+	}
+	return cleaned
+}
+
+func isPOSIXSystemPrefix(normPath string) bool {
+	seg, _, _ := strings.Cut(strings.TrimPrefix(normPath, "/"), "/")
+	switch seg {
+	case "etc", "usr", "var", "bin", "sbin", "tmp", "opt", "root", "home", "Users", "System", "Library", "private", "proc", "sys", "dev", "mnt", "srv":
+		return true
+	}
+	return false
 }

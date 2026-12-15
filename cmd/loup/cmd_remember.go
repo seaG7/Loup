@@ -26,7 +26,12 @@ func cmdRemember(ctx context.Context, args []string) int {
 	kindFlag := fs.String("kind", "invariant", "Record kind: invariant | decision | pitfall | convention")
 	listFlag := fs.Bool("list", false, "List saved records from .loup/memory.jsonl + .loup/memory.md")
 	pruneFlag := fs.Bool("prune", false, "Remove stale entries whose scope matches 0 repo files/domains")
-	args = reorderFlags(args, map[string]bool{"for": true, "kind": true})
+	supersedeID := fs.String("supersede", "", "Supersede an existing memory record ID with a new decision")
+	forgetID := fs.String("forget", "", "Mark an existing memory record ID as decayed/forgotten")
+	reverifyID := fs.String("reverify", "", "Recompute AST anchor hashes for an existing memory record ID against live code")
+	var anchorFlags stringSliceFlag
+	fs.Var(&anchorFlags, "anchor", "AST symbol anchor (<path#Symbol>, repeatable) for automatic staleness detection")
+	args = reorderFlags(args, map[string]bool{"for": true, "kind": true, "supersede": true, "forget": true, "reverify": true, "anchor": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -94,10 +99,83 @@ func cmdRemember(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
+	if *reverifyID != "" {
+		targetID := strings.TrimSpace(*reverifyID)
+		recs := docindex.LoadMemoryRecords(repo.TopLevel)
+		idx := -1
+		for i, r := range recs {
+			if r.ID == targetID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			fmt.Fprintf(os.Stderr, "loup remember --reverify: record ID %q not found\n", targetID)
+			return model.ExitRuntimeError
+		}
+		if len(anchorFlags) > 0 {
+			clean, aErr := docindex.ValidateMemoryAnchors(anchorFlags)
+			if aErr != nil {
+				fmt.Fprintf(os.Stderr, "loup remember --reverify: %v\n", aErr)
+				return model.ExitRuntimeError
+			}
+			recs[idx].Anchors = clean
+		}
+		if len(recs[idx].Anchors) == 0 {
+			fmt.Fprintf(os.Stderr, "loup remember --reverify: record %q has no --anchor symbols to reverify\n", targetID)
+			return model.ExitRuntimeError
+		}
+		parsedAnchors := parseAnchorFiles(repo.TopLevel, recs[idx].Anchors)
+		hashes, missing := docindex.ComputeAnchorHashes(recs[idx].Anchors, parsedAnchors)
+		if len(missing) > 0 {
+			fmt.Fprintf(os.Stderr, "loup remember --reverify: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
+			return model.ExitRuntimeError
+		}
+		recs[idx].AnchorHashes = hashes
+		if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, recs); wErr != nil {
+			fmt.Fprintf(os.Stderr, "loup remember --reverify: %v\n", wErr)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup remember: reverified %d AST anchor(s) for record `%s`\n", len(hashes), targetID)
+		return model.ExitOK
+	}
+
+	if *forgetID != "" {
+		targetID := strings.TrimSpace(*forgetID)
+		recs := docindex.LoadMemoryRecords(repo.TopLevel)
+		var kept []model.MemoryRecord
+		found := false
+		for _, r := range recs {
+			if r.ID == targetID {
+				found = true
+				continue
+			}
+			kept = append(kept, r)
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "loup remember --forget: record ID %q not found\n", targetID)
+			return model.ExitRuntimeError
+		}
+		if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, kept); wErr != nil {
+			fmt.Fprintf(os.Stderr, "loup remember --forget: %v\n", wErr)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup remember: forgotten record %q (kept %d active record(s))\n", targetID, len(kept))
+		return model.ExitOK
+	}
+
 	decision := strings.Join(fs.Args(), " ")
 	scope := docindex.NormalizeMemoryScope(*forScope)
+	if *supersedeID != "" && scope == "" {
+		for _, r := range docindex.LoadMemoryRecords(repo.TopLevel) {
+			if r.ID == strings.TrimSpace(*supersedeID) {
+				scope = r.Scope
+				break
+			}
+		}
+	}
 	if strings.TrimSpace(decision) == "" || scope == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup remember \"<decision or invariant>\" --for <path|glob|domain> [--kind invariant|decision|pitfall|convention] | --list | --prune")
+		fmt.Fprintln(os.Stderr, "usage: loup remember \"<decision or invariant>\" --for <path|glob|domain> [--kind invariant|decision|pitfall|convention] [--supersede <id>] | --forget <id> | --list | --prune")
 		return model.ExitRuntimeError
 	}
 
@@ -107,10 +185,30 @@ func cmdRemember(ctx context.Context, args []string) int {
 		}
 	}
 
+	var cleanAnchors []string
+	var anchorHashes map[string]string
+	if len(anchorFlags) > 0 {
+		var aErr error
+		cleanAnchors, aErr = docindex.ValidateMemoryAnchors(anchorFlags)
+		if aErr != nil {
+			fmt.Fprintf(os.Stderr, "loup remember: %v\n", aErr)
+			return model.ExitRuntimeError
+		}
+		parsedAnchors := parseAnchorFiles(repo.TopLevel, cleanAnchors)
+		var missing []string
+		anchorHashes, missing = docindex.ComputeAnchorHashes(cleanAnchors, parsedAnchors)
+		if len(missing) > 0 {
+			fmt.Fprintf(os.Stderr, "loup remember: warning: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
+		}
+	}
+
 	saved, dup, aErr := docindex.AppendMemoryRecord(repo.TopLevel, model.MemoryRecord{
-		Kind:  *kindFlag,
-		Scope: scope,
-		Text:  decision,
+		Kind:         *kindFlag,
+		Scope:        scope,
+		Text:         decision,
+		Supersedes:   strings.TrimSpace(*supersedeID),
+		Anchors:      cleanAnchors,
+		AnchorHashes: anchorHashes,
 	})
 	if aErr != nil {
 		fmt.Fprintf(os.Stderr, "loup remember: %v\n", aErr)
@@ -152,12 +250,41 @@ func filterMemoryForPaths(repoRoot string, paths []string) []string {
 	return out
 }
 
+func parseAnchorFiles(repoRoot string, anchors []string) []*astcore.FileFacts {
+	parser := astcore.NewParserWithRepo(repoRoot)
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	seen := make(map[string]bool)
+	var out []*astcore.FileFacts
+	for _, a := range anchors {
+		fp, _, ok := strings.Cut(a, "#")
+		if !ok || seen[fp] || !filepath.IsLocal(filepath.FromSlash(fp)) {
+			continue
+		}
+		seen[fp] = true
+		if raw, rErr := root.ReadFile(fp); rErr == nil && len(raw) > 0 {
+			if ff, pErr := parser.ParseFile(fp, gitrepo.NormalizeLF(raw)); pErr == nil && ff != nil {
+				out = append(out, ff)
+			}
+		}
+	}
+	return out
+}
+
 func memoryScopeMatchesAnyRepoFile(scope string, workingFiles []string) bool {
 	if scope == "*" || scope == "**" || scope == "." {
 		return len(workingFiles) > 0
 	}
+	// Support `path/to/file.go#Symbol` anchors cleanly by matching the file part!
+	baseScope := scope
+	if fp, _, ok := strings.Cut(scope, "#"); ok && fp != "" {
+		baseScope = fp
+	}
 	for _, wf := range workingFiles {
-		if docindex.MemoryScopeMatchesPath(wf, scope) {
+		if docindex.MemoryScopeMatchesPath(wf, baseScope) {
 			return true
 		}
 	}
@@ -171,7 +298,7 @@ func buildSearchDigestKey(repoRoot string, files []*astcore.FileFacts) string {
 	fmt.Fprintf(h, "v%d\x00", model.SearchCacheSchemaVersion)
 	keys := make([]string, 0, len(files))
 	for _, f := range files {
-		if f == nil || astcore.IsTestFile(f.Path) {
+		if f == nil {
 			continue
 		}
 		if f.BlobOID != "" {

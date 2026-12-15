@@ -39,6 +39,12 @@ type langSuffixKey struct {
 	suffix string
 }
 
+type langPkgSymKey struct {
+	family string
+	dirSuf string
+	sym    string
+}
+
 // langFamily groups compatible languages so imports NEVER create false cross-language edges
 // (e.g. Java `java.util.List` never resolves to `internal/util/list.go`!).
 func langFamily(lang astcore.Language) string {
@@ -58,16 +64,18 @@ func langFamily(lang astcore.Language) string {
 // 1. Language-specific manifest resolvers (Go go.mod/go.work/nested, TS tsconfig paths, Rust crate::/super::/Cargo.toml, Python src/ & relative)
 // 2. A language-partitioned Repo Suffix-Trie / path-stem index (Java, Kotlin, C#, C/C++, PHP, Ruby, Swift, Dart, Elixir, Scala, Zig, 1C/BSL, etc.)
 type depResolver struct {
-	byFile     map[string]uint32
-	pkgByLang  map[langDirKey][]uint32
-	bySuffix   map[langSuffixKey][]uint32
-	byDirSuf   map[langSuffixKey][]uint32
+	byFile          map[string]uint32
+	pkgByLang       map[langDirKey][]uint32
+	bySuffix        map[langSuffixKey][]uint32
+	byDirSuf        map[langSuffixKey][]uint32
+	byPkgSym        map[langPkgSymKey][]uint32
 	goModules       []goModuleEntry
 	tsBaseURL       string
 	tsPaths         []tsPathRule
 	tsWorkspaces    map[string]tsWorkspacePkg // npm workspace pkg name -> package dir/entry
 	tsWorkspaceKeys []string                  // sorted longest-first for deterministic prefix resolution
 	rustCrates      map[string]string         // crate_name -> src dir (POSIX)
+	pySourceRoots   []string                  // Python import roots from pyproject.toml & __init__.py layout
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
@@ -76,6 +84,7 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		pkgByLang:    make(map[langDirKey][]uint32, len(files)),
 		bySuffix:     make(map[langSuffixKey][]uint32, len(files)*4),
 		byDirSuf:     make(map[langSuffixKey][]uint32, len(files)*2),
+		byPkgSym:     make(map[langPkgSymKey][]uint32, len(files)*2),
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
 		rustCrates:   make(map[string]string),
 	}
@@ -96,16 +105,30 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		r.pkgByLang[langDirKey{family: fam, dir: dir}] = append(r.pkgByLang[langDirKey{family: fam, dir: dir}], id)
 
 		noExt := strings.TrimSuffix(f.Path, path.Ext(f.Path))
-		indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id)
-		indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id)
+		indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id, 8)
+		indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id, 8)
 		if dir != "" {
-			indexPathSuffixes(r.byDirSuf, fam, strings.ToLower(dir), id)
+			indexPathSuffixes(r.byDirSuf, fam, strings.ToLower(dir), id, 64)
+			dirParts := strings.Split(strings.ToLower(dir), "/")
+			maxSegs := min(len(dirParts), 4)
+			for _, sym := range f.Symbols {
+				if !sym.Exported || sym.Name == "" || sym.ParentSym != "" {
+					continue
+				}
+				symLow := strings.ToLower(sym.Name)
+				for segs := 1; segs <= maxSegs; segs++ {
+					suf := strings.Join(dirParts[len(dirParts)-segs:], "/")
+					pk := langPkgSymKey{family: fam, dirSuf: suf, sym: symLow}
+					if len(r.byPkgSym[pk]) < 4 {
+						r.byPkgSym[pk] = append(r.byPkgSym[pk], id)
+					}
+				}
+			}
 		}
 	}
 
 	if repoRoot != "" {
 		r.goModules = discoverGoModules(repoRoot)
-		r.tsBaseURL, r.tsPaths = readTSConfigPaths(repoRoot)
 		r.tsWorkspaces = discoverJSWorkspaces(repoRoot)
 		for k := range r.tsWorkspaces {
 			r.tsWorkspaceKeys = append(r.tsWorkspaceKeys, k)
@@ -116,12 +139,14 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 			}
 			return cmp.Compare(a, b)
 		})
+		r.tsBaseURL, r.tsPaths = readTSConfigPaths(repoRoot, r.tsWorkspaces)
 		r.rustCrates = discoverRustCrates(repoRoot)
 	}
+	r.pySourceRoots = discoverPythonSourceRoots(repoRoot, byFile)
 	return r
 }
 
-func indexPathSuffixes(m map[langSuffixKey][]uint32, fam, slashPath string, id uint32) {
+func indexPathSuffixes(m map[langSuffixKey][]uint32, fam, slashPath string, id uint32, maxCap int) {
 	parts := strings.Split(slashPath, "/")
 	maxSegs := min(len(parts), 5)
 	for segs := 1; segs <= maxSegs; segs++ {
@@ -130,7 +155,7 @@ func indexPathSuffixes(m map[langSuffixKey][]uint32, fam, slashPath string, id u
 			continue
 		}
 		k := langSuffixKey{family: fam, suffix: suf}
-		if len(m[k]) < 8 {
+		if len(m[k]) < maxCap {
 			m[k] = append(m[k], id)
 		}
 	}
@@ -410,7 +435,11 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 			continue
 		}
 		clean := strings.ReplaceAll(tok, ".", "/")
-		for _, prefix := range []string{"", "src/"} {
+		roots := r.pySourceRoots
+		if len(roots) == 0 {
+			roots = []string{"", "src/"}
+		}
+		for _, prefix := range roots {
 			if len(importedNames) > 0 {
 				matchedSub := false
 				for _, nm := range importedNames {
@@ -489,6 +518,21 @@ func (r *depResolver) resolveRust(fromFile, target string) ([]uint32, bool) {
 	}
 
 	switch segs[0] {
+	case "mod":
+		// External Rust `mod foo;` declaration resolves relative to the declaring file's module directory.
+		if len(segs) >= 2 {
+			modName := segs[1]
+			baseDir := path.Dir(fromFile)
+			baseFile := path.Base(fromFile)
+			if baseFile != "lib.rs" && baseFile != "main.rs" && baseFile != "mod.rs" {
+				stem := strings.TrimSuffix(baseFile, ".rs")
+				if ids, ok := tryRustPaths(path.Join(baseDir, stem), []string{modName}); ok {
+					return ids, true
+				}
+			}
+			return tryRustPaths(baseDir, []string{modName})
+		}
+		return nil, false
 	case "crate":
 		srcRoot := findNearestRustSrcDir(fromFile)
 		return tryRustPaths(srcRoot, segs[1:])
@@ -548,8 +592,20 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		return nil, model.ConfAST
 	}
 
-	// Only match full or >=2-segment suffixes within the SAME language family!
+	// Exact (family, pkgDirSuffix, symbolName) match for Java/C#/Kotlin packages of ANY size (>6 files!)
 	parts := strings.Split(slash, "/")
+	if len(parts) >= 2 && !hasFileExtension(slash) {
+		symLow := parts[len(parts)-1]
+		pkgParts := parts[:len(parts)-1]
+		for start := 0; start < len(pkgParts); start++ {
+			dirSuf := strings.Join(pkgParts[start:], "/")
+			if ids := r.byPkgSym[langPkgSymKey{family: fam, dirSuf: dirSuf, sym: symLow}]; len(ids) > 0 && len(ids) <= 4 {
+				return ids, model.ConfAST
+			}
+		}
+	}
+
+	// Only match full or >=2-segment suffixes within the SAME language family!
 	for start := 0; start < len(parts); start++ {
 		sub := strings.Join(parts[start:], "/")
 		if len(parts)-start < 2 && !hasFileExtension(sub) {
@@ -558,7 +614,7 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 4 {
 			return ids, model.ConfAST
 		}
-		if ids := r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 6 {
+		if ids := r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 64 {
 			return ids, model.ConfAST
 		}
 	}
@@ -592,156 +648,4 @@ func findNearestRustSrcDir(relFile string) string {
 		}
 	}
 	return "src"
-}
-
-// HistoricalOverlayBuilder caches manifest/path resolution once so rule backtesting can
-// evaluate historical commits against each commit's ACTUAL parsed imports (not HEAD's graph!).
-type HistoricalOverlayBuilder struct {
-	base     *Graph
-	resolver *depResolver
-}
-
-// NewHistoricalOverlayBuilder prepares a reusable overlay builder from a base Graph.
-func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Parser) *HistoricalOverlayBuilder {
-	if base == nil {
-		base = &Graph{
-			SchemaVersion: model.CacheSchemaVersion,
-			byCanonical:   make(map[string]uint32),
-			byFile:        make(map[string]uint32),
-		}
-	}
-	stubs := make([]*astcore.FileFacts, 0, len(base.byFile))
-	for fp := range base.byFile {
-		lang := astcore.LangGo
-		if parser != nil {
-			if l, ok := parser.Supports(fp); ok {
-				lang = l
-			}
-		}
-		stubs = append(stubs, &astcore.FileFacts{Path: fp, Lang: lang})
-	}
-	return &HistoricalOverlayBuilder{
-		base:     base,
-		resolver: newDepResolver(repoRoot, stubs, base.byFile),
-	}
-}
-
-// Overlay returns a lightweight Graph copy where files in overrides replace their outgoing
-// EdgeImports with imports resolved from each file's historical FileFacts.
-func (hb *HistoricalOverlayBuilder) Overlay(overrides []*astcore.FileFacts) *Graph {
-	return hb.OverlayWithDeletes(overrides, nil)
-}
-
-// OverlayWithDeletes replaces outgoing EdgeImports for overridden files AND strips outgoing
-// EdgeImports for files deleted in the historical commit so HEAD edges never cause false hits.
-func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.FileFacts, deletedPaths []string) *Graph {
-	if hb == nil || hb.base == nil || (len(overrides) == 0 && len(deletedPaths) == 0) {
-		if hb != nil {
-			return hb.base
-		}
-		return nil
-	}
-	g := &Graph{
-		SchemaVersion: hb.base.SchemaVersion,
-		ModulePath:    hb.base.ModulePath,
-		Nodes:         slices.Clone(hb.base.Nodes),
-		byCanonical:   make(map[string]uint32, len(hb.base.byCanonical)+len(overrides)*2),
-		byFile:        make(map[string]uint32, len(hb.base.byFile)+len(overrides)*2),
-	}
-	for k, v := range hb.base.byCanonical {
-		g.byCanonical[k] = v
-	}
-	for k, v := range hb.base.byFile {
-		g.byFile[k] = v
-	}
-	ensureFileNode := func(fp string) uint32 {
-		if id, ok := g.byFile[fp]; ok {
-			return id
-		}
-		id := g.addNode(model.Node{
-			CanonicalID: "file:" + fp,
-			Kind:        model.NodeFile,
-			Name:        path.Base(fp),
-			File:        fp,
-			Domain:      InferDomain(fp),
-		})
-		g.byFile[fp] = id
-		return id
-	}
-
-	overrideFrom := make(map[uint32]bool, len(overrides)+len(deletedPaths))
-	for _, hf := range overrides {
-		if hf == nil {
-			continue
-		}
-		overrideFrom[ensureFileNode(hf.Path)] = true
-	}
-	for _, dp := range deletedPaths {
-		if id, ok := g.byFile[dp]; ok {
-			overrideFrom[id] = true
-		}
-	}
-
-	g.Edges = make([]model.Edge, 0, len(hb.base.Edges)+len(overrides)*4)
-	seen := make(map[edgeKey]bool, len(hb.base.Edges))
-	for _, e := range hb.base.Edges {
-		if e.Kind == model.EdgeImports && overrideFrom[e.From] {
-			continue
-		}
-		g.Edges = append(g.Edges, e)
-		seen[edgeKey{from: e.From, to: e.To, kind: e.Kind}] = true
-	}
-
-	for _, hf := range overrides {
-		if hf == nil {
-			continue
-		}
-		fromID := ensureFileNode(hf.Path)
-		for _, imp := range hf.Imports {
-			targets, conf := hb.resolver.resolve(hf.Path, hf.Lang, imp.Target)
-			if len(targets) == 0 {
-				if synth := hb.syntheticHistoricalTarget(hf.Path, hf.Lang, imp.Target); synth != "" {
-					targets = []uint32{ensureFileNode(synth)}
-					conf = model.ConfAST
-				}
-			}
-			for _, toID := range targets {
-				if toID == fromID {
-					continue
-				}
-				ek := edgeKey{from: fromID, to: toID, kind: model.EdgeImports}
-				if seen[ek] {
-					continue
-				}
-				seen[ek] = true
-				g.Edges = append(g.Edges, model.Edge{From: fromID, To: toID, Kind: model.EdgeImports, Confidence: conf})
-			}
-		}
-	}
-	g.buildCSR()
-	return g
-}
-
-func (hb *HistoricalOverlayBuilder) syntheticHistoricalTarget(fromFile string, lang astcore.Language, target string) string {
-	if target == "" {
-		return ""
-	}
-	if lang == astcore.LangGo {
-		for _, m := range hb.resolver.goModules {
-			if after, ok := strings.CutPrefix(target, m.modPath+"/"); ok {
-				relDir := after
-				if m.dir != "" {
-					relDir = path.Join(m.dir, after)
-				}
-				return path.Clean(relDir) + "/historical.go"
-			}
-		}
-	}
-	if strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") {
-		rel := path.Clean(path.Join(path.Dir(fromFile), target))
-		if !strings.HasPrefix(rel, "..") && rel != "." {
-			return rel
-		}
-	}
-	return ""
 }

@@ -27,8 +27,12 @@ var (
 	sqlTruncateTableRe = regexp.MustCompile(`(?i)^\s*truncate\s+(?:table\s+)?(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlDeleteFromRe    = regexp.MustCompile(`(?i)^\s*delete\s+from\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlUpdateSetRe     = regexp.MustCompile(`(?i)^\s*update\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+[\s\S]*?\bset\b`)
+	sqlCTEDeleteRe     = regexp.MustCompile(`(?i)^\s*with\s+[\s\S]+\)\s*delete\s+from\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlCTEUpdateRe     = regexp.MustCompile(`(?i)^\s*with\s+[\s\S]+\)\s*update\s+(?:only\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+[\s\S]*?\bset\b`)
 	sqlWhereClauseRe   = regexp.MustCompile(`(?i)\bwhere\b`)
 	sqlAlterColTypeRe  = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?[a-zA-Z0-9_."` + "`" + `]+\s+(?:set\s+data\s+)?type\b`)
+	sqlSetNotNullRe    = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+set\s+not\s+null\b`)
+	sqlCreateIdxPosRe  = regexp.MustCompile(`(?i)\bcreate\s+(?:unique\s+)?index\s+`)
 	sqlAddCheckRe      = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+[a-zA-Z0-9_."` + "`" + `]+\s+)?check\s*\(`)
 	sqlAddFKRe         = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+[a-zA-Z0-9_."` + "`" + `]+\s+)?foreign\s+key\b`)
 	sqlRenameActionRe  = regexp.MustCompile(`(?i)^rename\s+(?:to\s+|column\s+[a-zA-Z0-9_."` + "`" + `]+\s+to\s+)`)
@@ -152,7 +156,20 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 					File:     relPath,
 					Line:     st.startLine,
 					Message:  fmt.Sprintf("Unbounded SQL DELETE FROM %q without WHERE clause wipes entire table", tbl),
-					FixHint:  "Add an explicit WHERE predicate or waive with `// loup:allow` if a full-table delete is intentional.",
+					FixHint:  "Add an explicit WHERE predicate or waive with `-- loup:allow SQL_DESTRUCTIVE_DROP reason=\"...\"` if a full-table delete is intentional.",
+				})
+			}
+		} else if cdm := sqlCTEDeleteRe.FindStringSubmatch(st.text); len(cdm) >= 2 && !sqlWhereClauseRe.MatchString(st.text[strings.LastIndex(strings.ToLower(st.text), "delete"):]) {
+			tbl := cleanSQLIdent(cdm[1])
+			if !createdTables[tbl] {
+				findings = append(findings, model.Finding{
+					RuleID:   "SQL_DESTRUCTIVE_DROP",
+					Category: "prod-integrity",
+					Severity: sqlSev,
+					File:     relPath,
+					Line:     st.startLine,
+					Message:  fmt.Sprintf("Unbounded CTE SQL DELETE FROM %q without WHERE clause wipes entire table", tbl),
+					FixHint:  "Add an explicit WHERE predicate to the DELETE or waive with `-- loup:allow SQL_DESTRUCTIVE_DROP reason=\"...\"`.",
 				})
 			}
 		} else if um := sqlUpdateSetRe.FindStringSubmatch(st.text); len(um) >= 2 && !sqlWhereClauseRe.MatchString(st.text) {
@@ -166,6 +183,19 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 					Line:     st.startLine,
 					Message:  fmt.Sprintf("Unbounded SQL UPDATE %q SET without WHERE clause rewrites every row", tbl),
 					FixHint:  "Add an explicit WHERE predicate or batch backfill safely.",
+				})
+			}
+		} else if cum := sqlCTEUpdateRe.FindStringSubmatch(st.text); len(cum) >= 2 && !sqlWhereClauseRe.MatchString(st.text[strings.LastIndex(strings.ToLower(st.text), "update"):]) {
+			tbl := cleanSQLIdent(cum[1])
+			if !createdTables[tbl] {
+				findings = append(findings, model.Finding{
+					RuleID:   "SQL_DESTRUCTIVE_DROP",
+					Category: "prod-integrity",
+					Severity: sqlSev,
+					File:     relPath,
+					Line:     st.startLine,
+					Message:  fmt.Sprintf("Unbounded CTE SQL UPDATE %q SET without WHERE clause rewrites every row", tbl),
+					FixHint:  "Add an explicit WHERE predicate to the UPDATE or batch backfill safely.",
 				})
 			}
 		} else if am := sqlAlterTableRe.FindStringSubmatch(st.text); len(am) >= 3 {
@@ -204,6 +234,19 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 						})
 					}
 					// Postgres-only locking ALTER operations (strictly Advisory!)
+					if isPostgres && sqlSetNotNullRe.MatchString(act) {
+						isHeavyLockingAlter = true
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_LOCKING_INDEX",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("Postgres ALTER TABLE %q ALTER COLUMN ... SET NOT NULL scans entire table under ACCESS EXCLUSIVE lock", tbl),
+							FixHint:      "Add `CHECK (col IS NOT NULL) NOT VALID`, run `VALIDATE CONSTRAINT`, then `SET NOT NULL` (Postgres 12+ avoids full scan).",
+						})
+					}
 					if isPostgres && sqlAlterColTypeRe.MatchString(act) {
 						isHeavyLockingAlter = true
 						findings = append(findings, model.Finding{
@@ -302,6 +345,10 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 			if m := sqlCreateIndexRe.FindStringSubmatch(st.text); len(m) >= 2 {
 				tbl := cleanSQLIdent(m[1])
 				if !createdTables[tbl] && !strings.Contains(lowStmt, "concurrently") {
+					var fixEdit *model.TextEdit
+					if !inTx {
+						fixEdit = buildSQLConcurrentIndexFix(headNorm, st.startLine)
+					}
 					findings = append(findings, model.Finding{
 						RuleID:   "SQL_LOCKING_INDEX",
 						Category: "prod-integrity",
@@ -310,12 +357,46 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 						Line:     st.startLine,
 						Message:  fmt.Sprintf("CREATE INDEX on existing Postgres table %q without CONCURRENTLY blocks writes", tbl),
 						FixHint:  "Use CREATE INDEX CONCURRENTLY (note: requires running outside an explicit transaction block, e.g. `-- +goose NO TRANSACTION`).",
+						Fix:      fixEdit,
 					})
 				}
 			}
 		}
 	}
 	return findings
+}
+
+// buildSQLConcurrentIndexFix computes a safe byte-insertion edit turning `CREATE [UNIQUE] INDEX `
+// into `CREATE [UNIQUE] INDEX CONCURRENTLY ` on `startLine`.
+func buildSQLConcurrentIndexFix(headNorm string, startLine int) *model.TextEdit {
+	if startLine <= 0 {
+		return nil
+	}
+	lineStart := 0
+	curLine := 1
+	for curLine < startLine && lineStart < len(headNorm) {
+		nl := strings.IndexByte(headNorm[lineStart:], '\n')
+		if nl < 0 {
+			return nil
+		}
+		lineStart += nl + 1
+		curLine++
+	}
+	lineEnd := len(headNorm)
+	if nl := strings.IndexByte(headNorm[lineStart:], '\n'); nl >= 0 {
+		lineEnd = lineStart + nl
+	}
+	lineText := headNorm[lineStart:lineEnd]
+	loc := sqlCreateIdxPosRe.FindStringIndex(lineText)
+	if loc == nil {
+		return nil
+	}
+	insAt := lineStart + loc[1]
+	return &model.TextEdit{
+		StartByte:   insAt,
+		EndByte:     insAt,
+		Replacement: "CONCURRENTLY ",
+	}
 }
 
 // parseUpSQLStatements splits up-migration SQL into `;`-delimited statements with `--` comments,

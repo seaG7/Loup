@@ -66,7 +66,22 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 		}
 	}
 
-	agentFiles := []string{"AGENTS.md", "CLAUDE.md", ".cursorrules", ".github/copilot-instructions.md"}
+	agentFiles := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".github/copilot-instructions.md"}
+	for _, sub := range []struct {
+		dir string
+		ext string
+	}{
+		{".claude/rules", ".md"},
+		{".cursor/rules", ".mdc"},
+	} {
+		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(sub.dir))); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), sub.ext) {
+					agentFiles = append(agentFiles, sub.dir+"/"+e.Name())
+				}
+			}
+		}
+	}
 	for _, rel := range agentFiles {
 		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
 		if err != nil {

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/layout"
 	"github.com/seaG7/Loup/internal/model"
@@ -316,13 +317,33 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 				mark = "│  ⟳ "
 			}
 			deps := outMap[n.ID]
-			var line string
 			if len(deps) == 0 {
-				line = mark + n.Label
-			} else {
-				line = mark + n.Label + " ──▶ " + strings.Join(deps, ", ")
+				if !writeLine(mark + n.Label) {
+					truncated = true
+					break
+				}
+				continue
 			}
-			if !writeLine(line) {
+			// Wrap dependency lists cleanly on comma boundaries (NEVER truncate a target domain name mid-word!).
+			prefix := mark + n.Label + " ──▶ "
+			contIndent := "│      "
+			cur := prefix
+			for i, d := range deps {
+				sep := ""
+				if i > 0 {
+					sep = ", "
+				}
+				if len([]rune(cur+sep+d)) > 80 && cur != prefix && cur != contIndent {
+					if !writeLine(cur) {
+						truncated = true
+						break
+					}
+					cur = contIndent + d
+				} else {
+					cur += sep + d
+				}
+			}
+			if truncated || !writeLine(cur) {
 				truncated = true
 				break
 			}
@@ -348,16 +369,22 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 		}
 	}
 
-	// Real file-level drill-down when Scope targets a specific domain!
+	// Real file-level drill-down when Scope targets a specific domain (excluding tests, ranked by FileCentrality)!
 	if scope != "" && g != nil && !truncated {
 		normScope := strings.Trim(strings.TrimSpace(scope), "/")
 		var domainFiles []string
 		for _, n := range g.Nodes {
-			if n.Kind == model.NodeFile && (n.Domain == normScope || strings.HasPrefix(n.File, normScope+"/")) {
+			if n.Kind == model.NodeFile && !astcore.IsTestFile(n.File) && (n.Domain == normScope || strings.HasPrefix(n.File, normScope+"/")) {
 				domainFiles = append(domainFiles, n.File)
 			}
 		}
-		slices.Sort(domainFiles)
+		fileCent := g.FileCentrality()
+		slices.SortFunc(domainFiles, func(a, b string) int {
+			if c := cmp.Compare(fileCent[b], fileCent[a]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
 		if len(domainFiles) > 0 && linesUsed < maxLines-3 {
 			writeLine(fmt.Sprintf("  [files in %s (%d)]:", normScope, len(domainFiles)))
 			for i, fp := range domainFiles {

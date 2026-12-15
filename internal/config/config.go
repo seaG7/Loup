@@ -23,8 +23,32 @@ type Config struct {
 	View      ViewConfig             `toml:"view"`
 	Analytics AnalyticsConfig        `toml:"analytics"`
 	Hooks     HooksConfig            `toml:"hooks"`
+	Adapters  []AdapterSpec          `toml:"adapters,omitempty"`
 	Scopes    map[string]ScopeConfig `toml:"scopes,omitempty"`
 	Domains   map[string]DomainMeta  `toml:"domains,omitempty"`
+	Search    SearchConfig           `toml:"-"` // SECURITY: strictly loaded from <cacheDir>/local.toml or LOUP_EMBED_* env vars, NEVER repo loup.toml!
+}
+
+// AdapterSpec configures an opt-in external linter/scanner integrated into Loup's Verification Control Plane.
+// SECURITY: Loaded strictly from BaseRef and executed ONLY when explicitly enabled via `--adapters` or `LOUP_ALLOW_ADAPTERS=1`.
+type AdapterSpec struct {
+	Name            string   `toml:"name"`
+	Format          string   `toml:"format"`                     // auto | sarif | gitleaks | trufflehog | squawk | oasdiff | biome | ast-grep
+	Command         []string `toml:"command"`                    // bare allowlisted binary + flags (no interpreters, no paths, no mutating flags)
+	FilesArg        string   `toml:"files_arg,omitempty"`        // "" | "append" (appends "--" + matching changed files)
+	Scope           []string `toml:"scope,omitempty"`            // optional glob filter for changed files
+	Supersedes      []string `toml:"supersedes,omitempty"`       // built-in Loup rule IDs cleanly suppressed ONLY when adapter runs & parses cleanly
+	Domain          string   `toml:"domain,omitempty"`           // canonical dedup domain: secret | sql | openapi | sast | lint
+	TimeoutSec      int      `toml:"timeout_sec,omitempty"`      // default 30, max 300
+	Optional        bool     `toml:"optional,omitempty"`         // true => missing binary emits AdvisoryOnly ADAPTER_SKIPPED instead of Blocker
+	PromoteWarnings bool     `toml:"promote_warnings,omitempty"` // default false: warnings stay AdvisoryOnly so strict stage never surprise-blocks
+}
+
+// SearchConfig holds local-only opt-in semantic embedding settings (NEVER parsed from repo-committed loup.toml!).
+type SearchConfig struct {
+	EmbedURL       string `toml:"embed_url,omitempty"`
+	EmbedModel     string `toml:"embed_model,omitempty"`
+	EmbedTimeoutMs int    `toml:"embed_timeout_ms,omitempty"`
 }
 
 type GitConfig struct {
@@ -52,8 +76,10 @@ type VerifyConfig struct {
 	ZeroWaiversOnRelease bool     `toml:"zero_waivers_on_release,omitempty"` // opt-in reject inline waivers on Stage 3 tags
 	PhantomPackageCheck  bool     `toml:"phantom_package_check"`
 	DisabledRules        []string `toml:"disabled_rules"`
-	SQLDialect           string   `toml:"sql_dialect,omitempty"` // "" | "postgres" | "mysql" | "sqlite"
-	MutateCmd            string   `toml:"mutate_cmd,omitempty"`  // Optional custom test runner command for --mutate
+	SQLDialect           string   `toml:"sql_dialect,omitempty"`           // "" | "postgres" | "mysql" | "sqlite"
+	MutateCmd            string   `toml:"mutate_cmd,omitempty"`            // Optional custom test runner command for --mutate
+	ProtectLinterConfigs *bool    `toml:"protect_linter_configs,omitempty"` // default true: diff-aware anti-tampering on linter/CI configs
+	ProtectedConfigs     []string `toml:"protected_configs,omitempty"`     // optional additional repo-relative linter/CI config globs to protect
 }
 
 type ViewConfig struct {
@@ -68,9 +94,10 @@ type AnalyticsConfig struct {
 }
 
 type HooksConfig struct {
-	AutoWrap      bool `toml:"auto_wrap"`                 // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
-	AutoWrapAllow bool `toml:"auto_wrap_allow,omitempty"` // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
-	JITContext    bool `toml:"jit_context"`               // Silent-by-default PreToolUse additionalContext injection when KB notes/rules match
+	Profile       string `toml:"profile,omitempty"`         // minimal | standard | full (default minimal for loup init)
+	AutoWrap      bool   `toml:"auto_wrap"`                 // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
+	AutoWrapAllow bool   `toml:"auto_wrap_allow,omitempty"` // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
+	JITContext    bool   `toml:"jit_context"`               // Silent-by-default PreToolUse additionalContext injection when KB notes/rules match
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.
@@ -185,8 +212,15 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("LOUP_OFFLINE")); v == "1" || strings.EqualFold(v, "true") {
 		cfg.Offline = true
 	}
+	if u := strings.TrimSpace(os.Getenv("LOUP_EMBED_URL")); u != "" {
+		cfg.Search.EmbedURL = u
+	}
+	if m := strings.TrimSpace(os.Getenv("LOUP_EMBED_MODEL")); m != "" {
+		cfg.Search.EmbedModel = m
+	}
 	if cfg.Offline {
 		cfg.Verify.PhantomPackageCheck = false
+		cfg.Search.EmbedURL = ""
 	}
 }
 
@@ -306,9 +340,11 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 			Enabled *bool `toml:"enabled"`
 		} `toml:"analytics"`
 		Hooks struct {
-			AutoWrap   *bool `toml:"auto_wrap"`
-			JITContext *bool `toml:"jit_context"`
+			Profile    string `toml:"profile"`
+			AutoWrap   *bool  `toml:"auto_wrap"`
+			JITContext *bool  `toml:"jit_context"`
 		} `toml:"hooks"`
+		Search  SearchConfig          `toml:"search"`
 		Domains map[string]DomainMeta `toml:"domains"`
 	}
 	if toml.Unmarshal(raw, &local) != nil {
@@ -326,11 +362,25 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if local.Analytics.Enabled != nil {
 		cfg.Analytics.Enabled = *local.Analytics.Enabled
 	}
+	if local.Hooks.Profile == "minimal" || local.Hooks.Profile == "standard" || local.Hooks.Profile == "full" {
+		cfg.Hooks.Profile = local.Hooks.Profile
+	}
 	if local.Hooks.AutoWrap != nil {
 		cfg.Hooks.AutoWrap = *local.Hooks.AutoWrap
 	}
 	if local.Hooks.JITContext != nil {
 		cfg.Hooks.JITContext = *local.Hooks.JITContext
+	}
+	if !cfg.Offline {
+		if cfg.Search.EmbedURL == "" && strings.TrimSpace(local.Search.EmbedURL) != "" {
+			cfg.Search.EmbedURL = strings.TrimSpace(local.Search.EmbedURL)
+		}
+		if cfg.Search.EmbedModel == "" && strings.TrimSpace(local.Search.EmbedModel) != "" {
+			cfg.Search.EmbedModel = strings.TrimSpace(local.Search.EmbedModel)
+		}
+		if cfg.Search.EmbedTimeoutMs == 0 && local.Search.EmbedTimeoutMs > 0 {
+			cfg.Search.EmbedTimeoutMs = local.Search.EmbedTimeoutMs
+		}
 	}
 	if len(local.Domains) > 0 {
 		if cfg.Domains == nil {

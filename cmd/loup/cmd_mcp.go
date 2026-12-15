@@ -80,13 +80,16 @@ type mcpSnapshot struct {
 	activeRules    []model.RuleSpec
 	memRecords     []model.MemoryRecord
 	searchIdx      *docindex.CodeSearchIndex
+	docSearchIdx   *docindex.DocSearchIndex
 }
 
 // mcpSessionCache holds a warm copy-on-write repo snapshot with incremental re-parse on <=15 dirty edits (<10ms).
 type mcpSessionCache struct {
 	mu               sync.Mutex
+	buildMu          sync.Mutex // singleflight gate: prevents thundering-herd index rebuilds under concurrent tool calls
 	snap             *mcpSnapshot
 	allowMemoryWrite bool
+	astRebuildCount  int // tracks full code AST/graph rebuilds (0 on pure .md/.mdc/memory edits!)
 }
 
 // cmdMCP runs Loup's zero-daemon, 6-tool stdio Micro-MCP server (<=850 tokens total schema).
@@ -239,17 +242,78 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 		return prev, nil
 	}
 
+	// Singleflight serialize snapshot refresh so concurrent MCP calls share 1 build instead of N!
+	c.buildMu.Lock()
+	defer c.buildMu.Unlock()
+
+	c.mu.Lock()
+	prev = c.snap
+	c.mu.Unlock()
+	if dirtyErr == nil && prev != nil && prev.repoRoot == repo.TopLevel && prev.headSHA == headSHA && prev.dirtySig == dirtySig && prev.g != nil {
+		return prev, nil
+	}
+
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	specHash := astcore.ParserSpecHash(parser)
 
-	// Incremental Copy-on-Write fast path: if HEAD & parser spec are unchanged and <=15 files changed stat,
-	// re-parse ONLY the changed files and rebuild the lightweight in-memory CSR graph (<10ms)!
+	// Incremental Copy-on-Write fast paths:
+	// 1. Docs/Memory-only edits (.md, .mdc, .loup/memory.jsonl/.md): refresh ONLY docs + memories (0 AST/graph rebuild!).
+	// 2. <=15 code file edits: re-parse ONLY changed code files and rebuild lightweight in-memory CSR graph (<10ms).
 	if dirtyErr == nil && prev != nil && prev.repoRoot == repo.TopLevel && prev.headSHA == headSHA && prev.parserSpecHash == specHash && prev.g != nil {
 		changed := diffStatMaps(prev.statByPath, curStats)
+		if len(changed) > 0 && allDocOrMemoryChanges(changed) {
+			workingSet := make(map[string]bool, len(prev.workingFiles)+len(changed))
+			for _, wf := range prev.workingFiles {
+				workingSet[wf] = true
+			}
+			for _, rel := range changed {
+				if st, ok := curStats[rel]; ok && st.Missing {
+					delete(workingSet, rel)
+				} else {
+					workingSet[rel] = true
+				}
+			}
+			nextWorking := make([]string, 0, len(workingSet))
+			for wf := range workingSet {
+				nextWorking = append(nextWorking, wf)
+			}
+			slices.Sort(nextWorking)
+			notes, sections := indexDocs(ctx, repo, cfg, nextWorking)
+			memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+			var nextSearch *docindex.CodeSearchIndex
+			if prev.searchIdx != nil {
+				copied := *prev.searchIdx
+				copied.Memories = memRecs
+				nextSearch = &copied
+			}
+			nextSnap := &mcpSnapshot{
+				repo:           repo,
+				cfg:            cfg,
+				repoRoot:       repo.TopLevel,
+				headSHA:        headSHA,
+				dirtySig:       dirtySig,
+				parserSpecHash: specHash,
+				statByPath:     curStats,
+				filesByPath:    prev.filesByPath,
+				files:          prev.files,
+				g:              prev.g,
+				workingFiles:   nextWorking,
+				notes:          notes,
+				sections:       sections,
+				activeRules:    prev.activeRules,
+				memRecords:     memRecs,
+				searchIdx:      nextSearch,
+				docSearchIdx:   docindex.BuildDocSearchIndex(notes, sections),
+			}
+			c.mu.Lock()
+			c.snap = nextSnap
+			c.mu.Unlock()
+			return nextSnap, nil
+		}
 		if len(changed) > 0 && len(changed) <= 15 {
 			canPatch := true
 			for _, p := range changed {
-				if p == "loup.toml" || strings.HasPrefix(p, ".loup/languages/") || strings.HasPrefix(p, "docs/") || strings.HasSuffix(strings.ToLower(p), ".md") {
+				if p == "loup.toml" || strings.HasPrefix(p, ".loup/languages/") || isDocOrMemoryPath(p) {
 					canPatch = false
 					break
 				}
@@ -268,6 +332,8 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 					for _, wf := range prev.workingFiles {
 						workingSet[wf] = true
 					}
+					var updatedFacts []*astcore.FileFacts
+					var deletedPaths []string
 					for _, rel := range changed {
 						st, hasCur := curStats[rel]
 						// Deleted tracked OR deleted untracked file: verify via os.OpenRoot and remove cleanly!
@@ -275,6 +341,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 						if (hasCur && st.Missing) || os.IsNotExist(statErr) {
 							delete(nextByPath, rel)
 							delete(workingSet, rel)
+							deletedPaths = append(deletedPaths, rel)
 							continue
 						}
 						if statErr != nil || info.IsDir() || info.Size() > 4*1024*1024 {
@@ -287,6 +354,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 						if raw, rErr := root.ReadFile(rel); rErr == nil {
 							if ff, pErr := parser.ParseFile(rel, gitrepo.NormalizeLF(raw)); pErr == nil && ff != nil {
 								nextByPath[rel] = ff
+								updatedFacts = append(updatedFacts, ff)
 							}
 						}
 					}
@@ -304,7 +372,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 					nextGraph.AttachDocs(prev.sections, prev.notes)
 					activeRules, _ := rules.LoadDir(repo.TopLevel)
 					memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-					searchIdx := loadRepoSearchIndex(repo, nextFiles, memRecs)
+					searchIdx := docindex.PatchCodeSearchIndex(prev.searchIdx, repo.TopLevel, updatedFacts, deletedPaths, memRecs)
 
 					nextSnap := &mcpSnapshot{
 						repo:           repo,
@@ -323,6 +391,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 						activeRules:    activeRules,
 						memRecords:     memRecs,
 						searchIdx:      searchIdx,
+						docSearchIdx:   prev.docSearchIdx,
 					}
 					c.mu.Lock()
 					c.snap = nextSnap
@@ -334,6 +403,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 	}
 
 	// Full cold/refresh load (immutable snapshot swap under lock)
+	c.astRebuildCount++
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	if g != nil {
@@ -366,6 +436,7 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 		activeRules:    activeRules,
 		memRecords:     memRecs,
 		searchIdx:      searchIdx,
+		docSearchIdx:   docindex.BuildDocSearchIndex(notes, sections),
 	}
 	if dirtyErr == nil {
 		c.mu.Lock()
@@ -373,6 +444,24 @@ func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error)
 		c.mu.Unlock()
 	}
 	return nextSnap, nil
+}
+
+func isDocOrMemoryPath(p string) bool {
+	l := strings.ToLower(filepath.ToSlash(p))
+	return strings.HasSuffix(l, ".md") || strings.HasSuffix(l, ".mdc") ||
+		l == docindex.MemoryJSONLRelPath || l == docindex.MemoryMDRelPath
+}
+
+func allDocOrMemoryChanges(paths []string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		if !isDocOrMemoryPath(p) {
+			return false
+		}
+	}
+	return true
 }
 
 func buildDirtyStatSigWithMap(repoRoot string, dirty map[string]bool) (string, map[string]mcpFileStat) {
@@ -481,7 +570,7 @@ func handleMCPRequest(ctx context.Context, req mcpRequest, cache *mcpSessionCach
 		return mcpResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": mcpToolSchemas()},
+			Result:  map[string]any{"tools": mcpToolSchemas(cache.allowMemoryWrite)},
 		}
 	case "resources/list":
 		return mcpResponse{
@@ -530,10 +619,23 @@ func handleMCPResourceRead(ctx context.Context, id json.RawMessage, rawParams js
 	case "loup://handoff":
 		parser := astcore.NewParserWithRepo(snap.repoRoot)
 		_, _, note, handoff, ok := buildDiffContextBundle(ctx, snap.repo, snap.cfg, parser, snap.files, snap.g, "")
-		if !ok {
+		curBranch := snap.repo.CurrentBranch(ctx)
+		savedNotes := readBoundedSessionHandoff(snap.repo.CacheDir(), curBranch, 5)
+		if !ok && len(savedNotes) == 0 {
 			text = "No active branch diff or uncommitted changes."
 		} else {
-			text = "[Scope] " + note + "\n" + strings.Join(handoff, "\n")
+			var parts []string
+			if ok {
+				parts = append(parts, "[Scope] "+note)
+				parts = append(parts, handoff...)
+			}
+			if len(savedNotes) > 0 {
+				parts = append(parts, "[Saved Session Handoff Notes]")
+				for _, sn := range savedNotes {
+					parts = append(parts, "- "+sn)
+				}
+			}
+			text = strings.Join(parts, "\n")
 		}
 	default:
 		return mcpResponse{JSONRPC: "2.0", ID: id, Error: &mcpError{Code: -32602, Message: "unknown resource URI: " + p.URI}}
@@ -561,7 +663,7 @@ func truncateUTF8Safe(s string, maxBytes int) string {
 var mcpHandoffMu sync.Mutex
 
 // appendBoundedSessionHandoff serializes ephemeral handoff writes and bounds session-state.jsonl to the last 50 entries.
-func appendBoundedSessionHandoff(cacheDir, note string) error {
+func appendBoundedSessionHandoff(cacheDir, branch, note string) error {
 	mcpHandoffMu.Lock()
 	defer mcpHandoffMu.Unlock()
 
@@ -578,9 +680,10 @@ func appendBoundedSessionHandoff(cacheDir, note string) error {
 		}
 	}
 	entry, err := json.Marshal(map[string]string{
-		"ts":   time.Now().UTC().Format(time.RFC3339),
-		"kind": "handoff",
-		"text": note,
+		"ts":     time.Now().UTC().Format(time.RFC3339),
+		"branch": branch,
+		"kind":   "handoff",
+		"text":   note,
 	})
 	if err != nil {
 		return err
@@ -600,4 +703,38 @@ func appendBoundedSessionHandoff(cacheDir, note string) error {
 		return err
 	}
 	return nil
+}
+
+// readBoundedSessionHandoff reads the latest `limit` ephemeral handoff notes from `<cacheDir>/session-state.jsonl`
+// matching `branch` (or entries without a branch stamp for backwards compatibility).
+func readBoundedSessionHandoff(cacheDir, branch string, limit int) []string {
+	if cacheDir == "" || limit <= 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, "session-state.jsonl"))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var all []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		var rec struct {
+			Branch string `json:"branch"`
+			Text   string `json:"text"`
+		}
+		if json.Unmarshal([]byte(t), &rec) != nil || strings.TrimSpace(rec.Text) == "" {
+			continue
+		}
+		if branch != "" && rec.Branch != "" && rec.Branch != branch {
+			continue
+		}
+		all = append(all, rec.Text)
+	}
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	return all
 }

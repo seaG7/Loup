@@ -6,13 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 )
 
@@ -25,174 +22,6 @@ const (
 )
 
 var tsStrictTrueRe = regexp.MustCompile(`"strict"\s*:\s*true\b`)
-
-// DoctorItem is one factual Day-0 harness readiness observation (PASS | GAP | RISK).
-type DoctorItem struct {
-	Status  string `json:"status"` // PASS | GAP | RISK
-	Check   string `json:"check"`
-	Message string `json:"message"`
-}
-
-// RunDoctor executes a strictly read-only Day-0 Harness & Context Readiness audit (zero disk writes).
-func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) []DoctorItem {
-	var items []DoctorItem
-
-	// 1. Lockfile presence (universal across Go, JS/TS, Python, Rust, Java, .NET, PHP, Ruby, Swift, Dart, Elixir)
-	hasLockfile := anyFileExists(repoRoot,
-		"go.sum", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb",
-		"uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock",
-		"gradle.lockfile", "packages.lock.json", "composer.lock", "Gemfile.lock",
-		"Package.resolved", "pubspec.lock", "mix.lock", "flake.lock",
-	)
-	if hasLockfile {
-		items = append(items, DoctorItem{Status: "PASS", Check: "lockfile", Message: "Deterministic dependency lockfile detected"})
-	} else {
-		items = append(items, DoctorItem{Status: "GAP", Check: "lockfile", Message: "No dependency lockfile found (go.sum/pnpm-lock.yaml/uv.lock/Cargo.lock/composer.lock/Gemfile.lock/etc.)"})
-	}
-
-	// 2. CI workflow presence
-	hasCI := dirHasFiles(filepath.Join(repoRoot, ".github", "workflows")) || fileExists(filepath.Join(repoRoot, ".gitlab-ci.yml"))
-	if hasCI {
-		items = append(items, DoctorItem{Status: "PASS", Check: "ci_config", Message: "CI pipeline configuration detected"})
-	} else {
-		items = append(items, DoctorItem{Status: "GAP", Check: "ci_config", Message: "No GitHub Actions or GitLab CI pipeline found"})
-	}
-
-	// 3. TypeScript strict mode check (string-aware JSONC comment stripping so "@/*" never eats "strict": true!)
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, "tsconfig.json")); err == nil {
-		stripped := stripJSONCComments(string(raw))
-		if tsStrictTrueRe.MatchString(stripped) {
-			items = append(items, DoctorItem{Status: "PASS", Check: "ts_strict", Message: "TypeScript strict mode enabled"})
-		} else {
-			items = append(items, DoctorItem{Status: "GAP", Check: "ts_strict", Message: "tsconfig.json does not enable strict mode (weak static backpressure for AI)"})
-		}
-	}
-
-	// 4. Context Hygiene: check root AI instruction size against startup_token_budget
-	budget := cmp.Or(cfg.Docs.StartupTokenBudget, 600)
-	for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, doc)); err == nil {
-			toks := max(1, len(raw)/4)
-			if toks > budget {
-				items = append(items, DoctorItem{
-					Status:  "RISK",
-					Check:   "context_budget",
-					Message: fmt.Sprintf("%s is ~%d tokens (exceeds %d token startup budget — risk of Context Rot)", doc, toks, budget),
-				})
-			} else {
-				items = append(items, DoctorItem{
-					Status:  "PASS",
-					Check:   "context_budget",
-					Message: fmt.Sprintf("%s is ~%d tokens (within %d token budget)", doc, toks, budget),
-				})
-			}
-		}
-	}
-
-	// 5. Monster Context-Toxic source files (>800 LOC), sorted descending by LOC!
-	type bigFile struct {
-		path string
-		loc  int
-	}
-	var oversized []bigFile
-	for _, f := range files {
-		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) {
-			oversized = append(oversized, bigFile{path: f.Path, loc: f.LineCount})
-		}
-	}
-	slices.SortFunc(oversized, func(a, b bigFile) int {
-		if c := cmp.Compare(b.loc, a.loc); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.path, b.path)
-	})
-	if len(oversized) > 0 {
-		limit := min(len(oversized), 5)
-		labels := make([]string, limit)
-		for i := range limit {
-			labels[i] = fmt.Sprintf("%s (%d LOC)", oversized[i].path, oversized[i].loc)
-		}
-		items = append(items, DoctorItem{
-			Status:  "RISK",
-			Check:   "oversized_files",
-			Message: fmt.Sprintf("%d source file(s) exceed 800 LOC (high context cost for AI): %s", len(oversized), strings.Join(labels, ", ")),
-		})
-	} else {
-		items = append(items, DoctorItem{Status: "PASS", Check: "oversized_files", Message: "No oversized (>800 LOC) source files detected"})
-	}
-
-	// 6. Native AI agent hooks & PATH readiness (especially important on Windows GUI launchers!)
-	installedHooks, missingHooks := inspectAgentHooks(repoRoot)
-	_, onPathErr := exec.LookPath("loup")
-	if len(installedHooks) > 0 {
-		if onPathErr != nil {
-			items = append(items, DoctorItem{
-				Status:  "RISK",
-				Check:   "agent_hooks",
-				Message: fmt.Sprintf("Loup hooks configured for [%s], but `loup` binary was not found on PATH (hooks will fail-open)", strings.Join(installedHooks, ", ")),
-			})
-		} else {
-			items = append(items, DoctorItem{
-				Status:  "PASS",
-				Check:   "agent_hooks",
-				Message: fmt.Sprintf("Native Loup hooks installed for [%s] and `loup` is resolvable on PATH", strings.Join(installedHooks, ", ")),
-			})
-		}
-	}
-	if len(missingHooks) > 0 {
-		items = append(items, DoctorItem{
-			Status:  "GAP",
-			Check:   "agent_hooks",
-			Message: fmt.Sprintf("Agent config dir(s) detected [%s] without Loup hooks — run `loup hook install --agent all`", strings.Join(missingHooks, ", ")),
-		})
-	}
-
-	return items
-}
-
-// DetectAgentDirs returns AI agent dialects whose project config directories exist in repoRoot.
-func DetectAgentDirs(repoRoot string) []string {
-	candidates := []struct {
-		agent string
-		dir   string
-	}{
-		{"claude", ".claude"},
-		{"codex", ".codex"},
-		{"cursor", ".cursor"},
-		{"opencode", ".opencode"},
-	}
-	var found []string
-	for _, c := range candidates {
-		if info, err := os.Stat(filepath.Join(repoRoot, c.dir)); err == nil && info.IsDir() {
-			found = append(found, c.agent)
-		}
-	}
-	return found
-}
-
-func inspectAgentHooks(repoRoot string) (installed, missing []string) {
-	checks := []struct {
-		agent string
-		dir   string
-		file  string
-	}{
-		{"claude", ".claude", ".claude/settings.json"},
-		{"codex", ".codex", ".codex/hooks.json"},
-		{"cursor", ".cursor", ".cursor/hooks.json"},
-		{"opencode", ".opencode", ".opencode/plugins/loup-hook.js"},
-	}
-	for _, c := range checks {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(c.file)))
-		if err == nil && strings.Contains(string(raw), "loup hook") || (err == nil && c.agent == "opencode" && strings.Contains(string(raw), "LoupPlugin")) {
-			installed = append(installed, c.agent)
-			continue
-		}
-		if info, sErr := os.Stat(filepath.Join(repoRoot, c.dir)); sErr == nil && info.IsDir() {
-			missing = append(missing, c.agent)
-		}
-	}
-	return installed, missing
-}
 
 // InitOptions configures non-destructive `loup init`.
 type InitOptions struct {
@@ -742,7 +571,7 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - uses: seaG7/Loup/action@main
+      - uses: seaG7/Loup/action@v0.3
         with:
           args: "ci"
 `
