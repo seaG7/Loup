@@ -83,9 +83,31 @@ export function ProfileCard() {
 	rawByPath := map[string][]byte{"app/profile.tsx": cleanTSX}
 	cstByPath := map[string]*astcore.ParsedCST{"app/profile.tsx": cst}
 
-	uiMech := verify.CheckUIMechanics(rawByPath, added, prof)
+	uiMech := verify.CheckUIMechanics(rawByPath, added, cstByPath, prof)
 	if len(uiMech) != 0 {
 		t.Fatalf("expected 0 Layer 2 UI findings on clean Next.js/shadcn UI, got %+v", uiMech)
+	}
+	// Multi-line Prettier JSX: `outline-none` on line N, `focus-visible:ring-2` on line N+1 MUST yield 0 FP!
+	prettierJSX := []byte(`export function Btn() {
+  return (
+    <button
+      className="outline-none
+        focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      Submit
+    </button>
+  )
+}
+`)
+	cstPrettier := astcore.ParseCST("app/btn.tsx", prettierJSX)
+	defer cstPrettier.Release()
+	if pm := verify.CheckUIMechanics(
+		map[string][]byte{"app/btn.tsx": prettierJSX},
+		map[string]map[int]string{"app/btn.tsx": splitAddedMap(string(prettierJSX))},
+		map[string]*astcore.ParsedCST{"app/btn.tsx": cstPrettier},
+		prof,
+	); len(pm) != 0 {
+		t.Fatalf("expected 0 FP on multi-line Prettier JSX outline-none + focus-visible, got %+v", pm)
 	}
 	drift := verify.CheckDesignTokenDrift(rawByPath, added, cstByPath, prof)
 	if len(drift) != 0 {

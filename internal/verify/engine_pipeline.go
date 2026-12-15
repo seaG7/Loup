@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -17,19 +19,55 @@ import (
 
 var textLineAllowRe = regexp.MustCompile(`(?i)(?://|#|--)\s*loup:allow\s+([A-Za-z0-9_:-]+)\s*(?:reason\s*=\s*"([^"]+)"|reason\s*=\s*'([^']+)'|reason\s*=\s*(\S+)|:\s*(.+))`)
 
-// parseChangedCSTs parses each changed source file ONCE via Layer-2 astcore's pooled gotreesitter parser.
+// parseChangedCSTs parses each changed source file ONCE in parallel via Layer-2 astcore's pooled
+// gotreesitter parser (bounded min(4, NumCPU) worker pool writing to a pre-allocated slice).
 // Callers MUST invoke releaseCSTMap via defer so every tree is cleanly returned.
 func parseChangedCSTs(headRawByPath map[string][]byte) map[string]*astcore.ParsedCST {
 	if len(headRawByPath) == 0 {
 		return nil
 	}
-	out := make(map[string]*astcore.ParsedCST, len(headRawByPath))
+	type cstJob struct {
+		rel string
+		raw []byte
+	}
+	jobs := make([]cstJob, 0, len(headRawByPath))
 	for rel, raw := range headRawByPath {
 		if len(raw) == 0 || len(raw) > 2*1024*1024 {
 			continue
 		}
-		if cst := astcore.ParseCST(rel, raw); cst != nil {
-			out[filepath.ToSlash(rel)] = cst
+		jobs = append(jobs, cstJob{rel: rel, raw: raw})
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	parsed := make([]*astcore.ParsedCST, len(jobs))
+	workers := min(4, max(1, runtime.NumCPU()), len(jobs))
+	if workers <= 1 {
+		for i, j := range jobs {
+			parsed[i] = astcore.ParseCST(j.rel, j.raw)
+		}
+	} else {
+		ch := make(chan int, len(jobs))
+		for i := range jobs {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					parsed[i] = astcore.ParseCST(jobs[i].rel, jobs[i].raw)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	out := make(map[string]*astcore.ParsedCST, len(jobs))
+	for i, cst := range parsed {
+		if cst != nil {
+			out[filepath.ToSlash(jobs[i].rel)] = cst
 		}
 	}
 	return out
@@ -90,6 +128,14 @@ func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byt
 					f.Fix = ed
 				}
 			}
+		case "UI_TRANSITION_ALL":
+			if ed := buildTransitionAllEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "FOCUS_OUTLINE_REMOVED":
+			if ed := buildFocusOutlineEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
 		}
 	}
 }
@@ -134,7 +180,7 @@ func buildRemoveTestOnlyEdit(relPath, norm string, lineNum int) *model.TextEdit 
 		}
 	}
 	for _, pair := range [][2]string{{"fit(", "it("}, {"fdescribe(", "describe("}} {
-		if idx := strings.Index(line, pair[0]); idx >= 0 {
+		if idx := findWordBoundarySubstr(line, pair[0]); idx >= 0 {
 			return &model.TextEdit{
 				File:        relPath,
 				StartByte:   start + idx,
@@ -147,24 +193,138 @@ func buildRemoveTestOnlyEdit(relPath, norm string, lineNum int) *model.TextEdit 
 	return nil
 }
 
+// findWordBoundarySubstr locates needle only at an identifier boundary (never matching `profit(` for `fit(`!).
+func findWordBoundarySubstr(line, needle string) int {
+	off := 0
+	for off < len(line) {
+		rel := strings.Index(line[off:], needle)
+		if rel < 0 {
+			return -1
+		}
+		idx := off + rel
+		if idx == 0 {
+			return idx
+		}
+		prev := line[idx-1]
+		isIdentChar := (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+			(prev >= '0' && prev <= '9') || prev == '_' || prev == '$' || prev == '.'
+		if !isIdentChar {
+			return idx
+		}
+		off = idx + 1
+	}
+	return -1
+}
+
 func buildStripInvisibleRuneEdit(relPath, norm string, lineNum int) *model.TextEdit {
 	start, end, ok := lineByteSpan(norm, lineNum)
 	if !ok {
 		return nil
 	}
 	line := norm[start:end]
-	for i, r := range line {
+	var cleaned strings.Builder
+	cleaned.Grow(len(line))
+	found := false
+	for _, r := range line {
 		if isDangerousInvisibleRune(r) {
-			return &model.TextEdit{
-				File:        relPath,
-				StartByte:   start + i,
-				EndByte:     start + i + len(string(r)),
-				Replacement: "",
-				RuleID:      "RULES_FILE_BACKDOOR",
-			}
+			found = true
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	if !found {
+		return nil
+	}
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   start,
+		EndByte:     end,
+		Replacement: cleaned.String(),
+		RuleID:      "RULES_FILE_BACKDOOR",
+	}
+}
+
+// buildTransitionAllEdit safely replaces `transition-all` -> `transition-colors` ONLY when the line
+// does NOT also animate transform/opacity/layout dimensions (`translate-`, `scale-`, `rotate-`, `opacity-`, `max-h-`, `w-`, `h-`).
+func buildTransitionAllEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	line := norm[start:end]
+	idx := findWordBoundarySubstr(line, "transition-all")
+	if idx < 0 {
+		return nil
+	}
+	for _, guard := range []string{"translate-", "scale-", "rotate-", "opacity-", "max-h-", " w-", " h-", `"w-`, `"h-`, `'w-`, `'h-`} {
+		if strings.Contains(line, guard) {
+			return nil
 		}
 	}
-	return nil
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   start + idx,
+		EndByte:     start + idx + len("transition-all"),
+		Replacement: "transition-colors",
+		RuleID:      "UI_TRANSITION_ALL",
+	}
+}
+
+// buildFocusOutlineEdit appends ` focus-visible:ring-2 focus-visible:ring-ring` right after `outline-none`
+// STRICTLY inside quoted utility class strings in JSX/HTML/Vue/Svelte/Astro files (NEVER .css/.scss!).
+func buildFocusOutlineEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	switch strings.ToLower(filepath.Ext(relPath)) {
+	case ".tsx", ".jsx", ".vue", ".svelte", ".html", ".astro":
+	default:
+		return nil
+	}
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	line := norm[start:end]
+	idx := findWordBoundarySubstr(line, "outline-none")
+	if idx < 0 {
+		return nil
+	}
+	// Verify `outline-none` sits inside a quoted string on this line (never bare CSS property!).
+	inQuote := byte(0)
+	for i := 0; i < idx; i++ {
+		c := line[i]
+		if inQuote == 0 {
+			if c == '"' || c == '\'' || c == '`' {
+				inQuote = c
+			}
+		} else if c == inQuote && (i == 0 || line[i-1] != '\\') {
+			inQuote = 0
+		}
+	}
+	if inQuote == 0 {
+		return nil
+	}
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   start + idx,
+		EndByte:     start + idx + len("outline-none"),
+		Replacement: "outline-none focus-visible:ring-2 focus-visible:ring-ring",
+		RuleID:      "FOCUS_OUTLINE_REMOVED",
+	}
+}
+
+func extractColorTokenSlug(tok string) string {
+	s := strings.TrimSpace(tok)
+	s = strings.TrimPrefix(s, "--color-")
+	s = strings.TrimPrefix(s, "--")
+	for _, p := range []string{"bg-", "text-", "border-", "ring-", "fill-", "stroke-", "from-", "via-", "to-"} {
+		if strings.HasPrefix(s, p) {
+			s = strings.TrimPrefix(s, p)
+			break
+		}
+	}
+	if s == "" || strings.ContainsAny(s, " \t\n()[]") {
+		return ""
+	}
+	return s
 }
 
 func isDangerousInvisibleRune(r rune) bool {

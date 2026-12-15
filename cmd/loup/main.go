@@ -255,7 +255,15 @@ func invalidateRepoSnapshot() {
 	lastSnapMu.Unlock()
 }
 
+type indexOpts struct {
+	SkipSave bool
+}
+
 func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
+	return indexRepoWithOpts(ctx, repo, parser, indexOpts{})
+}
+
+func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string) {
 	// Run ListWorkingFiles, ListBlobOIDs, and DirtyPaths in PARALLEL (3x faster on Windows!)
 	// and cache snapshot so subsequent `indexDocs` skips 2 redundant git subprocesses!
 	var (
@@ -315,6 +323,7 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 	}
 
 	dirty := false
+	newEntries := make(map[string]*astcore.FileFacts)
 	if len(jobs) > 0 {
 		type parseOut struct {
 			idx   int
@@ -339,8 +348,8 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 						return
 					}
 					fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel))
-					// Guard against 50MB minified bundles / SQL dumps causing OOM or bloating facts.cbor.zst!
-					if info, sErr := os.Stat(fullPath); sErr != nil || info.IsDir() || info.Size() > 4*1024*1024 {
+					// Guard against symlinks escaping repoRoot and 50MB minified bundles / SQL dumps!
+					if info, sErr := os.Lstat(fullPath); sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 4*1024*1024 {
 						continue
 					}
 					raw, rErr := os.ReadFile(fullPath)
@@ -381,6 +390,7 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 			activeKeys[r.key] = true
 			if _, existed := cache.ByContentKey[r.key]; !existed {
 				cache.ByContentKey[r.key] = r.facts
+				newEntries[r.key] = r.facts
 				dirty = true
 			}
 			results[r.idx] = r.facts
@@ -397,13 +407,24 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 			files = append(files, f)
 		}
 	}
-	if dirty || len(cache.ByContentKey) > len(activeKeys)+50 {
-		cache.Prune(activeKeys)
-		_ = cache.Save(repo.CacheDir())
+	if !opts.SkipSave {
+		needsPrune := len(cache.ByContentKey) > len(activeKeys)+50
+		if dirty && !needsPrune && len(newEntries) > 0 && len(newEntries) <= 32 && len(cache.ByContentKey) >= 200 {
+			if err := cache.AppendDelta(repo.CacheDir(), newEntries); err != nil {
+				cache.Prune(activeKeys)
+				_ = cache.Save(repo.CacheDir())
+			}
+		} else if dirty || needsPrune {
+			cache.Prune(activeKeys)
+			_ = cache.Save(repo.CacheDir())
+		}
 	}
 	g := graph.Build(repo.TopLevel, files)
-	if dirty {
+	if dirty && !opts.SkipSave {
 		_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
+	}
+	if !opts.SkipSave {
+		hooks.WarmHeadDesignProfile(ctx, repo, paths)
 	}
 	return files, g, paths
 }

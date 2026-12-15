@@ -1,8 +1,13 @@
 package design
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestDiscoverTailwindV4NextFontPrimitivesAndDesignMD(t *testing.T) {
@@ -107,5 +112,42 @@ func TestScaleAndHueHelpers(t *testing.T) {
 	}
 	if hue := InferHueFamily(99, 102, 241); hue != "indigo" && hue != "blue" {
 		t.Fatalf("unexpected hue family for #6366f1: %q", hue)
+	}
+}
+
+func TestSpec13A_MonorepoCandidatePriorityAndCachePruning(t *testing.T) {
+	cands := make([]string, 0, 82)
+	for i := range 80 {
+		cands = append(cands, fmt.Sprintf("apps/web/components/a%02d/item.module.css", i))
+	}
+	cands = append(cands, "src/styles/globals.css", "DESIGN.md")
+
+	sorted := SortDesignCandidates(cands, "")
+	if sorted[0] != "DESIGN.md" || sorted[1] != "src/styles/globals.css" {
+		t.Fatalf("expected DESIGN.md and globals.css at front before MaxCSSFiles cap, got %v", sorted[:4])
+	}
+
+	// Verify SaveCachedProfile prunes stale design-profile-*.json files
+	cacheDir := t.TempDir()
+	SaveCachedProfile(cacheDir, "aaaaaaaaaaaaaaaa", model.DesignProfile{HasSemanticTokens: true})
+	SaveCachedProfile(cacheDir, "bbbbbbbbbbbbbbbb", model.DesignProfile{HasSemanticTokens: true})
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "design-profile-") && strings.HasSuffix(e.Name(), ".json") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected stale design-profile cache pruned to 1 file, got %d", count)
+	}
+	if _, ok := LoadCachedProfile(cacheDir, "bbbbbbbbbbbbbbbb"); !ok {
+		t.Fatal("expected newest design-profile cache to remain readable")
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "design-profile-aaaaaaaaaaaa.json")); !os.IsNotExist(err) {
+		t.Fatal("expected old design-profile-aaaaaaaaaaaa.json to be deleted")
 	}
 }

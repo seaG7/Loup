@@ -1,0 +1,270 @@
+package verify
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+const maxFrontendRouteScanFiles = 400
+
+var (
+	clientAPICallRe = regexp.MustCompile(`\b(?:fetch|\$fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|api(?:\.(?:get|post|put|patch|delete|request))?|http(?:Client)?\.(?:get|post|put|patch|delete)|ky\.(?:get|post|put|patch|delete)|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*["'\x60]([^"'\x60]{2,200})["'\x60]`)
+	routeParamSegRe = regexp.MustCompile(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
+)
+
+// CheckFullStackRouteDrift detects frontend client API calls (`fetch`, `axios`, `api.*`, `useSWR`)
+// that still reference a backend HTTP route deleted or renamed in this diff.
+// Subtracts ALL surviving routes in opts.RepoFiles, skips StageLocal (<150ms budget), caps scan at 400 files,
+// and reads HeadRef blobs via BatchShowFiles in --ci mode.
+func CheckFullStackRouteDrift(
+	ctx context.Context,
+	repo *gitrepo.Repo,
+	headRef string,
+	stage ExecutionStage,
+	deletedRoutes map[string]bool,
+	astPairs []FilePair,
+	repoFiles []*astcore.FileFacts,
+	workingFiles []string,
+	headRawByPath map[string][]byte,
+) []model.Finding {
+	if len(deletedRoutes) == 0 || stage == StageLocal {
+		return nil
+	}
+
+	// Build complete surviving route set (all unchanged RepoFiles + all Head ASTPairs) so moved routes yield 0 FP!
+	changedSet := make(map[string]bool, len(astPairs))
+	surviving := make(map[string]bool)
+	for _, p := range astPairs {
+		changedSet[filepath.ToSlash(p.Path)] = true
+		if p.Head != nil {
+			for _, rt := range p.Head.Routes {
+				surviving[normalizeFullStackRoutePath(rt.Path)] = true
+			}
+		}
+	}
+	for _, f := range repoFiles {
+		if f == nil || changedSet[filepath.ToSlash(f.Path)] {
+			continue
+		}
+		for _, rt := range f.Routes {
+			surviving[normalizeFullStackRoutePath(rt.Path)] = true
+		}
+	}
+
+	type deletedRouteSpec struct {
+		raw      string
+		norm     string
+		segments []string
+	}
+	var targets []deletedRouteSpec
+	for rawRt := range deletedRoutes {
+		norm := normalizeFullStackRoutePath(rawRt)
+		if surviving[norm] || !isEligibleFullStackRoute(norm) {
+			continue
+		}
+		targets = append(targets, deletedRouteSpec{
+			raw:      rawRt,
+			norm:     norm,
+			segments: splitRouteSegments(norm),
+		})
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	slices.SortFunc(targets, func(a, b deletedRouteSpec) int {
+		return strings.Compare(a.norm, b.norm)
+	})
+
+	// Collect candidate frontend files (capped at 400)
+	candPool := workingFiles
+	if headRef != "" && repo != nil {
+		if tree, err := repo.ListTreeFiles(ctx, headRef, ""); err == nil {
+			candPool = tree
+		}
+	}
+	var feFiles []string
+	for _, rel := range candPool {
+		p := filepath.ToSlash(rel)
+		if !isFrontendClientFile(p) || isSlopTestOrFixture(p) {
+			continue
+		}
+		feFiles = append(feFiles, p)
+		if len(feFiles) >= maxFrontendRouteScanFiles {
+			break
+		}
+	}
+	if len(feFiles) == 0 {
+		return nil
+	}
+
+	// Load contents (HeadRef BatchShowFiles in --ci; working tree locally)
+	contents := make(map[string][]byte, len(feFiles))
+	var batchSpecs []string
+	var batchPaths []string
+	for _, p := range feFiles {
+		if raw, ok := headRawByPath[p]; ok && len(raw) > 0 {
+			contents[p] = raw
+			continue
+		}
+		if headRef != "" && repo != nil {
+			batchSpecs = append(batchSpecs, headRef+":"+p)
+			batchPaths = append(batchPaths, p)
+		} else if repo != nil {
+			if raw, err := repo.ReadWorkingFile(p); err == nil && len(raw) > 0 {
+				contents[p] = raw
+			}
+		}
+	}
+	if len(batchSpecs) > 0 && repo != nil {
+		if blobs, err := repo.BatchShowFiles(ctx, batchSpecs); err == nil {
+			for i, p := range batchPaths {
+				if raw := blobs[batchSpecs[i]]; len(raw) > 0 {
+					contents[p] = raw
+				}
+			}
+		}
+	}
+
+	sev := model.SevBlocker
+	if stage == StageDraftPR {
+		sev = model.SevAdvisory
+	}
+
+	var findings []model.Finding
+	seenHit := make(map[string]bool)
+	for _, p := range feFiles {
+		raw := contents[p]
+		if len(raw) == 0 || isBinary(raw) {
+			continue
+		}
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+				continue
+			}
+			for _, m := range clientAPICallRe.FindAllStringSubmatch(line, -1) {
+				if len(m) < 2 {
+					continue
+				}
+				urlLit := strings.TrimSpace(m[1])
+				// Ignore external non-local URLs (`https://...`, `http://...`)!
+				if strings.HasPrefix(strings.ToLower(urlLit), "http://") || strings.HasPrefix(strings.ToLower(urlLit), "https://") {
+					continue
+				}
+				if q := strings.IndexAny(urlLit, "?#"); q >= 0 {
+					urlLit = urlLit[:q]
+				}
+				callSegs := splitRouteSegments(normalizeFullStackRoutePath(urlLit))
+				if len(callSegs) == 0 {
+					continue
+				}
+				for _, t := range targets {
+					if routeSegmentsMatch(t.segments, callSegs) {
+						hitKey := fmt.Sprintf("%s:%d:%s", p, i+1, t.norm)
+						if seenHit[hitKey] {
+							continue
+						}
+						seenHit[hitKey] = true
+						findings = append(findings, model.Finding{
+							RuleID:   "FRONTEND_BROKEN_API_ROUTE",
+							Category: "prod-integrity",
+							Severity: sev,
+							File:     p,
+							Line:     i + 1,
+							Message:  fmt.Sprintf("Frontend API call `%s` targets backend route `%s` that was deleted/renamed in this change", urlLit, t.raw),
+							FixHint:  fmt.Sprintf("Update `%s:%d` to call the replacement endpoint or restore route `%s`.", p, i+1, t.raw),
+						})
+					}
+				}
+			}
+		}
+	}
+	return findings
+}
+
+func normalizeFullStackRoutePath(p string) string {
+	s := strings.ToLower(strings.TrimSpace(p))
+	if q := strings.IndexAny(s, "?#"); q >= 0 {
+		s = s[:q]
+	}
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	if len(s) > 1 {
+		s = strings.TrimRight(s, "/")
+	}
+	return s
+}
+
+func splitRouteSegments(p string) []string {
+	s := strings.Trim(p, "/")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "/")
+}
+
+// isEligibleFullStackRoute requires >= 2 literal (non-param) segments OR an `/api/` prefix
+// so 1-segment or bare `/:param` sub-router paths never false-positive.
+func isEligibleFullStackRoute(norm string) bool {
+	if !strings.HasPrefix(norm, "/") {
+		return false
+	}
+	segs := splitRouteSegments(norm)
+	if len(segs) == 0 {
+		return false
+	}
+	litCount := 0
+	for _, seg := range segs {
+		if !routeParamSegRe.MatchString(seg) {
+			litCount++
+		}
+	}
+	if strings.HasPrefix(norm, "/api/") && litCount >= 2 {
+		return true
+	}
+	return litCount >= 2
+}
+
+func routeSegmentsMatch(routeSegs, callSegs []string) bool {
+	if len(routeSegs) == 0 || len(routeSegs) != len(callSegs) {
+		return false
+	}
+	for i := range routeSegs {
+		rSeg := routeSegs[i]
+		cSeg := callSegs[i]
+		if routeParamSegRe.MatchString(rSeg) {
+			if cSeg == "" {
+				return false
+			}
+			continue
+		}
+		if rSeg != cSeg {
+			return false
+		}
+	}
+	return true
+}
+
+func isFrontendClientFile(rel string) bool {
+	low := strings.ToLower(rel)
+	if strings.Contains("/"+low, "/node_modules/") || strings.Contains("/"+low, "/dist/") ||
+		strings.Contains("/"+low, "/build/") || strings.Contains("/"+low, "/.next/") ||
+		strings.Contains("/"+low, "/vendor/") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(low)) {
+	case ".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".astro", ".mjs":
+		return true
+	}
+	return false
+}

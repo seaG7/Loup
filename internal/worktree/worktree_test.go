@@ -147,3 +147,22 @@ func TestCheckConflictsBidirectionalSemanticAndCoChange(t *testing.T) {
 		t.Errorf("expected blocker direct_file_overlap on pkg/api/schema.go, got: %+v", conflicts2)
 	}
 }
+
+func TestSpec13A_WithLeasesLockFailsClosedWhenBusy(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, leasesLockName)
+	if err := os.WriteFile(lockPath, []byte("busy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	err := withLeasesLock(dir, func() error {
+		ran = true
+		return nil
+	})
+	if err == nil {
+		t.Fatalf("expected error when leases.lock is held, got nil")
+	}
+	if ran {
+		t.Fatalf("SECURITY/DATA-LOSS BUG: withLeasesLock executed fn() unlocked while lock was held!")
+	}
+}

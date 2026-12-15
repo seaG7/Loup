@@ -12,7 +12,6 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
-	"github.com/seaG7/Loup/internal/layout"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -231,11 +230,11 @@ func graphPkgDirSCCs(g *graph.Graph) [][]string {
 		nodes = append(nodes, k)
 	}
 	slices.Sort(nodes)
-	inEdges := make([]layout.InputEdge, 0, len(edgeWeight))
-	for pair, w := range edgeWeight {
-		inEdges = append(inEdges, layout.InputEdge{From: pair[0], To: pair[1], Weight: w})
+	inEdges := make([][2]string, 0, len(edgeWeight))
+	for pair := range edgeWeight {
+		inEdges = append(inEdges, pair)
 	}
-	return layout.TarjanSCC(nodes, inEdges)
+	return graph.TarjanSCC(nodes, inEdges)
 }
 
 func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef string, pairs []FilePair, headFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {

@@ -64,22 +64,22 @@ outputs:
     value: ${{ steps.loup-run.outputs.exit_code }}
   affected_tests:
     description: "Space-separated paired test files (when changed-tests=true)"
-    value: ${{ steps.loup-changed.outputs.affected_tests }}
+    value: ${{ steps.loup-run.outputs.affected_tests || steps.loup-changed.outputs.affected_tests }}
   test_commands:
     description: "Semicolon-separated (` ; `) inferred test commands (when changed-tests=true)"
-    value: ${{ steps.loup-changed.outputs.test_commands }}
+    value: ${{ steps.loup-run.outputs.test_commands || steps.loup-changed.outputs.test_commands }}
   code:
     description: "true if source code files changed (when changed-tests=true)"
-    value: ${{ steps.loup-changed.outputs.code }}
+    value: ${{ steps.loup-run.outputs.code || steps.loup-changed.outputs.code }}
   sql:
     description: "true if SQL files changed (when changed-tests=true)"
-    value: ${{ steps.loup-changed.outputs.sql }}
+    value: ${{ steps.loup-run.outputs.sql || steps.loup-changed.outputs.sql }}
   openapi:
     description: "true if OpenAPI specs changed (when changed-tests=true)"
-    value: ${{ steps.loup-changed.outputs.openapi }}
+    value: ${{ steps.loup-run.outputs.openapi || steps.loup-changed.outputs.openapi }}
   map_path:
     description: "Path to generated offline loup-map.html (when generate-map=true)"
-    value: ${{ steps.loup-map.outputs.map_path }}
+    value: ${{ steps.loup-run.outputs.map_path || steps.loup-map.outputs.map_path }}
   sarif_path:
     description: "Path to generated SARIF 2.1.0 artifact (when sarif-out is set)"
     value: ${{ steps.loup-run.outputs.sarif_path }}
@@ -149,17 +149,17 @@ runs:
         fi
         echo "$BIN_DIR" >> "$GITHUB_PATH"
 
-    - name: Run diff-scoped test selector (optional)
+    - name: Run diff-scoped test selector (legacy non-ci fallback)
       id: loup-changed
-      if: inputs.changed-tests == 'true'
+      if: inputs.changed-tests == 'true' && !startsWith(inputs.args, 'ci')
       shell: bash
       run: |
         set -euo pipefail
         loup changed --tests --ci --format github-outputs >> "$GITHUB_OUTPUT"
 
-    - name: Generate offline architecture map (optional)
+    - name: Generate offline architecture map (legacy non-ci fallback)
       id: loup-map
-      if: inputs.generate-map == 'true'
+      if: inputs.generate-map == 'true' && !startsWith(inputs.args, 'ci')
       shell: bash
       run: |
         set -euo pipefail
@@ -174,6 +174,8 @@ runs:
         LOUP_ARGS: ${{ inputs.args }}
         LOUP_DIFF_SUMMARY: ${{ inputs.diff-summary }}
         LOUP_ANNOTATIONS: ${{ inputs.annotations }}
+        LOUP_CHANGED_TESTS: ${{ inputs.changed-tests }}
+        LOUP_GENERATE_MAP: ${{ inputs.generate-map }}
         LOUP_INGEST: ${{ inputs.ingest }}
         LOUP_ADAPTERS: ${{ inputs.adapters }}
         LOUP_STAGE: ${{ inputs.stage }}
@@ -243,9 +245,26 @@ runs:
           if [ -n "$LOUP_RECEIPT_OUT" ]; then
             CI_EXTRA+=(--receipt-out "$LOUP_RECEIPT_OUT")
           fi
+          CHANGED_OUT=""
+          if [ "$LOUP_CHANGED_TESTS" = "true" ]; then
+            CHANGED_OUT="${RUNNER_TEMP:-/tmp}/loup-changed-outputs-$$.txt"
+            CI_EXTRA+=(--changed-tests-out "$CHANGED_OUT")
+          fi
+          MAP_OUT=""
+          if [ "$LOUP_GENERATE_MAP" = "true" ]; then
+            MAP_OUT="${RUNNER_TEMP:-/tmp}/loup-map.html"
+            CI_EXTRA+=(--map-out "$MAP_OUT")
+          fi
           loup ci "${CI_EXTRA[@]}" "${ARGS[@]:1}"
           STATUS=$?
           echo "exit_code=${STATUS}" >> "$GITHUB_OUTPUT"
+          if [ -n "$CHANGED_OUT" ] && [ -f "$CHANGED_OUT" ]; then
+            cat "$CHANGED_OUT" >> "$GITHUB_OUTPUT"
+            rm -f "$CHANGED_OUT"
+          fi
+          if [ -n "$MAP_OUT" ] && [ -f "$MAP_OUT" ]; then
+            echo "map_path=${MAP_OUT}" >> "$GITHUB_OUTPUT"
+          fi
           if [ -n "$LOUP_SARIF_OUT" ]; then
             echo "sarif_path=${LOUP_SARIF_OUT}" >> "$GITHUB_OUTPUT"
           fi

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -57,21 +58,87 @@ func (g *Graph) overlaySCIP(repoRoot string) int {
 		if rErr != nil || int64(len(raw)) > maxSCIPFileBytes {
 			continue
 		}
-		return g.OverlaySCIPBytes(raw)
+		shaMismatch := false
+		if sf, sErr := root.Open(rel + ".sha"); sErr == nil {
+			if sRaw, srErr := io.ReadAll(io.LimitReader(sf, 128)); srErr == nil {
+				wantSHA := strings.TrimSpace(string(sRaw))
+				if headSHA := readGitHeadSHAFast(repoRoot); wantSHA != "" && headSHA != "" && !strings.EqualFold(wantSHA, headSHA) {
+					shaMismatch = true
+				}
+			}
+			_ = sf.Close()
+		}
+		return g.overlaySCIPBytesWithStaleness(raw, repoRoot, info.ModTime(), shaMismatch)
 	}
 	return 0
+}
+
+// readGitHeadSHAFast resolves HEAD commit SHA in pure Go without spawning git.exe (Layer 3 isolation).
+func readGitHeadSHAFast(repoRoot string) string {
+	gitDir := filepath.Join(repoRoot, ".git")
+	if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
+		if b, err := os.ReadFile(gitDir); err == nil {
+			line := strings.TrimSpace(string(b))
+			if strings.HasPrefix(line, "gitdir:") {
+				rel := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+				if filepath.IsAbs(rel) {
+					gitDir = rel
+				} else {
+					gitDir = filepath.Join(repoRoot, rel)
+				}
+			}
+		}
+	}
+	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(string(headRaw))
+	if strings.HasPrefix(head, "ref:") {
+		refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+		if refRaw, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(refName))); err == nil {
+			return strings.TrimSpace(string(refRaw))
+		}
+		return ""
+	}
+	return head
 }
 
 // OverlaySCIPBytes decodes a raw SCIP proto3 binary index and overlays compiler-precision (`ConfCompiler`)
 // cross-file AND symbol-level edges onto `g`, updating `symFileOut`, `symFileIn`, `EdgeCalls`, and `symCallers`
 // so SymbolBlastRadius, FileCentrality, PPR, Leiden, and `loup_symbol(refs|trace)` all benefit!
 func (g *Graph) OverlaySCIPBytes(raw []byte) int {
+	return g.overlaySCIPBytesWithStaleness(raw, "", time.Time{}, false)
+}
+
+func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipMtime time.Time, shaMismatch bool) int {
 	if g == nil || len(raw) == 0 || int64(len(raw)) > maxSCIPFileBytes {
 		return 0
 	}
 	docs, ok := decodeSCIPIndex(raw)
 	if !ok || len(docs) == 0 {
 		return 0
+	}
+
+	// Staleness guard: ONLY stat files actually referenced in docs (never walking 10K repo files!).
+	// If a referenced file's mtime > index.scip mtime (or index.scip.sha mismatches HEAD), downgrade its edges to ConfAST.
+	staleFile := make(map[string]bool)
+	if shaMismatch {
+		for _, d := range docs {
+			staleFile[d.relPath] = true
+		}
+	} else if repoRoot != "" && !scipMtime.IsZero() {
+		for _, d := range docs {
+			if _, checked := staleFile[d.relPath]; checked {
+				continue
+			}
+			full := filepath.Join(repoRoot, filepath.FromSlash(d.relPath))
+			if st, sErr := os.Stat(full); sErr == nil && st.ModTime().After(scipMtime) {
+				staleFile[d.relPath] = true
+			} else {
+				staleFile[d.relPath] = false
+			}
+		}
 	}
 
 	// Pre-index symbol nodes per file so SCIP occurrences map cleanly to Graph symbol nodes.
@@ -166,11 +233,11 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 		g.symCallers = make(map[string][]SymbolCaller)
 	}
 
-	addOrUpgradeEdge := func(from, to uint32, kind model.EdgeKind) bool {
+	addOrUpgradeEdge := func(from, to uint32, kind model.EdgeKind, conf model.EdgeConfidence) bool {
 		k := eKey{from: from, to: to, kind: kind}
 		if idx, dup := edgeIdx[k]; dup {
-			if g.Edges[idx].Confidence < model.ConfCompiler {
-				g.Edges[idx].Confidence = model.ConfCompiler
+			if g.Edges[idx].Confidence < conf {
+				g.Edges[idx].Confidence = conf
 				return true
 			}
 			return false
@@ -180,7 +247,7 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 			From:       from,
 			To:         to,
 			Kind:       kind,
-			Confidence: model.ConfCompiler,
+			Confidence: conf,
 		})
 		return true
 	}
@@ -195,6 +262,7 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 		if !exists {
 			continue
 		}
+		fromStale := staleFile[d.relPath]
 		for _, occ := range d.occurrences {
 			if occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") ||
 				occ.symbolRoles&scipRoleDefinition != 0 || occ.symbolRoles&scipRoleImport != 0 {
@@ -209,8 +277,12 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 				if def.fileID == fromID {
 					continue
 				}
+				edgeConf := model.ConfCompiler
+				if fromStale || staleFile[def.file] {
+					edgeConf = model.ConfAST
+				}
 				pairCount[[2]uint32{fromID, def.fileID}]++
-				if addOrUpgradeEdge(fromID, def.fileID, model.EdgeImports) {
+				if addOrUpgradeEdge(fromID, def.fileID, model.EdgeImports, edgeConf) {
 					added++
 				}
 				if def.hasSym {
@@ -218,7 +290,7 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 					if hasCallerSym {
 						srcID = callerNode.ID
 					}
-					if addOrUpgradeEdge(srcID, def.symID, model.EdgeCalls) {
+					if addOrUpgradeEdge(srcID, def.symID, model.EdgeCalls, edgeConf) {
 						added++
 					}
 					ck := def.symKey + "\x00" + d.relPath
@@ -233,7 +305,7 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 							CallerSym:  cSym,
 							Line:       max(1, int(occ.startLine)),
 							Kind:       "call",
-							Confidence: model.ConfCompiler,
+							Confidence: edgeConf,
 						})
 					}
 				}

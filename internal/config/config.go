@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -161,6 +162,7 @@ func Default() Config {
 }
 
 // Load reads loup.toml from repoRoot if present, otherwise returns Default().
+// Enforces DisallowUnknownFields() with "did you mean" typo hints and preserves explicit empty slices.
 // Respects LOUP_OFFLINE=1 environment kill-switch.
 func Load(repoRoot string) (Config, error) {
 	cfg := Default()
@@ -175,8 +177,14 @@ func Load(repoRoot string) (Config, error) {
 		return cfg, fmt.Errorf("read %s: %w", DefaultFileName, err)
 	}
 
-	if err := toml.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("parse %s: %w", DefaultFileName, err)
+	// Nil out defaultable slices BEFORE decoding so omitted keys stay nil (filled by normalizeDefaults)
+	// while explicit `sources = []` / `kb_dirs = []` decode into non-nil empty slices and are preserved!
+	cfg.Docs.Sources = nil
+	cfg.Docs.KBDirs = nil
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("parse %s: %w", DefaultFileName, enrichStrictTOMLError(err, knownConfigKeys))
 	}
 
 	NormalizeAndApplyEnv(&cfg)
@@ -197,10 +205,10 @@ func normalizeDefaults(cfg *Config) {
 	def := Default()
 	cfg.Version = cmp.Or(cfg.Version, def.Version)
 	cfg.Git.DefaultBranch = cmp.Or(cfg.Git.DefaultBranch, def.Git.DefaultBranch)
-	if len(cfg.Docs.Sources) == 0 {
+	if cfg.Docs.Sources == nil {
 		cfg.Docs.Sources = def.Docs.Sources
 	}
-	if len(cfg.Docs.KBDirs) == 0 {
+	if cfg.Docs.KBDirs == nil {
 		cfg.Docs.KBDirs = def.Docs.KBDirs
 	}
 	cfg.Docs.StartupTokenBudget = cmp.Or(cfg.Docs.StartupTokenBudget, def.Docs.StartupTokenBudget)
@@ -433,7 +441,11 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 		cfg.Analytics.Enabled = *local.Analytics.Enabled
 	}
 	if local.Hooks.Profile == "minimal" || local.Hooks.Profile == "standard" || local.Hooks.Profile == "full" {
-		cfg.Hooks.Profile = local.Hooks.Profile
+		// Monotonic non-downgrade: local.toml may upgrade hook depth (or set it when uncommitted),
+		// but can NEVER weaken a committed team loup.toml profile (e.g. full -> minimal)!
+		if cfg.Hooks.Profile == "" || hookProfileRank(local.Hooks.Profile) >= hookProfileRank(cfg.Hooks.Profile) {
+			cfg.Hooks.Profile = local.Hooks.Profile
+		}
 	}
 	if local.Hooks.AutoWrap != nil {
 		cfg.Hooks.AutoWrap = *local.Hooks.AutoWrap
@@ -445,7 +457,11 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 		cfg.Hooks.JITHeuristics = *local.Hooks.JITHeuristics
 	}
 	if local.Hooks.StopTimeoutMs > 0 {
-		cfg.Hooks.StopTimeoutMs = min(5000, max(50, local.Hooks.StopTimeoutMs))
+		clamped := min(5000, max(50, local.Hooks.StopTimeoutMs))
+		// Never lower a committed team stop_timeout_ms budget (prevents fail-open starvation)!
+		if clamped > cfg.Hooks.StopTimeoutMs {
+			cfg.Hooks.StopTimeoutMs = clamped
+		}
 	}
 	if local.Hooks.JITDesignCapsule != nil {
 		v := *local.Hooks.JITDesignCapsule
@@ -472,4 +488,130 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 			}
 		}
 	}
+}
+
+func hookProfileRank(p string) int {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "full":
+		return 3
+	case "standard":
+		return 2
+	case "minimal":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ValidateLocalOverrides checks `<cacheDir>/local.toml` for TOML syntax errors so `loup doctor`
+// can surface a clear warning instead of silently ignoring broken local preferences.
+func ValidateLocalOverrides(cacheDir string) error {
+	if cacheDir == "" {
+		return nil
+	}
+	p := filepath.Join(cacheDir, "local.toml")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var probe map[string]any
+	if err := toml.Unmarshal(raw, &probe); err != nil {
+		return fmt.Errorf("malformed %s: %w", p, err)
+	}
+	return nil
+}
+
+var knownConfigKeys = map[string][]string{
+	"":          {"version", "offline", "git", "docs", "verify", "view", "analytics", "hooks", "adapters", "scopes", "domains"},
+	"git":       {"default_branch", "include_paths", "exclude_paths"},
+	"docs":      {"sources", "kb_dirs", "output_mode", "startup_token_budget", "sync_agent_rules", "tier2_docs_mode"},
+	"verify":    {"mode", "profile", "blockers", "baseline_path", "mutate_on_release", "auto_mutate_high_risk", "zero_waivers_on_release", "phantom_package_check", "disabled_rules", "sql_dialect", "mutate_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs", "design_system_path"},
+	"view":      {"output_dir", "max_nodes", "max_edges"},
+	"analytics": {"enabled", "storage"},
+	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "jit_context", "jit_heuristics", "stop_timeout_ms", "jit_design_capsule"},
+	"adapters":  {"name", "format", "command", "files_arg", "scope", "supersedes", "domain", "timeout_sec", "optional", "promote_warnings"},
+}
+
+func enrichStrictTOMLError(err error, candidatesBySection map[string][]string) error {
+	var strictErr *toml.StrictMissingError
+	if !errors.As(err, &strictErr) || len(strictErr.Errors) == 0 {
+		return err
+	}
+	var parts []string
+	for _, e := range strictErr.Errors {
+		keyPath := strings.Join(e.Key(), ".")
+		if keyPath == "search" || strings.HasPrefix(keyPath, "search.") {
+			parts = append(parts, fmt.Sprintf("unknown field %q ([search] belongs in <git-dir>/loup/local.toml or LOUP_EMBED_URL env var, not committed loup.toml)", keyPath))
+			continue
+		}
+		sec := ""
+		leaf := keyPath
+		if len(e.Key()) >= 2 {
+			sec = e.Key()[0]
+			leaf = e.Key()[len(e.Key())-1]
+		}
+		cands := candidatesBySection[sec]
+		if len(cands) == 0 {
+			cands = candidatesBySection[""]
+		}
+		if suggestion := closestKey(leaf, cands); suggestion != "" {
+			if sec != "" {
+				suggestion = sec + "." + suggestion
+			}
+			parts = append(parts, fmt.Sprintf("unknown field %q (did you mean %q?)", keyPath, suggestion))
+		} else {
+			parts = append(parts, fmt.Sprintf("unknown field %q", keyPath))
+		}
+	}
+	return fmt.Errorf("%s", strings.Join(parts, "; "))
+}
+
+func closestKey(got string, candidates []string) string {
+	got = strings.ToLower(strings.TrimSpace(got))
+	if got == "" || len(candidates) == 0 {
+		return ""
+	}
+	best := ""
+	bestDist := 4 // Suggest only if Levenshtein distance <= 3
+	for _, cand := range candidates {
+		d := levenshteinDist(got, strings.ToLower(cand))
+		if d < bestDist {
+			bestDist = d
+			best = cand
+		}
+	}
+	return best
+}
+
+func levenshteinDist(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, min(cur[j-1]+1, prev[j-1]+cost))
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(rb)]
 }

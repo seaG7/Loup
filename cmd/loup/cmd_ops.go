@@ -337,6 +337,13 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			Message: fmt.Sprintf("%d AI instruction section(s) duplicate active linters/rules (e.g. %s:%d — duplicates %s)", len(red), red[0].DocFile, red[0].StartLine, red[0].Source),
 		})
 	}
+	if lErr := config.ValidateLocalOverrides(repo.CacheDir()); lErr != nil {
+		items = append(items, setup.DoctorItem{
+			Status:  "RISK",
+			Check:   "local_toml",
+			Message: lErr.Error(),
+		})
+	}
 
 	if *format == "json" {
 		if err := writeJSON(items); err != nil {
@@ -560,7 +567,11 @@ func cmdInit(ctx context.Context, args []string) int {
 			}
 		}
 		if *installMCP {
-			fmt.Println("  - .mcp.json (loup mcp server)")
+			if mcpFiles, mErr := setup.InstallMCPConfigs(repo.TopLevel, true); mErr == nil {
+				for _, mf := range mcpFiles {
+					fmt.Printf("  - %s (loup mcp server)\n", mf)
+				}
+			}
 		}
 		if wantSkill {
 			var sFiles []string
@@ -608,10 +619,10 @@ func cmdInit(ctx context.Context, args []string) int {
 
 	// Wire MCP BEFORE skill so claudeSkillMD() adapts automatically to CLI-first vs MCP-first!
 	if *installMCP {
-		if mcpFile, mErr := setup.InstallMCPConfig(repo.TopLevel, false); mErr != nil {
+		if mcpFiles, mErr := setup.InstallMCPConfigs(repo.TopLevel, false); mErr != nil {
 			fmt.Fprintf(os.Stderr, "loup init: warning: install mcp config: %v\n", mErr)
-		} else if mcpFile != "" {
-			fmt.Printf("loup init: wired read-only MCP server in %s\n", mcpFile)
+		} else if len(mcpFiles) > 0 {
+			fmt.Printf("loup init: wired read-only MCP server in %s\n", strings.Join(mcpFiles, ", "))
 		}
 	}
 	if wantSkill {

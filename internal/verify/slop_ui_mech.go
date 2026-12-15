@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 
+	gts "github.com/odvcencio/gotreesitter"
+
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
@@ -42,9 +45,11 @@ var (
 
 // CheckUIMechanics runs Spec 12 Layer 2 zero-config universal UI, accessibility, and placeholder checks
 // strictly on diff-added lines of UI files (and placeholder personas across prod files).
+// Uses pooled gotreesitter CST for multi-line JSX elements so Prettier formatting yields 0% FP!
 func CheckUIMechanics(
 	headRawByPath map[string][]byte,
 	addedLinesByPath map[string]map[int]string,
+	cstByPath map[string]*astcore.ParsedCST,
 	profile model.DesignProfile,
 ) []model.Finding {
 	var paths []string
@@ -89,6 +94,13 @@ func CheckUIMechanics(
 
 		fullText := string(headRawByPath[rel])
 		hasReducedMotion := reducedMotRe.MatchString(fullText)
+		cst := cstByPath[filepath.ToSlash(rel)]
+		useJSXCST := cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil &&
+			(strings.HasSuffix(strings.ToLower(rel), ".tsx") || strings.HasSuffix(strings.ToLower(rel), ".jsx"))
+
+		if useJSXCST {
+			out = append(out, checkJSXElementMechanicsCST(rel, headRawByPath[rel], added, cst)...)
+		}
 
 		// Collect local `--var:` definitions inside this file (e.g. inline style={{ '--progress': pct }})
 		localVars := make(map[string]bool)
@@ -96,6 +108,7 @@ func CheckUIMechanics(
 			localVars[m[1]] = true
 		}
 
+		allLines := strings.Split(strings.ReplaceAll(fullText, "\r\n", "\n"), "\n")
 		var reportedMotion bool
 		for _, ln := range lineNums {
 			line := added[ln]
@@ -132,70 +145,67 @@ func CheckUIMechanics(
 				}
 			}
 
-			// 3. FOCUS_OUTLINE_REMOVED
-			if outlineNoneRe.MatchString(line) && !focusVisibleRe.MatchString(line) {
-				out = append(out, model.Finding{
-					RuleID:   "FOCUS_OUTLINE_REMOVED",
-					Category: "ui-integrity",
-					Severity: model.SevBlocker, // downgraded on StageLocal/StageDraftPR
-					File:     rel,
-					Line:     ln,
-					Message:  "Focus outline removed (`outline-none`) without a replacement `focus-visible:` indicator",
-					FixHint:  "Pair `outline-none` with `focus-visible:ring-2 focus-visible:ring-ring` for keyboard accessibility.",
-				})
-			}
-
-			// 4. USELESS_HOVER_NON_INTERACTIVE
-			if staticHoverRe.MatchString(line) {
-				low := strings.ToLower(line)
-				if !strings.Contains(low, "onclick") && !strings.Contains(low, "@click") && !strings.Contains(low, "on:click") &&
-					!strings.Contains(low, "role=") && !strings.Contains(low, "tabindex") &&
-					!strings.Contains(low, "group") && !strings.Contains(low, "peer") {
+			// 3-6. Element-level checks for non-JSX files (.css/.scss/.vue/.svelte/.html) using a 3-line window!
+			if !useJSXCST {
+				win := neighborWindow(allLines, ln, 2)
+				if outlineNoneRe.MatchString(line) && !focusVisibleRe.MatchString(win) {
 					out = append(out, model.Finding{
-						RuleID:       "USELESS_HOVER_NON_INTERACTIVE",
-						Category:     "ui-integrity",
-						Severity:     model.SevAdvisory,
-						AdvisoryOnly: true,
-						File:         rel,
-						Line:         ln,
-						Message:      "Hover styling added to a static non-interactive element",
-						FixHint:      "Remove decorative `hover:*` on static containers or use an interactive `<button>`/`<a>`.",
-					})
-				}
-			}
-
-			// 5. CLICKABLE_NON_INTERACTIVE
-			if clickableDivRe.MatchString(line) {
-				low := strings.ToLower(line)
-				if !strings.Contains(low, "role=") && !strings.Contains(low, "onkeydown") && !strings.Contains(low, "onkeyup") &&
-					!strings.Contains(low, "tabindex") && !strings.Contains(low, "stoppropagation") {
-					out = append(out, model.Finding{
-						RuleID:   "CLICKABLE_NON_INTERACTIVE",
+						RuleID:   "FOCUS_OUTLINE_REMOVED",
 						Category: "ui-integrity",
-						Severity: model.SevAdvisory,
+						Severity: model.SevBlocker, // downgraded on StageLocal/StageDraftPR
 						File:     rel,
 						Line:     ln,
-						Message:  "Clickable `<div>`/`<span>` lacks semantic `<button>`, `role`, and keyboard handler",
-						FixHint:  "Use a native `<button type=\"button\">` or add `role=\"button\"`, `tabIndex={0}`, and `onKeyDown`.",
+						Message:  "Focus outline removed (`outline-none`) without a replacement `focus-visible:` indicator",
+						FixHint:  "Pair `outline-none` with `focus-visible:ring-2 focus-visible:ring-ring` for keyboard accessibility.",
 					})
 				}
-			}
-
-			// 6. UNLABELED_ICON_BUTTON
-			if m := iconBtnOpenRe.FindStringSubmatch(line); len(m) == 3 {
-				attrs := strings.ToLower(m[1])
-				body := strings.ToLower(m[2])
-				if !strings.Contains(attrs, "aria-label") && !strings.Contains(attrs, "aria-labelledby") &&
-					!strings.Contains(attrs, "title=") && !strings.Contains(body, "sr-only") {
-					out = append(out, model.Finding{
-						RuleID:   "UNLABELED_ICON_BUTTON",
-						Category: "ui-integrity",
-						Severity: model.SevAdvisory,
-						File:     rel,
-						Line:     ln,
-						Message:  "Icon-only `<button>` has no accessible label (`aria-label` or `.sr-only` text)",
-						FixHint:  "Add `aria-label=\"<action>\"` or a `<span className=\"sr-only\">...</span>` label.",
-					})
+				if staticHoverRe.MatchString(line) {
+					low := strings.ToLower(win)
+					if !strings.Contains(low, "onclick") && !strings.Contains(low, "@click") && !strings.Contains(low, "on:click") &&
+						!strings.Contains(low, "role=") && !strings.Contains(low, "tabindex") &&
+						!strings.Contains(low, "group") && !strings.Contains(low, "peer") {
+						out = append(out, model.Finding{
+							RuleID:       "USELESS_HOVER_NON_INTERACTIVE",
+							Category:     "ui-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         rel,
+							Line:         ln,
+							Message:      "Hover styling added to a static non-interactive element",
+							FixHint:      "Remove decorative `hover:*` on static containers or use an interactive `<button>`/`<a>`.",
+						})
+					}
+				}
+				if clickableDivRe.MatchString(line) {
+					low := strings.ToLower(win)
+					if !strings.Contains(low, "role=") && !strings.Contains(low, "onkeydown") && !strings.Contains(low, "onkeyup") &&
+						!strings.Contains(low, "tabindex") && !strings.Contains(low, "stoppropagation") {
+						out = append(out, model.Finding{
+							RuleID:   "CLICKABLE_NON_INTERACTIVE",
+							Category: "ui-integrity",
+							Severity: model.SevAdvisory,
+							File:     rel,
+							Line:     ln,
+							Message:  "Clickable `<div>`/`<span>` lacks semantic `<button>`, `role`, and keyboard handler",
+							FixHint:  "Use a native `<button type=\"button\">` or add `role=\"button\"`, `tabIndex={0}`, and `onKeyDown`.",
+						})
+					}
+				}
+				if m := iconBtnOpenRe.FindStringSubmatch(line); len(m) == 3 {
+					attrs := strings.ToLower(m[1])
+					body := strings.ToLower(m[2])
+					if !strings.Contains(attrs, "aria-label") && !strings.Contains(attrs, "aria-labelledby") &&
+						!strings.Contains(attrs, "title=") && !strings.Contains(body, "sr-only") {
+						out = append(out, model.Finding{
+							RuleID:   "UNLABELED_ICON_BUTTON",
+							Category: "ui-integrity",
+							Severity: model.SevAdvisory,
+							File:     rel,
+							Line:     ln,
+							Message:  "Icon-only `<button>` has no accessible label (`aria-label` or `.sr-only` text)",
+							FixHint:  "Add `aria-label=\"<action>\"` or a `<span className=\"sr-only\">...</span>` label.",
+						})
+					}
 				}
 			}
 
@@ -286,4 +296,161 @@ func levenshteinSmall(a, b string) int {
 		prev, cur = cur, prev
 	}
 	return prev[lb]
+}
+
+var (
+	jsxHoverClassRe = regexp.MustCompile(`\bhover:[a-zA-Z0-9_-]+`)
+	jsxIconChildRe  = regexp.MustCompile(`<(?:svg|[A-Z][A-Za-z0-9]*Icon|Lucide[A-Za-z0-9]*)\b`)
+)
+
+// checkJSXElementMechanicsCST evaluates full multi-line JSX elements from the pooled CST
+// so Prettier multi-line attributes yield 0% FP and multi-line icon-only buttons are caught accurately.
+func checkJSXElementMechanicsCST(rel string, headRaw []byte, added map[int]string, cst *astcore.ParsedCST) []model.Finding {
+	lang := cst.Lang
+	var out []model.Finding
+	q := []*gts.Node{cst.Tree.RootNode()}
+	for len(q) > 0 {
+		cur := q[len(q)-1]
+		q = q[:len(q)-1]
+		if cur == nil {
+			continue
+		}
+		t := cur.Type(lang)
+		if t == "jsx_opening_element" || t == "jsx_self_closing_element" {
+			startLine := int(cur.StartPoint().Row) + 1
+			endLine := int(cur.EndPoint().Row) + 1
+			if touchesAnyAddedLine(added, startLine, endLine) {
+				elemText := cur.Text(headRaw)
+				low := strings.ToLower(elemText)
+				tag := strings.ToLower(extractJSXTagName(elemText))
+
+				if outlineNoneRe.MatchString(elemText) && !focusVisibleRe.MatchString(elemText) {
+					out = append(out, model.Finding{
+						RuleID:   "FOCUS_OUTLINE_REMOVED",
+						Category: "ui-integrity",
+						Severity: model.SevBlocker,
+						File:     rel,
+						Line:     startLine,
+						EndLine:  endLine,
+						Message:  "Focus outline removed (`outline-none`) without a replacement `focus-visible:` indicator",
+						FixHint:  "Pair `outline-none` with `focus-visible:ring-2 focus-visible:ring-ring` for keyboard accessibility.",
+					})
+				}
+				if (tag == "div" || tag == "section" || tag == "article" || tag == "span" || tag == "p" || (len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6')) &&
+					jsxHoverClassRe.MatchString(elemText) &&
+					!strings.Contains(low, "onclick") && !strings.Contains(low, "role=") &&
+					!strings.Contains(low, "tabindex") && !strings.Contains(low, "group") && !strings.Contains(low, "peer") {
+					out = append(out, model.Finding{
+						RuleID:       "USELESS_HOVER_NON_INTERACTIVE",
+						Category:     "ui-integrity",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         rel,
+						Line:         startLine,
+						EndLine:      endLine,
+						Message:      "Hover styling added to a static non-interactive element",
+						FixHint:      "Remove decorative `hover:*` on static containers or use an interactive `<button>`/`<a>`.",
+					})
+				}
+				if (tag == "div" || tag == "span") && strings.Contains(low, "onclick=") &&
+					!strings.Contains(low, "role=") && !strings.Contains(low, "onkeydown") &&
+					!strings.Contains(low, "onkeyup") && !strings.Contains(low, "tabindex") && !strings.Contains(low, "stoppropagation") {
+					out = append(out, model.Finding{
+						RuleID:   "CLICKABLE_NON_INTERACTIVE",
+						Category: "ui-integrity",
+						Severity: model.SevAdvisory,
+						File:     rel,
+						Line:     startLine,
+						EndLine:  endLine,
+						Message:  "Clickable `<div>`/`<span>` lacks semantic `<button>`, `role`, and keyboard handler",
+						FixHint:  "Use a native `<button type=\"button\">` or add `role=\"button\"`, `tabIndex={0}`, and `onKeyDown`.",
+					})
+				}
+			}
+		} else if t == "jsx_element" {
+			startLine := int(cur.StartPoint().Row) + 1
+			endLine := int(cur.EndPoint().Row) + 1
+			if touchesAnyAddedLine(added, startLine, endLine) && endLine-startLine <= 10 {
+				full := cur.Text(headRaw)
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(full)), "<button") {
+					openEnd := strings.IndexByte(full, '>')
+					closeStart := strings.LastIndex(strings.ToLower(full), "</button>")
+					if openEnd > 0 && closeStart > openEnd {
+						attrs := strings.ToLower(full[:openEnd])
+						inner := full[openEnd+1 : closeStart]
+						if !strings.Contains(attrs, "aria-label") && !strings.Contains(attrs, "aria-labelledby") &&
+							!strings.Contains(attrs, "title=") && !strings.Contains(strings.ToLower(inner), "sr-only") &&
+							jsxIconChildRe.MatchString(inner) && !hasVisibleJSXText(inner) {
+							out = append(out, model.Finding{
+								RuleID:   "UNLABELED_ICON_BUTTON",
+								Category: "ui-integrity",
+								Severity: model.SevAdvisory,
+								File:     rel,
+								Line:     startLine,
+								EndLine:  endLine,
+								Message:  "Icon-only `<button>` has no accessible label (`aria-label` or `.sr-only` text)",
+								FixHint:  "Add `aria-label=\"<action>\"` or a `<span className=\"sr-only\">...</span>` label.",
+							})
+						}
+					}
+				}
+			}
+		}
+		for i := cur.ChildCount() - 1; i >= 0; i-- {
+			q = append(q, cur.Child(i))
+		}
+	}
+	return out
+}
+
+func touchesAnyAddedLine(added map[int]string, startLine, endLine int) bool {
+	for ln := startLine; ln <= endLine; ln++ {
+		if _, ok := added[ln]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVisibleJSXText(inner string) bool {
+	inTag := false
+	inBrace := 0
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '<' {
+			inTag = true
+			continue
+		}
+		if c == '>' {
+			inTag = false
+			continue
+		}
+		if inTag {
+			continue
+		}
+		if c == '{' {
+			inBrace++
+			continue
+		}
+		if c == '}' && inBrace > 0 {
+			inBrace--
+			continue
+		}
+		if inBrace > 0 {
+			continue
+		}
+		if c > ' ' {
+			return true
+		}
+	}
+	return false
+}
+
+func neighborWindow(lines []string, lineNum, radius int) string {
+	lo := max(0, lineNum-1-radius)
+	hi := min(len(lines), lineNum+radius)
+	if lo >= hi {
+		return ""
+	}
+	return strings.Join(lines[lo:hi], "\n")
 }

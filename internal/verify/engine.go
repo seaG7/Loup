@@ -191,8 +191,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	headRawByPath := make(map[string][]byte, len(filtered))
 	addedLinesByPath := make(map[string]map[int]string, len(filtered))
 	removedLinesByPath := make(map[string]map[int]bool, len(filtered))
-	cstByPath := make(map[string]*astcore.ParsedCST, len(filtered))
-	defer releaseCSTMap(cstByPath)
 	var headFileBytes map[string][]byte
 	if opts.HeadRef != "" {
 		headFileBytes = make(map[string][]byte, len(filtered))
@@ -210,7 +208,15 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	changedExports := make(map[string]bool)
 	schemaChanged := make(map[string]bool)
 
-	repoHasPostgres := detectRepoPostgres(opts.RepoFiles)
+	type loadedChange struct {
+		ch        gitrepo.FileChange
+		baseBytes []byte
+		headBytes []byte
+		headNorm  string
+	}
+	loaded := make([]loadedChange, 0, len(filtered))
+
+	// Phase 1: Load base/head bytes & compute diffs, then parse all changed CSTs ONCE in parallel!
 	for _, ch := range filtered {
 		var baseBytes, headBytes []byte
 		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
@@ -252,14 +258,13 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 		}
 
-		// Text pipeline runs on ALL non-deleted text files (Makefile, .yml, .json, .md, code!)
+		headNorm := ""
 		if len(headBytes) > 0 && !isBinary(headBytes) {
 			if len(baseBytes) > 0 {
 				baseRawByPath[ch.Path] = baseBytes
 			}
 			headRawByPath[ch.Path] = headBytes
-			// Single-pass LCS diff + single-parse pooled CST shared across slop_ast, taint, secrets, SQL safety, and structural rules!
-			headNorm := strings.ReplaceAll(string(headBytes), "\r\n", "\n")
+			headNorm = strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 			added := diffAddedLines(baseNorm, headNorm)
 			removed := diffRemovedHeadLines(baseNorm, headNorm)
@@ -267,13 +272,24 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if len(removed) > 0 {
 				removedLinesByPath[ch.Path] = removed
 			}
-			var sharedCST *astcore.ParsedCST
-			if len(headBytes) <= 2*1024*1024 {
-				sharedCST = astcore.ParseCST(ch.Path, headBytes)
-				if sharedCST != nil {
-					cstByPath[filepath.ToSlash(ch.Path)] = sharedCST
-				}
-			}
+		}
+		loaded = append(loaded, loadedChange{ch: ch, baseBytes: baseBytes, headBytes: headBytes, headNorm: headNorm})
+	}
+
+	cstByPath := parseChangedCSTs(headRawByPath)
+	defer releaseCSTMap(cstByPath)
+
+	// Phase 2: Run per-file checks reusing pre-parsed parallel CSTs!
+	repoHasPostgres := detectRepoPostgres(opts.RepoFiles)
+	for _, lc := range loaded {
+		ch := lc.ch
+		baseBytes := lc.baseBytes
+		headBytes := lc.headBytes
+		if len(headBytes) > 0 && !isBinary(headBytes) {
+			headNorm := lc.headNorm
+			added := addedLinesByPath[ch.Path]
+			removed := removedLinesByPath[ch.Path]
+			sharedCST := cstByPath[filepath.ToSlash(ch.Path)]
 			tf, supp := checkTextFileWithAdded(ch.Path, headNorm, added)
 			rep.Findings = append(rep.Findings, tf...)
 			for k, v := range supp {
@@ -426,6 +442,11 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	evalGraph := buildHeadRefOverlayGraph(repoRoot, opts.HeadRef, opts.Graph, astPairs)
 	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, opts.HeadRef, astPairs, opts.RepoFiles, evalGraph)...)
 	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, opts.HeadRef, astPairs, opts.RepoFiles)...)
+	// Spec 13D: Cross-route authz middleware consistency & full-stack frontend/backend route contract drift
+	rep.Findings = append(rep.Findings, CheckRouteMissingAuthz(astPairs, headRawByPath)...)
+	if len(deletedRoutes) > 0 {
+		rep.Findings = append(rep.Findings, CheckFullStackRouteDrift(ctx, repo, opts.HeadRef, rep.Stage, deletedRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
+	}
 	// Wave 6/12: Active KB note link/symbol/wikilink integrity (diff-scoped on PRs unless opts.AllKB!)
 	kbToCheck := opts.KBNotes
 	if !opts.AllKB {
@@ -476,7 +497,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		designProf = loadSplitTrustDesignProfile(ctx, repo, opts.BaseRef, opts.HeadRef, policyCfg, opts.WorkingFiles, headRawByPath)
 	}
 	rep.Findings = append(rep.Findings, CheckCodeSlop(astPairs, baseRawByPath, headRawByPath, addedLinesByPath, cstByPath, hasStrictCodeSlop)...)
-	rep.Findings = append(rep.Findings, CheckUIMechanics(headRawByPath, addedLinesByPath, designProf)...)
+	rep.Findings = append(rep.Findings, CheckUIMechanics(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
 	if hasUIChange && designProf.HasSemanticTokens {
 		rep.Findings = append(rep.Findings, CheckDesignTokenDrift(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
 	}
@@ -557,7 +578,12 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	opts.Config = policyCfg
 	// Compute deterministic Stage, Profile, and 0..100 RiskScore BEFORE optional release mutation & finalization!
 	stage := DetectStage(opts)
-	profile := DetectProfile(repoRoot, opts.RepoFiles, policyCfg)
+	var profile RepoProfile
+	if opts.CI && opts.BaseRef != "" && repo != nil {
+		profile = DetectProfileAtRef(ctx, repo, opts.BaseRef, repoRoot, opts.RepoFiles, policyCfg)
+	} else {
+		profile = DetectProfile(repoRoot, opts.RepoFiles, policyCfg)
+	}
 	mode := effectiveVerifyMode(policyCfg, opts.Mode)
 	hasTestIntegrity := false
 	for _, f := range rep.Findings {

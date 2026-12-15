@@ -53,3 +53,26 @@ jobs:
           elif [ "${{ github.event_name }}" = "merge_group" ]; then
             ./loup ci --stage merge_queue --sarif-out loup.sarif --receipt-out loup-receipt.json
           fi
+
+  cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Vet & Test (${{ matrix.os }})
+        run: |
+          go vet -tags gotreesitter_no_copyleft ./...
+          go test -tags gotreesitter_no_copyleft -count=1 -p 4 ./...
+      - name: Build static binary (${{ matrix.os }})
+        env:
+          CGO_ENABLED: "0"
+        run: go build -tags gotreesitter_no_copyleft -ldflags="-s -w -X main.version=ci" -o loup-bin ./cmd/loup

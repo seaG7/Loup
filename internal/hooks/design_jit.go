@@ -23,9 +23,13 @@ func buildPreEditDesignCapsule(ctx context.Context, repo *gitrepo.Repo, cfg conf
 	if repo == nil || !design.IsUIFile(relPath) {
 		return ""
 	}
-	headSHA, err := repo.HeadSHA(ctx)
-	if err != nil || len(headSHA) < 8 {
-		return ""
+	headSHA := ev.HeadSHA
+	if len(headSHA) < 8 {
+		var err error
+		headSHA, err = repo.HeadSHA(ctx)
+		if err != nil || len(headSHA) < 8 {
+			return ""
+		}
 	}
 	now := time.Now().UTC()
 	sessionKey := resolveHookSessionKey(repo, ev)
@@ -36,31 +40,34 @@ func buildPreEditDesignCapsule(ctx context.Context, repo *gitrepo.Repo, cfg conf
 
 	profile, ok := design.LoadCachedProfile(repo.CacheDir(), headSHA)
 	if !ok {
-		// Hard 15ms cold discovery budget in PreToolUse (fail-open; Stop/loup check warms the cache).
-		dCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+		// Realistic 120ms cold discovery budget (enough for Windows git.exe spawns once per headSHA; warm hits are <0.5ms).
+		dCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
 		defer cancel()
 		treePaths, tErr := repo.ListTreeFiles(dCtx, "HEAD", "")
 		if tErr != nil || dCtx.Err() != nil {
 			return ""
 		}
-		var specs []string
-		var candPaths []string
+		var allCands []string
 		for _, p := range treePaths {
 			if design.IsDesignCandidatePath(p, cfg.Verify.DesignSystemPath) {
-				candPaths = append(candPaths, p)
-				specs = append(specs, "HEAD:"+filepath.ToSlash(p))
-				if len(candPaths) >= design.MaxCSSFiles+8 {
-					break
-				}
+				allCands = append(allCands, p)
 			}
 		}
-		blobs := make(map[string][]byte, len(candPaths))
+		sortedCands := design.SortDesignCandidates(allCands, cfg.Verify.DesignSystemPath)
+		if len(sortedCands) > design.MaxCSSFiles+8 {
+			sortedCands = sortedCands[:design.MaxCSSFiles+8]
+		}
+		specs := make([]string, 0, len(sortedCands))
+		for _, p := range sortedCands {
+			specs = append(specs, "HEAD:"+filepath.ToSlash(p))
+		}
+		blobs := make(map[string][]byte, len(sortedCands))
 		if len(specs) > 0 {
 			rawMap, bErr := repo.BatchShowFiles(dCtx, specs)
 			if bErr != nil || dCtx.Err() != nil {
 				return ""
 			}
-			for _, p := range candPaths {
+			for _, p := range sortedCands {
 				if raw := rawMap["HEAD:"+filepath.ToSlash(p)]; len(raw) > 0 {
 					blobs[p] = raw
 				}
@@ -106,16 +113,19 @@ func LoadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 	if len(treePaths) == 0 {
 		treePaths, _ = repo.ListTreeFiles(ctx, "HEAD", "")
 	}
-	var specs []string
-	var candPaths []string
+	var allCands []string
 	for _, p := range treePaths {
 		if design.IsDesignCandidatePath(p, cfg.Verify.DesignSystemPath) {
-			candPaths = append(candPaths, p)
-			specs = append(specs, "HEAD:"+filepath.ToSlash(p))
-			if len(candPaths) >= design.MaxCSSFiles+8 {
-				break
-			}
+			allCands = append(allCands, p)
 		}
+	}
+	candPaths := design.SortDesignCandidates(allCands, cfg.Verify.DesignSystemPath)
+	if len(candPaths) > design.MaxCSSFiles+8 {
+		candPaths = candPaths[:design.MaxCSSFiles+8]
+	}
+	specs := make([]string, 0, len(candPaths))
+	for _, p := range candPaths {
+		specs = append(specs, "HEAD:"+filepath.ToSlash(p))
 	}
 	blobs := make(map[string][]byte, len(candPaths))
 	if len(specs) > 0 {
@@ -130,4 +140,32 @@ func LoadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 	prof := design.Discover(blobs, treePaths, cfg.Verify.DesignSystemPath)
 	design.SaveCachedProfile(repo.CacheDir(), headSHA, prof)
 	return prof
+}
+
+// WarmHeadDesignProfile pre-warms `<cacheDir>/design-profile-<sha12>.json` during indexRepo
+// ONLY when the repo has UI/design files and the cache for HEAD is not yet populated.
+func WarmHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, paths []string) {
+	if repo == nil || len(paths) == 0 {
+		return
+	}
+	hasUIOrDesign := false
+	for _, p := range paths {
+		if design.IsUIFile(p) || design.IsDesignCandidatePath(p, "") {
+			hasUIOrDesign = true
+			break
+		}
+	}
+	if !hasUIOrDesign {
+		return
+	}
+	wCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	headSHA, err := repo.HeadSHA(wCtx)
+	if err != nil || len(headSHA) < 8 {
+		return
+	}
+	if _, ok := design.LoadCachedProfile(repo.CacheDir(), headSHA); ok {
+		return
+	}
+	_ = LoadHeadDesignProfile(wCtx, repo, config.Config{}, paths)
 }

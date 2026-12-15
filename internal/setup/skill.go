@@ -5,13 +5,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
-	claudeSkillRelPath = ".claude/skills/loup/SKILL.md"
-	agentsSkillRelPath = ".agents/skills/loup/SKILL.md"
-	cursorRuleRelPath  = ".cursor/rules/loup.mdc"
-	mcpConfigRelPath   = ".mcp.json"
+	claudeSkillRelPath    = ".claude/skills/loup/SKILL.md"
+	agentsSkillRelPath    = ".agents/skills/loup/SKILL.md"
+	cursorRuleRelPath     = ".cursor/rules/loup.mdc"
+	mcpConfigRelPath      = ".mcp.json"
+	cursorMCPRelPath      = ".cursor/mcp.json"
+	opencodeConfigRelPath = "opencode.json"
+	codexConfigRelPath    = ".codex/config.toml"
 )
 
 // InstallSkill writes concise (<250 tok), trigger-scoped Agent Skill files so AI coding agents
@@ -58,41 +62,174 @@ func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]str
 }
 
 // InstallMCPConfig non-destructively merges the read-only `loup mcp` server into `.mcp.json`.
-// NEVER clobbers existing user MCP servers; UninstallMCPConfig surgically removes ONLY `mcpServers.loup`!
+// NEVER clobbers existing user MCP servers; UninstallSkillAndMCP surgically removes ONLY Loup's entries!
 func InstallMCPConfig(repoRoot string, dryRun bool) (string, error) {
-	full := filepath.Join(repoRoot, mcpConfigRelPath)
-	if dryRun {
-		return mcpConfigRelPath, nil
-	}
-	root := make(map[string]any)
-	if raw, err := os.ReadFile(full); err == nil && len(raw) > 0 {
-		if uErr := json.Unmarshal(raw, &root); uErr != nil {
-			return "", uErr
-		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	servers, _ := root["mcpServers"].(map[string]any)
-	if servers == nil {
-		servers = make(map[string]any)
-	}
-	servers["loup"] = map[string]any{
+	if err := mergeJSONMCPServer(filepath.Join(repoRoot, mcpConfigRelPath), "mcpServers", map[string]any{
 		"command": "loup",
 		"args":    []string{"mcp"},
-	}
-	root["mcpServers"] = servers
-	encoded, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(full, append(encoded, '\n'), 0o644); err != nil {
+	}, dryRun); err != nil {
 		return "", err
 	}
 	return mcpConfigRelPath, nil
 }
 
-// UninstallSkillAndMCP cleanly removes Loup skill files and surgically deletes ONLY `mcpServers.loup`
-// from `.mcp.json` (preserving all other user MCP servers!).
+// InstallMCPConfigs merges Loup's read-only 6-tool MCP server across ALL detected agent configs:
+// Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), OpenCode (`opencode.json`),
+// and Codex CLI (`.codex/config.toml`, edited surgically without touching user comments!).
+func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
+	var written []string
+	// 1. Claude Code (.mcp.json) — canonical default
+	if p, err := InstallMCPConfig(repoRoot, dryRun); err != nil {
+		return written, err
+	} else if p != "" {
+		written = append(written, p)
+	}
+	// 2. Cursor (.cursor/mcp.json) when .cursor/ exists
+	if dirExists(filepath.Join(repoRoot, ".cursor")) {
+		if err := mergeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(cursorMCPRelPath)), "mcpServers", map[string]any{
+			"command": "loup",
+			"args":    []string{"mcp"},
+		}, dryRun); err != nil {
+			return written, err
+		}
+		written = append(written, cursorMCPRelPath)
+	}
+	// 3. OpenCode (opencode.json) when .opencode/ or opencode.json exists
+	if dirExists(filepath.Join(repoRoot, ".opencode")) || fileExists(filepath.Join(repoRoot, opencodeConfigRelPath)) {
+		if err := mergeJSONMCPServer(filepath.Join(repoRoot, opencodeConfigRelPath), "mcp", map[string]any{
+			"type":    "local",
+			"command": []string{"loup", "mcp"},
+			"enabled": true,
+		}, dryRun); err != nil {
+			return written, err
+		}
+		written = append(written, opencodeConfigRelPath)
+	}
+	// 4. Codex CLI (.codex/config.toml) via surgical text-section edit when .codex/ exists
+	if dirExists(filepath.Join(repoRoot, ".codex")) {
+		if err := upsertCodexMCPSection(filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath)), dryRun); err != nil {
+			return written, err
+		}
+		written = append(written, codexConfigRelPath)
+	}
+	return written, nil
+}
+
+func mergeJSONMCPServer(fullPath, parentKey string, serverDef map[string]any, dryRun bool) error {
+	if dryRun {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		return err
+	}
+	root := make(map[string]any)
+	if raw, err := os.ReadFile(fullPath); err == nil && len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &root); uErr != nil {
+			return uErr
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	servers, _ := root[parentKey].(map[string]any)
+	if servers == nil {
+		servers = make(map[string]any)
+	}
+	servers["loup"] = serverDef
+	root[parentKey] = servers
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(fullPath, append(encoded, '\n'), 0o644)
+}
+
+func removeJSONMCPServer(fullPath, relPath, parentKey string) string {
+	raw, err := os.ReadFile(fullPath)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
+		return ""
+	}
+	servers, ok := root[parentKey].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if _, hasLoup := servers["loup"]; !hasLoup {
+		return ""
+	}
+	delete(servers, "loup")
+	if len(servers) == 0 && len(root) == 1 {
+		_ = os.Remove(fullPath)
+	} else {
+		if len(servers) == 0 {
+			delete(root, parentKey)
+		} else {
+			root[parentKey] = servers
+		}
+		if encoded, mErr := json.MarshalIndent(root, "", "  "); mErr == nil {
+			_ = os.WriteFile(fullPath, append(encoded, '\n'), 0o644)
+		}
+	}
+	return relPath + " (loup server)"
+}
+
+// upsertCodexMCPSection surgically appends or replaces ONLY `[mcp_servers.loup]` in `.codex/config.toml`
+// without ever round-tripping the user's TOML (preserving all comments and formatting!).
+func upsertCodexMCPSection(fullPath string, dryRun bool) error {
+	if dryRun {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(fullPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	cleaned, _ := stripCodexMCPSection(string(raw))
+	section := "[mcp_servers.loup]\ncommand = \"loup\"\nargs = [\"mcp\"]\n"
+	out := strings.TrimRight(cleaned, "\r\n")
+	if out != "" {
+		out += "\n\n" + section
+	} else {
+		out = section
+	}
+	return os.WriteFile(fullPath, []byte(out), 0o644)
+}
+
+func stripCodexMCPSection(text string) (string, bool) {
+	if text == "" {
+		return "", false
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var out []string
+	skipping := false
+	removed := false
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if strings.EqualFold(trimmed, "[mcp_servers.loup]") || strings.HasPrefix(strings.ToLower(trimmed), "[mcp_servers.loup.") {
+				skipping = true
+				removed = true
+				continue
+			}
+			skipping = false
+		}
+		if !skipping {
+			out = append(out, ln)
+		}
+	}
+	res := strings.TrimRight(strings.Join(out, "\n"), "\n")
+	if res != "" {
+		res += "\n"
+	}
+	return res, removed
+}
+
+// UninstallSkillAndMCP cleanly removes Loup skill files and surgically deletes ONLY Loup's MCP server
+// entries from `.mcp.json`, `.cursor/mcp.json`, `opencode.json`, and `.codex/config.toml`.
 func UninstallSkillAndMCP(repoRoot string) []string {
 	var removed []string
 	for _, rel := range []string{claudeSkillRelPath, agentsSkillRelPath, cursorRuleRelPath} {
@@ -100,24 +237,27 @@ func UninstallSkillAndMCP(repoRoot string) []string {
 			removed = append(removed, rel)
 		}
 	}
-	mcpPath := filepath.Join(repoRoot, mcpConfigRelPath)
-	if raw, err := os.ReadFile(mcpPath); err == nil && len(raw) > 0 {
-		var root map[string]any
-		if json.Unmarshal(raw, &root) == nil {
-			if servers, ok := root["mcpServers"].(map[string]any); ok {
-				if _, hasLoup := servers["loup"]; hasLoup {
-					delete(servers, "loup")
-					if len(servers) == 0 && len(root) == 1 {
-						_ = os.Remove(mcpPath)
-					} else {
-						root["mcpServers"] = servers
-						if encoded, mErr := json.MarshalIndent(root, "", "  "); mErr == nil {
-							_ = os.WriteFile(mcpPath, append(encoded, '\n'), 0o644)
-						}
-					}
-					removed = append(removed, mcpConfigRelPath+" (loup server)")
-				}
+	for _, spec := range []struct {
+		rel       string
+		parentKey string
+	}{
+		{mcpConfigRelPath, "mcpServers"},
+		{cursorMCPRelPath, "mcpServers"},
+		{opencodeConfigRelPath, "mcp"},
+	} {
+		if msg := removeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(spec.rel)), spec.rel, spec.parentKey); msg != "" {
+			removed = append(removed, msg)
+		}
+	}
+	codexPath := filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath))
+	if raw, err := os.ReadFile(codexPath); err == nil && len(raw) > 0 {
+		if cleaned, had := stripCodexMCPSection(string(raw)); had {
+			if strings.TrimSpace(cleaned) == "" {
+				_ = os.Remove(codexPath)
+			} else {
+				_ = os.WriteFile(codexPath, []byte(cleaned), 0o644)
 			}
+			removed = append(removed, codexConfigRelPath+" (loup server)")
 		}
 	}
 	return removed

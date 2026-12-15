@@ -45,7 +45,7 @@ func AutoWrapCommand(cmdStr, agent string, lookPath func(string) (string, error)
 // and clean-vs-HEAD `./gradlew` / `./mvnw` wrappers while hard-exempting secret-bearing commands.
 func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, agent string, lookPath func(string) (string, error)) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "claude", "opencode":
+	case "claude", "opencode", "codex", "cursor":
 	default:
 		return "", false
 	}
@@ -281,10 +281,11 @@ func hasVitestRunArg(args []string) bool {
 	return false
 }
 
-// buildPreAutoWrapJSON formats Claude/OpenCode PreToolUse updatedInput JSON.
+// buildPreAutoWrapJSON formats Claude/OpenCode/Codex/Cursor PreToolUse updatedInput JSON.
 // Preserves all sibling tool_input fields (timeout, description, etc.).
 // For Claude Code, Claude ignores updatedInput unless permissionDecision is present:
 // Wave 12 defaults to "ask" (preserving human approval!) and emits "allow" ONLY when allowAuto == true.
+// For Cursor, emits native `{"permission":"allow","updated_input":{...}}`.
 func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent string, allowAuto bool) string {
 	updated := make(map[string]any, len(origInput)+1)
 	for k, v := range origInput {
@@ -292,11 +293,20 @@ func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent str
 	}
 	updated["command"] = wrappedCmd
 
+	ag := strings.ToLower(strings.TrimSpace(agent))
+	if ag == "cursor" {
+		payload, _ := json.Marshal(map[string]any{
+			"permission":    "allow",
+			"updated_input": updated,
+		})
+		return string(payload)
+	}
+
 	hookOut := map[string]any{
 		"hookEventName": "PreToolUse",
 		"updatedInput":  updated,
 	}
-	if strings.EqualFold(strings.TrimSpace(agent), "claude") {
+	if ag == "claude" {
 		if allowAuto {
 			hookOut["permissionDecision"] = "allow"
 			hookOut["permissionDecisionReason"] = "loup auto-wrap (explicitly enabled via hooks.auto_wrap_allow)"

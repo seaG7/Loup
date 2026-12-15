@@ -63,4 +63,33 @@ func TestV3Block1MicroMCPv2ToolsAndSecurity(t *testing.T) {
 	if !strings.Contains(byID[7], `"isError":true`) || !strings.Contains(byID[7], "--allow-memory-write") {
 		t.Fatalf("expected read-only MCP to block loup_memory(save), got: %s", byID[7])
 	}
+
+	// Spec 13D: Default read-only MCP MUST omit auto_fix from schema and refuse loup_verify(auto_fix:true)!
+	roReqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":10,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"loup_verify","arguments":{"auto_fix":true}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"loup_verify","arguments":{"stage":"local"}}}`,
+	}, "\n") + "\n"
+	var roOut bytes.Buffer
+	if err := runMCPServer(context.Background(), strings.NewReader(roReqs), &roOut); err != nil {
+		t.Fatalf("runMCPServer roReqs: %v", err)
+	}
+	roByID := make(map[int]string)
+	for _, ln := range strings.Split(strings.TrimSpace(roOut.String()), "\n") {
+		var env struct {
+			ID int `json:"id"`
+		}
+		if json.Unmarshal([]byte(ln), &env) == nil {
+			roByID[env.ID] = ln
+		}
+	}
+	if strings.Contains(roByID[10], `"auto_fix"`) {
+		t.Fatalf("read-only MCP tools/list must omit auto_fix property: %s", roByID[10])
+	}
+	if !strings.Contains(roByID[11], `"isError":true`) || !strings.Contains(roByID[11], "--allow-autofix") {
+		t.Fatalf("read-only MCP must refuse loup_verify(auto_fix:true), got: %s", roByID[11])
+	}
+	if !strings.Contains(roByID[12], `\"verdict\"`) {
+		t.Fatalf("expected loup_verify to return compact AgentFixPacket JSON, got: %s", roByID[12])
+	}
 }

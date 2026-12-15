@@ -33,6 +33,7 @@ var knownIngestFormats = map[string]bool{
 	"oasdiff":    true,
 	"biome":      true,
 	"ast-grep":   true,
+	"trivy":      true,
 }
 
 // allowedAdapterBins enforces a strict bare-binary allowlist (zero interpreters, zero repo-local execution).
@@ -61,6 +62,9 @@ var bannedAdapterFlags = map[string]bool{
 	"-c":             true,
 	"-e":             true,
 	"--exec":         true,
+	"-exec":          true,
+	"-vettool":       true,
+	"-toolexec":      true,
 	"--fix":          true,
 	"--write":        true,
 	"-w":             true,
@@ -138,9 +142,32 @@ func validateAdapterSpec(spec config.AdapterSpec, repoTop string) (string, error
 	if !allowedAdapterBins[lowBin] {
 		return "", fmt.Errorf("adapter %q rejected: binary %q is not in Loup's strict read-only adapter allowlist", spec.Name, bin)
 	}
+	// Strict subcommand allowlist for compiler/build-tool binaries (closes untrusted PR RCE via
+	// `go run`, `go generate`, `go vet -vettool=...`, `cargo clippy` [runs build.rs/proc-macros!], `cargo run`).
+	switch lowBin {
+	case "go":
+		if len(spec.Command) < 2 || strings.ToLower(strings.TrimSpace(spec.Command[1])) != "vet" {
+			return "", fmt.Errorf("adapter %q rejected: `go` adapter only permits `go vet` (forbids run/generate/test/tool)", spec.Name)
+		}
+	case "cargo":
+		sub := ""
+		if len(spec.Command) >= 2 {
+			sub = strings.ToLower(strings.TrimSpace(spec.Command[1]))
+		}
+		if sub != "audit" && sub != "deny" {
+			return "", fmt.Errorf("adapter %q rejected: `cargo` adapter only permits zero-compile `cargo audit` or `cargo deny` (run clippy in a separate CI step via --ingest sarif:...)", spec.Name)
+		}
+	}
 	for _, arg := range spec.Command[1:] {
 		al := strings.ToLower(strings.TrimSpace(arg))
-		if bannedAdapterFlags[al] || strings.HasPrefix(al, "--fix=") || strings.HasPrefix(al, "--exec=") {
+		if bannedAdapterFlags[al] ||
+			strings.HasPrefix(al, "--fix=") ||
+			strings.HasPrefix(al, "--exec=") ||
+			strings.HasPrefix(al, "-exec=") ||
+			strings.HasPrefix(al, "-vettool=") ||
+			strings.HasPrefix(al, "--vettool=") ||
+			strings.HasPrefix(al, "-toolexec=") ||
+			strings.HasPrefix(al, "--toolexec=") {
 			return "", fmt.Errorf("adapter %q rejected: disallowed mutating/exec flag %q", spec.Name, arg)
 		}
 	}

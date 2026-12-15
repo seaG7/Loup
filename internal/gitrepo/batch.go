@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+// MaxBatchBlobBytes caps single-blob allocations in BatchShowFiles to prevent OOM on giant historical binaries.
+const MaxBatchBlobBytes int64 = 8 * 1024 * 1024
+
 // BatchShowFiles reads many `<ref>:<path>` object specs via a SINGLE `git cat-file --batch -Z`
 // subprocess (NUL-delimited, immune to newline-in-filename injection!), falling back cleanly
 // to newline-delimited `git cat-file --batch` on Git < 2.38.
@@ -66,6 +69,17 @@ func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][
 		if convErr != nil || size < 0 {
 			readErr = fmt.Errorf("invalid cat-file size in %q", hdr)
 			break
+		}
+		if size > MaxBatchBlobBytes {
+			if _, rErr := io.CopyN(io.Discard, br, size); rErr != nil {
+				readErr = rErr
+				break
+			}
+			if _, rErr := br.ReadByte(); rErr != nil {
+				readErr = rErr
+				break
+			}
+			continue
 		}
 		buf := make([]byte, size)
 		if _, rErr := io.ReadFull(br, buf); rErr != nil {
@@ -139,6 +153,17 @@ func (r *Repo) batchShowFilesLegacy(ctx context.Context, specs []string) (map[st
 		if convErr != nil || size < 0 {
 			readErr = fmt.Errorf("invalid cat-file size in %q", hdr)
 			break
+		}
+		if size > MaxBatchBlobBytes {
+			if _, rErr := io.CopyN(io.Discard, br, size); rErr != nil {
+				readErr = rErr
+				break
+			}
+			if _, rErr := br.ReadByte(); rErr != nil {
+				readErr = rErr
+				break
+			}
+			continue
 		}
 		buf := make([]byte, size)
 		if _, rErr := io.ReadFull(br, buf); rErr != nil {

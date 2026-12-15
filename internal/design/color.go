@@ -75,6 +75,13 @@ func ParseColorToRGB(raw string) (uint8, uint8, uint8, bool) {
 
 // NearestColorToken finds the perceptually closest semantic color token in `tokens`.
 func NearestColorToken(r, g, b uint8, tokens []model.DesignColorToken) (string, bool) {
+	tok, _, ok := NearestColorTokenWithDist(r, g, b, tokens)
+	return tok, ok
+}
+
+// NearestColorTokenWithDist returns the closest semantic color token and its Redmean perceptual
+// Euclidean distance sqrt(d) (used for safe autofix thresholding: sqrt(d) <= 25).
+func NearestColorTokenWithDist(r, g, b uint8, tokens []model.DesignColorToken) (string, float64, bool) {
 	bestDist := math.MaxFloat64
 	best := ""
 	for _, t := range tokens {
@@ -96,7 +103,10 @@ func NearestColorToken(r, g, b uint8, tokens []model.DesignColorToken) (string, 
 			}
 		}
 	}
-	return best, best != ""
+	if best == "" {
+		return "", 0, false
+	}
+	return best, math.Sqrt(bestDist), true
 }
 
 // InferHueFamily maps an sRGB color (typically `--primary`) to its closest Tailwind palette hue family

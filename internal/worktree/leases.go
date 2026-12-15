@@ -51,9 +51,10 @@ func withLeasesLock(sharedDir string, fn func() error) error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if acquired {
-		defer func() { _ = os.Remove(lockPath) }()
+	if !acquired {
+		return fmt.Errorf("worktree leases lock busy (%s); retry", lockPath)
 	}
+	defer func() { _ = os.Remove(lockPath) }()
 	return fn()
 }
 

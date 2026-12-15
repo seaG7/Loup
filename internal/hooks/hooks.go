@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,6 +37,7 @@ type Event struct {
 	StopHookActive bool           `json:"stop_hook_active"`
 	LoopCount      int            `json:"loop_count"` // Cursor stop hook loop counter!
 	Agent          string         `json:"-"`          // Populated from CLI `--agent` flag
+	HeadSHA        string         `json:"-"`          // Populated from zero-fork OpenFast so PreToolUse avoids duplicate git rev-parse!
 }
 
 // Decision is the sub-20ms deterministic outcome of a hook invocation.
@@ -81,6 +81,9 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 					"agent_message": dec.Message,
 				})
 				return model.ExitOK, string(raw), ""
+			}
+			if dec.StdoutJSON != "" {
+				return model.ExitOK, dec.StdoutJSON, ""
 			}
 			if dec.AdditionalContext != "" {
 				raw, _ := json.Marshal(map[string]any{
@@ -236,16 +239,20 @@ func parseApplyPatchPaths(raw string) []string {
 	return out
 }
 
+// PackageProber checks whether a package returns HTTP 404 (possible slopsquatting).
+// Injected as a callback so internal/hooks stays cleanly decoupled from net/http!
+type PackageProber func(ctx context.Context, ecosystem, pkg string, privReg verify.PrivateRegistryConfig) bool
+
 // HandlePre enforces sub-20ms PreToolUse guardrails:
 // 1. Blocks destructive shell commands, policy tampering, and opt-in slopsquatting 404s.
-// 2. Transparently rewrites bare PATH allowlisted test/build/lint commands into `loup wrap -- ...` (for Claude/OpenCode).
+// 2. Transparently rewrites bare PATH allowlisted test/build/lint commands into `loup wrap -- ...`.
 // 3. Injects session-deduplicated JIT invariants (additionalContext) on Edit/Write/apply_patch with 0 AGENTS.md rules!
-func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, httpClient *http.Client, endpoints verify.RegistryEndpoints) Decision {
-	return HandlePreWithLookPath(ctx, repo, cfg, ev, httpClient, endpoints, nil)
+func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, prober PackageProber) Decision {
+	return HandlePreWithLookPath(ctx, repo, cfg, ev, prober, nil)
 }
 
 // HandlePreWithLookPath is the testable entry point allowing lookPath injection for AutoWrapCommand.
-func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, httpClient *http.Client, endpoints verify.RegistryEndpoints, lookPath func(string) (string, error)) Decision {
+func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, prober PackageProber, lookPath func(string) (string, error)) Decision {
 	cmdStr := strings.TrimSpace(ev.ExtractCommand())
 	if isReadOnlyTool(ev.ToolName) && cmdStr == "" {
 		return Decision{}
@@ -276,10 +283,16 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		}
 		if cfg.Verify.PhantomPackageCheck && !cfg.IsOffline() {
 			privReg := verify.LoadTrustedPrivateRegistries(ctx, repo, "HEAD", "")
+			probe := prober
+			if probe == nil {
+				probe = func(pCtx context.Context, ecosystem, pkg string, pr verify.PrivateRegistryConfig) bool {
+					return verify.ProbeSinglePackage404WithPrivate(pCtx, ecosystem, pkg, cfg.IsOffline(), nil, verify.DefaultRegistryEndpoints(), pr)
+				}
+			}
 			for _, pi := range pkgInstallPatterns {
 				for _, m := range pi.re.FindAllStringSubmatch(cmdStr, -1) {
 					for _, pkg := range extractInstallPkgNames(pi.ecosystem, m[1]) {
-						if verify.ProbeSinglePackage404WithPrivate(ctx, pi.ecosystem, pkg, cfg.IsOffline(), httpClient, endpoints, privReg) {
+						if probe(ctx, pi.ecosystem, pkg, privReg) {
 							return wrapPreBlock(cmdStr, Decision{
 								Blocked: true,
 								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).", pi.ecosystem, pkg),

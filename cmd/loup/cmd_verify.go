@@ -76,18 +76,28 @@ func cmdCheck(ctx context.Context, args []string) int {
 
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil {
+		rangeArg := ""
+		if fs.NArg() > 0 {
+			rangeArg = fs.Arg(0)
+		}
+		baseForFallback := *baseFlag
+		if *uncommittedFlag {
+			baseForFallback = "HEAD"
+		}
+		if code, handled := checkConfigParseTamperFallback(ctx, baseForFallback, *ciFlag, rangeArg, *format); handled {
+			return code
+		}
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	customRules, err := rules.LoadDir(repo.TopLevel)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
-		return model.ExitRuntimeError
-	}
-
 	if *historyN > 0 {
+		customRules, err := rules.LoadDir(repo.TopLevel)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
+			return model.ExitRuntimeError
+		}
 		return runHistoryAudit(ctx, repo, cfg, parser, customRules, *historyN)
 	}
 
@@ -103,6 +113,50 @@ func cmdCheck(ctx context.Context, args []string) int {
 	}
 	if code != -1 {
 		return code
+	}
+
+	// SECURITY P0: Check RULE_TAMPERING_IN_CODE_COMMIT BEFORE loading working-tree .loup/rules (parity with cmdCI)!
+	if len(changes) > 0 {
+		trustedPre := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		rawPaths := make([]string, 0, len(changes)*2)
+		var baseTOML, headTOML []byte
+		for _, ch := range changes {
+			rawPaths = append(rawPaths, ch.Path)
+			if ch.OldPath != "" {
+				rawPaths = append(rawPaths, ch.OldPath)
+			}
+			if strings.EqualFold(filepath.ToSlash(ch.Path), "loup.toml") || strings.EqualFold(filepath.ToSlash(ch.OldPath), "loup.toml") {
+				if diffBase != "" {
+					baseTOML, _ = repo.ShowFile(ctx, diffBase, "loup.toml")
+				}
+				if headRef == "" {
+					headTOML, _ = repo.ReadWorkingFile("loup.toml")
+				} else {
+					headTOML, _ = repo.ShowFile(ctx, headRef, "loup.toml")
+				}
+			}
+		}
+		if tamp := verify.CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, trustedPre.Verify.BaselinePath); len(tamp) > 0 {
+			tampRep := &verify.Report{
+				BaseRef:      diffBase,
+				HeadRef:      cmp.Or(headRef, "WORKING_TREE"),
+				FilesChecked: len(changes),
+				Findings:     tamp,
+				BlockerCount: len(tamp),
+				ExitCode:     model.ExitBlocker,
+			}
+			if err := renderReportWithOpts(tampRep, *format, *advisoriesFlag); err != nil {
+				fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			return model.ExitBlocker
+		}
+	}
+
+	customRules, err := rules.LoadDir(repo.TopLevel)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
+		return model.ExitRuntimeError
 	}
 	repoWideIngest := len(ingestFlags) > 0 && strings.EqualFold(strings.TrimSpace(*ingestScope), "repo")
 	if len(changes) == 0 && !repoWideIngest {

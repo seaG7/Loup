@@ -91,9 +91,13 @@ func TestV3Block3MermaidELKForLargeGraphs(t *testing.T) {
 		})
 	}
 	g := graph.Build(dir, files)
-	mmd := Render(g, Options{Format: "mermaid", MaxNodes: 30})
+	mmdDefault := Render(g, Options{Format: "mermaid", MaxNodes: 30})
+	if strings.Contains(mmdDefault, "layout: elk") {
+		t.Fatalf("default Mermaid render must omit ELK directive for GitHub/Obsidian portability:\n%s", mmdDefault)
+	}
+	mmd := Render(g, Options{Format: "mermaid", MaxNodes: 30, UseELK: true})
 	if !strings.Contains(mmd, "layout: elk") {
-		t.Fatalf("expected Mermaid v11 ELK directive for >=12 domains:\n%s", mmd)
+		t.Fatalf("expected opt-in Mermaid v11 ELK directive for >=12 domains:\n%s", mmd)
 	}
 }
 

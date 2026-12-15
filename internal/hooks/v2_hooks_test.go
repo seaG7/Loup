@@ -11,7 +11,6 @@ import (
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
-	"github.com/seaG7/Loup/internal/verify"
 )
 
 func TestV2TamperProofLoopBreaker(t *testing.T) {
@@ -100,7 +99,7 @@ func TestV2HeadTrustedInvariantsAndMemoryInPreToolUse(t *testing.T) {
 		ToolName: "Edit",
 		FilePath: filepath.Join(dir, "pkg", "core.go"),
 	}
-	dec := HandlePreWithLookPath(context.Background(), repo, cfg, ev, nil, verify.DefaultRegistryEndpoints(), nil)
+	dec := HandlePreWithLookPath(context.Background(), repo, cfg, ev, nil, nil)
 	if dec.Blocked {
 		t.Fatalf("unexpected PreToolUse block: %+v", dec)
 	}

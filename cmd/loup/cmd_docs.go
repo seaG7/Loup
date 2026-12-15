@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -342,28 +343,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 	headSHA, _ := repo.HeadSHA(ctx)
 	cachedHotspots := analytics.LoadCachedHotspots(repo.CacheDir(), headSHA, g, posArgs)
-	// Layer 1 Shift-Left Design Capsule: included ONLY when target files include a UI file (0 tokens on backend!).
-	designCapsule := ""
-	hasUITarget := false
-	for _, t := range posArgs {
-		if design.IsUIFile(t) {
-			hasUITarget = true
-			break
-		}
-	}
-	if !hasUITarget && strings.TrimSpace(*taskFlag) != "" {
-		lowTask := strings.ToLower(*taskFlag)
-		for _, kw := range []string{"ui", "css", "tailwind", "component", "button", "modal", "page.tsx", "layout.tsx", "frontend", "badge", "card", "theme", "design"} {
-			if strings.Contains(lowTask, kw) {
-				hasUITarget = true
-				break
-			}
-		}
-	}
-	if hasUITarget {
-		dp := hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
-		designCapsule = design.FormatCapsule(dp)
-	}
+	// Layer 1 Shift-Left Design Capsule: included ONLY when target files include a UI file or whole-word UI task token (0 tokens on backend!).
+	designCapsule := maybeBuildDesignCapsuleForContext(ctx, repo, cfg, workingFiles, posArgs, *taskFlag)
 	fmt.Print(docs.ContextSliceMulti(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
 		BudgetTokens:  *budget,
 		Targets:       posArgs,
@@ -556,6 +537,31 @@ func findDeletedFileDependents(files []*astcore.FileFacts, deletedPath string) [
 	}
 	slices.Sort(out)
 	return out
+}
+
+var uiTaskWordRe = regexp.MustCompile(`(?i)\b(?:ui|css|tailwind|component|button|modal|frontend|badge|card|theme|design|navbar|sidebar|dialog|drawer)\b|page\.tsx|layout\.tsx`)
+
+// maybeBuildDesignCapsuleForContext returns a <=220-tok Design System Capsule strictly when
+// targets contain a UI file or task mentions a whole-word UI term (never matching "build"/"suite"/"require"!).
+func maybeBuildDesignCapsuleForContext(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, workingFiles, targets []string, task string) string {
+	if repo == nil {
+		return ""
+	}
+	hasUI := false
+	for _, t := range targets {
+		if design.IsUIFile(t) {
+			hasUI = true
+			break
+		}
+	}
+	if !hasUI && strings.TrimSpace(task) != "" && uiTaskWordRe.MatchString(task) {
+		hasUI = true
+	}
+	if !hasUI {
+		return ""
+	}
+	dp := hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
+	return design.FormatCapsule(dp)
 }
 
 func isBulkSkippedPath(rel string) bool {

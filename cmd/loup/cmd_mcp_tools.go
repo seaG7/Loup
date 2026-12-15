@@ -18,8 +18,17 @@ import (
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-func mcpToolSchemas(allowMemoryWrite bool) []map[string]any {
+func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
 	ro := map[string]any{"readOnlyHint": true, "idempotentHint": true, "destructiveHint": false}
+	verifyAnn := ro
+	verifyProps := map[string]any{
+		"stage": map[string]any{"type": "string", "enum": []string{"local", "pr"}},
+		"base":  map[string]any{"type": "string"},
+	}
+	if allowAutofix {
+		verifyAnn = map[string]any{"readOnlyHint": false, "idempotentHint": true, "destructiveHint": false}
+		verifyProps["auto_fix"] = map[string]any{"type": "boolean"}
+	}
 	memActions := []string{"search", "handoff"}
 	memDesc := "Search institutional memory or record ephemeral session handoff notes."
 	if allowMemoryWrite {
@@ -86,14 +95,11 @@ func mcpToolSchemas(allowMemoryWrite bool) []map[string]any {
 		},
 		{
 			"name":        "loup_verify",
-			"description": "Run Loup deterministic verification gate (anti-cheat, security, boundaries, broken callers) on current changes.",
-			"annotations": ro,
+			"description": "Run Loup deterministic verification gate (anti-cheat, security, boundaries, broken callers) returning compact AgentFixPacket JSON.",
+			"annotations": verifyAnn,
 			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"stage": map[string]any{"type": "string", "enum": []string{"local", "pr"}},
-					"base":  map[string]any{"type": "string"},
-				},
+				"type":       "object",
+				"properties": verifyProps,
 			},
 		},
 		{
@@ -223,12 +229,14 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 		}
 	}
 	cachedHotspots := analytics.LoadCachedHotspots(snap.repo.CacheDir(), snap.headSHA, snap.g, cleanTargets)
+	designCapsule := maybeBuildDesignCapsuleForContext(ctx, snap.repo, snap.cfg, snap.workingFiles, cleanTargets, args.Task)
 	return docs.ContextSliceMulti(snap.repoRoot, snap.g, snap.files, snap.workingFiles, docs.ContextOptions{
 		BudgetTokens:  budget,
 		Targets:       cleanTargets,
 		Seeds:         extraSeeds,
 		DiffNote:      diffNote,
 		BranchHandoff: handoff,
+		DesignCapsule: designCapsule,
 		KBDirs:        snap.cfg.Docs.KBDirs,
 		Notes:         snap.notes,
 		Sections:      snap.sections,
@@ -583,11 +591,15 @@ func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 
 func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
 	var args struct {
-		Stage string `json:"stage"`
-		Base  string `json:"base"`
+		Stage   string `json:"stage"`
+		Base    string `json:"base"`
+		AutoFix bool   `json:"auto_fix"`
 	}
 	if len(rawArgs) > 0 {
 		_ = json.Unmarshal(rawArgs, &args)
+	}
+	if args.AutoFix && !cache.allowAutofix {
+		return "", fmt.Errorf("auto_fix is disabled in read-only MCP mode; start server with `loup mcp --allow-autofix`")
 	}
 	if args.Base != "" {
 		if strings.HasPrefix(args.Base, "-") || strings.Contains(args.Base, "..") || !mcpSafeGitRefRe.MatchString(args.Base) {
@@ -613,64 +625,97 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		return "loup_verify: no diff available", nil
 	}
 	if len(changes) == 0 {
-		return "loup_verify: PASS (0 files changed)", nil
+		return `{"schema_version":1,"verdict":"pass","blocker_count":0,"advisory_count":0,"items":[]}`, nil
+	}
+	if args.AutoFix && headRef != "" {
+		return "", fmt.Errorf("auto_fix is only allowed on the local working tree")
 	}
 	trustedRef := cmp.Or(diffBase, "HEAD")
 	cfg = verify.LoadTrustedPolicyConfig(ctx, repo, trustedRef, cfg)
 	parser := verify.LoadTrustedParser(ctx, repo, trustedRef, astcore.NewParser())
 
-	// Reuse warm snapshot files/graph ONLY when ParserSpecHash matches trustedBaseParser!
-	var files []*astcore.FileFacts
-	var g *graph.Graph
-	var workingFiles []string
-	if snap, sErr := cache.getSnapshot(ctx); sErr == nil && snap != nil && snap.parserSpecHash == astcore.ParserSpecHash(parser) {
-		files, g, workingFiles = snap.files, snap.g, snap.workingFiles
-	} else {
-		files, g, workingFiles = indexRepo(ctx, repo, parser)
+	runPass := func(curChanges []gitrepo.FileChange, useCache bool) (*verify.Report, error) {
+		var files []*astcore.FileFacts
+		var g *graph.Graph
+		var workingFiles []string
+		if useCache {
+			if snap, sErr := cache.getSnapshot(ctx); sErr == nil && snap != nil && snap.parserSpecHash == astcore.ParserSpecHash(parser) {
+				files, g, workingFiles = snap.files, snap.g, snap.workingFiles
+			}
+		}
+		if g == nil {
+			files, g, workingFiles = indexRepo(ctx, repo, parser)
+		}
+		kbCfg := cfg
+		kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, trustedRef, cfg.Docs.KBDirs)
+		kbNotes, _ := indexDocs(ctx, repo, kbCfg, workingFiles)
+		return verify.Run(ctx, repo, parser, curChanges, verify.Options{
+			BaseRef:             diffBase,
+			HeadRef:             headRef,
+			Stage:               cmp.Or(stage, string(verify.StageLocal)),
+			CurrentSHA:          headSHA,
+			Config:              cfg,
+			CustomRules:         nil, // Strictly loaded from BaseRef inside verify.Run!
+			Graph:               g,
+			RepoFiles:           files,
+			WorkingFiles:        workingFiles,
+			KBNotes:             kbNotes,
+			Mutate:              false,
+			TrustedPolicyLoaded: true,
+			TrustedParserLoaded: true,
+		})
 	}
 
-	kbCfg := cfg
-	kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, trustedRef, cfg.Docs.KBDirs)
-	kbNotes, _ := indexDocs(ctx, repo, kbCfg, workingFiles)
-
-	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
-		BaseRef:             diffBase,
-		HeadRef:             headRef,
-		Stage:               cmp.Or(stage, string(verify.StageLocal)),
-		CurrentSHA:          headSHA,
-		Config:              cfg,
-		CustomRules:         nil, // Strictly loaded from BaseRef inside verify.Run!
-		Graph:               g,
-		RepoFiles:           files,
-		WorkingFiles:        workingFiles,
-		KBNotes:             kbNotes,
-		Mutate:              false,
-		TrustedPolicyLoaded: true,
-		TrustedParserLoaded: true,
-	})
+	rep, err := runPass(changes, true)
 	if err != nil {
 		return "", err
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "loup_verify: %d blocker(s), %d advisory (%d files | stage=%s risk=%s(%d/100))\n",
-		rep.BlockerCount, rep.AdvisoryCount, rep.FilesChecked, rep.Stage, strings.ToUpper(rep.Risk.Tier), rep.Risk.Score)
-	shown := 0
-	activeTotal := rep.BlockerCount + rep.AdvisoryCount
-	for _, f := range rep.Findings {
-		if f.OverriddenBy != "" {
-			continue
+	appliedEdits := 0
+	if args.AutoFix && cache.allowAutofix && headRef == "" {
+		allowed := make(map[string]bool, len(changes))
+		for _, ch := range changes {
+			allowed[ch.Path] = true
 		}
-		if shown >= 20 {
-			fmt.Fprintf(&b, "... (+%d more active findings)\n", activeTotal-shown)
-			break
+		fixRes, fErr := verify.ApplyFixes(rep.Findings, verify.AutoFixOptions{
+			RepoRoot:     repo.TopLevel,
+			FixTests:     false, // Hard-locked false for MCP autofix
+			FixExternal:  false, // Hard-locked false for MCP autofix
+			Parser:       parser,
+			AllowedFiles: allowed,
+		})
+		if fErr != nil {
+			return "", fErr
 		}
-		shown++
-		fmt.Fprintf(&b, "- [%s] %s %s:%d — %s\n", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, f.Message)
-		if f.FixHint != "" {
-			fmt.Fprintf(&b, "  fix: %s\n", f.FixHint)
+		if fixRes != nil && fixRes.AppliedEdits > 0 {
+			appliedEdits = fixRes.AppliedEdits
+			cache.invalidate()
+			if newChanges, _, _, _, c2 := resolveDiffChanges(ctx, repo, cfg, args.Base, false); c2 == -1 {
+				if rep2, r2Err := runPass(newChanges, false); r2Err == nil {
+					rep = rep2
+				}
+			}
 		}
 	}
-	return b.String(), nil
+
+	pkt := verify.BuildAgentFixPacket(rep, "loup check --format agent")
+	if len(pkt.Items) > 20 {
+		pkt.Truncated += len(pkt.Items) - 20
+		pkt.Items = pkt.Items[:20]
+	}
+	// Strip raw byte-offset Fix structs to keep MCP payload compact while retaining `has_autofix: bool`!
+	for i := range pkt.Items {
+		pkt.Items[i].Fix = nil
+	}
+	if appliedEdits > 0 {
+		out := map[string]any{
+			"applied_edits": appliedEdits,
+			"packet":        pkt,
+		}
+		raw, _ := json.Marshal(out)
+		return string(raw), nil
+	}
+	raw, _ := json.Marshal(pkt)
+	return string(raw), nil
 }
 
 // matchesCamelSubsequence matches CamelCase/snake_case initialisms like "SBR" -> "SymbolBlastRadius".

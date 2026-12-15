@@ -72,7 +72,7 @@ func TestOSSBenchmarkHarness(t *testing.T) {
 		_ = hooks.HandlePre(ctx, repo, cfg, hooks.Event{
 			ToolName: "Edit",
 			FilePath: filepath.Join(repo.TopLevel, filepath.FromSlash(f.Path)),
-		}, nil, verify.DefaultRegistryEndpoints())
+		}, nil)
 		preLat = append(preLat, time.Since(st))
 	}
 	slices.Sort(preLat)

@@ -186,14 +186,14 @@ func cmdDigest(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 		if *record && !*noRecord {
-			recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, string(jsonBytes), explicitRecord)
+			recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, string(jsonBytes), explicitRecord, false)
 		}
 		fmt.Println(string(jsonBytes))
 		return model.ExitOK
 	}
 	rendered := brief.FormatTextWithBudget(*budget)
 	if *record && !*noRecord {
-		recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, rendered, explicitRecord)
+		recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, rendered, explicitRecord, false)
 	}
 	fmt.Print(rendered)
 	return model.ExitOK
@@ -303,13 +303,14 @@ func cmdWrap(ctx context.Context, args []string) int {
 	mode, cmdClass := digest.ClassifyCommand(childArgs)
 
 	// Best-effort resolve repo ONCE via fast pure-Go OpenFast for cacheDir, HEAD filters, and snippet enrichment!
-	var cacheDir, repoTop, workCWD string
+	var cacheDir, repoTop, workCWD, wrapBranch string
 	var wrapFilters []digest.WrapFilter
 	if cwd, cErr := os.Getwd(); cErr == nil {
 		workCWD = cwd
 		if repo, _, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
 			cacheDir = repo.CacheDir()
 			repoTop = repo.TopLevel
+			wrapBranch = repo.CurrentBranch(ctx)
 			if headFilterBytes, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml"); len(headFilterBytes) > 0 {
 				if rf, fErr := digest.ParseWrapFilters(headFilterBytes); fErr == nil {
 					wrapFilters = append(wrapFilters, rf...)
@@ -351,12 +352,15 @@ func cmdWrap(ctx context.Context, args []string) int {
 			diagHint := summarizeWrapPassDiagnostics(raw)
 			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
 		}
+		if cacheDir != "" {
+			digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, "", true)
+		}
 		if *record && !*noRecord {
 			recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, &digest.Brief{
 				RawLines:       max(rawLines, 1),
 				OutLines:       max(1, strings.Count(rendered, "\n")),
 				FailureClasses: map[model.FailureClass]int{},
-			}, len(raw), rendered, explicitRecord)
+			}, len(raw), rendered, explicitRecord, false)
 		}
 		fmt.Print(rendered)
 		return model.ExitOK
@@ -408,6 +412,14 @@ func cmdWrap(ctx context.Context, args []string) int {
 	brief.EnrichWithSourceSnippetsDirs(workCWD, repoTop)
 
 	rendered := brief.FormatTextWithBudget(*budget)
+	loopBroken := false
+	if cacheDir != "" && len(brief.Failures) > 0 {
+		primarySig := strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
+		loopBroken, _ = digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, primarySig, false)
+		if loopBroken {
+			rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
+		}
+	}
 	if logID != "" {
 		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
 	}
@@ -415,7 +427,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		brief.RawLines = rawLines
 	}
 	if *record && !*noRecord {
-		recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, explicitRecord)
+		recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, explicitRecord, loopBroken)
 	}
 	fmt.Print(rendered)
 	return exitCode
@@ -532,7 +544,7 @@ func cmdWrapDiscover(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool) {
+func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool, loopBroken bool) {
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil || !cfg.Analytics.Enabled {
 		return
@@ -544,6 +556,10 @@ func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, 
 	if rawBytes > len(rendered) {
 		tokensSaved = (rawBytes - len(rendered)) / 4
 	}
+	loopBreaks := 0
+	if loopBroken {
+		loopBreaks = 1
+	}
 	if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 		SchemaVersion:  1,
 		Timestamp:      time.Now().UTC(),
@@ -553,6 +569,7 @@ func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, 
 		CmdClass:       cmdClass,
 		CmdTarget:      cmdTarget,
 		Passed:         passed,
+		LoopBreaks:     loopBreaks,
 		FailureClasses: brief.FailureClasses,
 		DigestRawLines: max(brief.RawLines, 1),
 		DigestOutLines: outLines,

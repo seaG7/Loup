@@ -100,8 +100,43 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 	return nil
 }
 
+const (
+	runsLockFileName = "runs.lock"
+	runsLockStale    = 5 * time.Second
+)
+
+func withRunsLock(cacheDir string, fn func()) {
+	if cacheDir == "" {
+		fn()
+		return
+	}
+	_ = os.MkdirAll(cacheDir, 0o755)
+	lockPath := filepath.Join(cacheDir, runsLockFileName)
+	acquired := false
+	for range 25 {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			acquired = true
+			break
+		}
+		if info, sErr := os.Stat(lockPath); sErr == nil && time.Since(info.ModTime()) > runsLockStale {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !acquired {
+		return // Skip compaction cleanly if another process is actively compacting
+	}
+	defer func() { _ = os.Remove(lockPath) }()
+	fn()
+}
+
 func compactRunsJSONL(cacheDir, runsPath string, keepLines int) {
-	compactRunsJSONLAt(cacheDir, runsPath, keepLines, time.Now().UTC())
+	withRunsLock(cacheDir, func() {
+		compactRunsJSONLAt(cacheDir, runsPath, keepLines, time.Now().UTC())
+	})
 }
 
 // compactRunsJSONLAt bounds runs.jsonl while preserving ALL events within the last 90 days

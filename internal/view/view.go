@@ -20,6 +20,7 @@ type Options struct {
 	Width    int    // optional terminal width for 2D ASCII wrapping (default 92)
 	Color    bool   // optional NO_COLOR-aware ANSI highlight for 2D ASCII
 	Box2D    bool   // true => render 2D Unicode box-and-arrow diagram
+	UseELK   bool   // opt-in Mermaid v11 ELK layout frontmatter (default false for GitHub/Obsidian portability)
 	MaxNodes int
 	MaxEdges int
 }
@@ -86,7 +87,7 @@ func Render(g *graph.Graph, opts Options) string {
 
 	switch opts.Format {
 	case "mermaid":
-		return renderMermaid(res, primaryEdges)
+		return renderMermaid(res, primaryEdges, opts.UseELK)
 	case "d2":
 		return renderD2(res, primaryEdges)
 	default:
@@ -97,11 +98,12 @@ func Render(g *graph.Graph, opts Options) string {
 	}
 }
 
-func renderMermaid(res layout.Result, edges []layout.LayoutEdge) string {
+func renderMermaid(res layout.Result, edges []layout.LayoutEdge, useELK bool) string {
 	var b strings.Builder
 	b.WriteString("```mermaid\n")
-	// Mermaid v11 ELK layered layout automatically kicks in on larger graphs (>= 12 nodes) for crisp orthogonal edges!
-	if len(res.Nodes)+len(res.CompositionRoots) >= 12 {
+	// Mermaid v11 ELK layout is opt-in (--mermaid-elk / UseELK) so GitHub Enterprise, Obsidian,
+	// and standard Mermaid viewers render >=12-node graphs reliably out of the box!
+	if useELK && len(res.Nodes)+len(res.CompositionRoots) >= 12 {
 		b.WriteString("---\nconfig:\n  layout: elk\n---\n")
 	}
 	b.WriteString("flowchart TD\n")

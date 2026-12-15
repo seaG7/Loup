@@ -89,14 +89,22 @@ type mcpSessionCache struct {
 	buildMu          sync.Mutex // singleflight gate: prevents thundering-herd index rebuilds under concurrent tool calls
 	snap             *mcpSnapshot
 	allowMemoryWrite bool
+	allowAutofix     bool
 	astRebuildCount  int // tracks full code AST/graph rebuilds (0 on pure .md/.mdc/memory edits!)
 }
 
+func (c *mcpSessionCache) invalidate() {
+	c.mu.Lock()
+	c.snap = nil
+	c.mu.Unlock()
+}
+
 // cmdMCP runs Loup's zero-daemon, 6-tool stdio Micro-MCP server (<=850 tokens total schema).
-// Default mode is strictly read-only (+ ephemeral session handoff); pass `--allow-memory-write` to permit `.loup/memory.jsonl` appends.
+// Default mode is strictly read-only (+ ephemeral session handoff); pass `--allow-memory-write` or `--allow-autofix` to enable opt-in writes.
 func cmdMCP(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	allowMemWrite := fs.Bool("allow-memory-write", false, "Allow loup_memory(action:\"save\") to append records to .loup/memory.jsonl")
+	allowAutofix := fs.Bool("allow-autofix", false, "Allow loup_verify(auto_fix:true) to apply safe deterministic fixes on local working tree")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -105,7 +113,7 @@ func cmdMCP(ctx context.Context, args []string) int {
 	os.Stdout = os.Stderr
 	defer func() { os.Stdout = protoOut }()
 
-	if err := runMCPServerWithOpts(ctx, os.Stdin, protoOut, *allowMemWrite); err != nil {
+	if err := runMCPServerWithFlags(ctx, os.Stdin, protoOut, *allowMemWrite, *allowAutofix); err != nil {
 		fmt.Fprintf(os.Stderr, "loup mcp: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -113,12 +121,16 @@ func cmdMCP(ctx context.Context, args []string) int {
 }
 
 func runMCPServer(ctx context.Context, in io.Reader, out io.Writer) error {
-	return runMCPServerWithOpts(ctx, in, out, false)
+	return runMCPServerWithFlags(ctx, in, out, false, false)
 }
 
 func runMCPServerWithOpts(ctx context.Context, in io.Reader, out io.Writer, allowMemoryWrite bool) error {
+	return runMCPServerWithFlags(ctx, in, out, allowMemoryWrite, false)
+}
+
+func runMCPServerWithFlags(ctx context.Context, in io.Reader, out io.Writer, allowMemoryWrite, allowAutofix bool) error {
 	var writeMu sync.Mutex
-	sessCache := &mcpSessionCache{allowMemoryWrite: allowMemoryWrite}
+	sessCache := &mcpSessionCache{allowMemoryWrite: allowMemoryWrite, allowAutofix: allowAutofix}
 	writeFrame := func(resp mcpResponse) error {
 		raw, err := json.Marshal(resp)
 		if err != nil {
@@ -572,7 +584,7 @@ func handleMCPRequest(ctx context.Context, req mcpRequest, cache *mcpSessionCach
 		return mcpResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": mcpToolSchemas(cache.allowMemoryWrite)},
+			Result:  map[string]any{"tools": mcpToolSchemas(cache.allowMemoryWrite, cache.allowAutofix)},
 		}
 	case "resources/list":
 		return mcpResponse{

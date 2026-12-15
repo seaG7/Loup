@@ -37,13 +37,21 @@ func LoadCodeowners(repoRoot string) *Codeowners {
 	return nil
 }
 
-// ParseCodeowners parses standard CODEOWNERS content.
+// ParseCodeowners parses standard GitHub & GitLab CODEOWNERS content
+// (stripping inline `# comments` and ignoring GitLab `[Section]` headers).
 func ParseCodeowners(source, content string) *Codeowners {
 	co := &Codeowners{SourceFile: source}
 	for line := range strings.SplitSeq(content, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") || strings.HasPrefix(line, "^[") {
 			continue
+		}
+		// Strip inline `# comment` (outside escaped `\#`) before splitting owners!
+		for i := 0; i < len(line); i++ {
+			if line[i] == '#' && (i == 0 || line[i-1] != '\\') {
+				line = strings.TrimSpace(line[:i])
+				break
+			}
 		}
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -96,6 +104,18 @@ func matchCodeownersPattern(pattern, relPath string) bool {
 
 	if ok, _ := path.Match(pat, relPath); ok {
 		return true
+	}
+	// Directory pattern without trailing `/` (e.g., `docs @docs-team` or `/docs @docs-team` matches `docs/guide.md`)
+	if !strings.ContainsAny(pat, "*?[") {
+		if anchored {
+			if strings.HasPrefix(relPath, pat+"/") {
+				return true
+			}
+		} else {
+			if strings.HasPrefix(relPath, pat+"/") || strings.Contains(relPath, "/"+pat+"/") {
+				return true
+			}
+		}
 	}
 	if !anchored && !strings.Contains(pat, "/") {
 		if ok, _ := path.Match(pat, path.Base(relPath)); ok {

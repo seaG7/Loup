@@ -2,6 +2,7 @@ package verify
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -79,6 +81,55 @@ func DetectProfile(repoRoot string, files []*astcore.FileFacts, cfg config.Confi
 				}
 			}
 		}
+	}
+	if srcCount >= 500 || (hasCodeowners && len(domains) >= 8) {
+		return ProfilePlatform
+	}
+	if srcCount < 30 && !hasCI && !hasCodeowners && !hasRules {
+		return ProfilePrototype
+	}
+	return ProfileProduct
+}
+
+// DetectProfileAtRef infers repo maturity strictly from BaseRef tree metadata in CI mode so an
+// untrusted PR cannot flip ProfileProduct -> ProfilePrototype by deleting CI/CODEOWNERS files!
+func DetectProfileAtRef(ctx context.Context, repo *gitrepo.Repo, baseRef, repoRoot string, files []*astcore.FileFacts, cfg config.Config) RepoProfile {
+	if repo == nil || baseRef == "" {
+		return DetectProfile(repoRoot, files, cfg)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Verify.Profile)) {
+	case "prototype":
+		return ProfilePrototype
+	case "product":
+		return ProfileProduct
+	case "platform":
+		return ProfilePlatform
+	}
+	srcCount := 0
+	domains := make(map[string]bool)
+	for _, f := range files {
+		if f == nil || astcore.IsTestFile(f.Path) || astcore.IsTestHelperFile(f.Path) {
+			continue
+		}
+		srcCount++
+		domains[graph.InferDomain(f.Path)] = true
+	}
+	var hasCodeowners, hasCI, hasRules bool
+	if tree, err := repo.ListTreeFiles(ctx, baseRef, ""); err == nil {
+		for _, p := range tree {
+			low := strings.ToLower(p)
+			if low == "codeowners" || low == ".github/codeowners" || low == "docs/codeowners" {
+				hasCodeowners = true
+			}
+			if strings.HasPrefix(low, ".github/workflows/") || low == ".gitlab-ci.yml" || strings.HasPrefix(low, ".circleci/") {
+				hasCI = true
+			}
+			if strings.HasPrefix(low, ".loup/rules/") && strings.HasSuffix(low, ".toml") {
+				hasRules = true
+			}
+		}
+	} else {
+		return DetectProfile(repoRoot, files, cfg)
 	}
 	if srcCount >= 500 || (hasCodeowners && len(domains) >= 8) {
 		return ProfilePlatform

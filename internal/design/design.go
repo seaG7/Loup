@@ -74,6 +74,41 @@ func IsDesignCandidatePath(relPath, explicitDesignMD string) bool {
 	return false
 }
 
+// PriorityRank orders design discovery candidates so canonical governance & theme files
+// (DESIGN.md, tailwind.config.*, globals.css, tokens.css, theme.css) ALWAYS beat component CSS modules
+// when a monorepo exceeds MaxCSSFiles (64).
+func PriorityRank(relPath, explicitDesignMD string) int {
+	p := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
+	low := strings.ToLower(p)
+	base := filepath.Base(low)
+	if explicitDesignMD != "" && strings.EqualFold(p, strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(explicitDesignMD), `\`, "/"), "./")) {
+		return 0
+	}
+	if low == "design.md" || low == "docs/design.md" || strings.HasPrefix(base, "tailwind.config.") {
+		return 0
+	}
+	switch base {
+	case "globals.css", "tokens.css", "theme.css", "variables.css", "app.css", "index.css", "styles.css":
+		return 1
+	case "layout.tsx", "layout.jsx", "fonts.ts", "fonts.tsx", "_app.tsx", "_app.jsx":
+		return 2
+	}
+	return 3
+}
+
+// SortDesignCandidates returns a new slice sorted by (PriorityRank, path) deterministically.
+func SortDesignCandidates(paths []string, explicitDesignMD string) []string {
+	out := slices.Clone(paths)
+	slices.SortFunc(out, func(a, b string) int {
+		ra, rb := PriorityRank(a, explicitDesignMD), PriorityRank(b, explicitDesignMD)
+		if ra != rb {
+			return ra - rb
+		}
+		return strings.Compare(a, b)
+	})
+	return out
+}
+
 // Discover parses CSS variables, Tailwind v4 @theme / v3 config, next/font variables,
 // filename-based UI component primitives, and optional DESIGN.md YAML frontmatter into a DesignProfile.
 func Discover(files map[string][]byte, treePaths []string, explicitDesignMD string) model.DesignProfile {
@@ -85,7 +120,7 @@ func Discover(files map[string][]byte, treePaths []string, explicitDesignMD stri
 	for k := range files {
 		keys = append(keys, k)
 	}
-	slices.Sort(keys)
+	keys = SortDesignCandidates(keys, explicitDesignMD)
 
 	cssCount := 0
 	cssBytes := 0
@@ -361,6 +396,20 @@ func SaveCachedProfile(cacheDir, headSHA string, p model.DesignProfile) {
 	}
 	if os.Rename(tmpName, dst) != nil {
 		_ = os.Remove(tmpName)
+		return
+	}
+	pruneStaleDesignProfiles(cacheDir, filepath.Base(dst))
+}
+
+func pruneStaleDesignProfiles(cacheDir, keepBase string) {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "design-profile-") && strings.HasSuffix(e.Name(), ".json") && e.Name() != keepBase {
+			_ = os.Remove(filepath.Join(cacheDir, e.Name()))
+		}
 	}
 }
 

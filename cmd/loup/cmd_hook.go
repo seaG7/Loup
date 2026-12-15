@@ -13,6 +13,7 @@ import (
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
@@ -44,6 +45,12 @@ func cmdHook(ctx context.Context, args []string) int {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup hook install: %v\n", err)
 			return model.ExitRuntimeError
+		}
+		// Keep `<cacheDir>/local.toml` [hooks].profile in sync so `loup hook install --profile full` takes effect immediately!
+		if !*dryRun {
+			if repo, _, gErr := gitrepo.OpenFast(ctx, root); gErr == nil && repo != nil {
+				syncLocalHookProfile(repo.CacheDir(), *scope, *profile)
+			}
 		}
 		verb := "installed"
 		if *dryRun {
@@ -109,13 +116,14 @@ func cmdHook(ctx context.Context, args []string) int {
 		ev := hooks.ParseEvent(raw)
 		ev.Agent = *agent
 		repo, cfg, headSHA := openRepoTrustedFromHead(ctx)
+		ev.HeadSHA = headSHA
 
 		prof := strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile))
 		var dec hooks.Decision
 		stopTimedOut := false
 		switch args[0] {
 		case "pre":
-			dec = hooks.HandlePre(ctx, repo, cfg, ev, nil, verify.DefaultRegistryEndpoints())
+			dec = hooks.HandlePre(ctx, repo, cfg, ev, nil)
 		case "post":
 			if prof != "minimal" {
 				parser := loadTrustedHookParser(ctx, repo)
@@ -123,7 +131,8 @@ func cmdHook(ctx context.Context, args []string) int {
 			}
 		case "pre-compact":
 			if prof != "minimal" && prof != "standard" {
-				dec = hooks.HandlePreCompact(ctx, repo, ev)
+				hints := collectPreCompactHints(ctx, repo)
+				dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
 			}
 		case "session-start":
 			if prof != "minimal" && prof != "standard" {
@@ -164,7 +173,8 @@ func cmdHook(ctx context.Context, args []string) int {
 					var g *graph.Graph
 					var workingFiles []string
 					if hasCodeChange || hasDocChange {
-						files, g, workingFiles = indexRepo(idxCtx, repo, parser)
+						// Non-blocking Stop hook: spend 100% of the 150ms budget on verification, NEVER compressing facts.cbor.zst!
+						files, g, workingFiles = indexRepoWithOpts(idxCtx, repo, parser, indexOpts{SkipSave: true})
 					}
 					var kbNotes []model.KBNote
 					if hasDocChange && idxCtx.Err() == nil {
@@ -272,4 +282,84 @@ func loadTrustedHookParser(ctx context.Context, repo *gitrepo.Repo) astcore.Pars
 
 func loadTrustedParserAtRef(ctx context.Context, repo *gitrepo.Repo, ref string) astcore.Parser {
 	return verify.LoadTrustedParser(ctx, repo, ref, astcore.NewParser())
+}
+
+// collectPreCompactHints gathers recent failing wrap/check context strictly in Layer 8
+// so internal/hooks never imports internal/analytics or internal/digest!
+func collectPreCompactHints(ctx context.Context, repo *gitrepo.Repo) hooks.PreCompactHints {
+	if repo == nil {
+		return hooks.PreCompactHints{}
+	}
+	branch := repo.CurrentBranch(ctx)
+	var hints hooks.PreCompactHints
+	hints.LastWrapFailure = digest.ReadLastWrapThrash(repo.CacheDir(), branch)
+	if events, err := analytics.LoadRunEvents(sharedRunsDir(repo)); err == nil {
+		for i := len(events) - 1; i >= 0; i-- {
+			ev := events[i]
+			if branch != "" && ev.Branch != "" && ev.Branch != branch {
+				continue
+			}
+			if !ev.Passed && len(ev.FindingsByRule) > 0 {
+				for rid := range ev.FindingsByRule {
+					hints.LastCheckBlockers = append(hints.LastCheckBlockers, rid)
+					if len(hints.LastCheckBlockers) >= 5 {
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	return hints
+}
+
+// syncLocalHookProfile surgically updates `[hooks].profile` in `<cacheDir>/local.toml` without clobbering
+// sibling keys (`search`, `domains`, `auto_wrap`), eliminating silent no-op after `loup hook install --profile full`.
+func syncLocalHookProfile(cacheDir, scope, profile string) {
+	if cacheDir == "" || profile == "" {
+		return
+	}
+	localPath := filepath.Join(cacheDir, "local.toml")
+	raw, err := os.ReadFile(localPath)
+	if err != nil {
+		if scope != "local" {
+			return
+		}
+		_ = os.MkdirAll(cacheDir, 0o755)
+		_ = os.WriteFile(localPath, []byte(fmt.Sprintf("[hooks]\nprofile = %q\n", profile)), 0o644)
+		return
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	inHooks := false
+	replaced := false
+	hooksHeaderIdx := -1
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+			inHooks = strings.EqualFold(t, "[hooks]")
+			if inHooks {
+				hooksHeaderIdx = i
+			}
+			continue
+		}
+		if inHooks && strings.HasPrefix(t, "profile") {
+			if k, _, ok := strings.Cut(t, "="); ok && strings.TrimSpace(k) == "profile" {
+				lines[i] = fmt.Sprintf("profile = %q", profile)
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		if hooksHeaderIdx >= 0 {
+			out := make([]string, 0, len(lines)+1)
+			out = append(out, lines[:hooksHeaderIdx+1]...)
+			out = append(out, fmt.Sprintf("profile = %q", profile))
+			out = append(out, lines[hooksHeaderIdx+1:]...)
+			lines = out
+		} else {
+			lines = append(lines, "", "[hooks]", fmt.Sprintf("profile = %q", profile))
+		}
+	}
+	_ = os.WriteFile(localPath, []byte(strings.Join(lines, "\n")), 0o644)
 }

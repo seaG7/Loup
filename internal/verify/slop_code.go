@@ -53,8 +53,17 @@ func CheckChatbotResidue(relPath string, addedLines map[int]string) []model.Find
 	slices.Sort(lineNums)
 
 	var out []model.Finding
+	lowPath := strings.ToLower(filepath.ToSlash(relPath))
+	isPromptOrGuardrailFile := strings.Contains(lowPath, "prompt") || strings.Contains(lowPath, "guardrail") ||
+		strings.Contains(lowPath, "moderator") || strings.Contains(lowPath, "safety") || strings.Contains(lowPath, "eval")
 	for _, ln := range lineNums {
 		line := addedLines[ln]
+		trimmed := strings.TrimSpace(line)
+		// Exempt quoted string literals inside prompt/guardrail/LLM-classifier code files!
+		if isPromptOrGuardrailFile && !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "#") &&
+			(strings.Contains(trimmed, `"`) || strings.Contains(trimmed, `'`) || strings.Contains(trimmed, "`")) {
+			continue
+		}
 		if hit, ok := chatbotResidueAC.ContainsAny(line); ok {
 			out = append(out, model.Finding{
 				RuleID:   "CHATBOT_RESIDUE",

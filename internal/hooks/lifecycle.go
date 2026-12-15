@@ -27,7 +27,7 @@ const (
 	jitIndexFileName     = "jit-index.json"
 	maxJITIndexJSONBytes = 256 * 1024 // Bounded 256 KiB budget for <2ms PreToolUse lookup across 1k+ file repos!
 	compactSnapshotTTL   = 24 * time.Hour
-	maxRestoreChars      = 1150 // <= ~300 tokens on SessionStart restore
+	maxRestoreChars      = 1400 // <= ~350 tokens on SessionStart restore
 )
 
 // resolveHookSessionKey returns a consistent session identifier across PreToolUse, PreCompact,
@@ -46,18 +46,32 @@ func sessionHashKey(sessKey string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+// PreCompactHints carries optional failure/blocker context assembled in Layer 8 (`cmd/loup`)
+// so `internal/hooks` stays cleanly decoupled from `internal/analytics` and `internal/digest`!
+type PreCompactHints struct {
+	LastWrapFailure   string
+	LastCheckBlockers []string
+}
+
 // CompactSnapshot persists compact pre-compaction context across Claude/Codex context window resets.
 type CompactSnapshot struct {
-	SavedAt    time.Time `json:"saved_at"`
-	Branch     string    `json:"branch"`
-	HeadSHA    string    `json:"head_sha,omitempty"`
-	DirtyFiles []string  `json:"dirty_files,omitempty"`
-	Memories   []string  `json:"memories,omitempty"`
+	SavedAt           time.Time `json:"saved_at"`
+	Branch            string    `json:"branch"`
+	HeadSHA           string    `json:"head_sha,omitempty"`
+	DirtyFiles        []string  `json:"dirty_files,omitempty"`
+	Memories          []string  `json:"memories,omitempty"`
+	LastWrapFailure   string    `json:"last_wrap_failure,omitempty"`
+	LastCheckBlockers []string  `json:"last_check_blockers,omitempty"`
 }
 
 // HandlePreCompact runs before context compaction: clears session JIT seen-markers (so post-compaction
 // edits re-receive invariants!) and persists a compact branch/dirty/memory snapshot (<cacheDir>/compact-<hash>.json).
 func HandlePreCompact(ctx context.Context, repo *gitrepo.Repo, ev Event) Decision {
+	return HandlePreCompactWithHints(ctx, repo, ev, PreCompactHints{})
+}
+
+// HandlePreCompactWithHints persists pre-compaction context including optional last wrap failure and check blockers.
+func HandlePreCompactWithHints(ctx context.Context, repo *gitrepo.Repo, ev Event, hints PreCompactHints) Decision {
 	if repo == nil || repo.CacheDir() == "" {
 		return Decision{}
 	}
@@ -76,10 +90,16 @@ func HandlePreCompact(ctx context.Context, repo *gitrepo.Repo, ev Event) Decisio
 		}
 	}
 
-	// 2. Capture compact snapshot (branch, HEAD SHA, top 15 dirty files, top 6 HEAD-trusted memory entries).
+	// 2. Capture compact snapshot (branch, HEAD SHA, top 15 dirty files, top 6 HEAD-trusted memory entries, + recent failure hints).
 	snap := CompactSnapshot{
-		SavedAt: time.Now().UTC(),
-		Branch:  repo.CurrentBranch(ctx),
+		SavedAt:         time.Now().UTC(),
+		Branch:          repo.CurrentBranch(ctx),
+		LastWrapFailure: sanitizeUntrustedContextLine(hints.LastWrapFailure),
+	}
+	for _, blk := range hints.LastCheckBlockers[:min(len(hints.LastCheckBlockers), 5)] {
+		if s := sanitizeUntrustedContextLine(blk); s != "" {
+			snap.LastCheckBlockers = append(snap.LastCheckBlockers, s)
+		}
 	}
 	snap.HeadSHA, _ = repo.HeadSHA(ctx)
 	if dirty, err := repo.DiffWorkingTree(ctx, "HEAD"); err == nil {
@@ -148,6 +168,20 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 			fmt.Fprintf(&b, "In-flight edits (%d): %s\n", len(clean), strings.Join(clean[:min(len(clean), 10)], ", "))
 		}
 	}
+	if snap.LastWrapFailure != "" {
+		fmt.Fprintf(&b, "Last failing command: %s\n", sanitizeUntrustedContextLine(snap.LastWrapFailure))
+	}
+	if len(snap.LastCheckBlockers) > 0 {
+		cleanB := make([]string, 0, len(snap.LastCheckBlockers))
+		for _, blk := range snap.LastCheckBlockers {
+			if s := sanitizeUntrustedContextLine(blk); s != "" {
+				cleanB = append(cleanB, s)
+			}
+		}
+		if len(cleanB) > 0 {
+			fmt.Fprintf(&b, "Recent blockers: %s\n", strings.Join(cleanB, ", "))
+		}
+	}
 	if len(snap.Memories) > 0 {
 		b.WriteString("Pinned project notes:\n")
 		for _, m := range snap.Memories {
@@ -169,10 +203,15 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 	}
 }
 
-// HandleSubagentStop checks subagent edits while honoring StopHookActive and skipping read-only
-// subagents (0 working-tree edits) in <1ms!
+// HandleSubagentStop checks subagent edits while honoring StopHookActive, skipping read-only
+// subagents (0 working-tree edits or 0 session edit markers in a shared worktree) in <1ms!
 func HandleSubagentStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
 	if repo == nil || ev.StopHookActive || ev.LoopCount > 0 {
+		return Decision{}
+	}
+	// If this subagent has its own SessionID in a shared worktree and never triggered a PreToolUse edit
+	// marker in its session, it is a read-only subagent — never blame it for the parent's uncommitted edits!
+	if ev.SessionID != "" && !sessionHasAnyEditMarker(repo.CacheDir(), ev.SessionID) && hasAnyOtherSessionEditMarker(repo.CacheDir(), ev.SessionID) {
 		return Decision{}
 	}
 	changes, err := repo.DiffWorkingTree(ctx, "HEAD")
@@ -185,6 +224,40 @@ func HandleSubagentStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 		g = graph.Build(repo.TopLevel, cachedFiles)
 	}
 	return HandleStopWithKB(ctx, repo, cfg, parser, g, cachedFiles, nil, changes, ev)
+}
+
+func sessionHasAnyEditMarker(cacheDir, sessionID string) bool {
+	if cacheDir == "" || sessionID == "" {
+		return false
+	}
+	pref := "hook-seen-" + shortSHA256(sessionID)[:12] + "-"
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyOtherSessionEditMarker(cacheDir, sessionID string) bool {
+	if cacheDir == "" || sessionID == "" {
+		return false
+	}
+	ownPref := "hook-seen-" + shortSHA256(sessionID)[:12] + "-"
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "hook-seen-") && !strings.HasPrefix(e.Name(), ownPref) {
+			return true
+		}
+	}
+	return false
 }
 
 // JITIndexEntry is a precomputed per-file summary stored in `<cacheDir>/jit-index.json` (<20 KiB total)

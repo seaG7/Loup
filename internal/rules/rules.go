@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -37,11 +38,13 @@ type EvalContext struct {
 	Design           *model.DesignProfile          // optional discovered design system profile (Spec 12 Layer 4)
 }
 
-// ParseBytes parses and validates a single TOML rule file buffer.
+// ParseBytes parses and validates a single TOML rule file buffer with strict unknown-field checking.
 func ParseBytes(name string, data []byte) ([]model.RuleSpec, error) {
 	var rf ruleFile
-	if err := toml.Unmarshal(data, &rf); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", name, err)
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rf); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", name, enrichStrictRuleTOMLError(err))
 	}
 	for _, r := range rf.Rules {
 		if err := Validate(r); err != nil {
@@ -49,6 +52,84 @@ func ParseBytes(name string, data []byte) ([]model.RuleSpec, error) {
 		}
 	}
 	return rf.Rules, nil
+}
+
+var knownRuleFields = []string{
+	"rules", "id", "description", "kind", "scope", "deny_targets", "allow_targets",
+	"unclaimed_modules", "layers", "modules", "entrypoints", "lang", "pattern",
+	"all", "any", "not", "inside", "has", "follows", "precedes", "constraints",
+	"scope_mode", "exclude_tests", "deny_external", "allow_type_only", "fix",
+	"max_hops", "target", "trigger", "severity", "message", "fix_hint", "origin",
+	"mode", "signals", "min_score", "min_families", "advisory_only", "exempt_paths", "tests",
+	"family", "weight", "cap", "match_class_any", "match_element_classes_all", "match_element_any",
+	"match_phrases", "match_regex", "min_words", "max_density",
+	"name", "changed_files", "changed_exports", "from_file", "imports", "code", "should_match",
+}
+
+func enrichStrictRuleTOMLError(err error) error {
+	var strictErr *toml.StrictMissingError
+	if !errors.As(err, &strictErr) || len(strictErr.Errors) == 0 {
+		return err
+	}
+	var parts []string
+	for _, e := range strictErr.Errors {
+		keys := e.Key()
+		keyPath := strings.Join(keys, ".")
+		leaf := keyPath
+		if len(keys) > 0 {
+			leaf = keys[len(keys)-1]
+		}
+		if sug := closestRuleKey(leaf); sug != "" {
+			parts = append(parts, fmt.Sprintf("unknown rule field %q (did you mean %q?)", keyPath, sug))
+		} else {
+			parts = append(parts, fmt.Sprintf("unknown rule field %q", keyPath))
+		}
+	}
+	return fmt.Errorf("%s", strings.Join(parts, "; "))
+}
+
+func closestRuleKey(got string) string {
+	got = strings.ToLower(strings.TrimSpace(got))
+	if got == "" {
+		return ""
+	}
+	best := ""
+	bestDist := 4
+	for _, cand := range knownRuleFields {
+		d := ruleLevenshtein(got, cand)
+		if d < bestDist {
+			bestDist = d
+			best = cand
+		}
+	}
+	return best
+}
+
+func ruleLevenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, min(cur[j-1]+1, prev[j-1]+cost))
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(rb)]
 }
 
 // LoadDir loads all *.toml rule files from <repoRoot>/.loup/rules.

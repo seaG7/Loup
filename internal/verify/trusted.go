@@ -186,18 +186,22 @@ func loadSplitTrustDesignProfile(
 	}
 	loadRef := func(ref string) model.DesignProfile {
 		if ref == "" {
-			blobs := make(map[string][]byte)
+			var allCands []string
 			for _, rel := range workingFiles {
-				if !design.IsDesignCandidatePath(rel, cfg.Verify.DesignSystemPath) {
-					continue
+				if design.IsDesignCandidatePath(rel, cfg.Verify.DesignSystemPath) {
+					allCands = append(allCands, rel)
 				}
+			}
+			sorted := design.SortDesignCandidates(allCands, cfg.Verify.DesignSystemPath)
+			if len(sorted) > design.MaxCSSFiles+8 {
+				sorted = sorted[:design.MaxCSSFiles+8]
+			}
+			blobs := make(map[string][]byte, len(sorted))
+			for _, rel := range sorted {
 				if raw, ok := headRawByPath[rel]; ok && len(raw) > 0 {
 					blobs[rel] = raw
 				} else if b, err := repo.ReadWorkingFile(rel); err == nil && len(b) > 0 {
 					blobs[rel] = b
-				}
-				if len(blobs) >= design.MaxCSSFiles+8 {
-					break
 				}
 			}
 			for rel, raw := range headRawByPath {
@@ -211,15 +215,19 @@ func loadSplitTrustDesignProfile(
 		if err != nil {
 			return model.DesignProfile{}
 		}
-		var specs, cands []string
+		var allCands []string
 		for _, rel := range treeFiles {
 			if design.IsDesignCandidatePath(rel, cfg.Verify.DesignSystemPath) {
-				cands = append(cands, rel)
-				specs = append(specs, ref+":"+rel)
-				if len(cands) >= design.MaxCSSFiles+8 {
-					break
-				}
+				allCands = append(allCands, rel)
 			}
+		}
+		cands := design.SortDesignCandidates(allCands, cfg.Verify.DesignSystemPath)
+		if len(cands) > design.MaxCSSFiles+8 {
+			cands = cands[:design.MaxCSSFiles+8]
+		}
+		specs := make([]string, 0, len(cands))
+		for _, rel := range cands {
+			specs = append(specs, ref+":"+rel)
 		}
 		blobs := make(map[string][]byte, len(cands))
 		if len(specs) > 0 {

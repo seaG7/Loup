@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	rawColorInClassRe = regexp.MustCompile(`\b(?:bg|text|border|from|via|to|ring|fill|stroke)-\[(#[0-9a-fA-F]{3,8}|rgba?\([^]]+\)|hsla?\([^]]+\)|oklch\([^]]+\))\]`)
+	rawColorInClassRe = regexp.MustCompile(`\b(bg|text|border|from|via|to|ring|fill|stroke)-\[(#[0-9a-fA-F]{3,8}|rgba?\([^]]+\)|hsla?\([^]]+\)|oklch\([^]]+\))\]`)
 	rawColorInCSSRe   = regexp.MustCompile(`(?i)\b(?:color|background|background-color|border-color)\s*:\s*(#[0-9a-fA-F]{3,8}|rgba?\([^;)]+\)|hsla?\([^;)]+\)|oklch\([^;)]+\))`)
 	spectralTWRe      = regexp.MustCompile(`\b(?:bg|text|border|from|via|to|ring|shadow)-(slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|100|200|300|400|500|600|700|800|900|950)(?:/\d+)?\b`)
 	arbDesignValRe    = regexp.MustCompile(`\b(p|px|py|pt|pb|pl|pr|gap|space-x|space-y|text|rounded|shadow)-\[([0-9.]+)(px|rem)\]`)
@@ -67,6 +67,10 @@ func CheckDesignTokenDrift(
 
 		exemptRawColor := isNonCSSVarRendererFile(rel)
 		exemptSpectral := isChartOrVizFile(rel)
+		headNorm := ""
+		if raw := headRawByPath[rel]; len(raw) > 0 {
+			headNorm = strings.ReplaceAll(string(raw), "\r\n", "\n")
+		}
 
 		for _, ln := range lineNums {
 			line := added[ln]
@@ -78,8 +82,12 @@ func CheckDesignTokenDrift(
 			// 1. RAW_COLOR_BYPASS (hex / rgb / hsl / oklch outside token files & SVG/email/OG)
 			if !exemptRawColor && !strings.Contains(line, "<path") && !strings.Contains(line, "<stop") {
 				rawVal := ""
-				if m := rawColorInClassRe.FindStringSubmatch(line); len(m) == 2 {
-					rawVal = m[1]
+				srcPrefix := ""
+				fullClassMatch := ""
+				if m := rawColorInClassRe.FindStringSubmatch(line); len(m) == 3 {
+					fullClassMatch = m[0]
+					srcPrefix = m[1]
+					rawVal = m[2]
 				} else if m := rawColorInCSSRe.FindStringSubmatch(line); len(m) == 2 {
 					rawVal = m[1]
 				}
@@ -89,9 +97,28 @@ func CheckDesignTokenDrift(
 						sev = model.SevBlocker // downgraded on StageLocal/StageDraftPR via isWorkflowHygieneBlocker
 					}
 					hint := "Use a semantic design token from your project theme instead of a hardcoded color."
+					var fixEdit *model.TextEdit
 					if r, g, b, ok := design.ParseColorToRGB(rawVal); ok {
-						if tok, tokOK := design.NearestColorToken(r, g, b, profile.Colors); tokOK {
+						if tok, dist, tokOK := design.NearestColorTokenWithDist(r, g, b, profile.Colors); tokOK {
 							hint = fmt.Sprintf("Replace raw color `%s` with nearest project semantic token `%s`.", rawVal, tok)
+							// Safe autofix ONLY for Tailwind arbitrary color utility when perceptual distance sqrt(d) <= 25,
+							// strictly preserving the source utility prefix (e.g., bg-[#0f172a] -> bg-foreground, NEVER text-foreground!).
+							if fullClassMatch != "" && srcPrefix != "" && dist <= 25.0 && headNorm != "" {
+								slug := extractColorTokenSlug(tok)
+								if slug != "" {
+									if start, end, okSpan := lineByteSpan(headNorm, ln); okSpan {
+										if idx := strings.Index(headNorm[start:end], fullClassMatch); idx >= 0 {
+											fixEdit = &model.TextEdit{
+												File:        rel,
+												StartByte:   start + idx,
+												EndByte:     start + idx + len(fullClassMatch),
+												Replacement: srcPrefix + "-" + slug,
+												RuleID:      "RAW_COLOR_BYPASS",
+											}
+										}
+									}
+								}
+							}
 						}
 					}
 					out = append(out, model.Finding{
@@ -102,6 +129,7 @@ func CheckDesignTokenDrift(
 						Line:     ln,
 						Message:  fmt.Sprintf("Raw hardcoded color `%s` bypasses project semantic design tokens", rawVal),
 						FixHint:  hint,
+						Fix:      fixEdit,
 					})
 				}
 			}

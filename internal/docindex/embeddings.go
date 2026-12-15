@@ -88,7 +88,65 @@ func RankByLocalEmbeddings(ctx context.Context, cfg config.Config, cacheDir stri
 	})
 
 	dirty := false
-	newEmbeds := 0
+	// Collect up to 24 uncached non-test docs and embed them in ONE batched HTTP request (falling back to /api/embeddings on 404)!
+	type pendingDoc struct {
+		hash    uint64
+		summary string
+	}
+	var toEmbed []pendingDoc
+	liveHashes := make(map[uint64]bool, len(idx.Docs))
+	for _, d := range orderedDocs {
+		if d.ContentHash != 0 {
+			liveHashes[d.ContentHash] = true
+		}
+		if d.IsTest || d.ContentHash == 0 {
+			continue
+		}
+		if len(cache.Vectors[d.ContentHash]) == 0 && len(toEmbed) < 24 {
+			toEmbed = append(toEmbed, pendingDoc{
+				hash:    d.ContentHash,
+				summary: buildFileEmbedSummary(d.Path, byPath[d.Path]),
+			})
+		}
+	}
+	if len(toEmbed) > 0 && totalCtx.Err() == nil {
+		inputs := make([]string, len(toEmbed))
+		for i, p := range toEmbed {
+			inputs[i] = p.summary
+		}
+		if vecs, bErr := requestEmbeddingsBatch(totalCtx, client, rawURL, modelName, inputs); bErr == nil && len(vecs) == len(toEmbed) {
+			for i, v := range vecs {
+				if len(v) == len(qVec) {
+					cache.Vectors[toEmbed[i].hash] = v
+					dirty = true
+				}
+			}
+		} else {
+			// Fallback for legacy single-prompt `/api/embeddings` servers
+			fbURL := rawURL
+			if strings.HasSuffix(strings.TrimRight(fbURL, "/"), "/api/embed") {
+				fbURL = strings.TrimSuffix(strings.TrimRight(fbURL, "/"), "/api/embed") + "/api/embeddings"
+			}
+			for _, p := range toEmbed {
+				if totalCtx.Err() != nil {
+					break
+				}
+				if v, eErr := requestEmbedding(totalCtx, client, fbURL, modelName, p.summary); eErr == nil && len(v) == len(qVec) {
+					cache.Vectors[p.hash] = v
+					dirty = true
+				}
+			}
+		}
+	}
+
+	// Prune dead ContentHash vectors no longer in idx.Docs before saving!
+	for h := range cache.Vectors {
+		if !liveHashes[h] {
+			delete(cache.Vectors, h)
+			dirty = true
+		}
+	}
+
 	type scoredPath struct {
 		path  string
 		score float64
@@ -99,15 +157,6 @@ func RankByLocalEmbeddings(ctx context.Context, cfg config.Config, cacheDir stri
 			continue
 		}
 		vec := cache.Vectors[d.ContentHash]
-		if len(vec) == 0 && newEmbeds < 24 && totalCtx.Err() == nil {
-			summary := buildFileEmbedSummary(d.Path, byPath[d.Path])
-			if v, eErr := requestEmbedding(totalCtx, client, rawURL, modelName, summary); eErr == nil && len(v) == len(qVec) {
-				cache.Vectors[d.ContentHash] = v
-				vec = v
-				dirty = true
-				newEmbeds++
-			}
-		}
 		if len(vec) == len(qVec) {
 			if sim := cosineSimFloat32(qVec, vec); sim > 0.25 {
 				hits = append(hits, scoredPath{path: d.Path, score: sim})
@@ -201,6 +250,53 @@ func VerifyLoopbackEmbedURL(ctx context.Context, rawURL string) error {
 		}
 	}
 	return nil
+}
+
+func requestEmbeddingsBatch(ctx context.Context, client *http.Client, endpoint, modelName string, inputs []string) ([][]float32, error) {
+	if len(inputs) == 0 || strings.Contains(endpoint, "/api/embeddings") {
+		return nil, errors.New("batch unsupported on legacy /api/embeddings")
+	}
+	payload, err := json.Marshal(map[string]any{"model": modelName, "input": inputs})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("embed batch HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Embeddings [][]float32 `json:"embeddings"`
+		Data       []struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Embeddings) == len(inputs) {
+		return parsed.Embeddings, nil
+	}
+	if len(parsed.Data) == len(inputs) {
+		out := make([][]float32, len(inputs))
+		for i := range parsed.Data {
+			out[i] = parsed.Data[i].Embedding
+		}
+		return out, nil
+	}
+	return nil, errors.New("unexpected batch embeddings response shape")
 }
 
 func requestEmbedding(ctx context.Context, client *http.Client, endpoint, modelName, input string) ([]float32, error) {

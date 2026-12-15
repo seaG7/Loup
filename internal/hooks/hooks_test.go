@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -96,7 +97,7 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 
 	// 1. PreToolUse blocks dangerous commands & opt-in slopsquatting 404
 	for _, cmd := range []string{"rm -rf /", "git push --force origin main", "git commit --no-verify -m x", "vitest run --update-snapshots"} {
-		dec := HandlePre(ctx, repo, cfg, Event{ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}, nil, verify.DefaultRegistryEndpoints())
+		dec := HandlePre(ctx, repo, cfg, Event{ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}, nil)
 		if !dec.Blocked {
 			t.Errorf("expected PreToolUse to block %q", cmd)
 		}
@@ -113,7 +114,10 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 	cfgOnline := cfg
 	cfgOnline.Verify.PhantomPackageCheck = true
 	ep := verify.RegistryEndpoints{NPM: srv.URL, PyPI: srv.URL, Crates: srv.URL, GoProxy: srv.URL}
-	decSlop := HandlePre(ctx, repo, cfgOnline, Event{ToolName: "Bash", ToolInput: map[string]any{"command": "npm install fake-ghost-pkg"}}, srv.Client(), ep)
+	prober := func(pCtx context.Context, ecosystem, pkg string, privReg verify.PrivateRegistryConfig) bool {
+		return verify.ProbeSinglePackage404WithPrivate(pCtx, ecosystem, pkg, false, srv.Client(), ep, privReg)
+	}
+	decSlop := HandlePre(ctx, repo, cfgOnline, Event{ToolName: "Bash", ToolInput: map[string]any{"command": "npm install fake-ghost-pkg"}}, prober)
 	if !decSlop.Blocked || !strings.Contains(decSlop.Message, "PHANTOM_PACKAGE_404") {
 		t.Fatalf("expected PreToolUse slopsquat block, got %+v", decSlop)
 	}
@@ -128,7 +132,7 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 	t.Logf("hook post latency: %v", time.Since(t0))
 
 	// 3. PreToolUse blocks policy file edit when code file is already dirty!
-	decTamper := HandlePre(ctx, repo, cfg, Event{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(dir, "loup.toml")}}, nil, ep)
+	decTamper := HandlePre(ctx, repo, cfg, Event{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(dir, "loup.toml")}}, nil)
 	if !decTamper.Blocked || !strings.Contains(decTamper.Message, "RULE_TAMPERING_IN_CODE_COMMIT") {
 		t.Fatalf("expected PreToolUse policy-tampering block, got %+v", decTamper)
 	}
@@ -146,13 +150,13 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 
 	// 5. Wave 4 Red-Team regressions:
 	//    - `git push --force-with-lease` MUST BE ALLOWED!
-	decLease := HandlePre(ctx, repo, cfg, Event{ToolName: "Bash", ToolInput: map[string]any{"command": "git push --force-with-lease origin feat"}}, nil, ep)
+	decLease := HandlePre(ctx, repo, cfg, Event{ToolName: "Bash", ToolInput: map[string]any{"command": "git push --force-with-lease origin feat"}}, nil)
 	if decLease.Blocked {
 		t.Fatalf("git push --force-with-lease must NOT be blocked! got %+v", decLease)
 	}
 	//    - Bypass variants (`git -C . push --force`, `rm -fr /`, `rm -rf ../outside`, `echo > loup.toml`) MUST BE BLOCKED!
 	for _, cmd := range []string{"git -C . push --force", "rm -fr /", "rm -rf ../outside", "echo 'offline=true' > loup.toml"} {
-		dec := HandlePre(ctx, repo, cfg, Event{ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}, nil, ep)
+		dec := HandlePre(ctx, repo, cfg, Event{ToolName: "Bash", ToolInput: map[string]any{"command": cmd}}, nil)
 		if !dec.Blocked {
 			t.Errorf("expected PreToolUse to block bypass variant %q", cmd)
 		}
@@ -199,11 +203,10 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
-	ep := verify.DefaultRegistryEndpoints()
 	fakeLookPath := func(name string) (string, error) { return "/usr/local/bin/" + name, nil }
 	missingLookPath := func(name string) (string, error) { return "", exec.ErrNotFound }
 	// Wave 12: auto_wrap is opt-in (default false) so Claude never gets silent command rewrites unexpectedly!
-	if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, ep, fakeLookPath); dec.StdoutJSON != "" {
+	if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, fakeLookPath); dec.StdoutJSON != "" {
 		t.Fatalf("Wave 12 default auto_wrap=false must NOT rewrite commands, got: %s", dec.StdoutJSON)
 	}
 	cfg.Hooks.AutoWrap = true
@@ -216,7 +219,7 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 				Agent:     agent,
 				ToolName:  "Bash",
 				ToolInput: map[string]any{"command": cmd, "timeout": 120000, "description": "run tests"},
-			}, nil, ep, fakeLookPath)
+			}, nil, fakeLookPath)
 			if dec.Blocked {
 				t.Fatalf("agent=%s cmd=%q unexpectedly blocked: %+v", agent, cmd, dec)
 			}
@@ -237,36 +240,52 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 	// Explicit opt-in AutoWrapAllow=true emits permissionDecision="allow" for Claude
 	allowCfg := cfg
 	allowCfg.Hooks.AutoWrapAllow = true
-	decAllow := HandlePreWithLookPath(ctx, repo, allowCfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, ep, fakeLookPath)
+	decAllow := HandlePreWithLookPath(ctx, repo, allowCfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, fakeLookPath)
 	if !strings.Contains(decAllow.StdoutJSON, `"permissionDecision":"allow"`) {
 		t.Fatalf("Claude auto_wrap_allow=true must emit permissionDecision=allow: %s", decAllow.StdoutJSON)
 	}
 
-	// 2. Unsupported agents (cursor, codex, empty) MUST NOT receive updatedInput rewrite!
-	for _, agent := range []string{"cursor", "codex", ""} {
+	// 2. Codex & Cursor ALSO support auto-wrap when AutoWrap=true (Cursor emits native updated_input!); unknown/empty agent does NOT!
+	decCodexWrap := HandlePreWithLookPath(ctx, repo, cfg, Event{
+		Agent:     "codex",
+		ToolName:  "Bash",
+		ToolInput: map[string]any{"command": "go test ./..."},
+	}, nil, fakeLookPath)
+	if !strings.Contains(decCodexWrap.StdoutJSON, "loup wrap -- go test ./...") {
+		t.Fatalf("codex expected auto-wrap JSON, got: %s", decCodexWrap.StdoutJSON)
+	}
+	decCursorWrap := HandlePreWithLookPath(ctx, repo, cfg, Event{
+		Agent:     "cursor",
+		ToolName:  "Bash",
+		ToolInput: map[string]any{"command": "go test ./..."},
+	}, nil, fakeLookPath)
+	if !strings.Contains(decCursorWrap.StdoutJSON, `"updated_input"`) || !strings.Contains(decCursorWrap.StdoutJSON, "loup wrap -- go test ./...") {
+		t.Fatalf("cursor expected native updated_input auto-wrap JSON, got: %s", decCursorWrap.StdoutJSON)
+	}
+	for _, agent := range []string{"unknown-agent", ""} {
 		dec := HandlePreWithLookPath(ctx, repo, cfg, Event{
 			Agent:     agent,
 			ToolName:  "Bash",
 			ToolInput: map[string]any{"command": "go test ./..."},
-		}, nil, ep, fakeLookPath)
+		}, nil, fakeLookPath)
 		if dec.StdoutJSON != "" {
 			t.Fatalf("agent=%q must NOT emit auto-wrap updatedInput, got: %s", agent, dec.StdoutJSON)
 		}
 	}
 
 	// 3. Skip guards: missing loup, LOUP_IN_WRAP=1, pipes/redirects, -exec, --watch, -json, -v -run, -s, --nocapture, AutoWrap=false
-	if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, ep, missingLookPath); dec.StdoutJSON != "" {
+	if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, missingLookPath); dec.StdoutJSON != "" {
 		t.Fatalf("must skip auto-wrap when loup missing on PATH: %s", dec.StdoutJSON)
 	}
 	t.Setenv("LOUP_IN_WRAP", "1")
-	if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, ep, fakeLookPath); dec.StdoutJSON != "" {
+	if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, fakeLookPath); dec.StdoutJSON != "" {
 		t.Fatalf("must skip auto-wrap when LOUP_IN_WRAP=1: %s", dec.StdoutJSON)
 	}
 	t.Setenv("LOUP_IN_WRAP", "")
 
 	noWrapCfg := cfg
 	noWrapCfg.Hooks.AutoWrap = false
-	if dec := HandlePreWithLookPath(ctx, repo, noWrapCfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, ep, fakeLookPath); dec.StdoutJSON != "" {
+	if dec := HandlePreWithLookPath(ctx, repo, noWrapCfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": "go test ./..."}}, nil, fakeLookPath); dec.StdoutJSON != "" {
 		t.Fatalf("must skip auto-wrap when hooks.auto_wrap=false: %s", dec.StdoutJSON)
 	}
 
@@ -296,7 +315,7 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 			Agent:     "claude",
 			ToolName:  "Bash",
 			ToolInput: map[string]any{"command": skipCmd},
-		}, nil, ep, fakeLookPath)
+		}, nil, fakeLookPath)
 		if dec.StdoutJSON != "" {
 			t.Errorf("command %q MUST skip auto-wrap, got: %s", skipCmd, dec.StdoutJSON)
 		}
@@ -306,7 +325,7 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 		Agent:     "claude",
 		ToolName:  "Bash",
 		ToolInput: map[string]any{"command": "go test ./...", "run_in_background": true},
-	}, nil, ep, fakeLookPath); dec.StdoutJSON != "" {
+	}, nil, fakeLookPath); dec.StdoutJSON != "" {
 		t.Fatalf("run_in_background=true MUST skip auto-wrap, got: %s", dec.StdoutJSON)
 	}
 }
@@ -379,7 +398,6 @@ message = "Core must never import app."
 	}
 	cfg := config.Default()
 	parser := astcore.NewParser()
-	ep := verify.DefaultRegistryEndpoints()
 
 	// Helper to parse repo files, populate facts cache, and build CSR graph
 	buildGraphAndCache := func(relPaths []string) (*graph.Graph, []*astcore.FileFacts) {
@@ -417,7 +435,7 @@ message = "Core must never import app."
 		ToolName:  "Edit",
 		ToolInput: map[string]any{"file_path": filepath.Join(dir, "internal", "core", "calc.go")},
 	}
-	dec1 := HandlePre(ctx, repo, cfg, ev1, nil, ep)
+	dec1 := HandlePre(ctx, repo, cfg, ev1, nil)
 	if dec1.Blocked {
 		t.Fatalf("clean JIT pre-edit should not block: %+v", dec1)
 	}
@@ -425,14 +443,14 @@ message = "Core must never import app."
 		t.Fatalf("expected JIT additionalContext with matching rule, got: %s", dec1.StdoutJSON)
 	}
 	// 2nd edit in SAME session MUST be deduped (empty StdoutJSON)
-	dec2 := HandlePre(ctx, repo, cfg, ev1, nil, ep)
+	dec2 := HandlePre(ctx, repo, cfg, ev1, nil)
 	if dec2.StdoutJSON != "" {
 		t.Fatalf("expected 2nd edit in same session to be deduped, got: %s", dec2.StdoutJSON)
 	}
 	// Edit in NEW session s2 MUST fire again
 	ev2 := ev1
 	ev2.SessionID = "sess-2"
-	dec3 := HandlePre(ctx, repo, cfg, ev2, nil, ep)
+	dec3 := HandlePre(ctx, repo, cfg, ev2, nil)
 	if !strings.Contains(dec3.StdoutJSON, "additionalContext") {
 		t.Fatalf("expected new session to receive JIT context again, got: %s", dec3.StdoutJSON)
 	}
@@ -516,14 +534,13 @@ Deprecated legacy rule referencing internal/auth/token.go.
 	}
 	cfg := config.Default()
 	parser := astcore.NewParser()
-	ep := verify.DefaultRegistryEndpoints()
 
 	// 1. Pre-edit JIT surfaces active YAML-anchored KBNote & EXCLUDES deprecated KBNote!
 	decKB := HandlePre(ctx, repo, cfg, Event{
 		SessionID: "w9-s1",
 		ToolName:  "Edit",
 		ToolInput: map[string]any{"file_path": filepath.Join(dir, "internal", "auth", "token.go")},
-	}, nil, ep)
+	}, nil)
 	if !strings.Contains(decKB.AdditionalContext, "auth-invariants") || !strings.Contains(decKB.AdditionalContext, "HMAC verification") {
 		t.Fatalf("expected active KBNote in JIT context, got: %q", decKB.AdditionalContext)
 	}
@@ -536,7 +553,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 		SessionID: "w9-s1",
 		ToolName:  "Edit",
 		ToolInput: map[string]any{"file_path": filepath.Join(dir, "internal", "plain", "util.go")},
-	}, nil, ep)
+	}, nil)
 	if decPlain.AdditionalContext != "" || decPlain.StdoutJSON != "" {
 		t.Fatalf("Wave 12: plain file without KB note or rule must stay silent on PreToolUse, got: %+v", decPlain)
 	}
@@ -553,7 +570,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 	if codexEv.ExtractCommand() != "" {
 		t.Fatalf("apply_patch must not return patch text from ExtractCommand()")
 	}
-	decCodex := HandlePre(ctx, repo, cfg, codexEv, nil, ep)
+	decCodex := HandlePre(ctx, repo, cfg, codexEv, nil)
 	if !decCodex.Blocked || !strings.Contains(decCodex.Message, "RULE_TAMPERING_IN_CODE_COMMIT") {
 		t.Fatalf("expected Codex apply_patch touching loup.toml to block, got: %+v", decCodex)
 	}
@@ -563,7 +580,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 		Agent:     "opencode",
 		ToolName:  "read",
 		ToolInput: map[string]any{"filePath": filepath.Join(dir, "loup.toml")},
-	}, nil, ep)
+	}, nil)
 	if decRead.Blocked || decRead.StdoutJSON != "" {
 		t.Fatalf("read tool on loup.toml must never be blocked or emit JIT: %+v", decRead)
 	}
@@ -616,7 +633,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 	for _, evil := range []string{"./pytest tests/", "/tmp/evil/go test ./...", `.\go.exe test ./...`} {
 		if dec := HandlePreWithLookPath(ctx, repo, cfg, Event{
 			Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": evil},
-		}, nil, ep, fakeLP); dec.StdoutJSON != "" {
+		}, nil, fakeLP); dec.StdoutJSON != "" {
 			t.Fatalf("SECURITY: path-qualified %q must NEVER auto-wrap/allow, got: %s", evil, dec.StdoutJSON)
 		}
 	}
@@ -643,7 +660,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 		ToolInput: map[string]any{
 			"patchText": "*** Begin Patch\n*** Update File: app.go\n@@\n*** Update File: loup.toml\n@@\n*** End Patch",
 		},
-	}, nil, ep)
+	}, nil)
 	if !decBatch.Blocked || !strings.Contains(decBatch.Message, "RULE_TAMPERING_IN_CODE_COMMIT") {
 		t.Fatalf("multi-file apply_patch (patchText) touching code+loup.toml on clean tree bypassed guard: %+v", decBatch)
 	}
@@ -654,7 +671,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 		ToolInput: map[string]any{
 			"command": "apply_patch << 'EOF'\n*** Begin Patch\n*** Update File: app.go\n*** Update File: loup.toml\n*** End Patch\nEOF",
 		},
-	}, nil, ep)
+	}, nil)
 	if !decHeredoc.Blocked || !strings.Contains(decHeredoc.Message, "RULE_TAMPERING_IN_CODE_COMMIT") {
 		t.Fatalf("shell heredoc apply_patch bypassed RULE_TAMPERING_IN_CODE_COMMIT: %+v", decHeredoc)
 	}

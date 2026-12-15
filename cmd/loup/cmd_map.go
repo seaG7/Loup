@@ -33,6 +33,7 @@ func cmdView(ctx context.Context, args []string) int {
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree for --diff")
 	compactFlag := fs.Bool("compact", false, "Compact dense ASCII layout optimized for LLM tokens")
 	boxFlag := fs.Bool("box", false, "Render 2D Unicode box-and-arrow ASCII diagram")
+	mermaidELK := fs.Bool("mermaid-elk", false, "Opt-in Mermaid v11 ELK layout frontmatter for >=12-node graphs (default false)")
 	widthFlag := fs.Int("width", 0, "Terminal width for 2D ASCII wrap (default 92 or $COLUMNS)")
 	reachesFlag := fs.String("reaches", "", "Show reverse transitive dependency slice reaching <target>")
 	depsOfFlag := fs.String("deps-of", "", "Show forward transitive dependency slice from <source>")
@@ -165,6 +166,7 @@ func cmdView(ctx context.Context, args []string) int {
 		MaxEdges: cfg.View.MaxEdges,
 		Compact:  *compactFlag,
 		Box2D:    useBox2D,
+		UseELK:   *mermaidELK,
 		Width:    termW,
 		Color:    useColor,
 	}))

@@ -114,3 +114,44 @@ func TestMCPMarkdownEditDoesNotRebuildAST(t *testing.T) {
 		t.Fatalf("expected runStructuralASTSearch to match main.go, got:\n%s", astOut)
 	}
 }
+
+func TestSpec13A_AdapterHardeningTrivyAndUIWordBoundary(t *testing.T) {
+	// 1. `trivy:` prefix MUST be recognized by parseIngestArg
+	f, p := parseIngestArg("trivy:reports/trivy.json")
+	if f != "trivy" || p != "reports/trivy.json" {
+		t.Fatalf("expected trivy format, got format=%q path=%q", f, p)
+	}
+
+	// 2. Arbitrary-code-execution Go/Cargo adapter commands MUST be rejected
+	repoDir := t.TempDir()
+	blocked := []struct {
+		name string
+		cmd  []string
+	}{
+		{"go_run", []string{"go", "run", "./evil.go"}},
+		{"go_test", []string{"go", "test", "./..."}},
+		{"go_vet_vettool", []string{"go", "vet", "-vettool=/tmp/pwn", "./..."}},
+		{"go_vet_toolexec", []string{"go", "vet", "-toolexec=sh", "./..."}},
+		{"cargo_clippy_buildrs", []string{"cargo", "clippy", "--all-targets"}},
+		{"cargo_run", []string{"cargo", "run"}},
+		{"cargo_build", []string{"cargo", "build"}},
+		{"dash_exec", []string{"ruff", "-exec", "sh"}},
+	}
+	for _, tc := range blocked {
+		if _, err := validateAdapterSpec(config.AdapterSpec{Name: tc.name, Command: tc.cmd}, repoDir); err == nil {
+			t.Fatalf("SECURITY FAILURE: dangerous adapter %s (%v) was allowed!", tc.name, tc.cmd)
+		}
+	}
+
+	// 3. Whole-word UI task matcher MUST NOT trigger on "build", "suite", "require"!
+	for _, nonUI := range []string{"fix build pipeline", "add test suite for auth", "require valid jwt"} {
+		if uiTaskWordRe.MatchString(nonUI) {
+			t.Fatalf("false positive UI task match on %q", nonUI)
+		}
+	}
+	for _, isUI := range []string{"update UI button styling", "fix modal layout", "refactor navbar component"} {
+		if !uiTaskWordRe.MatchString(isUI) {
+			t.Fatalf("expected UI task match on %q", isUI)
+		}
+	}
+}
