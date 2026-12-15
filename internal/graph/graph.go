@@ -2,15 +2,12 @@ package graph
 
 import (
 	"cmp"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-
-	"golang.org/x/mod/modfile"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -42,9 +39,11 @@ type Graph struct {
 	symFileOut map[uint32]map[uint32]float64
 	symFileIn  map[uint32][]uint32
 
-	resolver   *depResolver
-	centOnce   sync.Once
-	cachedCent map[string]float64
+	resolver       *depResolver
+	centOnce       sync.Once
+	cachedCent     map[string]float64
+	clustersOnce   sync.Once
+	cachedClusters []FunctionalCluster
 }
 
 type edgeKey struct {
@@ -98,11 +97,15 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 			if sym.Name == "" {
 				continue
 			}
+			qualName := sym.Name
+			if sym.ParentSym != "" && !strings.Contains(sym.Name, ".") {
+				qualName = sym.ParentSym + "." + sym.Name
+			}
 			if sym.Exported {
 				g.addNode(model.Node{
-					CanonicalID: "sym:" + f.Path + "#" + sym.Name,
+					CanonicalID: "sym:" + f.Path + "#" + qualName,
 					Kind:        model.NodeExportedSymbol,
-					Name:        sym.Name,
+					Name:        qualName,
 					File:        f.Path,
 					StartLine:   uint32(sym.StartLine),
 					EndLine:     uint32(sym.EndLine),
@@ -112,10 +115,6 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 			}
 			// Index internal symbols under a distinct NodeInternalSymbol kind so Export-Only callers
 			// never leak private symbols while loup_symbol(refs|trace) works on cmd/* & private helpers!
-			qualName := sym.Name
-			if sym.ParentSym != "" && !strings.Contains(sym.Name, ".") {
-				qualName = sym.ParentSym + "." + sym.Name
-			}
 			g.addNode(model.Node{
 				CanonicalID: "int:" + f.Path + "#" + qualName + "@" + strconv.Itoa(sym.StartLine),
 				Kind:        model.NodeInternalSymbol,
@@ -355,6 +354,12 @@ func (g *Graph) ReverseReachable(targets []string, maxHops int) []string {
 // ReachesTargetPath checks whether fromFile reaches any file matching matchFn via EdgeImports within maxHops,
 // returning the full witness chain [fromFile, ..., targetFile] for clear architectural diagnostics.
 func (g *Graph) ReachesTargetPath(fromFile string, maxHops int, matchFn func(targetFile string) bool) ([]string, bool) {
+	return g.ReachesTargetPathOpts(fromFile, maxHops, false, matchFn)
+}
+
+// ReachesTargetPathOpts checks whether fromFile reaches any file matching matchFn within maxHops.
+// When allowTypeOnly is true, EdgeTypeImports edges are skipped so TS `import type` dependencies are permitted.
+func (g *Graph) ReachesTargetPathOpts(fromFile string, maxHops int, allowTypeOnly bool, matchFn func(targetFile string) bool) ([]string, bool) {
 	if g == nil {
 		return nil, false
 	}
@@ -379,7 +384,11 @@ func (g *Graph) ReachesTargetPath(fromFile string, maxHops int, matchFn func(tar
 			continue
 		}
 		for _, e := range g.OutEdges(cur.id, 0) {
-			if !isImportEdgeKind(e.Kind) {
+			if allowTypeOnly {
+				if e.Kind != model.EdgeImports {
+					continue
+				}
+			} else if !isImportEdgeKind(e.Kind) {
 				continue
 			}
 			nxt := e.To
@@ -623,172 +632,4 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 		scores[g.Nodes[nid].File] = 0.50*normPR + 0.25*normIn + 0.22*normSym + 0.03*normExp
 	}
 	return scores
-}
-
-// DomainCentrality computes scale-fair centrality (max + 0.25*mean file centrality + 0.5*incoming cross-domain weight)
-// so a bloated 200-file leaf domain never outranks a compact core library!
-func (g *Graph) DomainCentrality() map[string]float64 {
-	out := make(map[string]float64)
-	if g == nil {
-		return out
-	}
-	fileScores := g.FileCentrality()
-	maxByDom := make(map[string]float64)
-	sumByDom := make(map[string]float64)
-	cntByDom := make(map[string]int)
-	for file, sc := range fileScores {
-		dom := InferDomain(file)
-		if sc > maxByDom[dom] {
-			maxByDom[dom] = sc
-		}
-		sumByDom[dom] += sc
-		cntByDom[dom]++
-	}
-	for dom, cnt := range cntByDom {
-		out[dom] = maxByDom[dom] + 0.25*(sumByDom[dom]/float64(cnt))
-	}
-	_, domEdges := g.DomainEdges()
-	for pair, w := range domEdges {
-		out[pair[1]] += 0.5 * float64(w)
-	}
-	return out
-}
-
-// RankedBlastRadius returns SymbolBlastRadius sorted by FileCentrality descending (tie-break by path).
-func (g *Graph) RankedBlastRadius(changedFiles []string, maxHops int) []string {
-	br := g.SymbolBlastRadius(changedFiles, maxHops)
-	if len(br) <= 1 {
-		return br
-	}
-	cent := g.FileCentrality()
-	slices.SortFunc(br, func(a, b string) int {
-		if c := cmp.Compare(cent[b], cent[a]); c != 0 {
-			return c
-		}
-		return cmp.Compare(a, b)
-	})
-	return br
-}
-
-// InferDomain maps a POSIX relative file path to its logical domain name across all repo layouts.
-func InferDomain(relPath string) string {
-	relPath = filepath.ToSlash(relPath)
-	parts := strings.Split(relPath, "/")
-	if len(parts) <= 1 {
-		return "root"
-	}
-	// Java/Kotlin/Scala Maven/Gradle standard layout:
-	// src/{main,test}/{java,kotlin,scala}/[com/org/io/<company>/]<domain>/...
-	if len(parts) >= 5 && parts[0] == "src" && (parts[1] == "main" || parts[1] == "test") {
-		langDir := strings.ToLower(parts[2])
-		if langDir == "java" || langDir == "kotlin" || langDir == "scala" {
-			idx := 3
-			switch strings.ToLower(parts[idx]) {
-			case "com", "org", "io", "net", "dev", "edu", "gov", "me", "co":
-				if idx+2 < len(parts)-1 {
-					idx += 2 // skip TLD + org (e.g. com/acme) -> land on <domain>
-				} else if idx+1 < len(parts)-1 {
-					idx++
-				}
-			}
-			if idx < len(parts)-1 {
-				return parts[idx]
-			}
-		}
-		return parts[2] + "/" + parts[3]
-	}
-	switch parts[0] {
-	case "internal", "pkg", "cmd", "src", "packages", "services", "apps", "eval",
-		"crates", "libs", "lib", "backend", "frontend", "modules", "components":
-		if len(parts) >= 3 {
-			return parts[0] + "/" + parts[1]
-		}
-		return parts[0]
-	default:
-		return parts[0]
-	}
-}
-
-func readGoModulePath(repoRoot string) string {
-	data, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
-	if err != nil {
-		return ""
-	}
-	return modfile.ModulePath(data)
-}
-
-// computeAdaptiveDomains refines domains that exceed >35 production files by descending one
-// meaningful directory segment (stripping noise segments src/lib/app/features/modules) when >=3 files share it.
-func computeAdaptiveDomains(files []*astcore.FileFacts) map[string]string {
-	out := make(map[string]string, len(files))
-	domProdCount := make(map[string]int)
-	for _, f := range files {
-		if f == nil {
-			continue
-		}
-		d := InferDomain(f.Path)
-		out[f.Path] = d
-		if !astcore.IsTestFile(f.Path) {
-			domProdCount[d]++
-		}
-	}
-	oversized := make(map[string]bool)
-	for d, cnt := range domProdCount {
-		if cnt > 35 {
-			oversized[d] = true
-		}
-	}
-	if len(oversized) == 0 {
-		return out
-	}
-	subCandidate := func(fp, baseDom string) string {
-		rel := strings.TrimPrefix(filepath.ToSlash(fp), baseDom+"/")
-		if rel == fp {
-			return ""
-		}
-		parts := strings.Split(rel, "/")
-		if len(parts) <= 1 {
-			return ""
-		}
-		// Strip noise directories like src/, lib/, app/, features/, modules/
-		idx := 0
-		for idx < len(parts)-1 {
-			seg := strings.ToLower(parts[idx])
-			if seg == "src" || seg == "lib" || seg == "app" || seg == "features" || seg == "modules" {
-				idx++
-				continue
-			}
-			break
-		}
-		if idx < len(parts)-1 && parts[idx] != "" {
-			return baseDom + "/" + parts[idx]
-		}
-		return ""
-	}
-	subCounts := make(map[string]int)
-	for _, f := range files {
-		if f == nil || astcore.IsTestFile(f.Path) {
-			continue
-		}
-		base := out[f.Path]
-		if !oversized[base] {
-			continue
-		}
-		if sub := subCandidate(f.Path, base); sub != "" {
-			subCounts[sub]++
-		}
-	}
-	for _, f := range files {
-		if f == nil {
-			continue
-		}
-		base := out[f.Path]
-		if !oversized[base] {
-			continue
-		}
-		if sub := subCandidate(f.Path, base); sub != "" && subCounts[sub] >= 3 {
-			out[f.Path] = sub
-		}
-	}
-	return out
 }

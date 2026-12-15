@@ -6,7 +6,7 @@ description = "Layer 0 (internal/model) must not import any other internal packa
 kind = "boundary_deny"
 scope = ["internal/model/**"]
 deny_targets = [
-  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
+  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**", "internal/design/**",
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -133,7 +133,7 @@ description = "Layer 3 internal/layout must have zero internal package dependenc
 kind = "boundary_deny"
 scope = ["internal/layout/**"]
 deny_targets = [
-  "internal/model/**", "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
+  "internal/model/**", "internal/config/**", "internal/gitrepo/**", "internal/astcore/**", "internal/design/**",
   "internal/graph/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -182,4 +182,33 @@ should_match = true
 name = "allows_mapgen_importing_layout"
 from_file = "internal/mapgen/mapgen.go"
 imports = ["internal/layout/layout.go"]
+should_match = false
+
+[[rules]]
+id = "dag-design-layer2-isolation"
+description = "Layer 2 internal/design must depend ONLY on internal/model and stdlib"
+kind = "boundary_deny"
+scope = ["internal/design/**"]
+deny_targets = [
+  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
+  "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 2 (internal/design) must depend only on internal/model and Go stdlib"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_design_importing_verify"
+from_file = "internal/design/design.go"
+imports = ["internal/verify/engine.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_design_importing_model"
+from_file = "internal/design/design.go"
+imports = ["internal/model/model.go"]
 should_match = false

@@ -450,3 +450,116 @@ func parseSafeCDCompound(cmdStr string) (cdPrefix, cdDir, rhsCmd string, ok bool
 	}
 	return lhs, segs[0].tokens[1], rhs, true
 }
+
+// checkShellPolicyWrite inspects a shell command via the POSIX tokenizer (NEVER matching quoted commit messages or grep/rg args!)
+// and returns true if any segment redirects output to or mutates a protected Loup policy, hook, or scanner-ignore file.
+func checkShellPolicyWrite(cmdStr string, extraPolicy ...string) bool {
+	return checkShellPolicyWriteDepth(cmdStr, extraPolicy, 0)
+}
+
+func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, depth int) bool {
+	if depth > 3 {
+		return false
+	}
+	segs := tokenizePOSIXShell(cmdStr)
+	for _, seg := range segs {
+		ct := commandTokens(seg.tokens)
+		if len(ct) == 0 {
+			continue
+		}
+		cmd0 := strings.TrimSuffix(strings.ToLower(filepath.Base(ct[0])), ".exe")
+		args := ct[1:]
+
+		if cmd0 == "sh" || cmd0 == "bash" || cmd0 == "zsh" || cmd0 == "dash" {
+			for i := 0; i < len(args); i++ {
+				a := args[i]
+				if a == "--" {
+					break
+				}
+				if (a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c'))) && i+1 < len(args) {
+					if checkShellPolicyWriteDepth(args[i+1], extraPolicy, depth+1) {
+						return true
+					}
+					break
+				}
+			}
+		} else if cmd0 == "eval" && len(args) > 0 {
+			if checkShellPolicyWriteDepth(strings.Join(args, " "), extraPolicy, depth+1) {
+				return true
+			}
+		}
+
+		// Any unquoted redirection (`>` / `>>`) in a segment referencing a protected path!
+		if seg.hasRedir {
+			for _, tok := range seg.tokens {
+				if isProtectedShellPolicyToken(tok, extraPolicy) {
+					return true
+				}
+			}
+		}
+
+		// Explicitly mutating commands targeting protected files (read-only rg/grep/cat/git commit -m never match!)
+		mutating := false
+		switch cmd0 {
+		case "rm", "mv", "cp", "tee", "truncate", "chmod", "ln", "install", "unlink":
+			mutating = true
+		case "sed", "perl":
+			for _, a := range args {
+				if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+					mutating = true
+					break
+				}
+			}
+		case "git":
+			sub, subArgs := parseGitSubcommand(args)
+			switch sub {
+			case "checkout", "restore", "rm", "mv":
+				args = subArgs
+				mutating = true
+			}
+		}
+		if mutating {
+			for _, a := range args {
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				if isProtectedShellPolicyToken(a, extraPolicy) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isProtectedShellPolicyToken(raw string, extraPolicy []string) bool {
+	p := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./"))
+	if p == "" {
+		return false
+	}
+	for _, ep := range extraPolicy {
+		n := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep), `\`, "/"), "./"))
+		if n != "" && (p == n || strings.HasSuffix(p, "/"+n)) {
+			return true
+		}
+	}
+	switch {
+	case p == "loup.toml" || strings.HasSuffix(p, "/loup.toml"),
+		strings.Contains(p, ".loup/rules/"),
+		strings.Contains(p, ".loup/sg-rules/"),
+		strings.Contains(p, ".loup/languages/"),
+		p == ".loup/baseline.json" || strings.HasSuffix(p, "/.loup/baseline.json"),
+		p == ".loup/filters.toml" || strings.HasSuffix(p, "/.loup/filters.toml"),
+		p == ".claude/settings.json" || strings.HasSuffix(p, "/.claude/settings.json"),
+		p == ".claude/settings.local.json" || strings.HasSuffix(p, "/.claude/settings.local.json"),
+		p == ".codex/hooks.json" || strings.HasSuffix(p, "/.codex/hooks.json"),
+		p == ".cursor/hooks.json" || strings.HasSuffix(p, "/.cursor/hooks.json"),
+		p == ".opencode/plugins/loup-hook.js" || strings.HasSuffix(p, "/.opencode/plugins/loup-hook.js"),
+		p == ".github/workflows/loup-check.yml" || strings.HasSuffix(p, "/.github/workflows/loup-check.yml"),
+		p == ".gitlab-ci.loup.yml" || strings.HasSuffix(p, "/.gitlab-ci.loup.yml"),
+		p == ".gitleaksignore" || strings.HasSuffix(p, "/.gitleaksignore"),
+		p == ".trivyignore" || strings.HasSuffix(p, "/.trivyignore"):
+		return true
+	}
+	return false
+}

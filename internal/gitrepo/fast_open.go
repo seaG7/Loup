@@ -146,7 +146,10 @@ func resolveLooseOrPackedRef(gitDir, commonDir, ref string) (string, bool) {
 	}
 	f, err := os.Open(filepath.Join(commonDir, "packed-refs"))
 	if err != nil {
-		return "", true // Unborn branch (valid repo with no commits yet)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", true // Unborn branch (valid repo with no commits yet)
+		}
+		return "", false // Permission/IO error -> fall back to git CLI
 	}
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)

@@ -123,9 +123,15 @@ func cmdDigest(ctx context.Context, args []string) int {
 		}
 	}
 
+	var repoRoot string
+	if cwd, err := os.Getwd(); err == nil {
+		if repo, _, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
+			repoRoot = repo.TopLevel
+		}
+	}
 	for _, pair := range []struct {
 		p     string
-		fn    func([]byte) ([]model.Finding, error)
+		fn    func([]byte, ...string) ([]model.Finding, error)
 		class model.FailureClass
 	}{
 		{*sarifPath, digest.ParseSARIF, model.FailLintStyle},
@@ -144,7 +150,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 		rawBytes += len(raw)
-		fs, err := pair.fn(raw)
+		fs, err := pair.fn(raw, repoRoot)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
 			return model.ExitRuntimeError
@@ -296,13 +302,14 @@ func cmdWrap(ctx context.Context, args []string) int {
 	cmdStr := strings.Join(childArgs, " ")
 	mode, cmdClass := digest.ClassifyCommand(childArgs)
 
-	// Best-effort resolve repo cacheDir & HEAD-trusted `.loup/filters.toml` + user `~/.config/loup/filters.toml`.
-	// Parse repo and user filter files independently so a malformed user file never drops repo filters!
-	var cacheDir string
+	// Best-effort resolve repo ONCE via fast pure-Go OpenFast for cacheDir, HEAD filters, and snippet enrichment!
+	var cacheDir, repoTop, workCWD string
 	var wrapFilters []digest.WrapFilter
 	if cwd, cErr := os.Getwd(); cErr == nil {
-		if repo, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
+		workCWD = cwd
+		if repo, _, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
 			cacheDir = repo.CacheDir()
+			repoTop = repo.TopLevel
 			if headFilterBytes, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml"); len(headFilterBytes) > 0 {
 				if rf, fErr := digest.ParseWrapFilters(headFilterBytes); fErr == nil {
 					wrapFilters = append(wrapFilters, rf...)
@@ -339,7 +346,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 			}
 			recallHint := ""
 			if logID != "" {
-				recallHint = " | recall: " + logID
+				recallHint = " | recall: loup wrap recall " + logID
 			}
 			diagHint := summarizeWrapPassDiagnostics(raw)
 			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
@@ -376,7 +383,8 @@ func cmdWrap(ctx context.Context, args []string) int {
 	}
 	brief := digest.ParseRawLog(raw)
 	if len(brief.Failures) == 0 {
-		lines := strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n")
+		cleanRaw := digest.StripANSI(strings.TrimRight(string(raw), "\r\n"))
+		lines := strings.Split(cleanRaw, "\n")
 		if len(lines) > 40 {
 			lines = lines[len(lines)-40:]
 		}
@@ -397,13 +405,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 	}
 
-	if cwd, cErr := os.Getwd(); cErr == nil {
-		if repo, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
-			brief.EnrichWithSourceSnippets(repo.TopLevel)
-		} else {
-			brief.EnrichWithSourceSnippets(cwd)
-		}
-	}
+	brief.EnrichWithSourceSnippetsDirs(workCWD, repoTop)
 
 	rendered := brief.FormatTextWithBudget(*budget)
 	if logID != "" {
@@ -432,7 +434,12 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id> [--lines A:B | --grep <pat> | --tail N]")
 		return model.ExitRuntimeError
 	}
-	repo, _, err := openRepoAndConfig(ctx)
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	repo, _, err := gitrepo.OpenFast(ctx, cwd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
@@ -636,17 +643,37 @@ func (b *headTailBuffer) Bytes() []byte {
 	return out.Bytes()
 }
 
-// summarizeWrapPassDiagnostics scans exit-0 Gate Mode output for silent regressions
-// (compiler warnings, skipped tests, or `[no test files]` / `0 passed`) so PASS never hides them.
+// summarizeWrapPassDiagnostics scans exit-0 Gate Mode output (ANSI-stripped) for test pass counts
+// and silent regressions (compiler warnings, skipped tests, or true zero-test runs when 0 tests passed).
 func summarizeWrapPassDiagnostics(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	warns, skips, noTests := 0, 0, 0
-	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		low := strings.ToLower(strings.TrimSpace(line))
+	clean := digest.StripANSI(strings.ReplaceAll(string(raw), "\r\n", "\n"))
+	warns, skips, noTests, passedPkgs, passedTests := 0, 0, 0, 0, 0
+	for line := range strings.SplitSeq(clean, "\n") {
+		tr := strings.TrimSpace(line)
+		low := strings.ToLower(tr)
 		if low == "" {
 			continue
+		}
+		if strings.HasPrefix(line, "ok\t") || strings.HasPrefix(low, "ok  \t") {
+			passedPkgs++
+		}
+		if strings.Contains(low, "--- pass:") {
+			passedTests++
+		}
+		if idx := strings.Index(low, " passed"); idx > 0 {
+			numEnd := idx
+			numStart := numEnd
+			for numStart > 0 && low[numStart-1] >= '0' && low[numStart-1] <= '9' {
+				numStart--
+			}
+			if numStart < numEnd {
+				if n, err := strconv.Atoi(low[numStart:numEnd]); err == nil && n > 0 {
+					passedTests += n
+				}
+			}
 		}
 		if strings.Contains(low, "warning:") || strings.HasPrefix(low, "warning[") {
 			warns++
@@ -654,18 +681,23 @@ func summarizeWrapPassDiagnostics(raw []byte) string {
 		if strings.Contains(low, "--- skip:") || strings.Contains(low, " skipped") || strings.HasPrefix(low, "skipped ") {
 			skips++
 		}
-		if strings.Contains(low, "[no test files]") || strings.Contains(low, "0 passed") || strings.Contains(low, "no tests ran") || strings.Contains(low, "collected 0 items") {
+		if strings.Contains(low, "[no test files]") || strings.Contains(low, "0 passed") || strings.Contains(low, "no tests ran") || strings.Contains(low, "no tests to run") || strings.Contains(low, "collected 0 items") {
 			noTests++
 		}
 	}
 	var parts []string
+	if passedTests > 0 {
+		parts = append(parts, fmt.Sprintf("%d passed", passedTests))
+	} else if passedPkgs > 0 {
+		parts = append(parts, fmt.Sprintf("%d pkg ok", passedPkgs))
+	}
 	if warns > 0 {
 		parts = append(parts, fmt.Sprintf("%d warning(s)", warns))
 	}
 	if skips > 0 {
 		parts = append(parts, fmt.Sprintf("%d skipped", skips))
 	}
-	if noTests > 0 {
+	if noTests > 0 && passedTests == 0 && passedPkgs == 0 {
 		parts = append(parts, "0 tests ran!")
 	}
 	if len(parts) == 0 {

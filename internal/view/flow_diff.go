@@ -400,8 +400,28 @@ func RenderDiff(g *graph.Graph, in DiffSummaryInput) string {
 		}
 		if g != nil {
 			_, domEdges := g.DomainEdges()
+			changedSet := make(map[string]bool, len(changedDomains))
+			for _, d := range changedDomains {
+				changedSet[d] = true
+			}
+			hop1Set := make(map[string]bool, len(blast1))
+			for _, d := range blast1 {
+				hop1Set[d] = true
+			}
+			hop2Set := make(map[string]bool, len(blast2))
+			for _, d := range blast2 {
+				hop2Set[d] = true
+			}
 			edgePairs := make([][2]string, 0, len(domEdges))
 			for pair := range domEdges {
+				// Keep only blast-propagating edges (dependents -> changed, hop2 -> hop1, or changed <-> changed).
+				from, to := pair[0], pair[1]
+				blastRelevant := (changedSet[from] && changedSet[to]) ||
+					(hop1Set[from] && changedSet[to]) ||
+					(hop2Set[from] && (hop1Set[to] || changedSet[to]))
+				if !blastRelevant {
+					continue
+				}
 				edgePairs = append(edgePairs, pair)
 			}
 			slices.SortFunc(edgePairs, func(a, b [2]string) int {
@@ -428,6 +448,19 @@ func RenderDiff(g *graph.Graph, in DiffSummaryInput) string {
 			b.WriteString("    classDef cochange stroke:#a855f7,stroke-dasharray:5 3\n")
 		}
 		b.WriteString("```\n")
+		var overflow []string
+		if len(changedDomains) > 8 {
+			overflow = append(overflow, fmt.Sprintf("+%d changed", len(changedDomains)-8))
+		}
+		if len(blast1) > 8 {
+			overflow = append(overflow, fmt.Sprintf("+%d 1-hop", len(blast1)-8))
+		}
+		if len(blast2) > 4 {
+			overflow = append(overflow, fmt.Sprintf("+%d 2-hop", len(blast2)-4))
+		}
+		if len(overflow) > 0 {
+			fmt.Fprintf(&b, "_Omitted for readability: %s domain(s)_\n", strings.Join(overflow, ", "))
+		}
 		return b.String()
 	}
 

@@ -34,13 +34,21 @@ func TestInitDryRunApplyAndCleanUninstall(t *testing.T) {
 		t.Fatalf("dry-run must not write loup.toml")
 	}
 
-	// Apply init
+	// Apply init (default must NOT create AGENTS.md from scratch!)
 	if _, err := PlanAndApplyInit(dir, InitOptions{CI: "github"}); err != nil {
 		t.Fatalf("apply init failed: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("default init must not auto-create AGENTS.md when absent")
+	}
+
+	// Opt-in WriteAgents creates compact <=4-line marked pointer
+	if _, err := PlanAndApplyInit(dir, InitOptions{CI: "github", WriteAgents: true}); err != nil {
+		t.Fatalf("apply init --write-agents failed: %v", err)
+	}
 	agentsRaw, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
 	if err != nil {
-		t.Fatalf("expected AGENTS.md pointer created: %v", err)
+		t.Fatalf("expected AGENTS.md pointer created with WriteAgents: %v", err)
 	}
 	// Verify zero procedural rules added: compact 3-line marked pointer only!
 	if strings.Count(string(agentsRaw), "\n") > 4 {

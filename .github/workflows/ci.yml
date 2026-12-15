@@ -4,11 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  merge_group:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -46,7 +47,9 @@ jobs:
           ./loup version
           ./loup doctor
           ./loup rule test
-          ./loup docs check
+          ./loup docs audit
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            ./loup check --ci --base "origin/${{ github.base_ref }}" --format text
+            ./loup ci --base "origin/${{ github.base_ref }}" --sarif-out loup.sarif --fix-packet-out loup-fix-packet.json --receipt-out loup-receipt.json
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            ./loup ci --stage merge_queue --sarif-out loup.sarif --receipt-out loup-receipt.json
           fi

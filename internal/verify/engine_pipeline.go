@@ -243,8 +243,8 @@ func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath
 
 	out := make([]model.Finding, 0, len(in))
 	for _, f := range in {
-		// Apply strict promotion ONLY when effective mode is "strict" (never clobbering --mode fast / StageLocal!).
-		if effMode == "strict" && stage != StageLocal &&
+		// Apply strict promotion ONLY when effective mode is "strict" on StagePR+ (never clobbering StageLocal/StageDraftPR!).
+		if effMode == "strict" && stage != StageLocal && stage != StageDraftPR &&
 			f.Severity == model.SevAdvisory && !f.AdvisoryOnly {
 			f.Severity = model.SevBlocker
 		}
@@ -365,8 +365,9 @@ func isBinary(b []byte) bool {
 }
 
 // mergeExternalFindings integrates Layer-8 external Control Plane findings (--ingest / [[adapters]]) into
-// Loup's verification stream with diff-hunk filtering, crash-safe built-in rule superseding, and semantic dedup.
-func mergeExternalFindings(builtIn, external []model.Finding, superseded map[string]bool, ingestScope string, addedLinesByPath map[string]map[int]bool, changedPaths []string) []model.Finding {
+// Loup's verification stream with diff-hunk filtering (added + deletion-adjacent lines), scope-aware
+// crash-safe built-in rule superseding, and severity-safe semantic dedup (external Advisories NEVER drop built-in HardBlockers!).
+func mergeExternalFindings(builtIn, external []model.Finding, superseded map[string][]string, ingestScope string, addedLinesByPath, removedLinesByPath map[string]map[int]bool, changedPaths []string) []model.Finding {
 	scope := strings.ToLower(strings.TrimSpace(ingestScope))
 	if scope == "" {
 		scope = "diff"
@@ -376,14 +377,19 @@ func mergeExternalFindings(builtIn, external []model.Finding, superseded map[str
 		changedSet[filepath.ToSlash(p)] = true
 	}
 
-	// 1. Filter external findings by ingestScope (default "diff": only added/modified lines, exempting file-level tools!).
-	keptExt := make([]model.Finding, 0, len(external))
+	// Track max external severity per (file, line, domain) so Advisories NEVER deduplicate Blockers/HardBlockers!
 	type dedupKey struct {
 		file   string
 		line   int
 		domain string
 	}
-	extDomainIndex := make(map[dedupKey]bool, len(external)*3)
+	type extRank struct {
+		blocker     bool
+		hardBlocker bool
+	}
+	extDomainRank := make(map[dedupKey]extRank, len(external)*3)
+	keptExt := make([]model.Finding, 0, len(external))
+
 	for _, ef := range external {
 		ef.External = true
 		normFile := filepath.ToSlash(ef.File)
@@ -393,12 +399,15 @@ func mergeExternalFindings(builtIn, external []model.Finding, superseded map[str
 			switch scope {
 			case "diff":
 				if !changedSet[normFile] {
-					// File not in diff at all: exempt file-level OpenAPI breaking diffs only when Line <= 1.
 					if !(ef.DedupDomain == "openapi" && ef.Line <= 1) {
 						continue
 					}
 				} else if ef.Line > 1 && ef.DedupDomain != "openapi" {
-					if lines := addedLinesByPath[normFile]; len(lines) > 0 && !lines[ef.Line] {
+					added := addedLinesByPath[normFile]
+					removed := removedLinesByPath[normFile]
+					inAdded := len(added) > 0 && added[ef.Line]
+					inRemovedAdj := len(removed) > 0 && (removed[ef.Line] || removed[ef.Line-1] || removed[ef.Line+1])
+					if !inAdded && !inRemovedAdj {
 						continue
 					}
 				}
@@ -410,30 +419,53 @@ func mergeExternalFindings(builtIn, external []model.Finding, superseded map[str
 		}
 		keptExt = append(keptExt, ef)
 		if ef.DedupDomain != "" && normFile != "" {
+			isBlk := ef.Severity == model.SevBlocker
 			for d := -1; d <= 1; d++ {
 				if ef.Line+d >= 0 {
-					extDomainIndex[dedupKey{file: normFile, line: ef.Line + d, domain: ef.DedupDomain}] = true
+					k := dedupKey{file: normFile, line: ef.Line + d, domain: ef.DedupDomain}
+					cur := extDomainRank[k]
+					if isBlk {
+						cur.blocker = true
+					}
+					if ef.HardBlocker {
+						cur.hardBlocker = true
+					}
+					extDomainRank[k] = cur
 				}
 			}
 		}
 	}
 
-	supUpper := make(map[string]bool, len(superseded))
-	for r, ok := range superseded {
-		if ok {
-			supUpper[strings.ToUpper(strings.TrimSpace(r))] = true
+	supScopes := make(map[string][]string, len(superseded))
+	for r, globs := range superseded {
+		k := strings.ToUpper(strings.TrimSpace(r))
+		if k != "" {
+			supScopes[k] = globs
 		}
 	}
 
-	// 2. Drop built-ins superseded by healthy adapters OR semantically duplicated on (File, Line±1, DedupDomain).
+	// 2. Drop built-ins superseded strictly within matching adapter scope OR semantically duplicated by >= severity specialist.
 	out := make([]model.Finding, 0, len(builtIn)+len(keptExt))
 	for _, bf := range builtIn {
-		if supUpper[strings.ToUpper(bf.RuleID)] {
-			continue
+		if globs, isSup := supScopes[strings.ToUpper(bf.RuleID)]; isSup {
+			if len(globs) == 0 || rules.MatchAnyGlob(globs, bf.File) {
+				continue
+			}
 		}
 		dom := inferBuiltInDedupDomain(bf)
-		if dom != "" && extDomainIndex[dedupKey{file: filepath.ToSlash(bf.File), line: bf.Line, domain: dom}] {
-			continue
+		if dom != "" {
+			if rank, hasExt := extDomainRank[dedupKey{file: filepath.ToSlash(bf.File), line: bf.Line, domain: dom}]; hasExt {
+				// SECURITY: never allow a lower-severity external advisory to suppress a built-in Blocker/HardBlocker!
+				canDedup := true
+				if bf.HardBlocker && !rank.hardBlocker {
+					canDedup = false
+				} else if bf.Severity == model.SevBlocker && !rank.blocker {
+					canDedup = false
+				}
+				if canDedup {
+					continue
+				}
+			}
 		}
 		out = append(out, bf)
 	}

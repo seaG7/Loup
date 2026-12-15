@@ -217,6 +217,9 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 		b.WriteString("### Verification Blockers\n\n")
 		for _, f := range p.Blockers {
 			fmt.Fprintf(&b, "- **[BLOCKER] %s** %s — %s\n", mdCodeSpan(f.RuleID), mdCodeSpan(fmt.Sprintf("%s:%d", f.File, f.Line)), mdEscapeInline(f.Message))
+			if f.FixHint != "" {
+				fmt.Fprintf(&b, "  - _Fix:_ %s\n", mdEscapeInline(f.FixHint))
+			}
 		}
 		b.WriteByte('\n')
 	}
@@ -225,6 +228,9 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 		limit := min(len(p.Advisories), 15)
 		for _, f := range p.Advisories[:limit] {
 			fmt.Fprintf(&b, "- **%s** %s — %s\n", mdCodeSpan(f.RuleID), mdCodeSpan(fmt.Sprintf("%s:%d", f.File, f.Line)), mdEscapeInline(f.Message))
+			if f.FixHint != "" {
+				fmt.Fprintf(&b, "  - _Hint:_ %s\n", mdEscapeInline(f.FixHint))
+			}
 		}
 		if len(p.Advisories) > limit {
 			fmt.Fprintf(&b, "- _(+%d more advisory finding(s))_\n", len(p.Advisories)-limit)

@@ -139,6 +139,7 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 
 	// 2. Dead rule pruning (ONLY auto-generated `analytics:*` rules OR rules whose scope matches 0 repo files —
 	//    NEVER suggests deleting healthy hand-written `boundary_deny` invariants!)
+	tunedRuleIDs := loadTunedRuleIDs(repoRoot)
 	ruleByID := make(map[string]model.RuleSpec, len(activeRules))
 	for _, r := range activeRules {
 		ruleByID[r.ID] = r
@@ -166,7 +167,7 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 					Kind:       "prune_dead_rule",
 					Title:      fmt.Sprintf("Remove dead custom rule %q (0 triggers in 90 days)", ruleName),
 					RuleTarget: ruleName,
-					Applicable: isAuto,
+					Applicable: isAuto && tunedRuleIDs[ruleName],
 					Evidence: model.Evidence{
 						SampleSize:      rep.Runs.TotalRuns,
 						RecurrenceCount: 0,
@@ -197,7 +198,7 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 					Kind:       "downgrade_noisy_rule",
 					Title:      fmt.Sprintf("Downgrade noisy rule %q to advisory (%d/%d overridden)", ruleName, rh.OverriddenCount, rh.FiredCount),
 					RuleTarget: ruleName,
-					Applicable: isAuto,
+					Applicable: isAuto && tunedRuleIDs[ruleName],
 					Evidence: model.Evidence{
 						SampleSize:      rh.FiredCount,
 						RecurrenceCount: rh.OverriddenCount,
@@ -314,7 +315,7 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 	}
 
 	// 4b. Day-1 structural (Code Health hotspots, domain cycles) & wired telemetry proposals!
-	appendDay1AndTelemetryProposals(rep, g, add)
+	appendDay1AndTelemetryProposals(repoRoot, rep, g, add)
 
 	// 5. Prune Redundant Prose in AGENTS.md / CLAUDE.md (fewer rules for AI!)
 	if repoRoot != "" {
@@ -387,6 +388,8 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 	}
 	needExports := false
 	needBoundary := false
+	needRaw := false
+	needCST := false
 	results := make([]*BacktestResult, len(ruleSpecs))
 	for i, r := range ruleSpecs {
 		if err := rules.Validate(r); err != nil {
@@ -399,6 +402,11 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 		switch r.Kind {
 		case model.RuleBoundaryDeny, model.RuleBoundaryAllow, model.RuleLayers, model.RuleIndependence, model.RulePublicInterface:
 			needBoundary = true
+		case model.RuleASTPattern:
+			needRaw = true
+			needCST = true
+		case model.RuleUISlop, model.RuleTextSlop:
+			needRaw = true
 		}
 	}
 
@@ -445,6 +453,10 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 				if err != nil {
 					continue
 				}
+				// Guard against mega vendor/migration merge commits (>200 files) spiking RAM/CPU!
+				if needRaw && len(changes) > 200 {
+					continue
+				}
 
 				changedFiles := make([]string, 0, len(changes))
 				var deletedPaths []string
@@ -468,6 +480,12 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 						deletedPaths = append(deletedPaths, ch.Path)
 						continue
 					}
+					if needRaw && matchesAnyRuleScope(ruleSpecs, ch.Path) {
+						addSpec(c.SHA + ":" + ch.Path)
+						if ch.Kind != gitrepo.ChangeAdded {
+							addSpec(c.ParentSHA + ":" + cmp.Or(ch.OldPath, ch.Path))
+						}
+					}
 					if _, ok := localParser.Supports(ch.Path); !ok {
 						continue
 					}
@@ -488,34 +506,49 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 
 				changedExports := make(map[string]bool)
 				var parsedHead []*astcore.FileFacts
+				rawByPath := make(map[string][]byte)
+				addedByPath := make(map[string]map[int]bool)
+				var cstByPath map[string]*astcore.ParsedCST
+				if needCST {
+					cstByPath = make(map[string]*astcore.ParsedCST)
+				}
 				for _, ch := range changes {
 					if ch.Kind == gitrepo.ChangeDeleted {
 						continue
 					}
-					if _, ok := localParser.Supports(ch.Path); !ok {
-						continue
-					}
 					headB, hasHead := blobs[c.SHA+":"+ch.Path]
-					if !hasHead {
-						continue
-					}
-					hf, _ := localParser.ParseFile(ch.Path, headB)
-					if hf != nil && needBoundary {
-						parsedHead = append(parsedHead, hf)
-					}
-					if !needExports {
-						continue
-					}
-					if ch.Kind == gitrepo.ChangeAdded {
-						if hasAnyExport(hf) {
-							changedExports[ch.Path] = true
+					if hasHead && needRaw && len(headB) <= 512*1024 && matchesAnyRuleScope(ruleSpecs, ch.Path) {
+						rawByPath[ch.Path] = headB
+						var baseB []byte
+						if ch.Kind != gitrepo.ChangeAdded {
+							baseB = blobs[c.ParentSHA+":"+cmp.Or(ch.OldPath, ch.Path)]
 						}
+						addedByPath[filepath.ToSlash(ch.Path)] = computeSimpleAddedLineNums(baseB, headB)
+						if needCST {
+							if cst := astcore.ParseCST(ch.Path, headB); cst != nil {
+								cstByPath[filepath.ToSlash(ch.Path)] = cst
+							}
+						}
+					}
+					if _, ok := localParser.Supports(ch.Path); !ok || !hasHead {
 						continue
 					}
-					if baseB, ok := blobs[c.ParentSHA+":"+cmp.Or(ch.OldPath, ch.Path)]; ok {
-						bf, _ := localParser.ParseFile(cmp.Or(ch.OldPath, ch.Path), baseB)
-						if exportsChanged(bf, hf) {
-							changedExports[ch.Path] = true
+					if needBoundary || needExports {
+						hf, _ := localParser.ParseFile(ch.Path, headB)
+						if hf != nil && needBoundary {
+							parsedHead = append(parsedHead, hf)
+						}
+						if needExports {
+							if ch.Kind == gitrepo.ChangeAdded {
+								if hasAnyExport(hf) {
+									changedExports[ch.Path] = true
+								}
+							} else if baseB, ok := blobs[c.ParentSHA+":"+cmp.Or(ch.OldPath, ch.Path)]; ok {
+								bf, _ := localParser.ParseFile(cmp.Or(ch.OldPath, ch.Path), baseB)
+								if exportsChanged(bf, hf) {
+									changedExports[ch.Path] = true
+								}
+							}
 						}
 					}
 				}
@@ -526,16 +559,22 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 				}
 
 				evalCtx := rules.EvalContext{
-					Graph:          evalGraph,
-					ChangedFiles:   changedFiles,
-					ChangedExports: changedExports,
-					SchemaChanged:  schemaChanged,
+					Graph:            evalGraph,
+					ChangedFiles:     changedFiles,
+					ChangedExports:   changedExports,
+					SchemaChanged:    schemaChanged,
+					RawByPath:        rawByPath,
+					CSTByPath:        cstByPath,
+					AddedLinesByPath: addedByPath,
 				}
 				hits := make([]bool, len(ruleSpecs))
 				for i, r := range ruleSpecs {
 					if fs := rules.Evaluate([]model.RuleSpec{r}, evalCtx); len(fs) > 0 {
 						hits[i] = true
 					}
+				}
+				for _, cst := range cstByPath {
+					cst.Release()
 				}
 				outcomes[ci] = commitOutcome{
 					checked: true,
@@ -687,4 +726,37 @@ func slug(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+func matchesAnyRuleScope(specs []model.RuleSpec, relPath string) bool {
+	for _, r := range specs {
+		if len(r.Scope) == 0 || rules.MatchAnyGlob(r.Scope, relPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// computeSimpleAddedLineNums returns 1-based line numbers present in head that were added/modified vs base.
+func computeSimpleAddedLineNums(base, head []byte) map[int]bool {
+	hLines := strings.Split(strings.ReplaceAll(string(head), "\r\n", "\n"), "\n")
+	added := make(map[int]bool, len(hLines))
+	if len(base) == 0 {
+		for i := range hLines {
+			added[i+1] = true
+		}
+		return added
+	}
+	baseCounts := make(map[string]int)
+	for _, bl := range strings.Split(strings.ReplaceAll(string(base), "\r\n", "\n"), "\n") {
+		baseCounts[bl]++
+	}
+	for i, hl := range hLines {
+		if baseCounts[hl] > 0 {
+			baseCounts[hl]--
+			continue
+		}
+		added[i+1] = true
+	}
+	return added
 }

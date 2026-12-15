@@ -21,13 +21,21 @@ type LocalManifest struct {
 	Files     []string  `json:"files"`
 }
 
-// InitLocal sets up Loup with ZERO tracked repository files:
-//   - `<cacheDir>/local.toml` (strict UX-only settings allowlist: ephemeral docs & auto-wrap)
+// InitLocal sets up Loup with ZERO tracked repository files using the default minimal hook profile.
+func InitLocal(cacheDir string, dryRun bool) ([]string, error) {
+	return InitLocalWithProfile(cacheDir, "minimal", dryRun)
+}
+
+// InitLocalWithProfile sets up Loup with ZERO tracked repository files:
+//   - `<cacheDir>/local.toml` (strict UX-only settings allowlist: ephemeral docs & hook profile)
 //   - `<cacheDir>/manifest.json` (audit trail of installed local files)
 // Never touches `loup.toml`, `.github/`, `.gitattributes`, or `AGENTS.md`!
-func InitLocal(cacheDir string, dryRun bool) ([]string, error) {
+func InitLocalWithProfile(cacheDir, hookProfile string, dryRun bool) ([]string, error) {
 	if cacheDir == "" {
 		return nil, nil
+	}
+	if hookProfile != "minimal" && hookProfile != "standard" && hookProfile != "full" {
+		hookProfile = "minimal"
 	}
 	localToml := `# Loup local-only UX overrides (zero tracked repository footprint).
 # Security/policy gates ALWAYS remain governed by committed HEAD loup.toml.
@@ -35,6 +43,7 @@ func InitLocal(cacheDir string, dryRun bool) ([]string, error) {
 output_mode = "ephemeral"
 
 [hooks]
+profile = "` + hookProfile + `"
 auto_wrap = false
 jit_context = true
 `

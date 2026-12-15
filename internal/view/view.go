@@ -257,9 +257,13 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 	}
 	linesUsed := 0
 	const maxLines = 28
+	bodyLimit := maxLines - 1
+	if len(res.Cycles) > 0 {
+		bodyLimit = maxLines - 2 // Always reserve footer space for cycle warning!
+	}
 
 	writeLine := func(s string) bool {
-		if linesUsed >= maxLines-1 {
+		if linesUsed >= bodyLimit {
 			return false
 		}
 		if runes := []rune(s); len(runes) > 80 {
@@ -363,10 +367,8 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 		}
 	}
 
-	if len(res.Cycles) > 0 && !truncated {
-		if !writeLine(fmt.Sprintf("  ! %d cycle(s) detected", len(res.Cycles))) {
-			truncated = true
-		}
+	if len(res.Cycles) > 0 {
+		b.WriteString(fmt.Sprintf("  ! %d cycle(s) detected\n", len(res.Cycles)))
 	}
 
 	// Real file-level drill-down when Scope targets a specific domain (excluding tests, ranked by FileCentrality)!

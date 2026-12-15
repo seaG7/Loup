@@ -87,21 +87,11 @@ func matchCodeownersPattern(pattern, relPath string) bool {
 		return strings.HasPrefix(relPath, dir+"/") || strings.Contains(relPath, "/"+dir+"/")
 	}
 
-	// Wildcard prefix/suffix matching with ** support.
+	// Segment-aware recursive `**` matching (handles `src/**/foo/*.go`, `**/*.test.ts`, `docs/**`).
 	if strings.Contains(pat, "**") {
-		prefix, suffix, _ := strings.Cut(pat, "**")
-		prefix = strings.TrimSuffix(prefix, "/")
-		suffix = strings.TrimPrefix(suffix, "/")
-		if prefix != "" && !strings.HasPrefix(relPath, prefix+"/") && relPath != prefix {
-			return false
-		}
-		if suffix == "" {
-			return true
-		}
-		if ok, _ := path.Match(suffix, path.Base(relPath)); ok {
-			return true
-		}
-		return strings.HasSuffix(relPath, suffix)
+		pSegs := strings.Split(strings.Trim(pat, "/"), "/")
+		tSegs := strings.Split(strings.Trim(relPath, "/"), "/")
+		return matchCodeownersSegments(pSegs, tSegs)
 	}
 
 	if ok, _ := path.Match(pat, relPath); ok {
@@ -113,4 +103,35 @@ func matchCodeownersPattern(pattern, relPath string) bool {
 		}
 	}
 	return false
+}
+
+func matchCodeownersSegments(pSegs, tSegs []string) bool {
+	pi, ti := 0, 0
+	starP, starT := -1, -1
+	for ti < len(tSegs) {
+		if pi < len(pSegs) && pSegs[pi] == "**" {
+			starP = pi
+			starT = ti
+			pi++
+			continue
+		}
+		if pi < len(pSegs) {
+			if ok, _ := path.Match(pSegs[pi], tSegs[ti]); ok {
+				pi++
+				ti++
+				continue
+			}
+		}
+		if starP != -1 {
+			pi = starP + 1
+			starT++
+			ti = starT
+			continue
+		}
+		return false
+	}
+	for pi < len(pSegs) && pSegs[pi] == "**" {
+		pi++
+	}
+	return pi == len(pSegs)
 }

@@ -85,6 +85,7 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 		fmt.Sprintf("--since=%d.days", lookbackDays),
 		fmt.Sprintf("--max-count=%d", DefaultMaxSurvivalCommits),
 		"--first-parent",
+		"-m",
 		"--reverse", // chronological order: track line births -> subsequent 14d rewrites in O(N)!
 		"-p", "-U0", "-w", "--ignore-all-space", "-M40%",
 		"--format=LOUP_COMMIT\x1f%H\x1f%aI\x1f%an",
@@ -183,6 +184,9 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 		}
 
 		for file, hunks := range c.files {
+			if isGeneratedOrVendorSurvivalPath(file) {
+				continue
+			}
 			dom := graph.InferDomain(file)
 			if !seenDom[dom] {
 				seenDom[dom] = true
@@ -218,6 +222,9 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 						delta := h.newCnt - h.oldCnt
 						if delEnd < b.lineStart {
 							shiftStart += delta
+						} else if delStart <= b.lineStart && delEnd >= b.lineStart {
+							// Head-overlap deletion: surviving prefix starts right after the replacement lines.
+							shiftStart += (delStart + h.newCnt) - b.lineStart
 						}
 						if delEnd < b.lineEnd {
 							shiftEnd += delta

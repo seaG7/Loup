@@ -102,7 +102,7 @@ func evalBoundaryDeny(r model.RuleSpec, ctx EvalContext) []model.Finding {
 			continue
 		}
 		if ctx.Graph != nil && len(r.DenyTargets) > 0 {
-			chain, ok := ctx.Graph.ReachesTargetPath(src, hops, func(t string) bool {
+			chain, ok := ctx.Graph.ReachesTargetPathOpts(src, hops, r.AllowTypeOnly, func(t string) bool {
 				return MatchAnyGlob(r.DenyTargets, t)
 			})
 			if ok && len(chain) >= 2 {
@@ -209,11 +209,14 @@ func evalLayers(r model.RuleSpec, ctx EvalContext) []model.Finding {
 	sources := collectAffectedSources(ctx.Graph, ctx.ChangedFiles, hops)
 	var findings []model.Finding
 	for _, src := range sources {
+		if r.ExcludeTests && (astcore.IsTestFile(src) || astcore.IsTestHelperFile(src)) {
+			continue
+		}
 		srcLayer := layerOf(src)
 		if srcLayer <= 0 {
 			continue // top layer (0) or outside declared layers
 		}
-		chain, ok := ctx.Graph.ReachesTargetPath(src, hops, func(t string) bool {
+		chain, ok := ctx.Graph.ReachesTargetPathOpts(src, hops, r.AllowTypeOnly, func(t string) bool {
 			tl := layerOf(t)
 			return tl >= 0 && tl < srcLayer
 		})
@@ -243,7 +246,7 @@ func evalIndependence(r model.RuleSpec, ctx EvalContext) []model.Finding {
 	}
 	moduleOf := func(f string) int {
 		for idx, g := range r.Modules {
-			if matchGlob(filepath.ToSlash(g), f) {
+			if MatchAnyGlob([]string{g}, f) {
 				return idx
 			}
 		}
@@ -253,11 +256,14 @@ func evalIndependence(r model.RuleSpec, ctx EvalContext) []model.Finding {
 	sources := collectAffectedSources(ctx.Graph, ctx.ChangedFiles, hops)
 	var findings []model.Finding
 	for _, src := range sources {
+		if r.ExcludeTests && (astcore.IsTestFile(src) || astcore.IsTestHelperFile(src)) {
+			continue
+		}
 		mIdx := moduleOf(src)
 		if mIdx < 0 {
 			continue
 		}
-		chain, ok := ctx.Graph.ReachesTargetPath(src, hops, func(t string) bool {
+		chain, ok := ctx.Graph.ReachesTargetPathOpts(src, hops, r.AllowTypeOnly, func(t string) bool {
 			tm := moduleOf(t)
 			return tm >= 0 && tm != mIdx
 		})

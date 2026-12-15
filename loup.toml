@@ -7,7 +7,7 @@ default_branch = "auto"
 [docs]
 sources = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/**/*.md"]
 kb_dirs = ["docs/kb", "docs/adr"]
-output_mode = "committed"
+output_mode = "ephemeral"
 startup_token_budget = 600
 
 [verify]

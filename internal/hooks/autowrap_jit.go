@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
@@ -361,10 +362,11 @@ func loadHeadRules(ctx context.Context, repo *gitrepo.Repo) []model.RuleSpec {
 	return out
 }
 
-// buildPreEditJITContext locates concise matching HEAD KBNotes (YAML applies_to + status gating)
-// and HEAD rules for relPath (<= 250 tokens), served from a HEAD-SHA-keyed cache and deduplicated
-// per-(session, path). Wave 12: strictly SILENT unless at least 1 active KB note or custom rule matches!
-func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, kbDirs []string, ev Event, relPath string) string {
+// buildPreEditJITContext locates concise matching HEAD KBNotes (YAML applies_to + status gating),
+// HEAD rules, memory, and code invariants for relPath (<= 250 tokens), served from a HEAD-SHA-keyed
+// cache and deduplicated per-(session, path). Strictly 0-token SILENT unless at least 1 explicit
+// human-authored rule/invariant/memory/KB matches (heuristic hub/health hints are opt-in via hooks.jit_heuristics).
+func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, relPath string) string {
 	if repo == nil || relPath == "" {
 		return ""
 	}
@@ -377,7 +379,7 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, kbDirs []st
 	}
 
 	dom := graph.InferDomain(relPath)
-	headNotes, headRules, headMem := loadHeadJITCache(ctx, repo, kbDirs)
+	headNotes, headRules, headMem := loadHeadJITCache(ctx, repo, cfg.Docs.KBDirs)
 
 	var matchedKB []model.KBNote
 	for _, note := range headNotes {
@@ -397,9 +399,9 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, kbDirs []st
 			matchedMem = append(matchedMem, m)
 		}
 	}
-	// Strictly HEAD-trusted code-anchored `// loup:invariant:` comments (zero-parser fast scan!).
+	// Strictly HEAD-trusted code-anchored `// loup:invariant:` comments (cached HEAD blob, zero cold git fork!).
 	var codeInvs []string
-	if headRaw, err := repo.ShowFile(ctx, "HEAD", relPath); err == nil && len(headRaw) > 0 && len(headRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(headRaw) {
+	if headRaw := loadHeadBlobCached(ctx, repo, relPath); len(headRaw) > 0 && len(headRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(headRaw) {
 		for _, inv := range astcore.ExtractInvariantsRaw(relPath, headRaw) {
 			if len(codeInvs) >= 3 {
 				break
@@ -408,22 +410,30 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, kbDirs []st
 		}
 	}
 
-	// <0.5ms precomputed jit-index.json fast lookup first, falling back to bounded caches only if absent!
+	// Opt-in ONLY (`hooks.jit_heuristics = true`): <0.5ms precomputed jit-index.json hub/health & co-change hints.
+	// Default false guarantees 0 tokens injected on repos with no explicit rules, invariants, memory, or KB notes!
 	var hubLine, coChangeLine string
-	if ent, ok := LookupJITIndex(repo.CacheDir(), relPath); ok {
-		if ent.Hub && len(ent.Dependents) > 0 {
-			hubLine = fmt.Sprintf("hub (%d+ dependents: %s)", len(ent.Dependents), strings.Join(ent.Dependents[:min(3, len(ent.Dependents))], ", "))
-			if len(ent.PairedTests) > 0 {
-				hubLine += " | tests: " + strings.Join(ent.PairedTests[:min(2, len(ent.PairedTests))], ", ")
+	if cfg.Hooks.JITHeuristics {
+		if ent, ok := LookupJITIndex(repo.CacheDir(), relPath); ok {
+			if ent.Hub && len(ent.Dependents) > 0 {
+				hubLine = fmt.Sprintf("hub (%d+ dependents: %s)", len(ent.Dependents), strings.Join(ent.Dependents[:min(3, len(ent.Dependents))], ", "))
+				if len(ent.PairedTests) > 0 {
+					hubLine += " | tests: " + strings.Join(ent.PairedTests[:min(2, len(ent.PairedTests))], ", ")
+				}
+				if ent.Health > 0 && ent.Health < 6.0 {
+					hubLine += fmt.Sprintf(" | health=%.1f", ent.Health)
+				}
+			} else if ent.Health > 0 && ent.Health < 5.0 {
+				hubLine = fmt.Sprintf("low code health (%.1f/10) — keep edits surgical", ent.Health)
 			}
-			if ent.Health > 0 && ent.Health < 6.0 {
-				hubLine += fmt.Sprintf(" | health=%.1f", ent.Health)
+			directLinked := make(map[string]bool, len(ent.Dependents))
+			for _, d := range ent.Dependents {
+				directLinked[filepath.ToSlash(d)] = true
 			}
-		} else if ent.Health > 0 && ent.Health < 5.0 {
-			hubLine = fmt.Sprintf("low code health (%.1f/10) — keep edits surgical", ent.Health)
+			coChangeLine = loadPreEditCoChange(repo, filepath.ToSlash(relPath), directLinked)
+		} else {
+			hubLine, coChangeLine = loadPreEditHubAndCoChange(repo, relPath)
 		}
-	} else {
-		hubLine, coChangeLine = loadPreEditHubAndCoChange(repo, relPath)
 	}
 
 	// Always stamp the marker (even when nothing matched) so repeat edits stay <0.2ms!

@@ -15,10 +15,12 @@ import (
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/view"
@@ -40,13 +42,7 @@ func cmdDocs(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
-	repo, cfg, err := openRepoAndConfig(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup docs: %v\n", err)
-		return model.ExitRuntimeError
-	}
-	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-
+	// Zero-write Day-0 wedge: `loup docs audit` works even WITHOUT `loup init` or a git repo and writes 0 bytes!
 	if sub == "audit" {
 		fs := flag.NewFlagSet("docs audit", flag.ContinueOnError)
 		format := fs.String("format", "text", "Output format: text | json")
@@ -58,8 +54,16 @@ func cmdDocs(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		activeRules, _ := rules.LoadDir(repo.TopLevel)
-		rep := docs.AuditContextFiles(repo.TopLevel, g, activeRules)
+		root, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		if repo, _, gErr := gitrepo.OpenFast(ctx, root); gErr == nil && repo != nil {
+			root = repo.TopLevel
+		}
+		activeRules, _ := rules.LoadDir(root)
+		rep := docs.AuditContextFiles(root, nil, activeRules)
 		if *format == "json" {
 			if err := writeJSON(rep); err != nil {
 				return model.ExitRuntimeError
@@ -72,6 +76,13 @@ func cmdDocs(ctx context.Context, args []string) int {
 		}
 		return model.ExitOK
 	}
+
+	repo, cfg, err := openRepoAndConfig(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup docs: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 
 	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
 	if sub == "show" {
@@ -260,6 +271,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	baseFlag := fs.String("base", "", "Base git ref for --diff (default: auto merge-base)")
 	taskFlag := fs.String("task", "", "Pre-flight brief for a natural-language task intent (default <=800 tok)")
 	noInlineKB := fs.Bool("no-inline-kb", false, "Show KB note pointers only instead of inlining top 1-2 active KB notes")
+	explainFlag := fs.Bool("explain", false, "Print token budget allocation and ranking rationale")
 	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "task": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -330,6 +342,28 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 	headSHA, _ := repo.HeadSHA(ctx)
 	cachedHotspots := analytics.LoadCachedHotspots(repo.CacheDir(), headSHA, g, posArgs)
+	// Layer 1 Shift-Left Design Capsule: included ONLY when target files include a UI file (0 tokens on backend!).
+	designCapsule := ""
+	hasUITarget := false
+	for _, t := range posArgs {
+		if design.IsUIFile(t) {
+			hasUITarget = true
+			break
+		}
+	}
+	if !hasUITarget && strings.TrimSpace(*taskFlag) != "" {
+		lowTask := strings.ToLower(*taskFlag)
+		for _, kw := range []string{"ui", "css", "tailwind", "component", "button", "modal", "page.tsx", "layout.tsx", "frontend", "badge", "card", "theme", "design"} {
+			if strings.Contains(lowTask, kw) {
+				hasUITarget = true
+				break
+			}
+		}
+	}
+	if hasUITarget {
+		dp := hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
+		designCapsule = design.FormatCapsule(dp)
+	}
 	fmt.Print(docs.ContextSliceMulti(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
 		BudgetTokens:  *budget,
 		Targets:       posArgs,
@@ -337,6 +371,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 		DiffNote:      diffNote,
 		BranchHandoff: handoff,
 		NoInlineKB:    *noInlineKB,
+		Explain:       *explainFlag,
+		DesignCapsule: designCapsule,
 		KBDirs:        cfg.Docs.KBDirs,
 		Notes:         notes,
 		Sections:      sections,

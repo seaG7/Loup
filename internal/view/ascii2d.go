@@ -115,9 +115,19 @@ func renderBox2DASCII(g *graph.Graph, res layout.Result, edges []layout.LayoutEd
 		flush()
 	}
 
-	if len(res.CompositionRoots) > 0 {
-		renderBoxRow("Composition Roots", res.CompositionRoots, cyan)
-		b.WriteString(dim("         │\n         ▼\n"))
+	edgeSet := make(map[[2]string]bool, len(edges))
+	for _, e := range edges {
+		edgeSet[[2]string{e.From, e.To}] = true
+	}
+	hasEdgeBetween := func(src, dst []layout.LayoutNode) bool {
+		for _, a := range src {
+			for _, b := range dst {
+				if edgeSet[[2]string{a.ID, b.ID}] {
+					return true
+				}
+			}
+		}
+		return false
 	}
 
 	maxLayer := 0
@@ -130,18 +140,27 @@ func renderBox2DASCII(g *graph.Graph, res layout.Result, edges []layout.LayoutEd
 	for _, n := range res.Nodes {
 		byLayer[n.Layer] = append(byLayer[n.Layer], n)
 	}
+
+	if len(res.CompositionRoots) > 0 {
+		renderBoxRow("Composition Roots", res.CompositionRoots, cyan)
+		if len(byLayer) > 0 && hasEdgeBetween(res.CompositionRoots, res.Nodes) {
+			b.WriteString(dim("         │\n         ▼\n"))
+		}
+	}
 	for li, row := range byLayer {
 		if len(row) == 0 {
 			continue
 		}
 		renderBoxRow(fmt.Sprintf("Layer %d", li+1), row, nil)
-		if li < maxLayer {
+		if li < maxLayer && hasEdgeBetween(row, byLayer[li+1]) {
 			b.WriteString(dim("         │\n         ▼\n"))
 		}
 	}
 
 	if len(res.SharedFoundations) > 0 {
-		b.WriteString(dim("         │\n         ▼\n"))
+		if hasEdgeBetween(res.Nodes, res.SharedFoundations) || hasEdgeBetween(res.CompositionRoots, res.SharedFoundations) {
+			b.WriteString(dim("         │\n         ▼\n"))
+		}
 		renderBoxRow("Shared Foundations (fan-in >= 55%)", res.SharedFoundations, cyan)
 	}
 

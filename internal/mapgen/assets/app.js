@@ -550,7 +550,7 @@ stage.addEventListener("wheel", ev => {
 svg.addEventListener("click", () => {
   if (!didDrag && (state.selectedID || state.selectedEdge || state.selectedFile || state.selectedCoChange || state.pathTargetID)) {
     if (state.drillDomain) state.selectedFile = null;
-    else { state.selectedID = null; state.selectedEdge = null; state.selectedCoChange = null; state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null; }
+    else { state.selectedID = null; state.selectedFile = null; state.selectedEdge = null; state.selectedCoChange = null; state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null; }
     render();
   }
   didDrag = false;

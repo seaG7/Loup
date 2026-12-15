@@ -16,6 +16,7 @@ import (
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/mapgen"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/review"
 	"github.com/seaG7/Loup/internal/rules"
@@ -520,4 +521,155 @@ func buildTestSCIPIndex(symbol, defFile, refFile string) []byte {
 	idx = append(idx, encodeFieldBytes(2, docDef)...)
 	idx = append(idx, encodeFieldBytes(2, docRef)...)
 	return idx
+}
+
+// 8. Full-codebase audit P0 regression locks across Waves A-D:
+//    structural AST identifier-family + Evidence, scoped SupersededRules & severity-safe dedup,
+//    Trivy CVSS 10.0, SARIF originalUriBaseIds, Go pgx v5 & CST closure taint + prompt.system 0% FP,
+//    TS/Python signature normalization, SCIP symFileIn + CallersOfSymbol, Go compiler/fatal digest,
+//    MapGen inspector valid TOML, and Config.Validate adapters/profile/sql_dialect.
+func TestAuditP0Regressions(t *testing.T) {
+	// A1. Structural AST search: identifier-family equivalence (`field_identifier` == `identifier`), lang alias, & Evidence
+	if !rules.FileMatchesLang("app/handler.py", "py") || !rules.FileMatchesLang("src/lib.rs", "rs") {
+		t.Fatalf("FileMatchesLang failed on short aliases py/rs")
+	}
+	astFindings := rules.EvaluateStructuralRules([]model.RuleSpec{{
+		ID:        "FIND_SHOW",
+		Kind:      model.RuleASTPattern,
+		Lang:      "go",
+		Pattern:   "repo.ShowFile($CTX, $REF, $PATH)",
+		Severity:  model.SevAdvisory,
+		ScopeMode: "file",
+	}}, rules.EvalContext{
+		ChangedFiles: []string{"pkg/a.go"},
+		RawByPath:    map[string][]byte{"pkg/a.go": []byte("package pkg\nfunc f(repo Repo) { _, _ = repo.ShowFile(ctx, \"HEAD\", \"x\") }\n")},
+	})
+	if len(astFindings) != 1 || !strings.Contains(astFindings[0].Evidence, "ShowFile") {
+		t.Fatalf("expected 1 structural match with populated Evidence, got: %+v", astFindings)
+	}
+
+	// A2. SCIP overlay updates symFileIn (SymbolBlastRadius) and CallersOfSymbol!
+	parser := astcore.NewParser()
+	fDef, _ := parser.ParseFile("iface/store.go", []byte("package iface\ntype Store interface { Save() }\n"))
+	fRef, _ := parser.ParseFile("impl/service.go", []byte("package impl\nfunc Run() {}\n"))
+	g := graph.Build(t.TempDir(), []*astcore.FileFacts{fDef, fRef})
+	if added := g.OverlaySCIPBytes(buildTestSCIPIndex("scip-go gomod example.com/Store#", "iface/store.go", "impl/service.go")); added == 0 {
+		t.Fatalf("expected SCIP overlay to add edges")
+	}
+	if br := g.SymbolBlastRadius([]string{"iface/store.go"}, 1); len(br) == 0 || br[0] != "impl/service.go" {
+		t.Fatalf("expected SymbolBlastRadius to include SCIP caller impl/service.go, got: %v", br)
+	}
+	if callers := g.CallersOfSymbol("iface/store.go", "Store"); len(callers) == 0 {
+		t.Fatalf("expected CallersOfSymbol to include SCIP caller for Store")
+	}
+
+	// A3. Type-only signature normalization preserves TS `=>` & `?` and Python `self`
+	tsA := docindex.HashAnchorSignature("export function fetchUser(id: string, opts?: Options, cb: (x: number) => void): Promise<User>")
+	tsB := docindex.HashAnchorSignature("export function fetchUser(userId: string, options?: Options, handler: (n: number) => void): Promise<User>")
+	tsC := docindex.HashAnchorSignature("export function fetchUser(userId: string, options: Options, handler: (n: number) => void): Promise<User>")
+	if tsA != tsB {
+		t.Fatalf("TS param rename changed hash: %s != %s", tsA, tsB)
+	}
+	if tsA == tsC {
+		t.Fatalf("TS optionality change (`opts?` -> `opts`) did not change hash")
+	}
+
+	// B1. Trivy SARIF security-severity "10.0" MUST be Blocker (not string-lexicographically downgraded!),
+	//     and SARIF originalUriBaseIds MUST resolve cleanly!
+	trivySARIF := []byte(`{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Trivy"}},"results":[{"ruleId":"CVE-2026-0001","level":"warning","properties":{"security-severity":"10.0"},"message":{"text":"critical vuln"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"go.mod"},"region":{"startLine":1}}}]}]}]}`)
+	tFindings, err := digest.ParseSARIFWithFixes(trivySARIF, "")
+	if err != nil || len(tFindings) != 1 || tFindings[0].Severity != model.SevBlocker {
+		t.Fatalf("Trivy SARIF security-severity 10.0 must be SevBlocker, got err=%v findings=%+v", err, tFindings)
+	}
+	sarifBase := []byte(`{"version":"2.1.0","runs":[{"originalUriBaseIds":{"SRCROOT":{"uri":"file:///repo/"}},"tool":{"driver":{"name":"semgrep"}},"results":[{"ruleId":"sql.inj","level":"error","message":{"text":"sqli"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"pkg/db.go","uriBaseId":"SRCROOT"},"region":{"startLine":5}}}]}]}]}`)
+	sFindings, err := digest.ParseSARIFWithFixes(sarifBase, "/repo")
+	if err != nil || len(sFindings) != 1 || sFindings[0].File != "pkg/db.go" {
+		t.Fatalf("SARIF originalUriBaseIds resolution failed: err=%v findings=%+v", err, sFindings)
+	}
+
+	// B2. Go pgx v5 taint + CST closure taint + prompt.system 0% FP
+	goPgx := []byte("package api\nimport \"net/http\"\nfunc H(w http.ResponseWriter, r *http.Request, pool any) {\n\tid := r.URL.Query().Get(\"id\")\n\t_, _ = pool.Query(r.Context(), \"SELECT * FROM users WHERE id = \" + id)\n}\n")
+	if tf := verify.CheckIntrafileTaint("api/h.go", nil, goPgx); len(tf) == 0 || tf[0].RuleID != "TAINT_SQL_OR_CMD_INJECTION" {
+		t.Fatalf("expected Go pgx v5 arg-1 SQL injection blocker, got: %+v", tf)
+	}
+	tsSafe := []byte("export function buildPrompt(req: any, prompt: any) {\n  const text = req.body.text;\n  return prompt.system(text);\n}\n")
+	if tf := verify.CheckIntrafileTaint("ai/prompt.ts", nil, tsSafe); len(tf) != 0 {
+		t.Fatalf("false positive on prompt.system(text): %+v", tf)
+	}
+	tsClosure := []byte("export function handle(req: any, db: any) {\n  const id = req.query.id;\n  const run = () => db.query(`SELECT * FROM t WHERE id = ${id}`);\n  return run();\n}\n")
+	if tf := verify.CheckIntrafileTaint("api/h.ts", nil, tsClosure); len(tf) == 0 || tf[0].RuleID != "TAINT_SQL_OR_CMD_INJECTION" {
+		t.Fatalf("expected TS closure SQL injection blocker, got: %+v", tf)
+	}
+
+	// B3. Severity-safe dedup: external Advisory MUST NEVER drop built-in HardBlocker!
+	repo, dir := initGitRepo(t, map[string]string{"pkg/sec.go": "package pkg\nvar X = 1\n"})
+	tok := "ghp_" + "9aB2cD4eF6gH8iJ0kL2mN4oP6qR8sT0uV2wX"
+	_ = os.WriteFile(filepath.Join(dir, "pkg/sec.go"), []byte("package pkg\nvar X = \""+tok+"\"\n"), 0o644)
+	rep, err := verify.Run(context.Background(), repo, parser, []gitrepo.FileChange{{Path: "pkg/sec.go", Kind: gitrepo.ChangeModified}}, verify.Options{
+		BaseRef: "HEAD",
+		Config:  config.Default(),
+		ExternalFindings: []model.Finding{{
+			RuleID:       "weak-scanner:secret-hint",
+			Category:     "tool:weak",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			External:     true,
+			DedupDomain:  "secret",
+			File:         "pkg/sec.go",
+			Line:         2,
+			Message:      "possible secret",
+		}},
+		SupersededRules: map[string][]string{"RAW_SECRET_IN_CODE": {"other/**"}}, // Out-of-scope supersede MUST NOT silence pkg/sec.go!
+		IngestScope:     "diff",
+	})
+	if err != nil {
+		t.Fatalf("verify.Run: %v", err)
+	}
+	foundHardSecret := false
+	for _, f := range rep.Findings {
+		if f.RuleID == "RAW_SECRET_IN_CODE" && f.Severity == model.SevBlocker && f.OverriddenBy == "" {
+			foundHardSecret = true
+		}
+	}
+	if !foundHardSecret {
+		t.Fatalf("SECURITY FAILURE: external Advisory or out-of-scope supersede dropped built-in RAW_SECRET_IN_CODE! findings=%+v", rep.Findings)
+	}
+
+	// C1. Go compiler error & fatal error capture in digest.ParseRawLog
+	goErrLog := []byte("# example.com/pkg\npkg/app.go:12:5: undefined: MissingFn\nFAIL\texample.com/pkg [build failed]\n")
+	bGo := digest.ParseRawLog(goErrLog)
+	if len(bGo.Failures) == 0 || !strings.Contains(bGo.Failures[0].Details, "undefined: MissingFn") {
+		t.Fatalf("expected Go compiler error preserved in Repair Brief, got: %+v", bGo.Failures)
+	}
+	fatalLog := []byte("fatal error: concurrent map writes\ngoroutine 1 [running]:\npkg/store.go:42\n")
+	bFatal := digest.ParseRawLog(fatalLog)
+	if len(bFatal.Failures) == 0 || !strings.Contains(bFatal.Failures[0].Details, "fatal error: concurrent map writes") {
+		t.Fatalf("expected fatal error preserved in Repair Brief, got: %+v", bFatal.Failures)
+	}
+
+	// C2. Config.Validate rejects invalid hooks.profile, verify.sql_dialect, and adapter schema
+	badCfg := config.Default()
+	badCfg.Hooks.Profile = "turbo"
+	if err := badCfg.Validate(); err == nil {
+		t.Fatalf("expected invalid hooks.profile to fail Validate()")
+	}
+	badCfg = config.Default()
+	badCfg.Verify.SQLDialect = "oracle"
+	if err := badCfg.Validate(); err == nil {
+		t.Fatalf("expected invalid verify.sql_dialect to fail Validate()")
+	}
+	badCfg = config.Default()
+	badCfg.Adapters = []config.AdapterSpec{{Name: "a", Format: "unknown", Command: []string{"gitleaks"}}}
+	if err := badCfg.Validate(); err == nil {
+		t.Fatalf("expected invalid adapter format to fail Validate()")
+	}
+
+	// D1. MapGen HTML embeds valid co_change_guard & boundary_deny TOML templates (no invalid when_touched/transitive!)
+	htmlOut, err := mapgen.RenderHTML(mapgen.MapIR{RepoName: "test-repo"})
+	if err != nil {
+		t.Fatalf("mapgen.RenderHTML: %v", err)
+	}
+	if strings.Contains(htmlOut, "when_touched") || strings.Contains(htmlOut, "must_touch_any") || strings.Contains(htmlOut, "transitive = true") {
+		t.Fatalf("mapgen inspector.js still contains invalid TOML rule fields")
+	}
 }

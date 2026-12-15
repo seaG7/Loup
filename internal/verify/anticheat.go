@@ -39,14 +39,25 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 			changedProdDirs[path.Dir(p.Path)] = true
 		}
 	}
+	registerHelper := func(filePath string, sym astcore.SymbolDecl) {
+		if sym.HelperFailCalls <= 0 {
+			return
+		}
+		dir := path.Dir(filePath)
+		helperFuncsWithAsserts[dir+"::"+sym.Name] = true
+		if sym.Exported {
+			pkgBase := path.Base(dir)
+			if pkgBase != "" && pkgBase != "." {
+				helperFuncsWithAsserts[pkgBase+"."+sym.Name] = true
+			}
+		}
+	}
 	for _, rf := range repoFiles {
 		if rf == nil {
 			continue
 		}
 		for _, sym := range rf.Symbols {
-			if sym.HelperFailCalls > 0 {
-				helperFuncsWithAsserts[sym.Name] = true
-			}
+			registerHelper(rf.Path, sym)
 		}
 		if (astcore.IsTestFile(rf.Path) || len(rf.Tests) > 0) && !changedPaths[rf.Path] {
 			// Scope cross-file untouched test literals to the same directory/package OR distinctive literals (>=8 chars with separator)
@@ -81,9 +92,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 		if p.Head != nil {
 			for _, sym := range p.Head.Symbols {
-				if sym.HelperFailCalls > 0 {
-					helperFuncsWithAsserts[sym.Name] = true
-				}
+				registerHelper(p.Path, sym)
 			}
 		}
 		isTest := astcore.IsTestFile(p.Path)
@@ -337,6 +346,17 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 								Message:        fmt.Sprintf("Test %s replaced exact L4 assertion(s) with weaker L1/L2 checks (L4: %d -> %d)", htc.Name, btc.StrengthCounts[astcore.StrengthL4], htc.StrengthCounts[astcore.StrengthL4]),
 								FixHint:        "Restore exact value/error assertions instead of weakening them to existence or no-error checks.",
 							})
+						} else if addedUnknownAssert && btc.StrengthCounts[astcore.StrengthL4] > 0 && htc.StrengthCounts[astcore.StrengthL4] == 0 {
+							findings = append(findings, model.Finding{
+								RuleID:       "ASSERTION_WEAKENED",
+								Category:     "test-integrity",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         p.Path,
+								Line:         htc.StartLine,
+								Message:      fmt.Sprintf("Test %s dropped all exact L4 assertions (%d -> 0) while adding an unverified/snapshot assertion call", htc.Name, btc.StrengthCounts[astcore.StrengthL4]),
+								FixHint:      "Confirm the new helper or snapshot assertion preserves the exact behavioral checks previously verified.",
+							})
 						}
 					}
 				}
@@ -398,7 +418,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 
 					// --- New AI-Written Test Quality Gate (Tier B: NoInlineWaiver) ---
 					if !existed {
-						if htc.AssertCount == 0 && !htc.HasUnknownAssert && !callsAnyAssertionHelper(htc.Calls, helperFuncsWithAsserts) {
+						if htc.AssertCount == 0 && !htc.HasUnknownAssert && !callsAnyAssertionHelper(path.Dir(p.Path), htc.Calls, helperFuncsWithAsserts) {
 							findings = append(findings, noInlineBlocker("NEW_TEST_ZERO_ASSERTIONS", "test-integrity", p.Path, htc.StartLine,
 								fmt.Sprintf("New test %s contains zero assertions", htc.Name),
 								"Add real assertions verifying the expected behavior of the code under test."))
@@ -595,14 +615,16 @@ func calledDeletedProdSym(btc astcore.TestCaseAST, deletedProd map[string]bool) 
 	return false
 }
 
-func callsAnyAssertionHelper(calls []string, knownHelpers map[string]bool) bool {
+func callsAnyAssertionHelper(testDir string, calls []string, knownHelpers map[string]bool) bool {
 	for _, c := range calls {
-		short := c
-		if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
-			short = c[idx+1:]
-		}
-		if knownHelpers[c] || knownHelpers[short] {
+		if knownHelpers[c] || knownHelpers[testDir+"::"+c] {
 			return true
+		}
+		if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
+			short := c[idx+1:]
+			if knownHelpers[testDir+"::"+short] {
+				return true
+			}
 		}
 		// Only recognize real assertion library prefixes, NOT arbitrary local `check()` / `verify()`!
 		l := strings.ToLower(c)

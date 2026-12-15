@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -30,9 +31,10 @@ type EvalContext struct {
 	ChangedFiles     []string
 	ChangedExports   map[string]bool               // file path -> true if exported signatures changed
 	SchemaChanged    map[string]bool               // file path -> true if SQL/OpenAPI/Proto/GraphQL changed
-	RawByPath        map[string][]byte             // head source bytes for native ast_pattern rules
+	RawByPath        map[string][]byte             // head source bytes for native ast_pattern / ui_slop / text_slop rules
 	CSTByPath        map[string]*astcore.ParsedCST // optional pre-parsed pooled CSTs (single-parse verify pipeline!)
 	AddedLinesByPath map[string]map[int]bool       // optional diff-added lines (nil in `loup rule test` -> whole-file!)
+	Design           *model.DesignProfile          // optional discovered design system profile (Spec 12 Layer 4)
 }
 
 // ParseBytes parses and validates a single TOML rule file buffer.
@@ -139,8 +141,34 @@ func Validate(r model.RuleSpec) error {
 			}
 			cp.Close()
 		}
+	case model.RuleUISlop:
+		switch strings.ToLower(strings.TrimSpace(r.SlopMode)) {
+		case "", "cluster", "micro_pill_badge", "ui_emoji_icon", "transition_all", "gradient_text_heading":
+		default:
+			return fmt.Errorf("unsupported ui_slop mode %q", r.SlopMode)
+		}
+		for _, sig := range r.Signals {
+			if sig.MatchRegex != "" {
+				if _, err := regexp.Compile(sig.MatchRegex); err != nil {
+					return fmt.Errorf("ui_slop signal %q invalid regex: %w", sig.Family, err)
+				}
+			}
+		}
+	case model.RuleTextSlop:
+		switch strings.ToLower(strings.TrimSpace(r.SlopMode)) {
+		case "", "cluster", "prose_times_sign", "heading_emoji_spam":
+		default:
+			return fmt.Errorf("unsupported text_slop mode %q", r.SlopMode)
+		}
+		for _, sig := range r.Signals {
+			if sig.MatchRegex != "" {
+				if _, err := regexp.Compile(sig.MatchRegex); err != nil {
+					return fmt.Errorf("text_slop signal %q invalid regex: %w", sig.Family, err)
+				}
+			}
+		}
 	default:
-		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, boundary_allow, layers, independence, public_interface, co_change_guard, path_guard, ast_pattern)", r.Kind)
+		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, boundary_allow, layers, independence, public_interface, co_change_guard, path_guard, ast_pattern, ui_slop, text_slop)", r.Kind)
 	}
 	if r.Severity != model.SevBlocker && r.Severity != model.SevAdvisory {
 		return fmt.Errorf("invalid severity %q", r.Severity)
@@ -242,6 +270,12 @@ func Evaluate(specs []model.RuleSpec, ctx EvalContext) []model.Finding {
 
 		case model.RuleASTPattern:
 			findings = append(findings, EvaluateStructuralRules([]model.RuleSpec{r}, ctx)...)
+
+		case model.RuleUISlop:
+			findings = append(findings, evalUISlop(r, ctx)...)
+
+		case model.RuleTextSlop:
+			findings = append(findings, evalTextSlop(r, ctx)...)
 		}
 	}
 	return findings
@@ -294,11 +328,15 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 		})
 		return len(findings) > 0
 	case model.RuleBoundaryDeny:
+		if r.ExcludeTests && (astcore.IsTestFile(tc.FromFile) || astcore.IsTestHelperFile(tc.FromFile)) {
+			return false
+		}
 		if !MatchAnyGlob(r.Scope, tc.FromFile) {
 			return false
 		}
 		for _, imp := range tc.Imports {
-			if MatchAnyGlob(r.DenyTargets, imp) {
+			if (len(r.DenyTargets) > 0 && MatchAnyGlob(r.DenyTargets, imp)) ||
+				(len(r.DenyExternal) > 0 && MatchAnyGlob(r.DenyExternal, imp)) {
 				return true
 			}
 		}
@@ -314,6 +352,9 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 		}
 		return false
 	case model.RuleLayers:
+		if r.ExcludeTests && (astcore.IsTestFile(tc.FromFile) || astcore.IsTestHelperFile(tc.FromFile)) {
+			return false
+		}
 		layerOf := func(f string) int {
 			for i, globs := range r.Layers {
 				if MatchAnyGlob(globs, f) {
@@ -333,9 +374,12 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 		}
 		return false
 	case model.RuleIndependence:
+		if r.ExcludeTests && (astcore.IsTestFile(tc.FromFile) || astcore.IsTestHelperFile(tc.FromFile)) {
+			return false
+		}
 		modOf := func(f string) int {
 			for i, g := range r.Modules {
-				if matchGlob(filepath.ToSlash(g), f) {
+				if MatchAnyGlob([]string{g}, f) {
 					return i
 				}
 			}
@@ -365,6 +409,20 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 		rel := cmp.Or(tc.FromFile, "fixture."+cmp.Or(r.Lang, "go"))
 		ms, err := MatchStructuralSource(r, rel, []byte(tc.Code))
 		return err == nil && len(ms) > 0
+	case model.RuleUISlop:
+		rel := cmp.Or(tc.FromFile, "fixture.tsx")
+		fs := evalUISlop(r, EvalContext{
+			ChangedFiles: []string{rel},
+			RawByPath:    map[string][]byte{rel: []byte(tc.Code)},
+		})
+		return len(fs) > 0
+	case model.RuleTextSlop:
+		rel := cmp.Or(tc.FromFile, "fixture.md")
+		fs := evalTextSlop(r, EvalContext{
+			ChangedFiles: []string{rel},
+			RawByPath:    map[string][]byte{rel: []byte(tc.Code)},
+		})
+		return len(fs) > 0
 	}
 	return false
 }

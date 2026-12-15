@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -113,7 +115,10 @@ func sameWorktreeDir(a, b string) bool {
 	if rb == "" {
 		rb = filepath.Clean(b)
 	}
-	return strings.EqualFold(ra, rb)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(ra, rb)
+	}
+	return ra == rb
 }
 
 func loadSiblingWorktreeDirty(ctx context.Context, repo *gitrepo.Repo) []siblingWorktreeDirty {
@@ -136,7 +141,7 @@ func loadSiblingWorktreeDirty(ctx context.Context, repo *gitrepo.Repo) []sibling
 		}
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	tctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
 	cmd := exec.CommandContext(tctx, "git", "-C", repo.TopLevel, "worktree", "list", "--porcelain")
@@ -186,45 +191,75 @@ func loadSiblingWorktreeDirty(ctx context.Context, repo *gitrepo.Repo) []sibling
 	flush()
 
 	var siblings []siblingWorktreeDirty
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, min(4, max(1, len(others))))
+	timedOut := false
 	for _, wt := range others {
 		if tctx.Err() != nil {
+			timedOut = true
 			break
 		}
-		stCmd := exec.CommandContext(tctx, "git", "-C", wt.path, "status", "--porcelain", "-z", "--untracked-files=no")
-		stOut, sErr := stCmd.Output()
-		if sErr != nil || len(stOut) == 0 {
-			continue
-		}
-		var dirty []string
-		recs := bytes.Split(stOut, []byte{0})
-		for i := 0; i < len(recs); i++ {
-			rec := recs[i]
-			if len(rec) < 4 {
-				continue
+		wg.Add(1)
+		go func(wt wtEntry) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-tctx.Done():
+				mu.Lock()
+				timedOut = true
+				mu.Unlock()
+				return
 			}
-			x, y := rec[0], rec[1]
-			p := filepath.ToSlash(strings.TrimSpace(string(rec[3:])))
-			if p != "" {
-				dirty = append(dirty, p)
+			stCmd := exec.CommandContext(tctx, "git", "-C", wt.path, "status", "--porcelain", "-z", "--untracked-files=normal")
+			stOut, sErr := stCmd.Output()
+			if sErr != nil {
+				if tctx.Err() != nil {
+					mu.Lock()
+					timedOut = true
+					mu.Unlock()
+				}
+				return
 			}
-			// `git status --porcelain -z` emits a paired raw old-path record (NO 3-byte XY prefix!) after renames/copies!
-			if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(recs) {
-				i++
-				if oldP := filepath.ToSlash(strings.TrimSpace(string(recs[i]))); oldP != "" {
-					dirty = append(dirty, oldP)
+			if len(stOut) == 0 {
+				return
+			}
+			var dirty []string
+			recs := bytes.Split(stOut, []byte{0})
+			for i := 0; i < len(recs); i++ {
+				rec := recs[i]
+				if len(rec) < 4 {
+					continue
+				}
+				x, y := rec[0], rec[1]
+				p := filepath.ToSlash(strings.TrimSpace(string(rec[3:])))
+				if p != "" {
+					dirty = append(dirty, p)
+				}
+				// `git status --porcelain -z` emits a paired raw old-path record (NO 3-byte XY prefix!) after renames/copies!
+				if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(recs) {
+					i++
+					if oldP := filepath.ToSlash(strings.TrimSpace(string(recs[i]))); oldP != "" {
+						dirty = append(dirty, oldP)
+					}
 				}
 			}
-		}
-		if len(dirty) > 0 {
-			siblings = append(siblings, siblingWorktreeDirty{
-				Path:       wt.path,
-				Branch:     wt.branch,
-				DirtyFiles: dirty,
-			})
-		}
+			if len(dirty) > 0 {
+				mu.Lock()
+				siblings = append(siblings, siblingWorktreeDirty{
+					Path:       wt.path,
+					Branch:     wt.branch,
+					DirtyFiles: dirty,
+				})
+				mu.Unlock()
+			}
+		}(wt)
 	}
+	wg.Wait()
 
-	if cachePath != "" {
+	// Never cache partial/timed-out sibling scans — otherwise stale empty cache hides collisions for 30s!
+	if cachePath != "" && !timedOut && tctx.Err() == nil {
 		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
 			if encoded, mErr := json.Marshal(worktreeGuardCache{UpdatedAt: now, Siblings: siblings}); mErr == nil {
 				writeHookTempAtomic(cachePath, encoded)

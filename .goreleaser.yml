@@ -1,0 +1,52 @@
+version: 2
+
+project_name: loup
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: loup
+    main: ./cmd/loup
+    binary: loup
+    env:
+      - CGO_ENABLED=0
+    tags:
+      - gotreesitter_no_copyleft
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    ids:
+      - loup
+    # Matches action/action.yml archive naming contract: loup_vX.Y.Z_<os>_<arch>.(tar.gz|zip)
+    name_template: "loup_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

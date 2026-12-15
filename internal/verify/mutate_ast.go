@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"os"
@@ -72,6 +73,9 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 		}
 		return GenerateDiffMutants(relPath, baseSrc, headSrc, limit)
 	}
+	if !goFileMatchesCurrentHost(relPath, headSrc) {
+		return nil
+	}
 
 	headNorm := strings.ReplaceAll(string(headSrc), "\r\n", "\n")
 	added := diffAddedLines(strings.ReplaceAll(string(baseSrc), "\r\n", "\n"), headNorm)
@@ -110,21 +114,21 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 	var mutants []Mutant
 	usedLines := make(map[int]bool)
 
-	addMutant := func(pos, end token.Pos, desc, mutExpr string, canSchemata bool) {
+	addMutant := func(pos, end token.Pos, desc, mutExpr string, canSchemata bool) bool {
 		if len(mutants) >= limit {
-			return
+			return false
 		}
 		p := fset.Position(pos)
 		e := fset.Position(end)
 		if p.Offset < 0 || e.Offset <= p.Offset || e.Offset > len(src) {
-			return
+			return false
 		}
 		if _, isAdded := added[p.Line]; !isAdded || usedLines[p.Line] || inConst(p.Offset) {
-			return
+			return false
 		}
 		origExpr := string(src[p.Offset:e.Offset])
 		if origExpr == mutExpr || strings.Contains(origExpr, "\n") {
-			return
+			return false
 		}
 		patched := make([]byte, 0, len(src)-(e.Offset-p.Offset)+len(mutExpr))
 		patched = append(patched, src[:p.Offset]...)
@@ -147,6 +151,7 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 				canSchemata: canSchemata,
 			},
 		})
+		return true
 	}
 
 	// Walk ONLY function bodies (never type/const/var package-level initializers where __loupMut can't wrap or const fails!)
@@ -186,24 +191,28 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 					return true
 				}
 				mutExpr := string(src[xPos:opPos]) + mutOp + string(src[opPos+len(opStr):endPos])
-				addMutant(x.Pos(), x.End(), opStr+" -> "+mutOp, mutExpr, isBool)
-				return false
+				if addMutant(x.Pos(), x.End(), opStr+" -> "+mutOp, mutExpr, isBool) {
+					return false
+				}
+				return true
 
 			case *ast.UnaryExpr:
 				if x.Op == token.NOT {
 					xStart := fset.Position(x.X.Pos()).Offset
 					xEnd := fset.Position(x.X.End()).Offset
 					if xStart >= 0 && xEnd <= len(src) && xStart < xEnd {
-						addMutant(x.Pos(), x.End(), "remove !", string(src[xStart:xEnd]), true)
-						return false
+						if addMutant(x.Pos(), x.End(), "remove !", string(src[xStart:xEnd]), true) {
+							return false
+						}
 					}
 				}
 
 			case *ast.Ident:
+				// Bare `true`/`false` literals may be assigned to named bool types (`type MyBool bool`), so skip schemata!
 				if x.Name == "true" {
-					addMutant(x.Pos(), x.End(), "true -> false", "false", true)
+					addMutant(x.Pos(), x.End(), "true -> false", "false", false)
 				} else if x.Name == "false" {
-					addMutant(x.Pos(), x.End(), "false -> true", "true", true)
+					addMutant(x.Pos(), x.End(), "false -> true", "true", false)
 				}
 			}
 			return true
@@ -646,13 +655,58 @@ func isExecutableAvailable(bin string, extraEnv []string) bool {
 func isZeroTestOutput(out string) bool {
 	l := strings.ToLower(out)
 	return strings.Contains(l, "[no test files]") ||
+		strings.Contains(l, "no tests to run") ||
 		strings.Contains(l, "collected 0 items") ||
 		strings.Contains(l, "running 0 tests") ||
 		strings.Contains(l, "no test files found") ||
 		strings.Contains(l, "no tests found")
 }
 
-func runTimedTest(ctx context.Context, dir string, args []string, extraEnv []string, timeout time.Duration) (bool, string) {
+func goFileMatchesCurrentHost(relPath string, src []byte) bool {
+	base := strings.TrimSuffix(path.Base(filepath.ToSlash(relPath)), ".go")
+	if idx := strings.LastIndexByte(base, '_'); idx >= 0 {
+		suf := base[idx+1:]
+		switch suf {
+		case "unix":
+			if runtime.GOOS == "windows" || runtime.GOOS == "plan9" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+				return false
+			}
+		case "linux", "darwin", "windows", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "aix", "plan9", "js", "wasip1":
+			if suf != runtime.GOOS {
+				return false
+			}
+		case "amd64", "arm64", "386", "arm", "wasm", "riscv64", "ppc64le", "s390x":
+			if suf != runtime.GOARCH {
+				return false
+			}
+		}
+	}
+	tagOK := func(tag string) bool {
+		switch tag {
+		case runtime.GOOS, runtime.GOARCH, "gc":
+			return true
+		case "unix":
+			return runtime.GOOS != "windows" && runtime.GOOS != "plan9" && runtime.GOOS != "js" && runtime.GOOS != "wasip1"
+		case "cgo":
+			return false
+		}
+		return false
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n") {
+		tr := strings.TrimSpace(line)
+		if strings.HasPrefix(tr, "package ") {
+			break
+		}
+		if constraint.IsGoBuild(tr) || constraint.IsPlusBuild(tr) {
+			if expr, err := constraint.Parse(tr); err == nil && !expr.Eval(tagOK) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func runTimedTest(ctx context.Context, dir string, args []string, extraEnv []string, timeout time.Duration) (ok bool, timedOut bool, out string) {
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, args[0], args[1:]...)
@@ -661,8 +715,11 @@ func runTimedTest(ctx context.Context, dir string, args []string, extraEnv []str
 		cmd.Env = mergeEnvCaseInsensitive(os.Environ(), extraEnv)
 	}
 	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.CombinedOutput()
-	return err == nil, string(out)
+	raw, err := cmd.CombinedOutput()
+	if tctx.Err() == context.DeadlineExceeded {
+		return false, true, string(raw)
+	}
+	return err == nil, false, string(raw)
 }
 
 func mergeEnvCaseInsensitive(base, overrides []string) []string {

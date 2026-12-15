@@ -23,8 +23,8 @@ func mcpToolSchemas(allowMemoryWrite bool) []map[string]any {
 	memActions := []string{"search", "handoff"}
 	memDesc := "Search institutional memory or record ephemeral session handoff notes."
 	if allowMemoryWrite {
-		memActions = append(memActions, "save")
-		memDesc = "Search institutional memory, record ephemeral session handoff notes, or save a typed invariant."
+		memActions = append(memActions, "save", "reverify")
+		memDesc = "Search institutional memory, record ephemeral session handoff notes, save an AST-anchored invariant, or reverify stale anchors."
 	}
 	return []map[string]any{
 		{
@@ -104,11 +104,14 @@ func mcpToolSchemas(allowMemoryWrite bool) []map[string]any {
 				"type":     "object",
 				"required": []string{"action"},
 				"properties": map[string]any{
-					"action": map[string]any{"type": "string", "enum": memActions},
-					"query":  map[string]any{"type": "string"},
-					"scope":  map[string]any{"type": "string"},
-					"kind":   map[string]any{"type": "string"},
-					"text":   map[string]any{"type": "string"},
+					"action":     map[string]any{"type": "string", "enum": memActions},
+					"query":      map[string]any{"type": "string"},
+					"id":         map[string]any{"type": "string"},
+					"scope":      map[string]any{"type": "string"},
+					"kind":       map[string]any{"type": "string"},
+					"text":       map[string]any{"type": "string"},
+					"supersedes": map[string]any{"type": "string"},
+					"anchors":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				},
 			},
 		},
@@ -231,9 +234,10 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 		Sections:      snap.sections,
 		DocsPreloaded: true,
 		ActiveRules:   snap.activeRules,
-		MemoryRecords: snap.memRecords,
-		SearchIndex:   snap.searchIdx,
-		Hotspots:      cachedHotspots,
+		MemoryRecords:  snap.memRecords,
+		SearchIndex:    snap.searchIdx,
+		DocSearchIndex: snap.docSearchIdx,
+		Hotspots:       cachedHotspots,
 		TaskQuery:     args.Task,
 	}), nil
 }
@@ -280,16 +284,20 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 				continue
 			}
 			for _, s := range f.Symbols {
-				low := strings.ToLower(s.Name)
+				qual := s.Name
+				if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+					qual = s.ParentSym + "." + s.Name
+				}
+				low := strings.ToLower(qual)
 				r := 0
 				switch {
-				case low == q:
+				case low == q || strings.ToLower(s.Name) == q:
 					r = 4
 				case strings.HasPrefix(low, q) || strings.HasSuffix(low, "."+q):
 					r = 3
 				case strings.Contains(low, q):
 					r = 2
-				case matchesCamelSubsequence(s.Name, rawQ):
+				case matchesCamelSubsequence(s.Name, rawQ) || matchesCamelSubsequence(qual, rawQ):
 					r = 1
 				}
 				if r > 0 {
@@ -339,7 +347,11 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 			}
 			for i := range f.Symbols {
 				s := &f.Symbols[i]
-				if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
+				qual := s.Name
+				if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+					qual = s.ParentSym + "." + s.Name
+				}
+				if s.Name == symName || qual == symName || strings.HasSuffix(qual, "."+symName) {
 					matches = append(matches, symMatch{file: f, sym: s})
 				}
 			}
@@ -588,7 +600,7 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	}
 
 	// SECURITY: load trusted config, parser, and rules STRICTLY from diffBase (NEVER untrusted working tree)!
-	repo, cfg := openRepoTrustedFromHead(ctx)
+	repo, cfg, _ := openRepoTrustedFromHead(ctx)
 	if repo == nil {
 		return "", fmt.Errorf("not inside a git repository")
 	}

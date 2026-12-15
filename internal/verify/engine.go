@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -39,7 +40,7 @@ type Options struct {
 	TrustedPolicyLoaded bool                 // true when caller already loaded Config from BaseRef (skips duplicate git show!)
 	TrustedParserLoaded bool                 // true when caller already loaded parser from BaseRef (skips duplicate git ls-tree!)
 	ExternalFindings    []model.Finding      // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
-	SupersededRules     map[string]bool      // Built-in rule IDs cleanly superseded by healthy external adapters
+	SupersededRules     map[string][]string  // Built-in rule ID -> optional scope globs (empty = repo-wide) cleanly superseded by healthy adapters
 	IngestScope         string               // "" | "diff" (default) | "file" | "repo"
 }
 
@@ -58,7 +59,8 @@ type Report struct {
 	BlockerCount        int               `json:"blocker_count"`
 	AdvisoryCount       int               `json:"advisory_count"`
 	ExitCode            int               `json:"exit_code"`
-	ASTPairs            []FilePair        `json:"-"` // Reused by `loup review` to avoid double git-fetch + AST-parse!
+	ActivePacks         []string          `json:"active_packs,omitzero"` // Seam S6 / Spec 12: BaseRef-active anti-slop packs
+	ASTPairs            []FilePair        `json:"-"`                     // Reused by `loup review` to avoid double git-fetch + AST-parse!
 	BaseRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
 	HeadRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
 	AddedLinesByPath    map[string]map[int]bool   `json:"-"` // Reused by GitHub PR Review formatter to guarantee zero HTTP 422!
@@ -74,6 +76,7 @@ func CheckPostTextSinglePass(relPath string, baseBytes, headBytes []byte, sqlDia
 	findings, supp := checkTextFileWithAdded(relPath, headNorm, added)
 	findings = append(findings, CheckLockfileIntegrity(relPath, baseBytes, headBytes)...)
 	findings = append(findings, checkSilentFallbacksWithAdded(relPath, headNorm, added)...)
+	findings = append(findings, CheckChatbotResidue(relPath, added)...)
 	findings = append(findings, checkSecretsInternalWithAdded(relPath, headNorm, added, true)...)
 	findings = append(findings, checkSQLMigrationSafetyWithAdded(relPath, headNorm, added, sqlDialect, false)...)
 	return findings, supp
@@ -451,11 +454,39 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		})...)
 	}
 
-	// Declarative custom rules (.loup/rules/*.toml) — loaded from BaseRef when present so an AI
-	// cannot silently weaken or delete project rules in the same commit!
+	// Spec 12 Layers 2 & 3: Anti-AI-Slop universal code/UI mechanics + project-anchored design-token drift!
+	hasStrictCodeSlop := false
+	hasAnyPack := len(policyCfg.Verify.Packs) > 0
+	for _, pk := range policyCfg.Verify.Packs {
+		if strings.EqualFold(strings.TrimSpace(pk), "code-slop-strict") {
+			hasStrictCodeSlop = true
+		}
+	}
+	rep.ActivePacks = slices.Clone(policyCfg.Verify.Packs)
+
+	hasUIChange := false
+	for _, ch := range filtered {
+		if design.IsUIFile(ch.Path) {
+			hasUIChange = true
+			break
+		}
+	}
+	var designProf model.DesignProfile
+	if hasUIChange || hasAnyPack {
+		designProf = loadSplitTrustDesignProfile(ctx, repo, opts.BaseRef, opts.HeadRef, policyCfg, opts.WorkingFiles, headRawByPath)
+	}
+	rep.Findings = append(rep.Findings, CheckCodeSlop(astPairs, baseRawByPath, headRawByPath, addedLinesByPath, cstByPath, hasStrictCodeSlop)...)
+	rep.Findings = append(rep.Findings, CheckUIMechanics(headRawByPath, addedLinesByPath, designProf)...)
+	if hasUIChange && designProf.HasSemanticTokens {
+		rep.Findings = append(rep.Findings, CheckDesignTokenDrift(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
+	}
+
+	// Declarative custom rules (.loup/rules/*.toml) + BaseRef opt-in Anti-AI-Slop packs (verify.packs):
+	// loaded strictly from BaseRef; ejected user rules with matching canonical IDs override built-in pack rules!
 	trustedRules := loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
-	if len(trustedRules) > 0 {
-		rep.Findings = append(rep.Findings, rules.Evaluate(trustedRules, rules.EvalContext{
+	effectiveRules := rules.ResolveActiveRulesWithPacks(policyCfg.Verify.Packs, trustedRules)
+	if len(effectiveRules) > 0 {
+		rep.Findings = append(rep.Findings, rules.Evaluate(effectiveRules, rules.EvalContext{
 			Graph:            evalGraph,
 			RepoFiles:        opts.RepoFiles,
 			ChangedFiles:     changedPaths,
@@ -464,14 +495,40 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			RawByPath:        headRawByPath,
 			CSTByPath:        cstByPath,
 			AddedLinesByPath: rep.AddedLinesByPath,
+			Design:           &designProf,
 		})...)
 	}
 
 	rep.Findings = append(rep.Findings, checkCodeHealthRegression(astPairs, opts.HotspotScoreByFile)...)
 	// Spec 10 A5: Diff-scoped AST-anchored memory staleness check (loads .loup/memory.jsonl from HeadRef in --ci!)
 	rep.Findings = append(rep.Findings, CheckMemoryAnchorStaleness(ctx, repo, opts.HeadRef, changedPaths, opts.RepoFiles, astPairs)...)
-	// Spec 10 C2: Diff-aware toolchain/CI config anti-tampering (blocks weakening deltas; 0% FP on feature additions!)
-	rep.Findings = append(rep.Findings, CheckToolchainConfigTampering(filtered, baseRawByPath, headRawByPath, policyCfg)...)
+	// Spec 10 C2: Diff-aware toolchain/CI config anti-tampering runs on RAW `changes` (never bypassed by exclude_paths!)
+	// Populate base/head raw bytes for any excluded toolchain config file so CheckToolchainConfigTampering sees them.
+	if repo != nil {
+		for _, ch := range changes {
+			p := filepath.ToSlash(ch.Path)
+			if !IsToolchainConfigFile(p, policyCfg.Verify.ProtectedConfigs) {
+				continue
+			}
+			if _, ok := baseRawByPath[p]; !ok && ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
+				if b, err := repo.ShowFile(ctx, opts.BaseRef, cmp.Or(ch.OldPath, ch.Path)); err == nil && len(b) > 0 {
+					baseRawByPath[p] = b
+				}
+			}
+			if _, ok := headRawByPath[p]; !ok && ch.Kind != gitrepo.ChangeDeleted {
+				var hb []byte
+				if opts.HeadRef == "" {
+					hb, _ = repo.ReadWorkingFile(ch.Path)
+				} else {
+					hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
+				}
+				if len(hb) > 0 {
+					headRawByPath[p] = hb
+				}
+			}
+		}
+	}
+	rep.Findings = append(rep.Findings, CheckToolchainConfigTampering(changes, baseRawByPath, headRawByPath, policyCfg)...)
 
 	// Optional ast-grep structural rules (.loup/sg-rules/*.yml) — loaded from BaseRef and scanned against
 	// HeadRef/working tree, strictly filtered to diff-added/modified lines so legacy files produce 0 noise!
@@ -515,7 +572,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	rep.NumStatByFile = numStat
 	risk := graph.AssessDiffRisk(graph.RiskInput{
-		Graph:                   opts.Graph,
+		Graph:                   evalGraph,
 		RepoFiles:               opts.RepoFiles,
 		ChangedFiles:            changedPaths,
 		ContractChangedFiles:    changedExports,
@@ -525,6 +582,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Stage = stage
 	rep.Profile = profile
 	rep.Risk = risk
+	rep.Findings = append(rep.Findings, CheckPRHygiene(stage, policyCfg, risk, evalGraph, astPairs, addedLinesByPath, numStat)...)
 
 	// Optional diff-scoped micro-mutation check (explicit --mutate, opt-in verify.mutate_on_release, or opt-in verify.auto_mutate_high_risk)
 	explicitMutate := opts.Mutate || (stage == StageRelease && policyCfg.Verify.MutateOnRelease)
@@ -546,7 +604,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			Jobs:       opts.MutateJobs,
 			AutoMode:   autoMutate,
 			TestCmd:    overrideCmd,
-			Graph:      opts.Graph,
+			Graph:      evalGraph,
 			RepoFiles:  opts.RepoFiles,
 		})
 		if mErr != nil && !autoMutate {
@@ -559,9 +617,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 
 	// Spec 10 C1: Merge external Control Plane findings (--ingest / opt-in [[adapters]]) with diff-hunk filtering,
-	// crash-safe rule superseding, and canonical semantic dedup BEFORE stage/risk/baseline/finalization!
+	// scope-aware crash-safe rule superseding, and severity-safe semantic dedup BEFORE stage/risk/baseline/finalization!
 	if len(opts.ExternalFindings) > 0 || len(opts.SupersededRules) > 0 {
-		rep.Findings = mergeExternalFindings(rep.Findings, opts.ExternalFindings, opts.SupersededRules, opts.IngestScope, rep.AddedLinesByPath, changedPaths)
+		rep.Findings = mergeExternalFindings(rep.Findings, opts.ExternalFindings, opts.SupersededRules, opts.IngestScope, rep.AddedLinesByPath, removedLinesByPath, changedPaths)
 	}
 
 	// Apply Stage + Risk-Tiered enforcement policy, then trusted BaseRef baseline ratchet, then FinalizeFindings (+ UNUSED_LOUP_ALLOW)!

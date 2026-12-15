@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"path"
 	"slices"
+	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -19,10 +20,18 @@ type FunctionalCluster struct {
 // FunctionalClusters runs deterministic pure-Go 2-phase coarsened Leiden clustering
 // (local modularity moves + connectivity-preserving refinement + graph aggregation)
 // over the symbol-weighted undirected file graph, labeling each cluster by its dominant directory.
+// Results are memoized per *Graph via sync.Once.
 func (g *Graph) FunctionalClusters() []FunctionalCluster {
 	if g == nil || len(g.byFile) == 0 {
 		return nil
 	}
+	g.clustersOnce.Do(func() {
+		g.cachedClusters = g.computeFunctionalClusters()
+	})
+	return g.cachedClusters
+}
+
+func (g *Graph) computeFunctionalClusters() []FunctionalCluster {
 	var fileIDs []uint32
 	for p, id := range g.byFile {
 		if !astcore.IsTestFile(p) {
@@ -59,7 +68,12 @@ func (g *Graph) FunctionalClusters() []FunctionalCluster {
 		}
 		for _, e := range g.OutEdges(u, model.EdgeImports) {
 			if j, ok := idxOf[e.To]; ok {
-				addSym(i, j, 0.5)
+				w := 0.5
+				// Downweight Go package-level import fan-out so symbol-call edges drive cohesive clusters!
+				if strings.HasSuffix(strings.ToLower(g.Nodes[u].File), ".go") {
+					w = 0.08
+				}
+				addSym(i, j, w)
 			}
 		}
 		for _, e := range g.OutEdges(u, model.EdgeTypeImports) {

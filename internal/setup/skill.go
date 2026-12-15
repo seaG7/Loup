@@ -35,8 +35,8 @@ func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]str
 		when    bool
 	}{
 		{claudeSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
-		{agentsSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".agents"))},
-		{cursorRuleRelPath, cursorRuleMDC(), dirExists(filepath.Join(repoRoot, ".cursor"))},
+		{agentsSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".agents")) || dirExists(filepath.Join(repoRoot, ".codex"))},
+		{cursorRuleRelPath, cursorRuleMDC(hasMCP), dirExists(filepath.Join(repoRoot, ".cursor"))},
 	}
 	for _, t := range targets {
 		if !t.when {
@@ -144,38 +144,46 @@ func claudeSkillMD(hasMCP bool) string {
 	if hasMCP {
 		return `---
 name: loup
-description: Pull scoped architecture contracts, blast radius, invariants, paired tests, and compressed test logs before and after editing code.
+description: On-demand architecture contracts, blast radius, structural AST search, paired test selection, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
-- **Before editing:** call ` + "`loup_context`" + ` (or ` + "`loup ctx --task \"<goal>\"`" + ` / ` + "`loup ctx <file|symbol>`" + `) to inspect contracts, active rules, code invariants, reusable helpers, and paired tests.
-- **Check blast radius:** call ` + "`loup_impact`" + ` (or ` + "`loup changed --tests`" + `) before refactoring exported APIs.
-- **Run noisy tests cleanly:** wrap test/lint runners with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
-- **Before finishing:** call ` + "`loup_verify`" + ` (or ` + "`loup check`" + `) to confirm 0 integrity blockers.
-- **Record lasting decisions:** ` + "`loup remember \"<invariant>\" --for <path|glob>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
+- **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): call ` + "`loup_context`" + ` (or ` + "`loup ctx --task \"<goal>\"`" + `), ` + "`loup_search`" + `, and ` + "`loup_symbol`" + ` / ` + "`loup_impact`" + `.
+- **Run noisy tests cleanly:** wrap test/lint commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
+- **Before finishing:** call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) to confirm 0 integrity blockers.
+- **Record durable invariants:** call ` + "`loup_memory`" + ` with ` + "`anchors`" + ` (or add ` + "`// loup:invariant: <text>`" + `).
 `
 	}
 	return `---
 name: loup
-description: Pull scoped architecture contracts, blast radius, invariants, paired tests, and compressed test logs before and after editing code.
+description: On-demand architecture contracts, blast radius, structural AST search, paired test selection, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
-- **Before editing:** run ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <file|symbol>`" + ` (or ` + "`loup ctx --diff`" + ` to resume a branch) to inspect active rules, invariants, reusable helpers, and paired tests.
-- **Check blast radius:** run ` + "`loup changed --tests`" + ` before refactoring exported APIs.
-- **Run noisy tests cleanly:** wrap test/lint runners with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
+- **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): run ` + "`loup ctx --task \"<goal>\"`" + `, ` + "`loup search --ast \"<pattern>\"`" + `, or ` + "`loup changed --tests`" + `.
+- **Run noisy tests cleanly:** wrap test/lint commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
 - **Before finishing:** run ` + "`loup check --format agent`" + ` to confirm 0 integrity blockers.
-- **Record lasting decisions:** ` + "`loup remember \"<invariant>\" --for <path|glob>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
+- **Record durable invariants:** ` + "`loup remember \"<rule>\" --for <path> --anchor <file:Symbol>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
 `
 }
 
-func cursorRuleMDC() string {
-	return `---
-description: Use Loup CLI/MCP for scoped architecture context, blast radius, paired test selection, and commit integrity checks before and after code changes.
+func cursorRuleMDC(hasMCP bool) string {
+	if hasMCP {
+		return `---
+description: Use Loup MCP/CLI on demand for cross-file refactors, blast radius, paired test selection, and commit integrity checks.
 alwaysApply: false
 ---
-- Pull scoped contracts, invariants, and reusable helpers before editing: ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <path>`" + `.
-- Run affected tests cleanly: ` + "`loup changed --tests`" + ` and ` + "`loup wrap -- <cmd>`" + `.
-- Verify integrity before finishing: ` + "`loup check`" + `.
+- When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): call ` + "`loup_context`" + `, ` + "`loup_search`" + `, or ` + "`loup_impact`" + `.
+- Run noisy tests cleanly: ` + "`loup changed --tests`" + ` and ` + "`loup wrap -- <cmd>`" + `.
+- Before finishing: call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `); record durable invariants via ` + "`loup_memory`" + `.
+`
+	}
+	return `---
+description: Use Loup CLI on demand for cross-file refactors, blast radius, paired test selection, and commit integrity checks.
+alwaysApply: false
+---
+- When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup search --ast \"<pat>\"`" + `.
+- Run noisy tests cleanly: ` + "`loup changed --tests`" + ` and ` + "`loup wrap -- <cmd>`" + `.
+- Before finishing: ` + "`loup check --format agent`" + `; record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <file:Symbol>`" + `.
 `
 }

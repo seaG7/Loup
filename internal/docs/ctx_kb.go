@@ -227,42 +227,91 @@ func fileMatchesKBAnchors(f *astcore.FileFacts, n model.KBNote) bool {
 }
 
 func selectRelevantDocSections(sections []model.DocSection, targets, matchedPaths []string, bm25Hits []docindex.BM25Hit, skipFiles map[string]bool) []model.DocSection {
+	const (
+		maxTotalSections = 5
+		maxPerSourceFile = 2
+	)
+	type scoredSec struct {
+		sec   model.DocSection
+		score int
+	}
 	seen := make(map[string]bool)
-	var out []model.DocSection
-	add := func(sec model.DocSection) {
+	var cands []scoredSec
+	add := func(sec model.DocSection, sc int) {
 		if skipFiles[sec.SourceFile] || seen[sec.ID] {
 			return
 		}
 		seen[sec.ID] = true
-		out = append(out, sec)
+		if strings.HasPrefix(strings.ToLower(sec.SourceFile), "docs/architecture/") {
+			sc -= 2 // Prefer targeted docs/KB/README over sprawling historical spec headings
+		}
+		cands = append(cands, scoredSec{sec: sec, score: sc})
 	}
 	for _, hit := range bm25Hits {
 		if !hit.IsNote {
-			add(hit.Section)
+			add(hit.Section, 10)
 		}
 	}
 	for _, sec := range sections {
 		if skipFiles[sec.SourceFile] || seen[sec.ID] {
 			continue
 		}
-		matched := false
+		best := 0
 		for _, t := range targets {
-			if sectionMatchesTarget(sec, t) {
-				matched = true
-				break
+			if s := scoreSectionMatch(sec, t); s > best {
+				best = s
 			}
 		}
-		if !matched {
-			for _, mp := range matchedPaths {
-				if sectionMatchesTarget(sec, mp) {
-					matched = true
-					break
-				}
+		for _, mp := range matchedPaths {
+			if s := scoreSectionMatch(sec, mp); s > best {
+				best = s
 			}
 		}
-		if matched {
-			add(sec)
+		if best > 0 {
+			add(sec, best)
 		}
 	}
+	slices.SortFunc(cands, func(a, b scoredSec) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.sec.SourceFile, b.sec.SourceFile); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.sec.StartLine, b.sec.StartLine)
+	})
+	perFile := make(map[string]int)
+	var out []model.DocSection
+	for _, c := range cands {
+		if len(out) >= maxTotalSections {
+			break
+		}
+		if perFile[c.sec.SourceFile] >= maxPerSourceFile {
+			continue
+		}
+		perFile[c.sec.SourceFile]++
+		out = append(out, c.sec)
+	}
 	return out
+}
+
+func scoreSectionMatch(sec model.DocSection, target string) int {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return 0
+	}
+	for _, p := range sec.ReferencedPath {
+		if p == t {
+			return 9
+		}
+	}
+	for _, sym := range sec.ReferencedSyms {
+		if sym == t || strings.HasSuffix(sym, "."+t) {
+			return 8
+		}
+	}
+	if sectionMatchesTarget(sec, t) {
+		return 4
+	}
+	return 0
 }

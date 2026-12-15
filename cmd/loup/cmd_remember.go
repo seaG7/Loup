@@ -45,6 +45,18 @@ func cmdRemember(ctx context.Context, args []string) int {
 	if *listFlag {
 		recs := docindex.LoadMemoryRecords(repo.TopLevel)
 		scopeFilter := docindex.NormalizeMemoryScope(*forScope)
+		var allAnchors []string
+		for _, r := range recs {
+			allAnchors = append(allAnchors, r.Anchors...)
+		}
+		anchorFiles := make(map[string]*astcore.FileFacts)
+		if len(allAnchors) > 0 {
+			for _, ff := range parseAnchorFiles(repo.TopLevel, allAnchors) {
+				if ff != nil {
+					anchorFiles[filepath.ToSlash(ff.Path)] = ff
+				}
+			}
+		}
 		shown := 0
 		for _, r := range recs {
 			if scopeFilter != "" && !strings.EqualFold(r.Scope, scopeFilter) &&
@@ -52,7 +64,14 @@ func cmdRemember(ctx context.Context, args []string) int {
 				!docindex.MemoryScopeMatchesPath(r.Scope, scopeFilter) {
 				continue
 			}
-			fmt.Printf("- [%s] (%s %s) %s\n", r.Scope, r.ID, r.Kind, r.Text)
+			extra := ""
+			if len(r.Anchors) > 0 {
+				extra = " [anchors: " + strings.Join(r.Anchors, ", ") + "]"
+				if stale, _ := docindex.MemoryAnchorDriftStatus(r, anchorFiles); stale {
+					extra += " [STALE]"
+				}
+			}
+			fmt.Printf("- [%s] (%s %s)%s %s\n", r.Scope, r.ID, r.Kind, extra, r.Text)
 			shown++
 		}
 		if shown == 0 {
@@ -101,7 +120,8 @@ func cmdRemember(ctx context.Context, args []string) int {
 
 	if *reverifyID != "" {
 		targetID := strings.TrimSpace(*reverifyID)
-		recs := docindex.LoadMemoryRecords(repo.TopLevel)
+		rawJSONL, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
+		recs := docindex.ParseMemoryJSONL(rawJSONL)
 		idx := -1
 		for i, r := range recs {
 			if r.ID == targetID {
@@ -142,7 +162,8 @@ func cmdRemember(ctx context.Context, args []string) int {
 
 	if *forgetID != "" {
 		targetID := strings.TrimSpace(*forgetID)
-		recs := docindex.LoadMemoryRecords(repo.TopLevel)
+		rawJSONL, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
+		recs := docindex.ParseMemoryJSONL(rawJSONL)
 		var kept []model.MemoryRecord
 		found := false
 		for _, r := range recs {
@@ -153,6 +174,24 @@ func cmdRemember(ctx context.Context, args []string) int {
 			kept = append(kept, r)
 		}
 		if !found {
+			// Also allow forgetting a legacy `.loup/memory.md` record cleanly without resurrecting it!
+			legacyRaw, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryMDRelPath)))
+			legacyRecs := docindex.ParseMemoryMD(legacyRaw)
+			legacyScope := ""
+			for _, lr := range legacyRecs {
+				if lr.ID == targetID {
+					found = true
+					legacyScope = lr.Scope
+					break
+				}
+			}
+			if found && legacyScope != "" {
+				_ = docindex.PruneLegacyMemoryMD(repo.TopLevel, func(scope string) bool {
+					return !strings.EqualFold(scope, legacyScope)
+				})
+				fmt.Printf("loup remember: forgotten legacy record %q from %s\n", targetID, docindex.MemoryMDRelPath)
+				return model.ExitOK
+			}
 			fmt.Fprintf(os.Stderr, "loup remember --forget: record ID %q not found\n", targetID)
 			return model.ExitRuntimeError
 		}

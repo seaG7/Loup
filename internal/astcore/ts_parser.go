@@ -124,6 +124,17 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			return
 		}
 		exported := isTSExported(node, lang)
+		parentSym := ""
+		if kind == "method_definition" {
+			if cls := enclosingTSClass(node, lang); cls != nil {
+				if cname := cls.ChildByFieldName("name", lang); cname != nil {
+					parentSym = cname.Text(src)
+				}
+				if isTSExported(cls, lang) && !strings.HasPrefix(symName, "#") && !isTSPrivateOrProtectedMethod(node, lang, src) {
+					exported = true
+				}
+			}
+		}
 		normKind := strings.TrimSuffix(kind, "_declaration")
 		switch normKind {
 		case "function":
@@ -136,6 +147,7 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 		sym := SymbolDecl{
 			Name:      symName,
 			Kind:      normKind,
+			ParentSym: parentSym,
 			Exported:  exported,
 			Signature: tsDeclSignature(node, lang, src),
 			StartLine: line,
@@ -667,4 +679,29 @@ func countTSASTAssertions(root *gts.Node, lang *gts.Language, src []byte) int {
 		return gts.WalkContinue
 	})
 	return n
+}
+
+func enclosingTSClass(node *gts.Node, lang *gts.Language) *gts.Node {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		t := cur.Type(lang)
+		if t == "class_declaration" || t == "abstract_class_declaration" {
+			return cur
+		}
+		if t == "program" || t == "function_declaration" || t == "arrow_function" {
+			return nil
+		}
+	}
+	return nil
+}
+
+func isTSPrivateOrProtectedMethod(node *gts.Node, lang *gts.Language, src []byte) bool {
+	for _, ch := range node.Children() {
+		if ch.Type(lang) == "accessibility_modifier" {
+			mod := strings.TrimSpace(ch.Text(src))
+			if mod == "private" || mod == "protected" {
+				return true
+			}
+		}
+	}
+	return false
 }

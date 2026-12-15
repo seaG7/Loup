@@ -27,8 +27,10 @@ var tsStrictTrueRe = regexp.MustCompile(`"strict"\s*:\s*true\b`)
 type InitOptions struct {
 	CI                 string // github | gitlab | none
 	DryRun             bool
-	StartupTokenBudget int  // optional adaptive startup budget (e.g. 400 for prototype, default 600)
-	SkipGitattributes  bool // true in prototype/ephemeral mode to avoid unnecessary .gitattributes churn
+	StartupTokenBudget int    // optional adaptive startup budget (e.g. 400 for prototype, default 600)
+	SkipGitattributes  bool   // true in prototype/ephemeral mode to avoid unnecessary .gitattributes churn
+	HookProfile        string // minimal | standard | full (default minimal)
+	WriteAgents        bool   // opt-in: create AGENTS.md if absent (default false: only patch existing AGENTS.md/CLAUDE.md)
 }
 
 // InitPlan describes the exact files `loup init` will create or update.
@@ -74,7 +76,7 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 		*dst = append(*dst, v)
 	}
 
-	writes := []plannedWrite{{rel: config.DefaultFileName, content: defaultLoupTOML(opts.StartupTokenBudget)}}
+	writes := []plannedWrite{{rel: config.DefaultFileName, content: defaultLoupTOML(opts.StartupTokenBudget, opts.HookProfile)}}
 	switch ciMode {
 	case "github":
 		writes = append(writes, plannedWrite{rel: ".github/workflows/loup-check.yml", content: githubWorkflowYAML()})
@@ -85,8 +87,11 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	for _, w := range writes {
 		plan.Files = append(plan.Files, w.rel)
 	}
-	plan.Files = append(plan.Files, "AGENTS.md (2-line context pointer)")
-	shouldPatchClaudeMD := fileExists(filepath.Join(repoRoot, "CLAUDE.md")) || dirExists(filepath.Join(repoRoot, ".claude"))
+	shouldPatchAgentsMD := opts.WriteAgents || fileExists(filepath.Join(repoRoot, "AGENTS.md"))
+	if shouldPatchAgentsMD {
+		plan.Files = append(plan.Files, "AGENTS.md (2-line context pointer)")
+	}
+	shouldPatchClaudeMD := fileExists(filepath.Join(repoRoot, "CLAUDE.md"))
 	if shouldPatchClaudeMD {
 		plan.Files = append(plan.Files, "CLAUDE.md (2-line context pointer)")
 	}
@@ -112,10 +117,12 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 		appendUnique(&manifest.CreatedFiles, w.rel)
 	}
 
-	if patched, err := ensurePointerInFile(repoRoot, "AGENTS.md"); err != nil {
-		return nil, err
-	} else if patched {
-		appendUnique(&manifest.PatchedFiles, "AGENTS.md")
+	if shouldPatchAgentsMD {
+		if patched, err := ensurePointerInFile(repoRoot, "AGENTS.md"); err != nil {
+			return nil, err
+		} else if patched {
+			appendUnique(&manifest.PatchedFiles, "AGENTS.md")
+		}
 	}
 	if shouldPatchClaudeMD {
 		if patched, err := ensurePointerInFile(repoRoot, "CLAUDE.md"); err != nil {
@@ -189,6 +196,7 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 		"facts.cbor.zst", "graph.cbor.zst", "docs.cbor.zst",
 		"dashboard.html", "map.html",
 		"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
+		"local.toml", "manifest.json", "jit-index.json",
 	} {
 		if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
 			removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
@@ -196,18 +204,23 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	}
 	if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasPrefix(e.Name(), "hook-") {
+			if !e.IsDir() && (strings.HasPrefix(e.Name(), "hook-") || strings.HasPrefix(e.Name(), "compact-") || strings.HasPrefix(e.Name(), "head-config-") || strings.HasPrefix(e.Name(), "design-profile-")) {
 				if os.Remove(filepath.Join(cacheDir, e.Name())) == nil {
 					removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, e.Name())))
 				}
 			}
 		}
 	}
-	ephemDocs := filepath.Join(cacheDir, "docs")
-	if info, sErr := os.Stat(ephemDocs); sErr == nil && info.IsDir() {
-		if os.RemoveAll(ephemDocs) == nil {
-			removed = append(removed, filepath.ToSlash(ephemDocs))
+	for _, sub := range []string{"docs", "head-blobs", "wrap-logs"} {
+		subDir := filepath.Join(cacheDir, sub)
+		if info, sErr := os.Stat(subDir); sErr == nil && info.IsDir() {
+			if os.RemoveAll(subDir) == nil {
+				removed = append(removed, filepath.ToSlash(subDir))
+			}
 		}
+	}
+	if ok, _ := stripMarkedBlock(filepath.Join(filepath.Dir(resolveGitConfigPath(repoRoot)), "hooks", "pre-commit"), "# --- LOUP-PRE-COMMIT-START ---", "# --- LOUP-PRE-COMMIT-END ---"); ok {
+		removed = append(removed, ".git/hooks/pre-commit (loup block)")
 	}
 	if purge {
 		for _, rel := range []string{config.DefaultFileName, ".loup", "docs/loup"} {
@@ -335,7 +348,7 @@ func dirExists(p string) bool {
 func ensurePointerInFile(repoRoot, fileName string) (bool, error) {
 	p := filepath.Join(repoRoot, fileName)
 	block := agentsMarkStart + "\n" +
-		"Before editing: `loup ctx --task \"<goal>\"` or `loup ctx <path>`. Before finishing: `loup check`. Visual map: `loup map --open`.\n" +
+		"Before editing: `loup ctx --task \"<goal>\"` or `loup search --ast \"<pat>\"`. Before finishing: `loup check`. Visual map: `loup map --open`.\n" +
 		agentsMarkEnd + "\n"
 
 	raw, err := os.ReadFile(p)
@@ -511,8 +524,9 @@ func stripJSONCComments(s string) string {
 	return b.String()
 }
 
-func defaultLoupTOML(budget int) string {
+func defaultLoupTOML(budget int, hookProfile string) string {
 	budget = cmp.Or(budget, 600)
+	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(hookProfile)), "minimal")
 	return fmt.Sprintf(`version = 1
 offline = false
 
@@ -533,6 +547,7 @@ phantom_package_check = false
 # sql_dialect = "postgres" # optional: postgres | mysql | sqlite
 
 [hooks]
+profile = %q # minimal | standard | full
 auto_wrap = false
 # auto_wrap_allow = true # optional: auto-approve allowlisted test/lint runners in Claude Code
 jit_context = true
@@ -545,20 +560,30 @@ max_edges = 28
 [analytics]
 enabled = true
 storage = "local"
-`, budget)
+
+# Optional opt-in external scanner adapters (BaseRef-trusted; run with --adapters or LOUP_ALLOW_ADAPTERS=1):
+# [[adapters]]
+# name = "gitleaks"
+# format = "gitleaks"
+# command = ["gitleaks", "detect", "--no-git", "--report-format", "json", "--report-path", "-"]
+# domain = "secret"
+# supersedes = ["HARDCODED_SECRET"]
+# optional = true
+`, budget, hookProf)
 }
 
 func githubWorkflowYAML() string {
 	return `name: Loup Commit Integrity
 on:
   push:
+    branches: [main, master]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
 
 concurrency:
   group: loup-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -571,9 +596,18 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
+      - uses: actions/cache@v4
+        with:
+          path: .git/loup
+          key: loup-cache-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/package-lock.json', '**/pnpm-lock.yaml', '**/Cargo.lock', '**/uv.lock', 'loup.toml') }}
+          restore-keys: |
+            loup-cache-${{ runner.os }}-
       - uses: seaG7/Loup/action@v0.3
         with:
           args: "ci"
+          sarif-out: "loup.sarif"
+          fix-packet-out: "loup-fix-packet.json"
+          receipt-out: "loup-receipt.json"
 `
 }
 
@@ -581,6 +615,8 @@ func gitlabCIYAML() string {
 	return `loup-check:
   stage: test
   interruptible: true
+  variables:
+    GIT_DEPTH: "0"
   script:
     - loup ci --format gitlab-codequality > gl-code-quality-report.json
   artifacts:

@@ -20,8 +20,14 @@ function renderDrillDown(domainID){
   const fileSet = new Set(files.map(f => f.path));
   const intEdges = (dom.internal_edges || []).filter(p => fileSet.has(p[0]) && fileSet.has(p[1]) && p[0] !== p[1]);
 
-  const extIn = Array.from(new Set((inAdj[domainID] || []).filter(d => d !== domainID && nodeByID[d]))).sort().slice(0, 8);
-  const extOut = Array.from(new Set((outAdj[domainID] || []).filter(d => d !== domainID && nodeByID[d]))).sort().slice(0, 8);
+  const extInCnt = Object.create(null);
+  (dom.ext_in_edges || []).forEach(([extID]) => { extInCnt[extID] = (extInCnt[extID] || 0) + 1; });
+  const extOutCnt = Object.create(null);
+  (dom.ext_out_edges || []).forEach(([, extID]) => { extOutCnt[extID] = (extOutCnt[extID] || 0) + 1; });
+  const extIn = Array.from(new Set((inAdj[domainID] || []).filter(d => d !== domainID && nodeByID[d])))
+    .sort((a, b) => (extInCnt[b] || 0) - (extInCnt[a] || 0) || a.localeCompare(b)).slice(0, 8);
+  const extOut = Array.from(new Set((outAdj[domainID] || []).filter(d => d !== domainID && nodeByID[d])))
+    .sort((a, b) => (extOutCnt[b] || 0) - (extOutCnt[a] || 0) || a.localeCompare(b)).slice(0, 8);
 
   const inDeg = Object.create(null), adj = Object.create(null);
   files.forEach(f => { inDeg[f.path] = 0; adj[f.path] = []; });
@@ -45,7 +51,18 @@ function renderDrillDown(domainID){
   const rows = [];
   buckets.forEach(b => { for (let i = 0; i < b.length; i += 4) rows.push(b.slice(i, i + 4)); });
 
-  const cw = 220, ch = 74, gx = 32, gy = 54, pad = 36;
+  const rowOfFile = Object.create(null);
+  rows.forEach((row, ri) => row.forEach(f => { rowOfFile[f.path] = ri; }));
+  const sameRowEdges = Object.create(null);
+  let maxSameRow = 0;
+  intEdges.forEach(([u, v]) => {
+    if (rowOfFile[u] !== undefined && rowOfFile[u] === rowOfFile[v]) {
+      const k = rowOfFile[u];
+      sameRowEdges[k] = (sameRowEdges[k] || 0) + 1;
+      if (sameRowEdges[k] > maxSameRow) maxSameRow = sameRowEdges[k];
+    }
+  });
+  const cw = 220, ch = 74, gx = 32, gy = Math.max(54, Math.min(110, 34 + maxSameRow * 8)), pad = 36;
   const topChipBand = extIn.length ? 52 : 0;
   const botChipBand = extOut.length ? 58 : 0;
   let widest = 1;
@@ -157,7 +174,8 @@ function renderDrillDown(domainID){
     const nTracks = Math.max(1, chanBuckets[key].tracks || 1);
     let pts;
     if (a.y === b.y) {
-      const yBus = a.y + a.h + 12 + track * 7;
+      const maxBus = a.y + a.h + gy - 12;
+      const yBus = Math.min(maxBus, a.y + a.h + 12 + track * 7);
       pts = [[fx, a.y + a.h], [fx, yBus], [tx, yBus], [tx, b.y + b.h]];
     } else if (Math.abs(a.row - b.row) > 1) {
       const goLeft = (fx + tx) / 2 < contentW / 2;

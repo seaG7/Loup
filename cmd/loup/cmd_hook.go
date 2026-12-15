@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/verify"
@@ -102,74 +104,123 @@ func cmdHook(ctx context.Context, args []string) int {
 		agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode")
 		_ = fs.Parse(args[1:])
 
+		startTime := time.Now()
 		raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
 		ev := hooks.ParseEvent(raw)
 		ev.Agent = *agent
-		repo, cfg := openRepoTrustedFromHead(ctx)
+		repo, cfg, headSHA := openRepoTrustedFromHead(ctx)
 
+		prof := strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile))
 		var dec hooks.Decision
+		stopTimedOut := false
 		switch args[0] {
 		case "pre":
 			dec = hooks.HandlePre(ctx, repo, cfg, ev, nil, verify.DefaultRegistryEndpoints())
 		case "post":
-			parser := loadTrustedHookParser(ctx, repo)
-			dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
+			if prof != "minimal" {
+				parser := loadTrustedHookParser(ctx, repo)
+				dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
+			}
 		case "pre-compact":
-			dec = hooks.HandlePreCompact(ctx, repo, ev)
+			if prof != "minimal" && prof != "standard" {
+				dec = hooks.HandlePreCompact(ctx, repo, ev)
+			}
 		case "session-start":
-			dec = hooks.HandleSessionStart(ctx, repo, ev)
+			if prof != "minimal" && prof != "standard" {
+				dec = hooks.HandleSessionStart(ctx, repo, ev)
+			}
 		case "subagent-stop":
-			parser := loadTrustedHookParser(ctx, repo)
-			dec = hooks.HandleSubagentStop(ctx, repo, cfg, parser, ev)
+			if prof != "minimal" {
+				parser := loadTrustedHookParser(ctx, repo)
+				dec = hooks.HandleSubagentStop(ctx, repo, cfg, parser, ev)
+			}
 		case "stop":
 			parser := loadTrustedHookParser(ctx, repo)
-			// Build/load warm CSR graph + RepoFiles + KBNotes using HEAD-trusted config/parser so
-			// boundary_deny, DUPLICATE_HELPER_REUSE, KB_BROKEN_*, and cross-file cheats ALL enforce on Stop!
+			// Build/load warm CSR graph + RepoFiles + KBNotes under a hard fail-open timeout budget
+			// (default 150ms warm; up to 600ms once on cold cache) so Stop hooks NEVER stall the editor!
 			if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 {
 				if changes, cErr := repo.DiffWorkingTree(ctx, "HEAD"); cErr == nil && len(changes) > 0 {
-					files, g, workingFiles := indexRepo(ctx, repo, parser)
-					var kbNotes []model.KBNote
+					hasCodeChange := false
 					hasDocChange := false
 					for _, ch := range changes {
+						if _, ok := parser.Supports(ch.Path); ok {
+							hasCodeChange = true
+						}
 						low := strings.ToLower(ch.Path)
 						if strings.HasSuffix(low, ".md") || strings.HasSuffix(low, ".mdc") {
 							hasDocChange = true
-							break
 						}
 					}
-					if hasDocChange {
-						kbCfg := cfg
-						kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, "HEAD", cfg.Docs.KBDirs)
-						kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+					budgetMs := cfg.Hooks.StopTimeoutMs
+					if budgetMs <= 0 {
+						budgetMs = 150
 					}
-					dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, kbNotes, changes, ev)
+					budget := time.Duration(budgetMs) * time.Millisecond
+					if _, sErr := os.Stat(filepath.Join(repo.CacheDir(), "facts.cbor.zst")); sErr != nil {
+						budget = min(budget*4, 600*time.Millisecond)
+					}
+					idxCtx, idxCancel := context.WithTimeout(ctx, budget)
+					var files []*astcore.FileFacts
+					var g *graph.Graph
+					var workingFiles []string
+					if hasCodeChange || hasDocChange {
+						files, g, workingFiles = indexRepo(idxCtx, repo, parser)
+					}
+					var kbNotes []model.KBNote
+					if hasDocChange && idxCtx.Err() == nil {
+						kbCfg := cfg
+						kbCfg.Docs.KBDirs = trustedKBDirsFromRef(idxCtx, repo, "HEAD", cfg.Docs.KBDirs)
+						kbNotes, _ = indexDocs(idxCtx, repo, kbCfg, workingFiles)
+					}
+					timedOut := idxCtx.Err() != nil
+					idxCancel()
+
+					if timedOut {
+						stopTimedOut = true
+						// Fresh short context for diff-only core integrity fallback (never reuse expired idxCtx!).
+						fbCtx, fbCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+						dec = hooks.HandleStopWithKB(fbCtx, repo, cfg, parser, nil, nil, nil, changes, ev)
+						fbCancel()
+						if !dec.Blocked && dec.Message == "" {
+							fmt.Fprintln(os.Stderr, "loup hook stop: warm index skipped (timeout); run 'loup check' for full graph")
+						}
+					} else {
+						dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, kbNotes, changes, ev)
+					}
 				}
 			}
 		}
 
-		// Record blocked hooks AND loop-breaker escalations (never passing pre/post — preserves sub-20ms hot path!).
-		if (dec.Blocked || dec.LoopBroken) && repo != nil && cfg.Analytics.Enabled {
-			byRule := make(map[string]int, len(dec.RuleIDs))
-			for _, id := range dec.RuleIDs {
-				byRule[id]++
+		elapsedMs := int(time.Since(startTime).Milliseconds())
+		// Record blocked hooks, loop-breaker escalations, timeouts, and non-blocking JIT token injections
+		// (keeping silent no-op hooks 0-write to preserve sub-20ms hot path!).
+		if (dec.Blocked || dec.LoopBroken || dec.TokensInjectedEst > 0 || stopTimedOut) && repo != nil && cfg.Analytics.Enabled {
+			if headSHA == "" {
+				headSHA, _ = repo.HeadSHA(ctx)
 			}
-			loopBreaks := 0
-			if dec.LoopBroken {
-				loopBreaks = 1
+			evRec := model.CommitRunEvent{
+				SchemaVersion:     1,
+				Timestamp:         time.Now().UTC(),
+				Branch:            repo.CurrentBranch(ctx),
+				CommitSHA:         headSHA,
+				Passed:            !dec.Blocked && !dec.LoopBroken,
+				Source:            "hook",
+				TokensInjectedEst: dec.TokensInjectedEst,
+				HookDurationMs:    elapsedMs,
 			}
-			headSHA, _ := repo.HeadSHA(ctx)
-			_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
-				SchemaVersion:  1,
-				Timestamp:      time.Now().UTC(),
-				Branch:         repo.CurrentBranch(ctx),
-				CommitSHA:      headSHA,
-				Passed:         false,
-				Source:         "hook",
-				HookBlocked:    1,
-				LoopBreaks:     loopBreaks,
-				FindingsByRule: byRule,
-				FailureClasses: map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))},
-			})
+			if dec.Blocked || dec.LoopBroken {
+				byRule := make(map[string]int, len(dec.RuleIDs))
+				for _, id := range dec.RuleIDs {
+					byRule[id]++
+				}
+				evRec.HookBlocked = 1
+				if dec.LoopBroken {
+					evRec.LoopBreaks = 1
+				}
+				evRec.FindingsByRule = byRule
+				evRec.FailureClasses = map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))}
+			}
+			_ = analytics.AppendRunEvent(sharedRunsDir(repo), evRec)
 		}
 
 		exitCode, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, args[0], dec)
@@ -199,19 +250,19 @@ func resolveHookRepoRoot(ctx context.Context) (string, error) {
 }
 
 // openRepoTrustedFromHead loads loup.toml strictly from HEAD via pure-Go OpenFast + SHA-keyed cache (<1ms!)
-// so an agent cannot poison hooks by editing loup.toml on a clean tree first!
-func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config) {
+// and returns headSHA directly (zero redundant git rev-parse fork!).
+func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config, string) {
 	cfg := config.Default()
 	config.NormalizeAndApplyEnv(&cfg)
 	cwd, err := os.Getwd()
 	if err != nil {
-		return nil, cfg
+		return nil, cfg, ""
 	}
 	repo, headSHA, err := gitrepo.OpenFast(ctx, cwd)
 	if err != nil {
-		return nil, cfg
+		return nil, cfg, ""
 	}
-	return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA)
+	return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA), headSHA
 }
 
 // loadTrustedHookParser loads `.loup/languages/*.{toml,scm}` strictly from HEAD (NEVER untrusted working tree!).

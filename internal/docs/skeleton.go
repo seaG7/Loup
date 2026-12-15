@@ -89,7 +89,10 @@ func writeFileSkeletonBlockLazy(b *strings.Builder, repoRoot string, f *astcore.
 		writeSkeletonSymLine(b, "  ", label, s)
 		emitted++
 		if len(lazyLines) > 0 && memberBudget != nil && *memberBudget > 60 && b.Len() < charCap-60 && isElidableContainerKind(s.Kind) {
-			writeLazyContainerMembers(b, lazyLines, s, charCap, memberBudget)
+			// Skip Go structs/interfaces whose compact signature ALREADY embeds exported fields (`type Foo struct { ... }`)!
+			if !(f.Lang == astcore.LangGo && strings.Contains(s.Signature, "{")) {
+				writeLazyContainerMembers(b, lazyLines, f.Lang, s, charCap, memberBudget)
+			}
 		}
 		if kids := methodsByParent[s.Name]; len(kids) > 0 {
 			for j, m := range kids {
@@ -182,41 +185,100 @@ func loadLazyFileLines(repoRoot, relPath string) []string {
 }
 
 // writeLazyContainerMembers extracts up to 8 top-level member lines (struct fields, interface methods,
-// enum variants) from a container's StartLine..EndLine span with Aider-style body elision.
-func writeLazyContainerMembers(b *strings.Builder, lines []string, s astcore.SymbolDecl, charCap int, memberBudget *int) {
+// enum variants, Python class attributes) from a container's StartLine..EndLine span with body elision.
+func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.Language, s astcore.SymbolDecl, charCap int, memberBudget *int) {
 	if s.StartLine <= 0 || s.EndLine <= s.StartLine || int(s.StartLine) >= len(lines) {
 		return
 	}
 	end := min(int(s.EndLine), len(lines))
 	var members []string
-	braceDepth := 0
-	for ln := int(s.StartLine); ln < end; ln++ {
-		raw := lines[ln]
-		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "#") {
-			continue
+
+	if lang == astcore.LangPython {
+		// Indentation-based Python extraction: emit only class-body attribute annotations/assignments,
+		// skipping docstrings and `def ...:` bodies (methods are already rendered via methodsByParent!).
+		bodyIndent := -1
+		inDoc := false
+		docDelim := ""
+		for ln := int(s.StartLine); ln < end; ln++ {
+			raw := lines[ln]
+			t := strings.TrimSpace(raw)
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			indent := countLeadingIndent(raw)
+			if bodyIndent < 0 {
+				bodyIndent = indent
+			}
+			if inDoc {
+				if strings.Contains(t, docDelim) {
+					inDoc = false
+				}
+				continue
+			}
+			if indent == bodyIndent {
+				if strings.HasPrefix(t, `"""`) || strings.HasPrefix(t, `'''`) {
+					d := t[:3]
+					if strings.Count(t, d) < 2 {
+						inDoc = true
+						docDelim = d
+					}
+					continue
+				}
+				if strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "async def ") || strings.HasPrefix(t, "@") || strings.HasPrefix(t, "class ") {
+					continue
+				}
+				if len(t) > 96 {
+					t = truncateUTF8Doc(t, 93) + "..."
+				}
+				members = append(members, t)
+			}
 		}
-		if t == "}" || t == "};" || t == "})" {
-			if braceDepth == 0 {
+	} else {
+		// Brace-based languages (Go/TS/Rust/Java/C#): advance to the opening `{` (handles multi-line headers/where clauses!)
+		// and strip inline strings/comments before counting brace depth so struct tags never corrupt depth.
+		startLn := int(s.StartLine) - 1
+		foundOpen := false
+		for ln := startLn; ln < end; ln++ {
+			if strings.Contains(stripBracesInStringsAndComments(lines[ln]), "{") {
+				startLn = ln + 1
+				foundOpen = true
 				break
 			}
-			braceDepth--
-			continue
 		}
-		if braceDepth == 0 {
-			line := t
-			// Strip inline struct/method body blocks `{ ... }` -> `{ ... }`
-			if idx := strings.IndexByte(line, '{'); idx > 0 && !strings.HasSuffix(line, "}") {
-				line = strings.TrimSpace(line[:idx]) + " { ... }"
-			}
-			if len(line) > 96 {
-				line = truncateUTF8Doc(line, 93) + "..."
-			}
-			members = append(members, line)
+		if !foundOpen || startLn >= end {
+			return
 		}
-		braceDepth += strings.Count(t, "{") - strings.Count(t, "}")
-		if braceDepth < 0 {
-			braceDepth = 0
+		braceDepth := 0
+		for ln := startLn; ln < end; ln++ {
+			t := strings.TrimSpace(lines[ln])
+			if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "#") {
+				continue
+			}
+			if t == "}" || t == "};" || t == "})" {
+				if braceDepth == 0 {
+					break
+				}
+				braceDepth--
+				continue
+			}
+			clean := stripBracesInStringsAndComments(t)
+			if braceDepth == 0 {
+				line := t
+				// Elide multi-line method/block bodies (`foo() {` without closing `}` on the same line)
+				if idx := strings.IndexByte(clean, '{'); idx > 0 && !strings.Contains(clean[idx:], "}") {
+					if rawIdx := strings.IndexByte(line, '{'); rawIdx > 0 {
+						line = strings.TrimSpace(line[:rawIdx]) + " { ... }"
+					}
+				}
+				if len(line) > 96 {
+					line = truncateUTF8Doc(line, 93) + "..."
+				}
+				members = append(members, line)
+			}
+			braceDepth += strings.Count(clean, "{") - strings.Count(clean, "}")
+			if braceDepth < 0 {
+				braceDepth = 0
+			}
 		}
 	}
 	if len(members) == 0 {
@@ -239,6 +301,48 @@ func writeLazyContainerMembers(b *strings.Builder, lines []string, s astcore.Sym
 			*memberBudget -= len(tail)
 		}
 	}
+}
+
+func countLeadingIndent(s string) int {
+	n := 0
+	for _, r := range s {
+		if r == ' ' {
+			n++
+		} else if r == '\t' {
+			n += 4
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func stripBracesInStringsAndComments(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	inQ := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQ != 0 {
+			if c == '\\' && inQ != '`' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == inQ {
+				inQ = 0
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			break
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inQ = c
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // compactKBBodyHeadingAware splits a KB note body by `##` headings and inlines the highest-relevance
@@ -467,33 +571,53 @@ func truncateWordSafeDoc(s string, maxRunes int) string {
 }
 
 // formatPrimaryLeidenCluster returns a compact 1-line `[Subsystem Cluster]` summary for the
-// Leiden functional community containing `primaryFile` (when cluster has >=2 files).
+// Leiden functional community containing `primaryFile` (suppressing noisy mega-clusters >20 files across >3 domains
+// and ranking peers by same-domain affinity & centrality instead of A-Z).
 func formatPrimaryLeidenCluster(g *graph.Graph, primaryFile string) string {
 	if g == nil || primaryFile == "" {
 		return ""
 	}
 	clusters := g.FunctionalClusters()
+	primDom := graph.InferDomain(primaryFile)
+	cent := g.FileCentrality()
 	for _, cl := range clusters {
 		if len(cl.Files) < 2 || !slices.Contains(cl.Files, primaryFile) {
 			continue
 		}
+		doms := make(map[string]bool)
 		var peers []string
 		for _, pf := range cl.Files {
+			doms[graph.InferDomain(pf)] = true
 			if pf != primaryFile {
 				peers = append(peers, pf)
 			}
-			if len(peers) >= 5 {
-				break
-			}
+		}
+		if len(cl.Files) > 20 && len(doms) > 3 {
+			return ""
 		}
 		if len(peers) == 0 {
 			return ""
 		}
+		slices.SortFunc(peers, func(a, b string) int {
+			aSame := graph.InferDomain(a) == primDom
+			bSame := graph.InferDomain(b) == primDom
+			if aSame != bSame {
+				if aSame {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(cent[b], cent[a]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		shown := peers[:min(5, len(peers))]
 		more := ""
-		if len(cl.Files)-1 > len(peers) {
-			more = fmt.Sprintf(", +%d more", len(cl.Files)-1-len(peers))
+		if len(peers) > len(shown) {
+			more = fmt.Sprintf(", +%d more", len(peers)-len(shown))
 		}
-		return fmt.Sprintf("[Subsystem Cluster] %s (%d files): %s%s\n", cl.Label, len(cl.Files), strings.Join(peers, ", "), more)
+		return fmt.Sprintf("[Subsystem Cluster] %s (%d files): %s%s\n", cl.Label, len(cl.Files), strings.Join(shown, ", "), more)
 	}
 	return ""
 }

@@ -23,6 +23,8 @@ type analyticsCacheDisk struct {
 	Survival      map[string]*SurvivalReport `json:"survival,omitempty"`
 	Changesets    map[int][]Changeset        `json:"changesets,omitempty"`
 	HotspotScores map[string]float64         `json:"hotspot_scores,omitempty"`
+	Hotspots      *HotspotReport             `json:"hotspots,omitempty"`
+	Knowledge     *KnowledgeReport           `json:"knowledge,omitempty"`
 }
 
 func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
@@ -58,10 +60,22 @@ func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
 		if len(disk.HotspotScores) == 0 && len(cur.HotspotScores) > 0 {
 			disk.HotspotScores = cur.HotspotScores
 		}
+		if disk.Hotspots == nil && cur.Hotspots != nil {
+			disk.Hotspots = cur.Hotspots
+		}
+		if disk.Knowledge == nil && cur.Knowledge != nil {
+			disk.Knowledge = cur.Knowledge
+		}
+		if len(cur.Survival) > 0 && disk.Survival == nil {
+			disk.Survival = make(map[string]*SurvivalReport, len(cur.Survival))
+		}
 		for k, v := range cur.Survival {
 			if _, exists := disk.Survival[k]; !exists {
 				disk.Survival[k] = v
 			}
+		}
+		if len(cur.Changesets) > 0 && disk.Changesets == nil {
+			disk.Changesets = make(map[int][]Changeset, len(cur.Changesets))
 		}
 		for k, v := range cur.Changesets {
 			if _, exists := disk.Changesets[k]; !exists {
@@ -210,6 +224,40 @@ func SaveCachedHotspotScores(cacheDir, headSHA string, scores map[string]float64
 		HeadSHA:       headSHA,
 		HotspotScores: scores,
 	})
+}
+
+// ComputeHotspotsCached returns a HEAD-SHA cached HotspotReport when available,
+// avoiding repeated cold 90-day `git log` churn scans across consecutive `loup stats` / `loup map` runs.
+func ComputeHotspotsCached(ctx context.Context, repoRoot, cacheDir, headSHA string, files []*astcore.FileFacts) *HotspotReport {
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.Hotspots != nil {
+		return disk.Hotspots
+	}
+	hs := ComputeHotspots(ctx, repoRoot, files)
+	if hs != nil && cacheDir != "" && headSHA != "" {
+		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
+			SchemaVersion: 1,
+			HeadSHA:       headSHA,
+			HotspotScores: hs.HotspotScoreByFile,
+			Hotspots:      hs,
+		})
+	}
+	return hs
+}
+
+// ComputeKnowledgeDistributionCached returns a HEAD-SHA cached KnowledgeReport when available.
+func ComputeKnowledgeDistributionCached(ctx context.Context, repoRoot, cacheDir, headSHA string, hotspots *HotspotReport) *KnowledgeReport {
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.Knowledge != nil {
+		return disk.Knowledge
+	}
+	kn := ComputeKnowledgeDistribution(ctx, repoRoot, hotspots)
+	if kn != nil && cacheDir != "" && headSHA != "" {
+		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
+			SchemaVersion: 1,
+			HeadSHA:       headSHA,
+			Knowledge:     kn,
+		})
+	}
+	return kn
 }
 
 // LoadCachedHotspots reads strictly from `<cacheDir>/analytics-cache.json` (ZERO git-log spawn!)

@@ -319,7 +319,7 @@ func RecallWrapLog(cacheDir, id string, startLine, endLine int, grepPat string, 
 		return "", fmt.Errorf("decompress wrap log %s: %w", id, err)
 	}
 
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text := StripANSI(strings.ReplaceAll(string(raw), "\r\n", "\n"))
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 
 	if grepPat != "" {

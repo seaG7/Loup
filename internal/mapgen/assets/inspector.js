@@ -9,7 +9,8 @@ function renderInspector(){
     if (p) {
       s.appendChild(el("div", "muted", "Shortest path (" + (p.length - 1) + " hops):"));
       p.forEach((d, i) => s.appendChild(el("div", "item mono", (i + 1) + ". " + d)));
-      const toml = "[[rules]]\nid = \"NO_" + state.selectedID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + state.pathTargetID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\ntransitive = true\nscope = [\"" + escToml(state.selectedID) + "/**\"]\ndeny_targets = [\"" + escToml(state.pathTargetID) + "/**\"]\nmessage = \"Forbid dependency path from " + escToml(state.selectedID) + " to " + escToml(state.pathTargetID) + "\"";
+      const maxHops = Math.max(2, p.length - 1);
+      const toml = "[[rules]]\nid = \"NO_" + state.selectedID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + state.pathTargetID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nmax_hops = " + maxHops + "\nscope = [\"" + escToml(state.selectedID) + "/**\"]\ndeny_targets = [\"" + escToml(state.pathTargetID) + "/**\"]\nmessage = \"Forbid dependency path from " + escToml(state.selectedID) + " to " + escToml(state.pathTargetID) + "\"";
       const btn = el("button", null, "Copy boundary_deny TOML");
       btn.style.marginTop = "8px";
       btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1200); });
@@ -30,7 +31,7 @@ function renderInspector(){
     [["Confidence", Math.round((cc.prob || 0) * 100) + "%"], ["Lift", (cc.lift || 0).toFixed(1) + "x"]].forEach(([k, v]) => {
       const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
     });
-    const toml = "[[rules]]\nid = \"COCHANGE_" + cc.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_" + cc.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"co_change_guard\"\nseverity = \"advisory\"\nwhen_touched = [\"" + escToml(cc.file_a) + "\"]\nmust_touch_any = [\"" + escToml(cc.file_b) + "\"]\nmessage = \"Keep co-evolving files synchronized\"";
+    const toml = "[[rules]]\nid = \"COCHANGE_" + cc.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_" + cc.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"co_change_guard\"\nseverity = \"advisory\"\ntrigger = \"exported_signature\"\nscope = [\"" + escToml(cc.file_a) + "\"]\ntarget = [\"" + escToml(cc.file_b) + "\"]\nmessage = \"Keep co-evolving files synchronized\"";
     const btn = el("button", null, "Copy co_change_guard TOML");
     btn.style.marginTop = "8px";
     btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy co_change_guard TOML"; }, 1200); });
@@ -39,8 +40,9 @@ function renderInspector(){
     return;
   }
 
-  if (state.drillDomain && state.selectedFile) {
-    const dom = nodeByID[state.drillDomain];
+  if (state.selectedFile) {
+    const domKey = state.drillDomain || state.selectedID;
+    const dom = domKey ? nodeByID[domKey] : null;
     const fc = dom && (dom.files || []).find(f => f.path === state.selectedFile);
     if (fc) {
       const head = el("div", "sec");

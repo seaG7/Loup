@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,6 +46,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	adaptersFlag := fs.Bool("adapters", false, "Execute BaseRef-trusted [[adapters]] commands (opt-in; also via LOUP_ALLOW_ADAPTERS=1)")
 	reviewFlag := fs.Bool("review", false, "Also render the deterministic commit review packet in one pass")
 	advisoriesFlag := fs.Bool("advisories", false, "Expand full advisory list instead of 1-line rollup")
+	explainFlag := fs.Bool("explain", false, "Print deterministic verification decision trace (stage, profile, risk, baseline, superseding)")
 	uncommittedFlag := fs.Bool("uncommitted", false, "Check only uncommitted working-tree changes vs HEAD (skip committed branch history)")
 	record := fs.Bool("record", false, "Explicitly record telemetry (enabled by default when analytics.enabled = true)")
 	noRecord := fs.Bool("no-record", false, "Disable local runs.jsonl telemetry for this invocation")
@@ -102,7 +104,8 @@ func cmdCheck(ctx context.Context, args []string) int {
 	if code != -1 {
 		return code
 	}
-	if len(changes) == 0 {
+	repoWideIngest := len(ingestFlags) > 0 && strings.EqualFold(strings.TrimSpace(*ingestScope), "repo")
+	if len(changes) == 0 && !repoWideIngest {
 		// Record 0-change runs ONLY on explicit --record (never auto-inflate FirstGreenRate or break fail streaks on clean trees!).
 		if *record && !*noRecord && cfg.Analytics.Enabled {
 			src := "check"
@@ -154,13 +157,13 @@ func cmdCheck(ctx context.Context, args []string) int {
 			}
 		}
 	}
-	extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
+	ingestedFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
 	if ingErr != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", ingErr)
 		return model.ExitRuntimeError
 	}
 	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag)
-	extFindings = append(extFindings, adapterFindings...)
+	extFindings := append(slices.Clone(ingestedFindings), adapterFindings...)
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:             diffBase,
 		HeadRef:             headRef,
@@ -248,11 +251,73 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
+	appliedFixes := 0
+	if *fixFlag || *fixExternalFlag {
+		fc, applied, appliedFiles := runCheckAutoFix(repo.TopLevel, headRef, *ciFlag, *fixTestsFlag, *fixExternalFlag, *dryRunFlag, parser, changes, rep)
+		if fc != model.ExitOK {
+			return fc
+		}
+		if !*dryRunFlag {
+			appliedFixes = applied
+		}
+		// Re-run verification after applying edits so the exit code and printed report reflect post-fix state!
+		if applied > 0 && !*dryRunFlag {
+			files, g, workingFiles = indexRepo(ctx, repo, parser)
+			postExt := make([]model.Finding, 0, len(ingestedFindings))
+			for _, f := range ingestedFindings {
+				if *fixExternalFlag && f.Fix != nil && appliedFiles[filepath.ToSlash(f.Fix.File)] {
+					continue
+				}
+				postExt = append(postExt, f)
+			}
+			postSuperseded := supersededRules
+			if *adaptersFlag {
+				postAdapter, postSup := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, true)
+				postExt = append(postExt, postAdapter...)
+				postSuperseded = postSup
+			}
+			if postRep, postErr := verify.Run(ctx, repo, parser, changes, verify.Options{
+				BaseRef:             diffBase,
+				HeadRef:             headRef,
+				CI:                  *ciFlag,
+				Stage:               *stageFlag,
+				Mode:                *modeFlag,
+				AllKB:               allKB,
+				CurrentSHA:          headSHA,
+				Config:              trustedCheckCfg,
+				CustomRules:         customRules,
+				Graph:               g,
+				RepoFiles:           files,
+				WorkingFiles:        workingFiles,
+				KBNotes:             kbNotes,
+				Mutate:              *mutateFlag,
+				HotspotScoreByFile:  hotspotByFile,
+				MutateCmd:           *mutateCmd,
+				MutateJobs:          *mutateJobs,
+				TrustedPolicyLoaded: true,
+				TrustedParserLoaded: true,
+				ExternalFindings:    postExt,
+				SupersededRules:     postSuperseded,
+				IngestScope:         *ingestScope,
+			}); postErr == nil && postRep != nil {
+				rep = postRep
+			}
+		}
+	}
+
 	if !*noRecord && cfg.Analytics.Enabled {
 		byRule := make(map[string]int)
 		overrides := make(map[string]int)
 		failClasses := make(map[model.FailureClass]int)
+		extByAdapter := make(map[string]int)
 		for _, f := range rep.Findings {
+			if f.External && f.OverriddenBy == "" {
+				adName := strings.TrimPrefix(f.Category, "tool:")
+				if adName == "" {
+					adName = "external"
+				}
+				extByAdapter[adName]++
+			}
 			if f.OverriddenBy != "" {
 				overrides[f.RuleID]++
 			} else if f.Severity == model.SevBlocker {
@@ -277,50 +342,22 @@ func cmdCheck(ctx context.Context, args []string) int {
 			locChanged += n
 		}
 		if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
-			SchemaVersion:       1,
-			Timestamp:           time.Now().UTC(),
-			Branch:              repo.CurrentBranch(ctx),
-			CommitSHA:           headSHA,
-			Passed:              rep.ExitCode == model.ExitOK,
-			Source:              src,
-			FailureClasses:      failClasses,
-			FindingsByRule:      byRule,
-			OverridesByRule:     overrides,
-			SuppressionPressure: rep.SuppressionPressure,
-			LinesChanged:        locChanged,
-			BlastRadiusNodes:    blastNodes,
+			SchemaVersion:             1,
+			Timestamp:                 time.Now().UTC(),
+			Branch:                    repo.CurrentBranch(ctx),
+			CommitSHA:                 headSHA,
+			Passed:                    rep.ExitCode == model.ExitOK,
+			Source:                    src,
+			FailureClasses:            failClasses,
+			FindingsByRule:            byRule,
+			OverridesByRule:           overrides,
+			SuppressionPressure:       rep.SuppressionPressure,
+			LinesChanged:              locChanged,
+			BlastRadiusNodes:          blastNodes,
+			AutofixesApplied:          appliedFixes,
+			ExternalFindingsByAdapter: extByAdapter,
 		}); wErr != nil && *record {
 			fmt.Fprintf(os.Stderr, "loup check --record: %v\n", wErr)
-		}
-	}
-
-	if *fixFlag || *fixExternalFlag {
-		fc, applied := runCheckAutoFix(repo.TopLevel, headRef, *ciFlag, *fixTestsFlag, *fixExternalFlag, *dryRunFlag, parser, changes, rep)
-		if fc != model.ExitOK {
-			return fc
-		}
-		// Re-run verification after applying edits so the exit code and printed report reflect post-fix state!
-		if applied > 0 && !*dryRunFlag {
-			if postRep, postErr := verify.Run(ctx, repo, parser, changes, verify.Options{
-				BaseRef:             diffBase,
-				HeadRef:             headRef,
-				CI:                  *ciFlag,
-				Stage:               *stageFlag,
-				Mode:                *modeFlag,
-				AllKB:               allKB,
-				CurrentSHA:          headSHA,
-				Config:              trustedCheckCfg,
-				CustomRules:         customRules,
-				Graph:               g,
-				RepoFiles:           files,
-				WorkingFiles:        workingFiles,
-				KBNotes:             kbNotes,
-				HotspotScoreByFile:  hotspotByFile,
-				TrustedPolicyLoaded: true,
-				TrustedParserLoaded: true,
-			}); postErr == nil && postRep != nil {
-				rep = postRep
-			}
 		}
 	}
 
@@ -332,11 +369,34 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return rep.ExitCode
 	}
 
+	if *explainFlag {
+		printCheckExplain(os.Stderr, rep, diffBase, headRef, supersededRules)
+	}
 	if err := renderReportWithOpts(rep, *format, *advisoriesFlag); err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	return rep.ExitCode
+}
+
+func printCheckExplain(w *os.File, rep *verify.Report, diffBase, headRef string, superseded map[string][]string) {
+	if rep == nil || w == nil {
+		return
+	}
+	overridden := 0
+	for _, f := range rep.Findings {
+		if f.OverriddenBy != "" {
+			overridden++
+		}
+	}
+	fmt.Fprintf(w, "[loup check --explain] stage=%s profile=%s risk=%d(%s) base=%s head=%s files=%d\n",
+		rep.Stage, rep.Profile, rep.Risk.Score, rep.Risk.Tier, cmp.Or(diffBase, "(none)"), cmp.Or(headRef, "WORKING_TREE"), rep.FilesChecked)
+	if len(rep.Risk.Reasons) > 0 {
+		fmt.Fprintf(w, "  risk_reasons: %s (behavioral_loc=%d mechanical_loc=%d)\n",
+			strings.Join(rep.Risk.Reasons, "; "), rep.Risk.BehavioralLOC, rep.Risk.MechanicalLOC)
+	}
+	fmt.Fprintf(w, "  findings: blockers=%d advisories=%d overridden=%d baseline_matched=%d superseded_rules=%d\n",
+		rep.BlockerCount, rep.AdvisoryCount, overridden, rep.BaselineMatched, len(superseded))
 }
 
 func cmdReview(ctx context.Context, args []string) int {
@@ -624,129 +684,5 @@ func runHistoryAudit(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 		}
 	}
 	fmt.Printf("Audited %d first-parent commit(s): %d blocker(s), %d advisory\n", len(commits), totalBlockers, totalAdv)
-	return model.ExitOK
-}
-
-func cmdChanged(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("changed", flag.ContinueOnError)
-	baseFlag := fs.String("base", "", "Base git ref")
-	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree (default true when --tests is off)")
-	testsFlag := fs.Bool("tests", false, "Select minimal graph-impacted affected test files and runnable test commands")
-	format := fs.String("format", "text", "Output format: text | json | github-outputs")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
-	}
-	if err := validateFormat(*format, "text", "json", "github-outputs"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
-		return model.ExitRuntimeError
-	}
-
-	repo, cfg, err := openRepoAndConfig(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
-		return model.ExitRuntimeError
-	}
-	useCI := *ciFlag || !*testsFlag
-	changes, _, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, useCI)
-	if code != -1 {
-		if *format == "github-outputs" && !*testsFlag {
-			fmt.Println("workflows=true\nsql=true\nopenapi=true\ncode=true")
-			return model.ExitOK
-		}
-		return code
-	}
-
-	if *testsFlag {
-		changedPaths := make([]string, 0, len(changes))
-		for _, ch := range changes {
-			changedPaths = append(changedPaths, ch.Path)
-		}
-		files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-		impacted := append([]string{}, changedPaths...)
-		if g != nil && len(changedPaths) > 0 {
-			impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
-		}
-		testFiles := graph.FindPairedTests(g, files, workingFiles, impacted)
-		testCmds := graph.InferTestCommands(repo.TopLevel, testFiles)
-
-		switch *format {
-		case "json":
-			out := struct {
-				ChangedFiles  []string `json:"changed_files"`
-				AffectedTests []string `json:"affected_tests"`
-				Commands      []string `json:"commands"`
-			}{ChangedFiles: changedPaths, AffectedTests: testFiles, Commands: testCmds}
-			if err := writeJSON(out); err != nil {
-				fmt.Fprintf(os.Stderr, "loup changed --tests: %v\n", err)
-				return model.ExitRuntimeError
-			}
-		case "github-outputs":
-			var workflows, sqlFiles, openapi, codeChanged bool
-			for _, ch := range changes {
-				l := strings.ToLower(ch.Path)
-				switch {
-				case strings.HasPrefix(l, ".github/workflows/"):
-					workflows = true
-				case strings.HasSuffix(l, ".sql") || strings.Contains(l, "migration"):
-					sqlFiles = true
-				case strings.Contains(l, "openapi") || strings.Contains(l, "swagger"):
-					openapi = true
-				default:
-					if !strings.HasSuffix(l, ".md") && !strings.HasSuffix(l, ".txt") {
-						codeChanged = true
-					}
-				}
-			}
-			safeTests := sanitizeGitHubOutputValue(strings.Join(testFiles, " "))
-			safeCmds := sanitizeGitHubOutputValue(strings.Join(testCmds, " ; "))
-			fmt.Printf("workflows=%t\nsql=%t\nopenapi=%t\ncode=%t\naffected_tests=%s\ntest_commands=%s\n",
-				workflows, sqlFiles, openapi, codeChanged, safeTests, safeCmds)
-		default:
-			if len(testFiles) == 0 {
-				fmt.Println("loup changed --tests: 0 affected test files")
-				return model.ExitOK
-			}
-			fmt.Printf("=== LOUP AFFECTED TESTS (%d file(s)) ===\n", len(testFiles))
-			for _, tf := range testFiles {
-				fmt.Printf("  - %s\n", tf)
-			}
-			if len(testCmds) > 0 {
-				fmt.Println("\n[Run Commands]")
-				for _, c := range testCmds {
-					fmt.Printf("  %s\n", c)
-				}
-			}
-		}
-		return model.ExitOK
-	}
-
-	var workflows, sqlFiles, openapi, codeChanged bool
-	for _, ch := range changes {
-		l := strings.ToLower(ch.Path)
-		switch {
-		case strings.HasPrefix(l, ".github/workflows/"):
-			workflows = true
-		case strings.HasSuffix(l, ".sql"):
-			sqlFiles = true
-		case strings.Contains(l, "openapi"):
-			openapi = true
-		case strings.HasSuffix(l, ".md") || filepath.Base(l) == ".gitignore" || filepath.Base(l) == ".gitattributes":
-		default:
-			codeChanged = true
-		}
-	}
-	if *format == "github-outputs" {
-		fmt.Printf("workflows=%v\nsql=%v\nopenapi=%v\ncode=%v\n", workflows, sqlFiles, openapi, codeChanged)
-		return model.ExitOK
-	}
-	if *format == "json" {
-		if err := writeJSON(changes); err != nil {
-			return model.ExitRuntimeError
-		}
-		return model.ExitOK
-	}
-	for _, ch := range changes {
-		fmt.Printf("%s\t%s\n", ch.Kind, ch.Path)
-	}
 	return model.ExitOK
 }

@@ -15,100 +15,14 @@ import (
 
 var osvHighCritRe = regexp.MustCompile(`\b(CRITICAL|HIGH)\b`)
 
-// ParseSARIF normalizes SARIF 2.1.0 output from loup, ruff, golangci-lint, osv-scanner, and zizmor.
-// Supports rule defaultConfiguration.level fallback, zizmor/osv-scanner normalizers, and URL unescaping.
-func ParseSARIF(raw []byte) ([]model.Finding, error) {
-	var doc struct {
-		Runs []struct {
-			Tool struct {
-				Driver struct {
-					Name  string `json:"name"`
-					Rules []struct {
-						ID                   string `json:"id"`
-						DefaultConfiguration struct {
-							Level string `json:"level"`
-						} `json:"defaultConfiguration"`
-					} `json:"rules"`
-				} `json:"driver"`
-			} `json:"tool"`
-			Results []struct {
-				RuleID     string         `json:"ruleId"`
-				Level      string         `json:"level"`
-				Properties map[string]any `json:"properties"`
-				Message    struct {
-					Text string `json:"text"`
-				} `json:"message"`
-				Locations []struct {
-					PhysicalLocation struct {
-						ArtifactLocation struct {
-							URI string `json:"uri"`
-						} `json:"artifactLocation"`
-						Region struct {
-							StartLine int `json:"startLine"`
-						} `json:"region"`
-					} `json:"physicalLocation"`
-				} `json:"locations"`
-			} `json:"results"`
-		} `json:"runs"`
-	}
-
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("parse sarif: %w", err)
-	}
-
-	var out []model.Finding
-	for _, run := range doc.Runs {
-		toolName := strings.ToLower(run.Tool.Driver.Name)
-		defaultLevels := make(map[string]string, len(run.Tool.Driver.Rules))
-		for _, rl := range run.Tool.Driver.Rules {
-			if rl.ID != "" && rl.DefaultConfiguration.Level != "" {
-				defaultLevels[rl.ID] = rl.DefaultConfiguration.Level
-			}
-		}
-
-		for _, r := range run.Results {
-			level := cmp.Or(r.Level, defaultLevels[r.RuleID])
-			sev := model.SevAdvisory
-			if level == "error" {
-				sev = model.SevBlocker
-			}
-			if toolName == "zizmor" {
-				if zs, ok := r.Properties["zizmor/severity"].(string); ok {
-					if strings.EqualFold(zs, "high") || strings.EqualFold(zs, "critical") {
-						sev = model.SevBlocker
-					}
-				}
-			}
-			if strings.Contains(toolName, "osv") {
-				if osvHighCritRe.MatchString(strings.ToUpper(r.Message.Text)) {
-					sev = model.SevBlocker
-				}
-			}
-
-			file := ""
-			line := 1
-			if len(r.Locations) > 0 {
-				file = normalizeSARIFURI(r.Locations[0].PhysicalLocation.ArtifactLocation.URI)
-				line = max(1, r.Locations[0].PhysicalLocation.Region.StartLine)
-			}
-			out = append(out, model.Finding{
-				RuleID:       cmp.Or(r.RuleID, toolName),
-				Category:     "tool:" + cmp.Or(toolName, "sarif"),
-				Severity:     sev,
-				AdvisoryOnly: sev == model.SevAdvisory,
-				External:     true,
-				DedupDomain:  inferSARIFDedupDomain(toolName, r.RuleID),
-				File:         file,
-				Line:         line,
-				Message:      strings.TrimSpace(r.Message.Text),
-			})
-		}
-	}
-	return out, nil
+// ParseSARIF normalizes SARIF 2.1.0 output from loup, ruff, golangci-lint, osv-scanner, semgrep, and zizmor.
+// Delegates to ParseSARIFWithFixes so originalUriBaseIds, repo-relative path normalization, and safe fixes stay unified.
+func ParseSARIF(raw []byte, repoRoot ...string) ([]model.Finding, error) {
+	return ParseSARIFWithFixes(raw, firstOptStr(repoRoot))
 }
 
 // ParseSquawkJSON parses native `squawk --reporter=json` output (squawk does NOT support SARIF!).
-func ParseSquawkJSON(raw []byte) ([]model.Finding, error) {
+func ParseSquawkJSON(raw []byte, repoRoot ...string) ([]model.Finding, error) {
 	var rows []struct {
 		File    string `json:"file"`
 		Line    int    `json:"line"`
@@ -119,6 +33,7 @@ func ParseSquawkJSON(raw []byte) ([]model.Finding, error) {
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, fmt.Errorf("parse squawk json: %w", err)
 	}
+	root := firstOptStr(repoRoot)
 	out := make([]model.Finding, 0, len(rows))
 	for _, r := range rows {
 		sev := model.SevAdvisory
@@ -132,7 +47,7 @@ func ParseSquawkJSON(raw []byte) ([]model.Finding, error) {
 			AdvisoryOnly: sev == model.SevAdvisory,
 			External:     true,
 			DedupDomain:  "sql",
-			File:         normalizeSARIFURI(r.File),
+			File:         normalizeSARIFURIInRepo(r.File, root),
 			Line:         max(1, r.Line),
 			Message:      r.Message,
 		})
@@ -141,7 +56,7 @@ func ParseSquawkJSON(raw []byte) ([]model.Finding, error) {
 }
 
 // ParseOASDiffJSON parses native `oasdiff breaking --format json` output (oasdiff does NOT support SARIF!).
-func ParseOASDiffJSON(raw []byte) ([]model.Finding, error) {
+func ParseOASDiffJSON(raw []byte, repoRoot ...string) ([]model.Finding, error) {
 	var rows []struct {
 		ID     string `json:"id"`
 		Text   string `json:"text"`
@@ -151,6 +66,7 @@ func ParseOASDiffJSON(raw []byte) ([]model.Finding, error) {
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, fmt.Errorf("parse oasdiff json: %w", err)
 	}
+	root := firstOptStr(repoRoot)
 	out := make([]model.Finding, 0, len(rows))
 	for _, r := range rows {
 		sev := model.SevAdvisory
@@ -164,7 +80,7 @@ func ParseOASDiffJSON(raw []byte) ([]model.Finding, error) {
 			AdvisoryOnly: sev == model.SevAdvisory,
 			External:     true,
 			DedupDomain:  "openapi",
-			File:         cmp.Or(normalizeSARIFURI(r.Source), "openapi.yaml"),
+			File:         cmp.Or(normalizeSARIFURIInRepo(r.Source, root), "openapi.yaml"),
 			Line:         1,
 			Message:      r.Text,
 		})
@@ -173,7 +89,7 @@ func ParseOASDiffJSON(raw []byte) ([]model.Finding, error) {
 }
 
 // ParseAstGrepJSON parses `ast-grep scan --json=compact` output (always `ast-grep`, never `sg`!).
-func ParseAstGrepJSON(raw []byte) ([]model.Finding, error) {
+func ParseAstGrepJSON(raw []byte, repoRoot ...string) ([]model.Finding, error) {
 	var rows []struct {
 		RuleID   string `json:"ruleId"`
 		Severity string `json:"severity"`
@@ -188,6 +104,7 @@ func ParseAstGrepJSON(raw []byte) ([]model.Finding, error) {
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, fmt.Errorf("parse ast-grep json: %w", err)
 	}
+	root := firstOptStr(repoRoot)
 	out := make([]model.Finding, 0, len(rows))
 	for _, r := range rows {
 		sev := model.SevAdvisory
@@ -201,7 +118,7 @@ func ParseAstGrepJSON(raw []byte) ([]model.Finding, error) {
 			AdvisoryOnly: sev == model.SevAdvisory,
 			External:     true,
 			DedupDomain:  "lint",
-			File:         normalizeSARIFURI(r.File),
+			File:         normalizeSARIFURIInRepo(r.File, root),
 			Line:         r.Range.Start.Line + 1,
 			Message:      r.Message,
 		})
@@ -210,7 +127,7 @@ func ParseAstGrepJSON(raw []byte) ([]model.Finding, error) {
 }
 
 // ParseTrufflehogJSON parses streaming NDJSON from `trufflehog --json` using zero-copy bytes.SplitSeq.
-func ParseTrufflehogJSON(raw []byte) ([]model.Finding, error) {
+func ParseTrufflehogJSON(raw []byte, repoRoot ...string) ([]model.Finding, error) {
 	type thRow struct {
 		DetectorName   string `json:"DetectorName"`
 		Verified       bool   `json:"Verified"`
@@ -257,7 +174,7 @@ func ParseTrufflehogJSON(raw []byte) ([]model.Finding, error) {
 			AdvisoryOnly: !r.Verified,
 			External:     true,
 			DedupDomain:  "secret",
-			File:         normalizeSARIFURI(file),
+			File:         normalizeSARIFURIInRepo(file, firstOptStr(repoRoot)),
 			Line:         ln,
 			Message:      fmt.Sprintf("Potential %s secret detected (verified=%v)", r.DetectorName, r.Verified),
 		})
@@ -266,7 +183,7 @@ func ParseTrufflehogJSON(raw []byte) ([]model.Finding, error) {
 }
 
 // ParseBiomeJSON parses `biome check --reporter=json` output (both Biome v1 object and Biome v2 string `location.path`).
-func ParseBiomeJSON(raw []byte) ([]model.Finding, error) {
+func ParseBiomeJSON(raw []byte, repoRoot ...string) ([]model.Finding, error) {
 	var doc struct {
 		Diagnostics []struct {
 			Category    string `json:"category"`
@@ -314,7 +231,7 @@ func ParseBiomeJSON(raw []byte) ([]model.Finding, error) {
 			AdvisoryOnly: sev == model.SevAdvisory,
 			External:     true,
 			DedupDomain:  "lint",
-			File:         normalizeSARIFURI(filePath),
+			File:         normalizeSARIFURIInRepo(filePath, firstOptStr(repoRoot)),
 			Line:         line,
 			Message:      cmp.Or(msg, d.Category),
 		})
@@ -382,6 +299,12 @@ func normalizeSARIFURIInRepo(uri, repoRoot string) string {
 				u = strings.TrimPrefix(u, rootNorm+"/")
 			} else if len(rootNorm) >= 2 && rootNorm[1] == ':' && strings.HasPrefix(strings.ToLower(u), strings.ToLower(rootNorm)+"/") {
 				u = u[len(rootNorm)+1:]
+			} else if strings.HasPrefix(rootNorm, "/") {
+				// Handle POSIX file:///github/workspace/repo/a.go where file:/// stripped the leading `/`!
+				noSlashRoot := strings.TrimPrefix(rootNorm, "/")
+				if noSlashRoot != "" && strings.HasPrefix(u, noSlashRoot+"/") {
+					u = strings.TrimPrefix(u, noSlashRoot+"/")
+				}
 			}
 		}
 	}
@@ -408,8 +331,17 @@ func normalizeSARIFURIInRepo(uri, repoRoot string) string {
 func isPOSIXSystemPrefix(normPath string) bool {
 	seg, _, _ := strings.Cut(strings.TrimPrefix(normPath, "/"), "/")
 	switch seg {
-	case "etc", "usr", "var", "bin", "sbin", "tmp", "opt", "root", "home", "Users", "System", "Library", "private", "proc", "sys", "dev", "mnt", "srv":
+	case "etc", "usr", "var", "bin", "sbin", "tmp", "opt", "root", "home", "Users",
+		"System", "Library", "private", "proc", "sys", "dev", "mnt", "srv",
+		"github", "builds", "workspace", "app", "code":
 		return true
 	}
 	return false
+}
+
+func firstOptStr(vals []string) string {
+	if len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
 }

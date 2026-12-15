@@ -87,14 +87,13 @@ func buildSymbolEdges(
 				continue
 			}
 			var cid, displayName string
+			displayName = sym.Name
+			if sym.ParentSym != "" && !strings.Contains(sym.Name, ".") {
+				displayName = sym.ParentSym + "." + sym.Name
+			}
 			if sym.Exported {
-				cid = "sym:" + f.Path + "#" + sym.Name
-				displayName = sym.Name
+				cid = "sym:" + f.Path + "#" + displayName
 			} else {
-				displayName = sym.Name
-				if sym.ParentSym != "" && !strings.Contains(sym.Name, ".") {
-					displayName = sym.ParentSym + "." + sym.Name
-				}
 				cid = "int:" + f.Path + "#" + displayName + "@" + strconv.Itoa(sym.StartLine)
 			}
 			sid, exists := g.byCanonical[cid]
@@ -674,7 +673,7 @@ func (g *Graph) TraceSymbolFlow(startFile, startSym string, maxDepth int) []Symb
 		fromNode := g.Nodes[cur.nodeID]
 		for _, e := range g.OutEdges(cur.nodeID, model.EdgeCalls) {
 			toNode := g.Nodes[e.To]
-			if toNode.Kind != model.NodeExportedSymbol {
+			if toNode.Kind != model.NodeExportedSymbol && toNode.Kind != model.NodeInternalSymbol {
 				continue
 			}
 			out = append(out, SymbolFlowEdge{

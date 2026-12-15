@@ -118,30 +118,58 @@ func failureFingerprint(f FailureItem) string {
 // EnrichWithSourceSnippets attaches a 5-line source snippet (±2 lines around file:line)
 // for each failure using Go 1.24+ os.OpenRoot (strictly kernel-confined, symlink-escape & TOCTOU proof!).
 func (b *Brief) EnrichWithSourceSnippets(repoRoot string) {
-	if b == nil || repoRoot == "" {
-		return
-	}
-	absRoot, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return
-	}
-	root, err := os.OpenRoot(absRoot)
-	if err != nil {
-		return
-	}
-	defer root.Close()
+	b.EnrichWithSourceSnippetsDirs(repoRoot)
+}
 
-	var baseIdx *repoBasenameIndex
+// EnrichWithSourceSnippetsDirs probes one or more candidate root directories (e.g. monorepo cwd first, then repo root)
+// so relative paths printed by subdirectory test/lint runners resolve accurately.
+func (b *Brief) EnrichWithSourceSnippetsDirs(roots ...string) {
+	if b == nil {
+		return
+	}
+	type openDir struct {
+		abs     string
+		root    *os.Root
+		baseIdx *repoBasenameIndex
+	}
+	seen := make(map[string]bool, len(roots))
+	var dirs []openDir
+	defer func() {
+		for _, d := range dirs {
+			_ = d.root.Close()
+		}
+	}()
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(r)
+		if err != nil || seen[absRoot] {
+			continue
+		}
+		seen[absRoot] = true
+		rt, err := os.OpenRoot(absRoot)
+		if err != nil {
+			continue
+		}
+		dirs = append(dirs, openDir{abs: absRoot, root: rt})
+	}
+	if len(dirs) == 0 {
+		return
+	}
 	for i := range b.Failures {
 		if b.Failures[i].Snippet != "" {
 			continue
 		}
-		file, line, ok := extractFirstSourceLoc(b.Failures[i].Details, b.Failures[i].Title, absRoot, root, &baseIdx)
-		if !ok {
-			continue
-		}
-		if snip := readSourceSnippet(root, file, line, 2); snip != "" {
-			b.Failures[i].Snippet = snip
+		for di := range dirs {
+			file, line, ok := extractFirstSourceLoc(b.Failures[i].Details, b.Failures[i].Title, dirs[di].abs, dirs[di].root, &dirs[di].baseIdx)
+			if !ok {
+				continue
+			}
+			if snip := readSourceSnippet(dirs[di].root, file, line, 2); snip != "" {
+				b.Failures[i].Snippet = snip
+				break
+			}
 		}
 	}
 }
@@ -245,7 +273,7 @@ func resolveConfinedPath(absRoot string, root *os.Root, candidate string) (strin
 		}
 		rel = r
 	} else {
-		rel = filepath.Clean(filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(trimmed), "./")))
+		rel = filepath.Clean(filepath.FromSlash(strings.TrimPrefix(strings.ReplaceAll(trimmed, `\`, "/"), "./")))
 	}
 	if !filepath.IsLocal(rel) {
 		return "", false

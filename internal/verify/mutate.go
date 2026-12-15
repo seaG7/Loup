@@ -427,7 +427,7 @@ func RunDiffMutationsWithSummary(ctx context.Context, repo *gitrepo.Repo, change
 		cmdKey := runDir + "\x00" + strings.Join(testCmd, "\x00")
 		if !baselineChecked[cmdKey] {
 			baselineChecked[cmdKey] = true
-			ok, out := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
+			ok, _, out := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
 			// Skip 0-test runs across Go, Pytest, Rust, Vitest, Jest — never emit false MUTATION_SURVIVED!
 			baselineOK[cmdKey] = ok && !isZeroTestOutput(out)
 			if baselineOK[cmdKey] && strings.HasSuffix(strings.ToLower(m.File), ".py") {
@@ -457,12 +457,14 @@ func RunDiffMutationsWithSummary(ctx context.Context, repo *gitrepo.Repo, change
 		if err := os.WriteFile(dst, m.MutatedSrc, 0o644); err != nil {
 			continue
 		}
-		survived, mutOut := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
+		survived, timedOut, mutOut := runTimedTest(runCtx, runDir, testCmd, extraEnv, timeout)
 		if orig, ok := origByFile[m.File]; ok {
 			_ = os.WriteFile(dst, orig, 0o644)
 		}
 
-		if survived {
+		if timedOut {
+			summary.TimedOut++
+		} else if survived {
 			summary.Survived++
 			findings = append(findings, model.Finding{
 				RuleID:   "MUTATION_SURVIVED",

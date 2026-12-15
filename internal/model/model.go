@@ -185,7 +185,7 @@ type RiskSummary struct {
 // Finding is a single deterministic verification diagnostic.
 type Finding struct {
 	RuleID         string   `json:"rule_id"`
-	Category       string   `json:"category"` // test-integrity | prod-integrity | doc-integrity | agent-sec | custom-rule | parse-degradation
+	Category       string   `json:"category"` // test-integrity | prod-integrity | doc-integrity | agent-sec | custom-rule | parse-degradation | pr-hygiene | ui-integrity | design-drift | slop-guard
 	Severity       Severity `json:"severity"`
 	HardBlocker    bool     `json:"hard_blocker,omitzero"`     // Tier A: immune to disabled_rules, [scopes], // loup:allow, and baseline.json
 	NoInlineWaiver bool     `json:"no_inline_waiver,omitzero"` // Tier B: respects BaseRef disabled_rules/[scopes]/baseline, rejects AI inline // loup:allow
@@ -215,7 +215,24 @@ const (
 	RuleCoChangeGuard   RuleKind = "co_change_guard"
 	RulePathGuard       RuleKind = "path_guard"
 	RuleASTPattern      RuleKind = "ast_pattern"
+	RuleUISlop          RuleKind = "ui_slop"
+	RuleTextSlop        RuleKind = "text_slop"
 )
+
+// RuleSignal defines one weighted signal family inside a composite `ui_slop` or `text_slop` rule.
+type RuleSignal struct {
+	Family                 string   `toml:"family" json:"family"`
+	Weight                 float64  `toml:"weight" json:"weight"`
+	Cap                    float64  `toml:"cap,omitempty" json:"cap,omitzero"`
+	MatchClassAny          []string `toml:"match_class_any,omitempty" json:"match_class_any,omitzero"`
+	MatchElementClassesAll []string `toml:"match_element_classes_all,omitempty" json:"match_element_classes_all,omitzero"`
+	MatchElementAny        []string `toml:"match_element_any,omitempty" json:"match_element_any,omitzero"`
+	MatchPhrases           []string `toml:"match_phrases,omitempty" json:"match_phrases,omitzero"`
+	MatchRegex             string   `toml:"match_regex,omitempty" json:"match_regex,omitzero"`
+	Mode                   string   `toml:"mode,omitempty" json:"mode,omitzero"` // bold_lead_bullet_wall | em_dash_density | negative_parallelism | ambient_orb_glass | wave2_accent_cliche | motion_slop | gradient_chrome | eyebrow_micro_pill
+	MinWords               int      `toml:"min_words,omitempty" json:"min_words,omitzero"`
+	MaxDensity             float64  `toml:"max_density,omitempty" json:"max_density,omitzero"`
+}
 
 // RuleSpec is a declarative project rule loaded from .loup/rules/*.toml.
 type RuleSpec struct {
@@ -249,7 +266,14 @@ type RuleSpec struct {
 	Trigger          string            `toml:"trigger,omitempty" json:"trigger,omitzero"` // exported_signature | schema | any
 	Severity         Severity          `toml:"severity" json:"severity"`
 	Message          string            `toml:"message" json:"message"`
+	FixHint          string            `toml:"fix_hint,omitempty" json:"fix_hint,omitzero"`
 	Origin           string            `toml:"origin,omitempty" json:"origin,omitzero"`
+	SlopMode         string            `toml:"mode,omitempty" json:"mode,omitzero"` // prose_times_sign | heading_emoji_spam | micro_pill_badge | ui_emoji_icon | transition_all | gradient_text_heading | cluster
+	Signals          []RuleSignal      `toml:"signals,omitempty" json:"signals,omitzero"`
+	MinScore         float64           `toml:"min_score,omitempty" json:"min_score,omitzero"`
+	MinFamilies      int               `toml:"min_families,omitempty" json:"min_families,omitzero"`
+	AdvisoryOnly     bool              `toml:"advisory_only,omitempty" json:"advisory_only,omitzero"`
+	ExemptPaths      []string          `toml:"exempt_paths,omitempty" json:"exempt_paths,omitzero"`
 	Tests            []RuleTestFixture `toml:"tests,omitempty" json:"tests,omitzero"`
 }
 
@@ -296,9 +320,14 @@ type CommitRunEvent struct {
 	Source              string               `json:"src,omitzero"`          // check | ci | wrap | digest | hook
 	CmdClass            string               `json:"cmd_class,omitzero"`    // Normalized command class for `loup stats --gain` & `loup wrap discover`
 	CmdTarget           string               `json:"cmd_target,omitzero"`   // Exact command target for causal Digest1ShotFixed matching
-	TokensSavedEst      int                  `json:"tokens_saved,omitzero"` // Estimated tokens saved via wrap/digest/ctx
-	HookBlocked         int                  `json:"hook_blocked,omitzero"` // Count of pre-CI hook blocks
-	LoopBreaks          int                  `json:"loop_breaks,omitzero"`  // Count of 3-strike hook retry-loop escalations
+	TokensSavedEst            int                  `json:"tokens_saved,omitzero"`      // Estimated tokens saved via wrap/digest/ctx
+	TokensInjectedEst         int                  `json:"tokens_injected,omitzero"`   // Estimated tokens injected by JIT / Design Capsule / hooks
+	HookDurationMs            int                  `json:"hook_ms,omitzero"`           // Measured hook wall-clock duration in ms
+	HookBlocked               int                  `json:"hook_blocked,omitzero"`      // Count of pre-CI hook blocks
+	LoopBreaks                int                  `json:"loop_breaks,omitzero"`       // Count of 3-strike hook retry-loop escalations
+	AutofixesApplied          int                  `json:"autofixes_applied,omitzero"` // Count of safe --fix edits applied
+	ExternalFindingsByAdapter map[string]int       `json:"ext_findings,omitzero"`      // External findings per adapter/tool category
+	MemoryStaleCount          int                  `json:"memory_stale,omitzero"`      // Count of anchor-drifted stale memory entries
 }
 
 // Evidence provides transparent statistical grounding for tuning proposals.
@@ -346,4 +375,93 @@ type TextEdit struct {
 	EndByte     int    `json:"end_byte"`
 	Replacement string `json:"replacement"`
 	RuleID      string `json:"rule_id,omitzero"`
+}
+
+// AgentFixPacket is a compact, machine-actionable CI/check diagnostic payload built for 1-shot agent repair.
+type AgentFixPacket struct {
+	SchemaVersion int            `json:"schema_version"` // 1
+	BaseRef       string         `json:"base_ref"`
+	HeadRef       string         `json:"head_ref"`
+	Stage         string         `json:"stage"`
+	Verdict       string         `json:"verdict"` // pass | block
+	BlockerCount  int            `json:"blocker_count"`
+	AdvisoryCount int            `json:"advisory_count"`
+	RiskScore     int            `json:"risk_score"`
+	RiskTier      string         `json:"risk_tier"`
+	Items         []AgentFixItem `json:"items"`
+	Truncated     int            `json:"truncated,omitzero"`
+	ReproCmd      string         `json:"repro_cmd"`
+}
+
+// AgentFixItem represents one actionable diagnostic entry inside an AgentFixPacket.
+type AgentFixItem struct {
+	RuleID     string    `json:"rule_id"`
+	Category   string    `json:"category"`
+	Severity   Severity  `json:"severity"`
+	File       string    `json:"file"`
+	Line       int       `json:"line"`
+	EndLine    int       `json:"end_line,omitzero"`
+	Message    string    `json:"message"`
+	FixHint    string    `json:"fix_hint,omitzero"`
+	HasAutoFix bool      `json:"has_autofix,omitzero"`
+	Fix        *TextEdit `json:"fix,omitzero"`
+	NoWaiver   bool      `json:"no_waiver,omitzero"`
+}
+
+// VerificationReceipt is a canonical attestation emitted by `loup ci --receipt-out`.
+// PolicyTreeSHA256, Verdict, counts, and RiskScore are strictly deterministic across reruns;
+// TimestampUTC is RFC3339 audit metadata.
+type VerificationReceipt struct {
+	SchemaVersion    int      `json:"schema_version"` // 1
+	LoupVersion      string   `json:"loup_version"`
+	TimestampUTC     string   `json:"timestamp_utc"`
+	BaseSHA          string   `json:"base_sha"`
+	HeadSHA          string   `json:"head_sha"`
+	PolicyTreeSHA256 string   `json:"policy_tree_sha256"`
+	Stage            string   `json:"stage"`
+	Profile          string   `json:"profile"`
+	RiskScore        int      `json:"risk_score"`
+	RiskTier         string   `json:"risk_tier"`
+	FilesChecked     int      `json:"files_checked"`
+	BlockerCount     int      `json:"blocker_count"`
+	AdvisoryCount    int      `json:"advisory_count"`
+	WaiverCount      int      `json:"waiver_count"`
+	BaselineMatched  int      `json:"baseline_matched"`
+	Verdict          string   `json:"verdict"` // pass | block
+	AdaptersRun      []string `json:"adapters_run,omitzero"`
+	PacksActive      []string `json:"packs_active,omitzero"`
+}
+
+// DesignColorToken represents one discovered semantic color token with optional parsed sRGB value
+// for nearest-token FixHint matching (Spec 12 Layer 1 & Layer 3).
+type DesignColorToken struct {
+	Name   string `json:"name"`             // e.g. "--primary" or "primary"
+	Class  string `json:"class,omitempty"`  // e.g. "bg-primary" / "text-foreground"
+	Raw    string `json:"raw,omitempty"`    // e.g. "#6366f1" or "oklch(0.6 0.15 260)"
+	HasRGB bool   `json:"has_rgb,omitzero"`
+	R      uint8  `json:"r,omitzero"`
+	G      uint8  `json:"g,omitzero"`
+	B      uint8  `json:"b,omitzero"`
+}
+
+// DesignProfile holds a repository's discovered design system tokens, primitives, and DESIGN.md governance.
+// Lives in Layer 0 (zero internal dependencies) so Layer 2 `internal/design`, Layer 4 `internal/rules`,
+// Layer 5 `internal/verify`, Layer 6 `internal/hooks`, and Layer 8 `cmd/loup` share one schema cleanly.
+type DesignProfile struct {
+	Sources           []string           `json:"sources,omitzero"`
+	HasSemanticTokens bool               `json:"has_semantic_tokens,omitzero"`
+	HasDESIGNMD       bool               `json:"has_design_md,omitzero"`
+	StrictTokens      bool               `json:"strict_tokens,omitzero"`
+	StrictTailwindV4  bool               `json:"strict_tailwind_v4,omitzero"`
+	HasStatusTokens   bool               `json:"has_status_tokens,omitzero"`
+	CSSScanTruncated  bool               `json:"css_scan_truncated,omitzero"`
+	CSSVars           map[string]bool    `json:"css_vars,omitzero"`
+	Colors            []DesignColorToken `json:"colors,omitzero"`
+	BrandColors       []string           `json:"brand_colors,omitzero"` // allowed Tailwind hue families (e.g. "indigo", "emerald")
+	Fonts             []string           `json:"fonts,omitzero"`
+	Radii             []string           `json:"radii,omitzero"`
+	PrimitivesDir     string             `json:"primitives_dir,omitempty"` // e.g. "components/ui" or "src/components/ui"
+	PrimitivesImport  string             `json:"primitives_import,omitempty"`
+	Primitives        []string           `json:"primitives,omitzero"`
+	AntiPatterns      []string           `json:"anti_patterns,omitzero"`
 }

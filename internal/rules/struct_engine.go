@@ -359,8 +359,15 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 		return true
 	}
 
-	if patNode.Type(cp.TSLang) != cand.Type(lang) {
-		return false
+	pType := patNode.Type(cp.TSLang)
+	cType := cand.Type(lang)
+	if pType != cType {
+		// Allow leaf identifier-family equivalence (`identifier` <-> `field_identifier` / `type_identifier` /
+		// `property_identifier` / `shorthand_property_identifier`) so `loup search --ast "MethodName"` matches
+		// method declarations, selector calls, and type references cleanly!
+		if !(patNode.NamedChildCount() == 0 && cand.NamedChildCount() == 0 && isIdentFamilyNodeType(pType) && isIdentFamilyNodeType(cType)) {
+			return false
+		}
 	}
 
 	pCount := patNode.NamedChildCount()
@@ -495,4 +502,20 @@ func cloneStringMap(m map[string]string) map[string]string {
 		cp[k] = v
 	}
 	return cp
+}
+
+// FileMatchesLang reports whether filePath matches a user-supplied language alias (go, ts, py, rs, etc.).
+func FileMatchesLang(filePath, ruleLang string) bool {
+	if strings.TrimSpace(ruleLang) == "" {
+		return true
+	}
+	return fileMatchesRuleLang(filePath, ruleLang)
+}
+
+func isIdentFamilyNodeType(t string) bool {
+	switch t {
+	case "identifier", "field_identifier", "type_identifier", "property_identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern":
+		return true
+	}
+	return false
 }

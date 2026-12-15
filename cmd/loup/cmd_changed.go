@@ -1,0 +1,190 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+func cmdChanged(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("changed", flag.ContinueOnError)
+	baseFlag := fs.String("base", "", "Base git ref")
+	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree (default true when --tests is off)")
+	testsFlag := fs.Bool("tests", false, "Select minimal graph-impacted affected test files and runnable test commands")
+	shardsFlag := fs.Int("shards", 4, "Number of test shards for --format github-matrix (1..16)")
+	format := fs.String("format", "text", "Output format: text | json | github-outputs | github-matrix")
+	args = reorderFlags(args, map[string]bool{"base": true, "shards": true, "format": true})
+	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	if err := validateFormat(*format, "text", "json", "github-outputs", "github-matrix"); err != nil {
+		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
+		return model.ExitRuntimeError
+	}
+
+	repo, cfg, err := openRepoAndConfig(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	useCI := *ciFlag || !*testsFlag
+	changes, _, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, useCI)
+	if code != -1 {
+		if *format == "github-outputs" && !*testsFlag {
+			fmt.Println("workflows=true\nsql=true\nopenapi=true\ncode=true")
+			return model.ExitOK
+		}
+		return code
+	}
+
+	if *testsFlag {
+		changedPaths := make([]string, 0, len(changes))
+		for _, ch := range changes {
+			changedPaths = append(changedPaths, ch.Path)
+		}
+		files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+		impacted := append([]string{}, changedPaths...)
+		if g != nil && len(changedPaths) > 0 {
+			impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
+		}
+		testFiles := graph.FindPairedTests(g, files, workingFiles, impacted)
+		testCmds := graph.InferTestCommands(repo.TopLevel, testFiles)
+
+		switch *format {
+		case "json":
+			out := struct {
+				ChangedFiles  []string `json:"changed_files"`
+				AffectedTests []string `json:"affected_tests"`
+				Commands      []string `json:"commands"`
+			}{ChangedFiles: changedPaths, AffectedTests: testFiles, Commands: testCmds}
+			if err := writeJSON(out); err != nil {
+				fmt.Fprintf(os.Stderr, "loup changed --tests: %v\n", err)
+				return model.ExitRuntimeError
+			}
+		case "github-matrix":
+			type matrixShard struct {
+				Shard    int    `json:"shard"`
+				Packages string `json:"packages"`
+			}
+			type matrixOut struct {
+				HasTests bool          `json:"has_tests"`
+				Include  []matrixShard `json:"include"`
+			}
+			out := matrixOut{Include: []matrixShard{}}
+			if len(testFiles) > 0 {
+				numShards := min(max(*shardsFlag, 1), 16)
+				targets := make([]string, 0, len(testFiles))
+				goPkgSeen := make(map[string]bool)
+				for _, tf := range testFiles {
+					if strings.HasSuffix(strings.ToLower(tf), "_test.go") {
+						dir := filepath.ToSlash(filepath.Dir(tf))
+						pkg := "./" + strings.TrimPrefix(dir, "./")
+						if dir == "." {
+							pkg = "."
+						}
+						if !goPkgSeen[pkg] {
+							goPkgSeen[pkg] = true
+							targets = append(targets, pkg)
+						}
+					} else {
+						targets = append(targets, tf)
+					}
+				}
+				slices.Sort(targets)
+				if len(targets) > 0 {
+					out.HasTests = true
+					actualShards := min(numShards, len(targets))
+					buckets := make([][]string, actualShards)
+					for i, tgt := range targets {
+						buckets[i%actualShards] = append(buckets[i%actualShards], tgt)
+					}
+					for i, b := range buckets {
+						out.Include = append(out.Include, matrixShard{
+							Shard:    i + 1,
+							Packages: strings.Join(b, " "),
+						})
+					}
+				}
+			}
+			if err := writeJSON(out); err != nil {
+				fmt.Fprintf(os.Stderr, "loup changed --tests --format github-matrix: %v\n", err)
+				return model.ExitRuntimeError
+			}
+		case "github-outputs":
+			var workflows, sqlFiles, openapi, codeChanged bool
+			for _, ch := range changes {
+				l := strings.ToLower(ch.Path)
+				switch {
+				case strings.HasPrefix(l, ".github/workflows/"):
+					workflows = true
+				case strings.HasSuffix(l, ".sql") || strings.Contains(l, "migration"):
+					sqlFiles = true
+				case strings.Contains(l, "openapi") || strings.Contains(l, "swagger"):
+					openapi = true
+				default:
+					if !strings.HasSuffix(l, ".md") && !strings.HasSuffix(l, ".txt") {
+						codeChanged = true
+					}
+				}
+			}
+			safeTests := sanitizeGitHubOutputValue(strings.Join(testFiles, " "))
+			safeCmds := sanitizeGitHubOutputValue(strings.Join(testCmds, " ; "))
+			fmt.Printf("workflows=%t\nsql=%t\nopenapi=%t\ncode=%t\naffected_tests=%s\ntest_commands=%s\n",
+				workflows, sqlFiles, openapi, codeChanged, safeTests, safeCmds)
+		default:
+			if len(testFiles) == 0 {
+				fmt.Println("loup changed --tests: 0 affected test files")
+				return model.ExitOK
+			}
+			fmt.Printf("=== LOUP AFFECTED TESTS (%d file(s)) ===\n", len(testFiles))
+			for _, tf := range testFiles {
+				fmt.Printf("  - %s\n", tf)
+			}
+			if len(testCmds) > 0 {
+				fmt.Println("\n[Run Commands]")
+				for _, c := range testCmds {
+					fmt.Printf("  %s\n", c)
+				}
+			}
+		}
+		return model.ExitOK
+	}
+
+	var workflows, sqlFiles, openapi, codeChanged bool
+	for _, ch := range changes {
+		l := strings.ToLower(ch.Path)
+		switch {
+		case strings.HasPrefix(l, ".github/workflows/"):
+			workflows = true
+		case strings.HasSuffix(l, ".sql"):
+			sqlFiles = true
+		case strings.Contains(l, "openapi"):
+			openapi = true
+		case strings.HasSuffix(l, ".md") || filepath.Base(l) == ".gitignore" || filepath.Base(l) == ".gitattributes":
+		default:
+			codeChanged = true
+		}
+	}
+	if *format == "github-outputs" {
+		fmt.Printf("workflows=%v\nsql=%v\nopenapi=%v\ncode=%v\n", workflows, sqlFiles, openapi, codeChanged)
+		return model.ExitOK
+	}
+	if *format == "json" {
+		if err := writeJSON(changes); err != nil {
+			return model.ExitRuntimeError
+		}
+		return model.ExitOK
+	}
+	for _, ch := range changes {
+		fmt.Printf("%s\t%s\n", ch.Kind, ch.Path)
+	}
+	return model.ExitOK
+}

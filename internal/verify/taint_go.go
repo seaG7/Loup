@@ -327,18 +327,20 @@ func evalGoExprTaint(expr ast.Expr, tainted map[string]taintInfo, allowlisted ma
 	case *ast.CallExpr:
 		callee := goTaintCallee(e.Fun)
 		low := strings.ToLower(callee)
-		// Only TRUE sanitizers / strict type conversions clear taint (NO `"validate"` substring bypass!)
+		// Only TRUE sanitizers / strict type conversions clear taint (NO generic `sanitize()` or `validate()` bypass!)
 		if strings.Contains(low, "strconv.atoi") || strings.Contains(low, "strconv.parse") ||
 			strings.Contains(low, "filepath.base") || strings.Contains(low, "path.base") ||
 			strings.Contains(low, "url.queryescape") || strings.Contains(low, "html.escapestring") ||
 			strings.Contains(low, "regexp.quotemeta") || strings.Contains(low, "uuid.parse") ||
-			strings.Contains(low, "netip.parse") || strings.HasSuffix(low, ".sanitize") || low == "sanitize" {
+			strings.Contains(low, "netip.parse") {
 			return taintInfo{}, false
 		}
 		if strings.HasSuffix(callee, ".FormValue") || strings.HasSuffix(callee, ".PostFormValue") ||
 			strings.HasSuffix(callee, ".PathValue") || strings.HasSuffix(callee, ".Header.Get") ||
 			strings.HasSuffix(callee, ".URL.Query") || strings.Contains(callee, ".URL.Query().Get") ||
-			strings.HasSuffix(callee, ".QueryParam") || strings.HasSuffix(callee, ".Param") {
+			strings.HasSuffix(callee, ".QueryParam") || strings.HasSuffix(callee, ".Param") ||
+			strings.HasSuffix(callee, ".URLParam") || callee == "mux.Vars" ||
+			((callee == "io.ReadAll" || callee == "ioutil.ReadAll") && len(e.Args) > 0 && strings.HasSuffix(goTaintCallee(e.Args[0]), ".Body")) {
 			return taintInfo{source: "http", direct: true}, true
 		}
 		if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Get" {
@@ -380,6 +382,13 @@ func checkGoCallSink(fset *token.FileSet, expr ast.Expr, tainted map[string]tain
 	switch {
 	case strings.HasSuffix(callee, ".Query") || strings.HasSuffix(callee, ".Exec") || strings.HasSuffix(callee, ".QueryRow"):
 		sqlArgIdx = 0
+		// pgx v5 / context-first DB drivers: `pool.Query(ctx, "SELECT " + id)` puts SQL in arg 1!
+		if len(call.Args) >= 2 {
+			arg0 := strings.TrimSuffix(strings.ToLower(goTaintCallee(call.Args[0])), "()")
+			if arg0 == "ctx" || strings.HasSuffix(arg0, ".context") || strings.HasPrefix(arg0, "context.") || strings.Contains(arg0, "ctx") {
+				sqlArgIdx = 1
+			}
+		}
 	case strings.HasSuffix(callee, ".QueryContext") || strings.HasSuffix(callee, ".ExecContext") || strings.HasSuffix(callee, ".QueryRowContext"):
 		sqlArgIdx = 1
 	}
@@ -403,11 +412,27 @@ func checkGoCallSink(fset *token.FileSet, expr ast.Expr, tainted map[string]tain
 		if callee == "exec.CommandContext" {
 			baseIdx = 1
 		}
+		if len(call.Args) > baseIdx {
+			// Tainted binary argument directly in exec.Command(userCmd, ...)!
+			if ti, ok := evalGoExprTaint(call.Args[baseIdx], tainted, allowlisted); ok {
+				if ti.source == "http" && ti.direct {
+					emit(ln, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,
+						fmt.Sprintf("Direct HTTP input controls executable name in `%s(...)`", callee),
+						"Use a fixed allowlisted executable path instead of user-controlled command names.")
+				} else {
+					emit(ln, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
+						fmt.Sprintf("Tainted input controls executable name in `%s(...)`", callee),
+						"Validate executable name against an allowlist.")
+				}
+				return
+			}
+		}
 		if len(call.Args) >= baseIdx+3 {
-			binLit := strings.Trim(goBasicStr(call.Args[baseIdx]), `"`)
-			flagLit := strings.Trim(goBasicStr(call.Args[baseIdx+1]), `"`)
-			if (binLit == "sh" || binLit == "bash" || binLit == "/bin/sh" || binLit == "cmd" || binLit == "powershell") &&
-				(flagLit == "-c" || flagLit == "/c" || flagLit == "-Command") {
+			binLit := strings.ToLower(filepath.Base(strings.Trim(goBasicStr(call.Args[baseIdx]), `"`)))
+			binLit = strings.TrimSuffix(binLit, ".exe")
+			flagLit := strings.ToLower(strings.Trim(goBasicStr(call.Args[baseIdx+1]), `"`))
+			if (binLit == "sh" || binLit == "bash" || binLit == "zsh" || binLit == "cmd" || binLit == "powershell" || binLit == "pwsh") &&
+				(flagLit == "-c" || flagLit == "-lc" || flagLit == "/c" || flagLit == "-command") {
 				if ti, ok := evalGoExprTaint(call.Args[baseIdx+2], tainted, allowlisted); ok {
 					if ti.source == "http" && ti.direct {
 						emit(ln, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,

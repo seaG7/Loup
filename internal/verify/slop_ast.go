@@ -184,7 +184,7 @@ func checkGoSilentErrAST(relPath string, src []byte, added map[int]string, remov
 	seen := make(map[int]bool)
 	ast.Inspect(file, func(n ast.Node) bool {
 		ifs, ok := n.(*ast.IfStmt)
-		if !ok || ifs.Body == nil || len(ifs.Body.List) != 0 {
+		if !ok || ifs.Body == nil || !isGoEmptyOrDiscardErrBody(ifs.Body) {
 			return true
 		}
 		if !goCondIsErrNotNil(ifs.Cond) {
@@ -234,6 +234,24 @@ func goCondIsErrNotNil(expr ast.Expr) bool {
 		return ok && id.Name == "nil"
 	}
 	return (isErrIdent(bin.X) && isNilIdent(bin.Y)) || (isNilIdent(bin.X) && isErrIdent(bin.Y))
+}
+
+// isGoEmptyOrDiscardErrBody returns true when `if err != nil { ... }` has zero statements
+// or consists solely of a no-op discard (`_ = err`).
+func isGoEmptyOrDiscardErrBody(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) == 0 {
+		return true
+	}
+	if len(body.List) != 1 {
+		return false
+	}
+	as, ok := body.List[0].(*ast.AssignStmt)
+	if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return false
+	}
+	lhs, ok1 := as.Lhs[0].(*ast.Ident)
+	rhs, ok2 := as.Rhs[0].(*ast.Ident)
+	return ok1 && ok2 && lhs.Name == "_" && (rhs.Name == "err" || strings.HasSuffix(rhs.Name, "Err"))
 }
 
 // cstBlockIsEmpty returns true when a catch/block has zero executable statements (comments require explicit loup:allow!).

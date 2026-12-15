@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,17 +13,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 )
 
 const (
-	leasesFileName        = "leases.json"
-	defaultLeaseTTL       = 2 * time.Hour
-	maxCopyIgnoredFiles   = 50
-	maxCopyIgnoredFileSz  = 1 * 1024 * 1024 // 1 MiB per file cap
+	maxCopyIgnoredFiles  = 50
+	maxCopyIgnoredFileSz = 1 * 1024 * 1024 // 1 MiB per file cap
 )
 
 // StatusEntry summarizes live health, ahead/behind counts, 3-way merge conflict probe,
@@ -51,15 +47,6 @@ type CreateOptions struct {
 	CopyIgnored     bool
 	CopyIgnoredList []string // HEAD-trusted allowlist of ignored relative paths (defaults to .env*)
 	ExecArgs        []string // Strictly from CLI flag (NEVER from config!), executed via exec.Command (zero shell)
-}
-
-// Lease records a soft claim over path/glob patterns by a worktree in `<git-common-dir>/loup/leases.json`.
-type Lease struct {
-	Worktree  string    `json:"worktree"`
-	Branch    string    `json:"branch"`
-	Globs     []string  `json:"globs"`
-	ClaimedAt time.Time `json:"claimed_at"`
-	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // ListStatus inspects all worktrees of the repo: branch, dirty count, ahead/behind vs defaultBranch,
@@ -563,188 +550,32 @@ func Prune(ctx context.Context, repo *gitrepo.Repo) ([]string, error) {
 	// Prune leases referencing non-existent or unregistered worktrees
 	wts, wErr := repo.ListWorktrees(ctx)
 	if wErr == nil && repo.SharedCacheDir() != "" {
-		existing := ListLeases(repo)
-		var kept []Lease
-		dropped := 0
-		for _, l := range existing {
-			alive := false
-			for _, wt := range wts {
-				if sameDir(l.Worktree, wt.Path) {
-					alive = true
-					break
+		_ = withLeasesLock(repo.SharedCacheDir(), func() error {
+			existing := ListLeases(repo)
+			var kept []Lease
+			dropped := 0
+			for _, l := range existing {
+				alive := false
+				for _, wt := range wts {
+					if sameDir(l.Worktree, wt.Path) {
+						alive = true
+						break
+					}
+				}
+				if alive {
+					kept = append(kept, l)
+				} else {
+					dropped++
 				}
 			}
-			if alive {
-				kept = append(kept, l)
-			} else {
-				dropped++
+			if dropped > 0 {
+				if err := writeLeasesAtomic(filepath.Join(repo.SharedCacheDir(), leasesFileName), kept); err != nil {
+					return err
+				}
+				pruned = append(pruned, fmt.Sprintf("pruned %d stale lease(s)", dropped))
 			}
-		}
-		if dropped > 0 {
-			_ = os.MkdirAll(repo.SharedCacheDir(), 0o755)
-			_ = writeLeasesAtomic(filepath.Join(repo.SharedCacheDir(), leasesFileName), kept)
-			pruned = append(pruned, fmt.Sprintf("pruned %d stale lease(s)", dropped))
-		}
-	}
-	return pruned, nil
-}
-
-func dropLeasesForWorktree(repo *gitrepo.Repo, wtPath string) error {
-	if repo == nil || repo.SharedCacheDir() == "" {
-		return nil
-	}
-	existing := ListLeases(repo)
-	var kept []Lease
-	changed := false
-	for _, l := range existing {
-		if sameDir(l.Worktree, wtPath) {
-			changed = true
-			continue
-		}
-		kept = append(kept, l)
-	}
-	if !changed {
-		return nil
-	}
-	if err := os.MkdirAll(repo.SharedCacheDir(), 0o755); err != nil {
-		return err
-	}
-	return writeLeasesAtomic(filepath.Join(repo.SharedCacheDir(), leasesFileName), kept)
-}
-
-// Claim records a soft lease for the current worktree in `<git-common-dir>/loup/leases.json` (TTL default 2h).
-func Claim(repo *gitrepo.Repo, branch string, globs []string, ttl time.Duration) error {
-	if repo == nil || len(globs) == 0 {
-		return errors.New("at least one path or glob pattern is required for claim")
-	}
-	if ttl <= 0 {
-		ttl = defaultLeaseTTL
-	}
-	shared := repo.SharedCacheDir()
-	if err := os.MkdirAll(shared, 0o755); err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	existing := ListLeases(repo)
-	cleanGlobs := make([]string, 0, len(globs))
-	for _, g := range globs {
-		if ng := strings.TrimSpace(filepath.ToSlash(g)); ng != "" {
-			cleanGlobs = append(cleanGlobs, ng)
-		}
-	}
-	// Replace any existing lease from the same worktree or merge globs cleanly
-	updated := false
-	for i := range existing {
-		if sameDir(existing[i].Worktree, repo.TopLevel) {
-			existing[i].Branch = cmp.Or(branch, existing[i].Branch)
-			existing[i].Globs = append(existing[i].Globs, cleanGlobs...)
-			slices.Sort(existing[i].Globs)
-			existing[i].Globs = slices.Compact(existing[i].Globs)
-			existing[i].ExpiresAt = now.Add(ttl)
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		existing = append(existing, Lease{
-			Worktree:  filepath.Clean(repo.TopLevel),
-			Branch:    cmp.Or(branch, "HEAD"),
-			Globs:     cleanGlobs,
-			ClaimedAt: now,
-			ExpiresAt: now.Add(ttl),
+			return nil
 		})
 	}
-	return writeLeasesAtomic(filepath.Join(shared, leasesFileName), existing)
-}
-
-// Release removes the current worktree's matching (or all, if globs empty) soft leases.
-func Release(repo *gitrepo.Repo, globs []string) error {
-	if repo == nil {
-		return errors.New("nil repository")
-	}
-	shared := repo.SharedCacheDir()
-	existing := ListLeases(repo)
-	dropSet := make(map[string]bool, len(globs))
-	for _, g := range globs {
-		dropSet[strings.TrimSpace(filepath.ToSlash(g))] = true
-	}
-	var kept []Lease
-	for _, l := range existing {
-		if !sameDir(l.Worktree, repo.TopLevel) {
-			kept = append(kept, l)
-			continue
-		}
-		if len(dropSet) == 0 {
-			continue // release all leases for this worktree
-		}
-		var rem []string
-		for _, g := range l.Globs {
-			if !dropSet[g] {
-				rem = append(rem, g)
-			}
-		}
-		if len(rem) > 0 {
-			l.Globs = rem
-			kept = append(kept, l)
-		}
-	}
-	if err := os.MkdirAll(shared, 0o755); err != nil {
-		return err
-	}
-	return writeLeasesAtomic(filepath.Join(shared, leasesFileName), kept)
-}
-
-// ListLeases returns all active (non-expired) soft leases from `<git-common-dir>/loup/leases.json`.
-func ListLeases(repo *gitrepo.Repo) []Lease {
-	if repo == nil || repo.SharedCacheDir() == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(repo.SharedCacheDir(), leasesFileName))
-	if err != nil {
-		return nil
-	}
-	var all []Lease
-	if json.Unmarshal(raw, &all) != nil {
-		return nil
-	}
-	now := time.Now().UTC()
-	var active []Lease
-	for _, l := range all {
-		if l.ExpiresAt.IsZero() || l.ExpiresAt.After(now) {
-			active = append(active, l)
-		}
-	}
-	return active
-}
-
-func writeLeasesAtomic(path string, leases []Lease) error {
-	if leases == nil {
-		leases = []Lease{}
-	}
-	raw, err := json.MarshalIndent(leases, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "leases-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(append(raw, '\n')); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	for range 5 {
-		if err := os.Rename(tmpName, path); err == nil {
-			return nil
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	_ = os.Remove(tmpName)
-	return fmt.Errorf("atomic rename failed for %s", path)
+	return pruned, nil
 }

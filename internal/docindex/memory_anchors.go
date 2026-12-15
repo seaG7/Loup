@@ -16,7 +16,7 @@ import (
 
 var (
 	anchorBlockCommentRe = regexp.MustCompile(`/\*[\s\S]*?\*/`)
-	anchorLineCommentRe  = regexp.MustCompile(`(?://|#).*$`)
+	anchorLineCommentRe  = regexp.MustCompile(`(?m)(?://|#).*$`)
 	anchorSpaceRe        = regexp.MustCompile(`\s+`)
 )
 
@@ -96,11 +96,16 @@ func NormalizeTypeOnlySignature(sig string) string {
 	if openIdx < 0 {
 		return s
 	}
-	// Go method receivers: `func (r *Repo) Name(a int, b string) error` -> skip receiver parens!
+	// Go method receivers: `func (r *Repo) Name(a int, b string) (out int, err error)`
+	// Strip receiver identifier name too so `func (g *Graph)` -> `func (gr *Graph)` is 0% FP!
+	isGoFunc := strings.HasPrefix(s, "func ") || strings.HasPrefix(s, "func(")
 	if strings.HasPrefix(s, "func (") {
 		if recvEnd := findMatchingParen(s, openIdx); recvEnd > openIdx {
-			if nextOpen := strings.IndexByte(s[recvEnd+1:], '('); nextOpen >= 0 {
-				openIdx = recvEnd + 1 + nextOpen
+			recvType := normalizeParamListTypes(strings.TrimSpace(s[openIdx+1:recvEnd]), true)
+			s = s[:openIdx+1] + recvType + s[recvEnd:]
+			newRecvEnd := openIdx + 1 + len(recvType)
+			if nextOpen := strings.IndexByte(s[newRecvEnd+1:], '('); nextOpen >= 0 {
+				openIdx = newRecvEnd + 1 + nextOpen
 			}
 		}
 	}
@@ -109,11 +114,23 @@ func NormalizeTypeOnlySignature(sig string) string {
 		return s
 	}
 	paramsRaw := strings.TrimSpace(s[openIdx+1 : closeIdx])
-	if paramsRaw == "" {
-		return s
+	tail := s[closeIdx+1:]
+	// Normalize Go named return list `(res int, err error)` -> `(int, error)`!
+	if isGoFunc {
+		trimmedTail := strings.TrimSpace(tail)
+		if strings.HasPrefix(trimmedTail, "(") {
+			if retClose := findMatchingParen(trimmedTail, 0); retClose > 1 {
+				retInner := strings.TrimSpace(trimmedTail[1:retClose])
+				normRet := normalizeParamListTypes(retInner, true)
+				tail = " (" + normRet + ")" + trimmedTail[retClose+1:]
+			}
+		}
 	}
-	normParams := normalizeParamListTypes(paramsRaw)
-	return s[:openIdx+1] + normParams + s[closeIdx:]
+	if paramsRaw == "" {
+		return s[:closeIdx+1] + tail
+	}
+	normParams := normalizeParamListTypes(paramsRaw, isGoFunc)
+	return s[:openIdx+1] + normParams + ")" + tail
 }
 
 func findMatchingParen(s string, openIdx int) int {
@@ -159,16 +176,19 @@ func splitTopLevelCommas(s string) []string {
 	return parts
 }
 
-func normalizeParamListTypes(paramsRaw string) string {
+func normalizeParamListTypes(paramsRaw string, isGoStyle bool) string {
 	parts := splitTopLevelCommas(paramsRaw)
 	types := make([]string, len(parts))
+	hasColonSyntax := strings.Contains(paramsRaw, ":")
 	for i, p := range parts {
-		types[i] = extractParamType(p)
+		types[i] = extractParamType(p, isGoStyle && !hasColonSyntax)
 	}
-	// Go grouped parameter types: `(a, b string)` -> first item has empty type, inherit from next typed item!
-	for i := len(types) - 2; i >= 0; i-- {
-		if types[i] == "" && types[i+1] != "" {
-			types[i] = types[i+1]
+	// Go grouped parameter types: `(a, b string)` -> inherit from next typed item ONLY for Go-style signatures!
+	if isGoStyle && !hasColonSyntax {
+		for i := len(types) - 2; i >= 0; i-- {
+			if types[i] == "" && types[i+1] != "" {
+				types[i] = types[i+1]
+			}
 		}
 	}
 	for i, t := range types {
@@ -179,34 +199,100 @@ func normalizeParamListTypes(paramsRaw string) string {
 	return strings.Join(types, ", ")
 }
 
-func extractParamType(param string) string {
+func extractParamType(param string, isGoStyle bool) string {
 	p := strings.TrimSpace(param)
 	if p == "" {
 		return ""
 	}
-	// Strip default value (`= ...`)
-	if lhs, _, hasEq := strings.Cut(p, "="); hasEq {
-		p = strings.TrimSpace(lhs)
+	// Preserve Python/Rust receiver tokens verbatim (never overwrite with arg2's type!).
+	switch p {
+	case "self", "cls", "&self", "&mut self", "mut self":
+		return p
 	}
-	// TS / Python / Rust colon annotation: `name?: Type` or `name: Type`
-	if _, rhs, hasColon := strings.Cut(p, ":"); hasColon {
-		return strings.TrimSpace(rhs)
+	// Strip default value ONLY at top-level `=` (never splitting TS `=>`, `==`, `!=`, `<=`, `>=`!).
+	if eqIdx := findTopLevelDefaultEq(p); eqIdx >= 0 {
+		p = strings.TrimSpace(p[:eqIdx])
 	}
-	// Go style: `name Type` or `name ...Type` vs bare `Type` (`*Foo`, `[]byte`, `context.Context`)
+	// TS / Python / Rust colon annotation: `name?: Type` or `name: Type` (preserve `?` optionality!).
+	if lhs, rhs, hasColon := strings.Cut(p, ":"); hasColon {
+		opt := ""
+		if strings.HasSuffix(strings.TrimSpace(lhs), "?") {
+			opt = "?"
+		}
+		return opt + normalizeNestedFnType(strings.TrimSpace(rhs))
+	}
+	// Go style: `name Type` or `name ...Type` vs bare `Type` (`int`, `error`, `*Foo`, `[]byte`, `context.Context`)
 	fields := strings.Fields(p)
 	if len(fields) == 1 {
 		tok := fields[0]
-		if strings.HasPrefix(tok, "*") || strings.HasPrefix(tok, "[]") || strings.HasPrefix(tok, "map[") || strings.Contains(tok, ".") || strings.HasPrefix(tok, "...") {
+		if strings.HasPrefix(tok, "*") || strings.HasPrefix(tok, "[]") || strings.HasPrefix(tok, "map[") || strings.Contains(tok, ".") || strings.HasPrefix(tok, "...") || (isGoStyle && isGoBuiltinType(tok)) {
 			return tok
 		}
-		// Likely a Go grouped parameter name (`a` in `a, b string`) or untyped Python/JS param!
 		return ""
 	}
-	// Multi-token Go/C/Java parameter: drop leading identifier name, keep full type expression!
 	if isIdentToken(fields[0]) && fields[0] != "func" && fields[0] != "chan" && fields[0] != "struct" && fields[0] != "interface" {
-		return strings.Join(fields[1:], " ")
+		return normalizeNestedFnType(strings.Join(fields[1:], " "))
 	}
 	return p
+}
+
+// normalizeNestedFnType recursively strips parameter names inside nested callback types
+// such as TS `(x: number) => void` or Go `func(x int) error`.
+func normalizeNestedFnType(typ string) string {
+	t := strings.TrimSpace(typ)
+	if strings.HasPrefix(t, "(") {
+		if closeIdx := findMatchingParen(t, 0); closeIdx > 1 && strings.Contains(t[closeIdx+1:], "=>") {
+			inner := normalizeParamListTypes(strings.TrimSpace(t[1:closeIdx]), false)
+			return "(" + inner + ")" + t[closeIdx+1:]
+		}
+	}
+	if strings.HasPrefix(t, "func(") {
+		if closeIdx := findMatchingParen(t, 4); closeIdx > 5 {
+			inner := normalizeParamListTypes(strings.TrimSpace(t[5:closeIdx]), true)
+			return "func(" + inner + ")" + t[closeIdx+1:]
+		}
+	}
+	return t
+}
+
+func findTopLevelDefaultEq(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '<', '{':
+			depth++
+		case ')', ']', '>', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '=':
+			if depth == 0 {
+				prev := byte(0)
+				if i > 0 {
+					prev = s[i-1]
+				}
+				next := byte(0)
+				if i+1 < len(s) {
+					next = s[i+1]
+				}
+				if next == '>' || next == '=' || prev == '=' || prev == '!' || prev == '<' || prev == '>' {
+					continue
+				}
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func isGoBuiltinType(tok string) bool {
+	switch tok {
+	case "any", "bool", "byte", "comparable", "complex64", "complex128", "error",
+		"float32", "float64", "int", "int8", "int16", "int32", "int64",
+		"rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr":
+		return true
+	}
+	return false
 }
 
 func isIdentToken(s string) bool {
@@ -298,6 +384,20 @@ func findSymbolSignatureInFacts(ff *astcore.FileFacts, symName string) (string, 
 			}
 			return sig, true
 		}
+	}
+	// Unambiguous `.Method` suffix fallback (e.g. `scip.go#OverlaySCIPBytes` matching `Graph.OverlaySCIPBytes`).
+	var suffixHits []astcore.SymbolDecl
+	for _, s := range ff.Symbols {
+		if strings.HasSuffix(s.Name, "."+symName) {
+			suffixHits = append(suffixHits, s)
+		}
+	}
+	if len(suffixHits) == 1 {
+		sig := strings.TrimSpace(suffixHits[0].Signature)
+		if sig == "" {
+			sig = suffixHits[0].Kind + " " + suffixHits[0].Name
+		}
+		return sig, true
 	}
 	return "", false
 }

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -27,6 +28,8 @@ import (
 )
 
 const EmbeddingsCacheFileName = "embeddings.cbor.zst"
+
+var embedCacheMu sync.Mutex
 
 type embeddingCache struct {
 	Model   string               `cbor:"1,keyasint"`
@@ -49,12 +52,16 @@ func RankByLocalEmbeddings(ctx context.Context, cfg config.Config, cacheDir stri
 	timeoutMs := cmp.Or(cfg.Search.EmbedTimeoutMs, 1500)
 	timeoutMs = min(max(timeoutMs, 200), 5000)
 
+	// Cap total wall-clock budget for the entire embedding ranking pass (prevents 24*1500ms=36s MCP stalls!).
+	totalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
 	client, err := newLoopbackEmbedClient(rawURL, time.Duration(timeoutMs)*time.Millisecond)
 	if err != nil {
 		return nil
 	}
 
-	qVec, err := requestEmbedding(ctx, client, rawURL, modelName, query)
+	qVec, err := requestEmbedding(totalCtx, client, rawURL, modelName, query)
 	if err != nil || len(qVec) == 0 {
 		return nil
 	}
@@ -67,7 +74,19 @@ func RankByLocalEmbeddings(ctx context.Context, cfg config.Config, cacheDir stri
 		}
 	}
 
-	// Embed at most 24 uncached non-test files per call so CLI latency stays bounded; cached vectors score all files!
+	// Prioritize BM25 top candidates first when embedding uncached files (never starve query hits behind A-Z files!).
+	priority := make(map[string]int)
+	for rank, h := range idx.Search(query, 24) {
+		priority[h.Path] = 100 - rank
+	}
+	orderedDocs := slices.Clone(idx.Docs)
+	slices.SortFunc(orderedDocs, func(a, b CodeDocMeta) int {
+		if c := cmp.Compare(priority[b.Path], priority[a.Path]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+
 	dirty := false
 	newEmbeds := 0
 	type scoredPath struct {
@@ -75,14 +94,14 @@ func RankByLocalEmbeddings(ctx context.Context, cfg config.Config, cacheDir stri
 		score float64
 	}
 	var hits []scoredPath
-	for _, d := range idx.Docs {
+	for _, d := range orderedDocs {
 		if d.IsTest || d.ContentHash == 0 {
 			continue
 		}
 		vec := cache.Vectors[d.ContentHash]
-		if len(vec) == 0 && newEmbeds < 24 {
+		if len(vec) == 0 && newEmbeds < 24 && totalCtx.Err() == nil {
 			summary := buildFileEmbedSummary(d.Path, byPath[d.Path])
-			if v, eErr := requestEmbedding(ctx, client, rawURL, modelName, summary); eErr == nil && len(v) == len(qVec) {
+			if v, eErr := requestEmbedding(totalCtx, client, rawURL, modelName, summary); eErr == nil && len(v) == len(qVec) {
 				cache.Vectors[d.ContentHash] = v
 				vec = v
 				dirty = true
@@ -238,9 +257,25 @@ func buildFileEmbedSummary(path string, ff *astcore.FileFacts) string {
 	b.WriteString(path)
 	if ff != nil {
 		for _, s := range ff.Symbols {
-			if s.Exported && b.Len() < 1200 {
+			if (s.Exported || astcore.IsFuncOrMethodKind(s.Kind)) && b.Len() < 1200 {
 				b.WriteByte(' ')
 				b.WriteString(cmp.Or(s.Signature, s.Name))
+				if s.DocSummary != "" && b.Len() < 1200 {
+					b.WriteByte(' ')
+					b.WriteString(s.DocSummary)
+				}
+			}
+		}
+		for _, r := range ff.Routes {
+			if b.Len() < 1400 {
+				b.WriteByte(' ')
+				b.WriteString(r.Method + " " + r.Path)
+			}
+		}
+		for _, tb := range ff.Tables {
+			if b.Len() < 1400 {
+				b.WriteByte(' ')
+				b.WriteString(tb.Name)
 			}
 		}
 	}
@@ -293,6 +328,8 @@ func loadEmbeddingCache(cacheDir, modelName string) embeddingCache {
 }
 
 func saveEmbeddingCache(cacheDir string, c embeddingCache) error {
+	embedCacheMu.Lock()
+	defer embedCacheMu.Unlock()
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
@@ -306,5 +343,21 @@ func saveEmbeddingCache(cacheDir string, c embeddingCache) error {
 	}
 	compressed := enc.EncodeAll(plain, nil)
 	_ = enc.Close()
-	return os.WriteFile(filepath.Join(cacheDir, EmbeddingsCacheFileName), compressed, 0o644)
+	f, err := os.CreateTemp(cacheDir, "embed-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(compressed); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = f.Close()
+	target := filepath.Join(cacheDir, EmbeddingsCacheFileName)
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

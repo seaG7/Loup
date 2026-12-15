@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -49,9 +50,43 @@ func CheckConflictsWithExports(ctx context.Context, currentRepo *gitrepo.Repo, d
 	for _, ch := range currentChanges {
 		curFiles = append(curFiles, ch.Path)
 		curSet[ch.Path] = true
+		if ch.OldPath != "" && !curSet[ch.OldPath] {
+			curFiles = append(curFiles, ch.OldPath)
+			curSet[ch.OldPath] = true
+		}
 	}
 	if len(curFiles) == 0 {
 		return nil, nil
+	}
+
+	var conflicts []Conflict
+	// 0. Soft-lease conflicts from `<git-common-dir>/loup/leases.json` (`loup wt claim`)
+	for _, lease := range ListLeases(currentRepo) {
+		if sameDir(lease.Worktree, currentRepo.TopLevel) {
+			continue
+		}
+		var hit []string
+		for _, cf := range curFiles {
+			for _, gl := range lease.Globs {
+				ng := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(gl)), "./")
+				if ng != "" && (graph.MatchGlobPath(ng, cf) || cf == ng || strings.HasPrefix(cf, strings.TrimSuffix(ng, "/")+"/")) {
+					hit = append(hit, cf)
+					break
+				}
+			}
+		}
+		if len(hit) > 0 {
+			slices.Sort(hit)
+			conflicts = append(conflicts, Conflict{
+				Kind:          "lease_conflict",
+				Severity:      "advisory",
+				CurrentFiles:  hit,
+				OtherWorktree: lease.Worktree,
+				OtherBranch:   lease.Branch,
+				OtherFiles:    lease.Globs,
+				Message:       fmt.Sprintf("Soft lease held by worktree %q (%s) covers %s", lease.Branch, lease.Worktree, strings.Join(hit, ", ")),
+			})
+		}
 	}
 
 	curProviders := curFiles
@@ -68,7 +103,6 @@ func CheckConflictsWithExports(ctx context.Context, currentRepo *gitrepo.Repo, d
 		curBlast = blastWithBarrels(g, curProviders)
 	}
 
-	var conflicts []Conflict
 	for _, wt := range wts {
 		if sameDir(wt.Path, currentRepo.TopLevel) {
 			continue
@@ -98,6 +132,10 @@ func CheckConflictsWithExports(ctx context.Context, currentRepo *gitrepo.Repo, d
 		for _, oc := range otherChanges {
 			otherFiles = append(otherFiles, oc.Path)
 			otherSet[oc.Path] = true
+			if oc.OldPath != "" && !otherSet[oc.OldPath] {
+				otherFiles = append(otherFiles, oc.OldPath)
+				otherSet[oc.OldPath] = true
+			}
 		}
 
 		// 1. Direct File Overlap (blocker for live uncommitted edits; advisory for stale committed-only branch overlap)
@@ -218,7 +256,11 @@ func sameDir(a, b string) bool {
 	if errA == nil && errB == nil {
 		return os.SameFile(ia, ib)
 	}
-	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 func anyMatches(globs, paths []string) bool {

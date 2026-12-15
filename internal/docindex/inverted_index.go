@@ -36,13 +36,14 @@ type TermPosting struct {
 
 // CodeSearchIndex is a single-representation persistent posting-list BM25F + packed ASCII trigram index.
 type CodeSearchIndex struct {
-	SchemaVersion   int                       `cbor:"1,keyasint"`
-	DigestKey       string                    `cbor:"2,keyasint"`
-	Docs            []CodeDocMeta             `cbor:"3,keyasint"`
-	TermPostings    map[string][]TermPosting  `cbor:"4,keyasint"`
-	TrigramPostings map[uint32][]uint32       `cbor:"5,keyasint,omitempty"`
-	AvgDL           float64                   `cbor:"6,keyasint"`
-	Memories        []model.MemoryRecord      `cbor:"7,keyasint,omitempty"`
+	SchemaVersion   int                      `cbor:"1,keyasint"`
+	DigestKey       string                   `cbor:"2,keyasint"`
+	Docs            []CodeDocMeta            `cbor:"3,keyasint"`
+	TermPostings    map[string][]TermPosting `cbor:"4,keyasint"`
+	TrigramPostings map[uint32][]uint32      `cbor:"5,keyasint,omitempty"`
+	AvgDL           float64                  `cbor:"6,keyasint"`
+	Memories        []model.MemoryRecord     `cbor:"7,keyasint,omitempty"`
+	PrunedTrigrams  map[uint32]bool          `cbor:"8,keyasint,omitempty"`
 }
 
 // CodeSearchHit is one RRF-ranked code file result.
@@ -93,7 +94,7 @@ func BuildCodeSearchIndex(repoRoot string, files []*astcore.FileFacts, memories 
 	}
 	if len(idx.Docs) > 0 {
 		idx.AvgDL = totalDL / float64(len(idx.Docs))
-		pruneStopTrigrams(idx.TrigramPostings, len(idx.Docs))
+		idx.PrunedTrigrams = pruneStopTrigrams(idx.TrigramPostings, idx.PrunedTrigrams, len(idx.Docs))
 	}
 	return idx
 }
@@ -127,6 +128,10 @@ func PatchCodeSearchIndex(base *CodeSearchIndex, repoRoot string, updated []*ast
 		TermPostings:    make(map[string][]TermPosting, len(base.TermPostings)),
 		TrigramPostings: make(map[uint32][]uint32, len(base.TrigramPostings)),
 		Memories:        memories,
+		PrunedTrigrams:  make(map[uint32]bool, len(base.PrunedTrigrams)),
+	}
+	for tri := range base.PrunedTrigrams {
+		next.PrunedTrigrams[tri] = true
 	}
 	remap := make([]int32, len(base.Docs))
 	totalDL := 0.0
@@ -175,12 +180,15 @@ func PatchCodeSearchIndex(base *CodeSearchIndex, repoRoot string, updated []*ast
 			next.TermPostings[tok] = append(next.TermPostings[tok], TermPosting{DocID: docID, TF: float32(w)})
 		}
 		for _, tri := range tris {
+			if next.PrunedTrigrams[tri] {
+				continue // Never resurrect already-pruned stop-trigrams on incremental edits!
+			}
 			next.TrigramPostings[tri] = append(next.TrigramPostings[tri], docID)
 		}
 	}
 	if len(next.Docs) > 0 {
 		next.AvgDL = totalDL / float64(len(next.Docs))
-		pruneStopTrigrams(next.TrigramPostings, len(next.Docs))
+		next.PrunedTrigrams = pruneStopTrigrams(next.TrigramPostings, next.PrunedTrigrams, len(next.Docs))
 	}
 	return next
 }
@@ -268,16 +276,21 @@ func isMinifiedSource(raw []byte) bool {
 	return len(raw)/lines > maxMinifiedAvgLine
 }
 
-func pruneStopTrigrams(triPostings map[uint32][]uint32, totalDocs int) {
+func pruneStopTrigrams(triPostings map[uint32][]uint32, pruned map[uint32]bool, totalDocs int) map[uint32]bool {
 	if totalDocs < 10 {
-		return
+		return pruned
 	}
 	maxDF := int(float64(totalDocs) * stopTrigramDFRatio)
 	for tri, dlist := range triPostings {
 		if len(dlist) > maxDF {
 			delete(triPostings, tri)
+			if pruned == nil {
+				pruned = make(map[uint32]bool)
+			}
+			pruned[tri] = true
 		}
 	}
+	return pruned
 }
 
 func extractPackedTrigrams(s string, maxCount int) []uint32 {
@@ -395,7 +408,7 @@ func (idx *CodeSearchIndex) SearchWithOptions(query string, opts SearchOptions) 
 				hits[docID]++
 			}
 		}
-		if activeQTris > 0 {
+		if activeQTris >= min(2, len(qTris)) && activeQTris > 0 {
 			minHits := min(2, activeQTris)
 			triList := make([]scored, 0, len(hits))
 			for docID, cnt := range hits {
@@ -527,7 +540,12 @@ func (idx *CodeSearchIndex) SearchMemories(query string, topK int) []model.Memor
 	var hits []scoredMem
 	for _, d := range docs {
 		bm25 := 0.0
+		seenQ := make(map[string]bool, len(qTerms))
 		for _, qt := range qTerms {
+			if seenQ[qt] {
+				continue
+			}
+			seenQ[qt] = true
 			freq := d.tf[qt]
 			if freq <= 0 {
 				continue

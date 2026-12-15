@@ -79,7 +79,12 @@ type VerifyConfig struct {
 	SQLDialect           string   `toml:"sql_dialect,omitempty"`           // "" | "postgres" | "mysql" | "sqlite"
 	MutateCmd            string   `toml:"mutate_cmd,omitempty"`            // Optional custom test runner command for --mutate
 	ProtectLinterConfigs *bool    `toml:"protect_linter_configs,omitempty"` // default true: diff-aware anti-tampering on linter/CI configs
-	ProtectedConfigs     []string `toml:"protected_configs,omitempty"`     // optional additional repo-relative linter/CI config globs to protect
+	ProtectedConfigs     []string `toml:"protected_configs,omitempty"`      // optional additional repo-relative linter/CI config globs to protect
+	MaxBehavioralLOC     int      `toml:"max_behavioral_loc,omitempty"`     // 0 => default 600 (Advisory); >0 => explicit threshold (Blocker on StagePR+); <0 => disabled
+	MaxDomainsPerPR      int      `toml:"max_domains_per_pr,omitempty"`     // 0 => default 4 (Advisory); >0 => custom threshold; <0 => disabled
+	MaxWaiversPerPR      *int     `toml:"max_waivers_per_pr,omitempty"`     // nil => default 5; 0 => disabled; <0 => invalid
+	Packs                []string `toml:"packs,omitempty"`                  // Opt-in anti-slop packs: ui-slop | copy-slop | code-slop-strict (Seam S1 / Spec 12)
+	DesignSystemPath     string   `toml:"design_system_path,omitempty"`     // Optional repo-relative DESIGN.md path (Seam S1 / Spec 12)
 }
 
 type ViewConfig struct {
@@ -94,10 +99,13 @@ type AnalyticsConfig struct {
 }
 
 type HooksConfig struct {
-	Profile       string `toml:"profile,omitempty"`         // minimal | standard | full (default minimal for loup init)
-	AutoWrap      bool   `toml:"auto_wrap"`                 // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
-	AutoWrapAllow bool   `toml:"auto_wrap_allow,omitempty"` // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
-	JITContext    bool   `toml:"jit_context"`               // Silent-by-default PreToolUse additionalContext injection when KB notes/rules match
+	Profile          string `toml:"profile,omitempty"`            // minimal | standard | full (default minimal for loup init)
+	AutoWrap         bool   `toml:"auto_wrap"`                    // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
+	AutoWrapAllow    bool   `toml:"auto_wrap_allow,omitempty"`    // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
+	JITContext       bool   `toml:"jit_context"`                  // Explicit-only PreToolUse additionalContext injection when KB notes/rules/invariants match
+	JITHeuristics    bool   `toml:"jit_heuristics,omitempty"`     // Opt-in (default false): emit [hub]/[health]/[co-change] heuristic hints in PreToolUse
+	StopTimeoutMs    int    `toml:"stop_timeout_ms,omitempty"`    // Fail-open budget for warm Stop hook (0 => 150ms, max 5000ms)
+	JITDesignCapsule *bool  `toml:"jit_design_capsule,omitempty"` // Seam S1 / Spec 12: default true on UI files when repo has semantic design tokens
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.
@@ -264,6 +272,65 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("invalid verify.blockers %q (expected default | strict)", c.Verify.Blockers)
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Verify.SQLDialect)) {
+	case "", "postgres", "mysql", "sqlite":
+	default:
+		return fmt.Errorf("invalid verify.sql_dialect %q (expected postgres | mysql | sqlite)", c.Verify.SQLDialect)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Hooks.Profile)) {
+	case "", "minimal", "standard", "full":
+	default:
+		return fmt.Errorf("invalid hooks.profile %q (expected minimal | standard | full)", c.Hooks.Profile)
+	}
+	if c.Hooks.StopTimeoutMs < 0 || c.Hooks.StopTimeoutMs > 5000 {
+		return fmt.Errorf("hooks.stop_timeout_ms must be in [0, 5000], got %d", c.Hooks.StopTimeoutMs)
+	}
+	if c.Verify.MaxWaiversPerPR != nil && *c.Verify.MaxWaiversPerPR < 0 {
+		return fmt.Errorf("verify.max_waivers_per_pr must be >= 0, got %d", *c.Verify.MaxWaiversPerPR)
+	}
+	for _, pk := range c.Verify.Packs {
+		switch strings.ToLower(strings.TrimSpace(pk)) {
+		case "ui-slop", "copy-slop", "code-slop-strict":
+		default:
+			return fmt.Errorf("invalid verify.packs entry %q (expected ui-slop | copy-slop | code-slop-strict)", pk)
+		}
+	}
+	if err := validateRepoRelDir("verify.design_system_path", c.Verify.DesignSystemPath); err != nil {
+		return err
+	}
+	seenAdapters := make(map[string]bool, len(c.Adapters))
+	for i, ad := range c.Adapters {
+		name := strings.TrimSpace(ad.Name)
+		if name == "" {
+			return fmt.Errorf("adapters[%d].name is required", i)
+		}
+		lowName := strings.ToLower(name)
+		if seenAdapters[lowName] {
+			return fmt.Errorf("duplicate adapter name %q", name)
+		}
+		seenAdapters[lowName] = true
+		switch strings.ToLower(strings.TrimSpace(ad.Format)) {
+		case "", "auto", "sarif", "gitleaks", "trufflehog", "squawk", "oasdiff", "biome", "ast-grep", "trivy":
+		default:
+			return fmt.Errorf("adapters[%d] (%s): invalid format %q", i, name, ad.Format)
+		}
+		if len(ad.Command) == 0 || strings.TrimSpace(ad.Command[0]) == "" {
+			return fmt.Errorf("adapters[%d] (%s): command must be non-empty", i, name)
+		}
+		switch strings.ToLower(strings.TrimSpace(ad.FilesArg)) {
+		case "", "append":
+		default:
+			return fmt.Errorf("adapters[%d] (%s): invalid files_arg %q (expected \"\" | append)", i, name, ad.FilesArg)
+		}
+		switch strings.ToLower(strings.TrimSpace(ad.Domain)) {
+		case "", "secret", "sql", "openapi", "sast", "lint":
+		default:
+			return fmt.Errorf("adapters[%d] (%s): invalid domain %q (expected secret | sql | openapi | sast | lint)", i, name, ad.Domain)
+		}
+		if ad.TimeoutSec < 0 || ad.TimeoutSec > 300 {
+			return fmt.Errorf("adapters[%d] (%s): timeout_sec must be in [0, 300], got %d", i, name, ad.TimeoutSec)
+		}
+	}
 	if err := validateRepoRelDir("verify.baseline_path", c.Verify.BaselinePath); err != nil {
 		return err
 	}
@@ -340,9 +407,12 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 			Enabled *bool `toml:"enabled"`
 		} `toml:"analytics"`
 		Hooks struct {
-			Profile    string `toml:"profile"`
-			AutoWrap   *bool  `toml:"auto_wrap"`
-			JITContext *bool  `toml:"jit_context"`
+			Profile          string `toml:"profile"`
+			AutoWrap         *bool  `toml:"auto_wrap"`
+			JITContext       *bool  `toml:"jit_context"`
+			JITHeuristics    *bool  `toml:"jit_heuristics"`
+			StopTimeoutMs    int    `toml:"stop_timeout_ms"`
+			JITDesignCapsule *bool  `toml:"jit_design_capsule"`
 		} `toml:"hooks"`
 		Search  SearchConfig          `toml:"search"`
 		Domains map[string]DomainMeta `toml:"domains"`
@@ -354,10 +424,10 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 		cfg.Docs.OutputMode = local.Docs.OutputMode
 	}
 	if local.View.MaxNodes > 0 {
-		cfg.View.MaxNodes = local.View.MaxNodes
+		cfg.View.MaxNodes = min(50, max(3, local.View.MaxNodes))
 	}
 	if local.View.MaxEdges > 0 {
-		cfg.View.MaxEdges = local.View.MaxEdges
+		cfg.View.MaxEdges = min(150, max(3, local.View.MaxEdges))
 	}
 	if local.Analytics.Enabled != nil {
 		cfg.Analytics.Enabled = *local.Analytics.Enabled
@@ -370,6 +440,16 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	}
 	if local.Hooks.JITContext != nil {
 		cfg.Hooks.JITContext = *local.Hooks.JITContext
+	}
+	if local.Hooks.JITHeuristics != nil {
+		cfg.Hooks.JITHeuristics = *local.Hooks.JITHeuristics
+	}
+	if local.Hooks.StopTimeoutMs > 0 {
+		cfg.Hooks.StopTimeoutMs = min(5000, max(50, local.Hooks.StopTimeoutMs))
+	}
+	if local.Hooks.JITDesignCapsule != nil {
+		v := *local.Hooks.JITDesignCapsule
+		cfg.Hooks.JITDesignCapsule = &v
 	}
 	if !cfg.Offline {
 		if cfg.Search.EmbedURL == "" && strings.TrimSpace(local.Search.EmbedURL) != "" {

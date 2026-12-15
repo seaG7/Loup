@@ -51,7 +51,7 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 	}
 	cmd := exec.CommandContext(ctx, "git",
 		"-c", "core.quotepath=false",
-		"log", "--use-mailmap", "--since=180.days", "--first-parent", "-M40%", "-n800",
+		"log", "--use-mailmap", "--since=180.days", "--first-parent", "-m", "-M40%", "-n800",
 		"--name-status", "--format=LOUP_KN\x1f%at\x1f%aN",
 	)
 	cmd.Dir = repoRoot

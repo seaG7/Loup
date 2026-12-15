@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaG7/Loup/internal/config"
@@ -166,7 +168,7 @@ func validateAdapterSpec(spec config.AdapterSpec, repoTop string) (string, error
 
 // runTrustedAdapters executes BaseRef-declared [[adapters]] ONLY when explicitly opted-in (`--adapters` or `LOUP_ALLOW_ADAPTERS=1`).
 // Runs tamper pre-checks BEFORE spawning any external binary and applies crash-safe Supersedes!
-func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, allowAdapters bool) ([]model.Finding, map[string]bool) {
+func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, allowAdapters bool) ([]model.Finding, map[string][]string) {
 	if !allowAdapters && os.Getenv("LOUP_ALLOW_ADAPTERS") != "1" {
 		return nil, nil
 	}
@@ -188,141 +190,192 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 		}}, nil
 	}
 
+	type adapterRunResult struct {
+		name       string
+		ran        bool
+		findings   []model.Finding
+		supersedes []string
+		scope      []string
+	}
+	results := make([]adapterRunResult, len(trustedCfg.Adapters))
+	workers := min(4, max(1, runtime.NumCPU()))
+	if len(trustedCfg.Adapters) < workers {
+		workers = len(trustedCfg.Adapters)
+	}
+	jobs := make(chan int, len(trustedCfg.Adapters))
+	for i := range trustedCfg.Adapters {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				spec := trustedCfg.Adapters[idx]
+				res := executeSingleTrustedAdapter(ctx, repo, spec, changes)
+				results[idx] = res
+			}
+		}()
+	}
+	wg.Wait()
+
 	var allFindings []model.Finding
-	superseded := make(map[string]bool)
-
-	for _, spec := range trustedCfg.Adapters {
-		name := cmp.Or(strings.TrimSpace(spec.Name), "adapter")
-		matchedFiles := filterAdapterChangedFiles(changes, spec.Scope)
-		if len(spec.Scope) > 0 && len(matchedFiles) == 0 {
-			continue
-		}
-
-		resolvedBin, vErr := validateAdapterSpec(spec, repo.TopLevel)
-		if vErr != nil {
-			if errors.Is(vErr, exec.ErrNotFound) {
-				if spec.Optional {
-					allFindings = append(allFindings, model.Finding{
-						RuleID:       "ADAPTER_SKIPPED",
-						Category:     "tool:" + name,
-						Severity:     model.SevAdvisory,
-						AdvisoryOnly: true,
-						External:     true,
-						File:         "loup.toml",
-						Line:         1,
-						Message:      fmt.Sprintf("Optional adapter %q skipped (binary %q not found on PATH); built-in backstops remain active", name, spec.Command[0]),
-					})
-				} else {
-					allFindings = append(allFindings, model.Finding{
-						RuleID:   "ADAPTER_EXECUTION_FAILED",
-						Category: "tool:" + name,
-						Severity: model.SevBlocker,
-						External: true,
-						File:     "loup.toml",
-						Line:     1,
-						Message:  fmt.Sprintf("Required adapter %q binary %q not found on PATH", name, spec.Command[0]),
-					})
-				}
-			} else {
-				allFindings = append(allFindings, model.Finding{
-					RuleID:      "ADAPTER_EXECUTION_FAILED",
-					Category:    "agent-sec",
-					Severity:    model.SevBlocker,
-					HardBlocker: true,
-					External:    true,
-					File:        "loup.toml",
-					Line:        1,
-					Message:     vErr.Error(),
-				})
-			}
-			continue
-		}
-
-		var tmpDir, tmpFile string
-		useTmp := false
-		rawArgs := make([]string, 0, len(spec.Command)+len(matchedFiles)+1)
-		for _, a := range spec.Command[1:] {
-			if strings.Contains(a, "{tmp}") {
-				if !useTmp {
-					d, mErr := os.MkdirTemp("", "loup-adapter-*")
-					if mErr != nil {
-						allFindings = append(allFindings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("create temp dir: %v", mErr)))
-						useTmp = false
-						rawArgs = nil
-						break
-					}
-					tmpDir = d
-					tmpFile = filepath.Join(d, "out.json")
-					useTmp = true
-				}
-				a = strings.ReplaceAll(a, "{tmp}", tmpFile)
-			}
-			rawArgs = append(rawArgs, a)
-		}
-		if tmpDir != "" {
-			defer os.RemoveAll(tmpDir)
-		}
-		if rawArgs == nil && len(spec.Command) > 1 {
-			continue
-		}
-
-		if strings.EqualFold(strings.TrimSpace(spec.FilesArg), "append") && len(matchedFiles) > 0 {
-			rawArgs = append(rawArgs, "--")
-			for _, f := range matchedFiles {
-				if strings.HasPrefix(f, "-") {
-					f = "./" + f
-				}
-				rawArgs = append(rawArgs, f)
-			}
-		}
-
-		timeoutSec := cmp.Or(spec.TimeoutSec, 30)
-		timeoutSec = min(max(timeoutSec, 1), 300)
-		stdout, exitCode, runErr := runCommandWithTreeKill(ctx, time.Duration(timeoutSec)*time.Second, repo.TopLevel, resolvedBin, rawArgs, maxIngestBytes)
-		if runErr != nil {
-			allFindings = append(allFindings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("adapter %q execution failed: %v", name, runErr)))
-			continue
-		}
-
-		payload := stdout
-		if useTmp {
-			if raw, rErr := readCappedFile(tmpFile, maxIngestBytes); rErr == nil {
-				payload = raw
-			} else if exitCode != 0 {
-				allFindings = append(allFindings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("adapter %q exited %d without writing output: %v", name, exitCode, rErr)))
-				continue
-			} else {
-				payload = nil
-			}
-		}
-		// Exit codes 0 (clean) and 1 (findings present) are standard; exit code >1 is accepted ONLY if structured payload parses cleanly!
-		parsed, pErr := digest.DetectAndParseExternal(cmp.Or(spec.Format, "auto"), payload, repo.TopLevel)
-		if pErr != nil || (exitCode > 1 && len(parsed) == 0 && len(payload) > 0) {
-			msg := fmt.Sprintf("adapter %q exited %d with unparseable output", name, exitCode)
-			if pErr != nil {
-				msg = fmt.Sprintf("adapter %q parse error (exit %d): %v", name, exitCode, pErr)
-			}
-			allFindings = append(allFindings, adapterFailFinding(name, spec.Optional, msg))
-			continue
-		}
-
-		// Adapter ran & parsed cleanly -> safe to honor Supersedes + Domain + PromoteWarnings!
-		for i := range parsed {
-			if spec.Domain != "" {
-				parsed[i].DedupDomain = strings.ToLower(strings.TrimSpace(spec.Domain))
-			}
-			if spec.PromoteWarnings && parsed[i].Severity == model.SevAdvisory {
-				parsed[i].AdvisoryOnly = false
-			}
-		}
-		allFindings = append(allFindings, parsed...)
-		for _, r := range spec.Supersedes {
+	superseded := make(map[string][]string)
+	for _, res := range results {
+		allFindings = append(allFindings, res.findings...)
+		for _, r := range res.supersedes {
 			if t := strings.ToUpper(strings.TrimSpace(r)); t != "" {
-				superseded[t] = true
+				if existing, ok := superseded[t]; ok && len(existing) == 0 {
+					continue // already repo-wide superseded
+				}
+				if len(res.scope) == 0 {
+					superseded[t] = nil // repo-wide
+				} else {
+					superseded[t] = append(superseded[t], res.scope...)
+				}
 			}
 		}
 	}
 	return allFindings, superseded
+}
+
+func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec config.AdapterSpec, changes []gitrepo.FileChange) struct {
+	name       string
+	ran        bool
+	findings   []model.Finding
+	supersedes []string
+	scope      []string
+} {
+	var out struct {
+		name       string
+		ran        bool
+		findings   []model.Finding
+		supersedes []string
+		scope      []string
+	}
+	name := cmp.Or(strings.TrimSpace(spec.Name), "adapter")
+	out.name = name
+	out.scope = spec.Scope
+	matchedFiles := filterAdapterChangedFiles(changes, spec.Scope)
+	if len(spec.Scope) > 0 && len(matchedFiles) == 0 {
+		return out
+	}
+
+	resolvedBin, vErr := validateAdapterSpec(spec, repo.TopLevel)
+	if vErr != nil {
+		if errors.Is(vErr, exec.ErrNotFound) {
+			if spec.Optional {
+				out.findings = append(out.findings, model.Finding{
+					RuleID:       "ADAPTER_SKIPPED",
+					Category:     "tool:" + name,
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
+					External:     true,
+					File:         "loup.toml",
+					Line:         1,
+					Message:      fmt.Sprintf("Optional adapter %q skipped (binary %q not found on PATH); built-in backstops remain active", name, spec.Command[0]),
+				})
+			} else {
+				out.findings = append(out.findings, model.Finding{
+					RuleID:   "ADAPTER_EXECUTION_FAILED",
+					Category: "tool:" + name,
+					Severity: model.SevBlocker,
+					External: true,
+					File:     "loup.toml",
+					Line:     1,
+					Message:  fmt.Sprintf("Required adapter %q binary %q not found on PATH", name, spec.Command[0]),
+				})
+			}
+		} else {
+			out.findings = append(out.findings, model.Finding{
+				RuleID:      "ADAPTER_EXECUTION_FAILED",
+				Category:    "agent-sec",
+				Severity:    model.SevBlocker,
+				HardBlocker: true,
+				External:    true,
+				File:        "loup.toml",
+				Line:        1,
+				Message:     vErr.Error(),
+			})
+		}
+		return out
+	}
+
+	var tmpDir, tmpFile string
+	useTmp := false
+	rawArgs := make([]string, 0, len(spec.Command)+len(matchedFiles)+1)
+	for _, a := range spec.Command[1:] {
+		if strings.Contains(a, "{tmp}") {
+			if !useTmp {
+				d, mErr := os.MkdirTemp("", "loup-adapter-*")
+				if mErr != nil {
+					out.findings = append(out.findings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("create temp dir: %v", mErr)))
+					return out
+				}
+				tmpDir = d
+				tmpFile = filepath.Join(d, "out.json")
+				useTmp = true
+				defer os.RemoveAll(tmpDir)
+			}
+			a = strings.ReplaceAll(a, "{tmp}", tmpFile)
+		}
+		rawArgs = append(rawArgs, a)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(spec.FilesArg), "append") && len(matchedFiles) > 0 {
+		rawArgs = append(rawArgs, "--")
+		for _, f := range matchedFiles {
+			if strings.HasPrefix(f, "-") {
+				f = "./" + f
+			}
+			rawArgs = append(rawArgs, f)
+		}
+	}
+
+	timeoutSec := cmp.Or(spec.TimeoutSec, 30)
+	timeoutSec = min(max(timeoutSec, 1), 300)
+	stdout, exitCode, runErr := runCommandWithTreeKill(ctx, time.Duration(timeoutSec)*time.Second, repo.TopLevel, resolvedBin, rawArgs, maxIngestBytes)
+	if runErr != nil {
+		out.findings = append(out.findings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("adapter %q execution failed: %v", name, runErr)))
+		return out
+	}
+
+	payload := stdout
+	if useTmp {
+		if raw, rErr := readCappedFile(tmpFile, maxIngestBytes); rErr == nil {
+			payload = raw
+		} else if exitCode != 0 {
+			out.findings = append(out.findings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("adapter %q exited %d without writing output: %v", name, exitCode, rErr)))
+			return out
+		} else {
+			payload = nil
+		}
+	}
+	parsed, pErr := digest.DetectAndParseExternal(cmp.Or(spec.Format, "auto"), payload, repo.TopLevel)
+	if pErr != nil || (exitCode > 1 && len(parsed) == 0 && len(payload) > 0) {
+		msg := fmt.Sprintf("adapter %q exited %d with unparseable output", name, exitCode)
+		if pErr != nil {
+			msg = fmt.Sprintf("adapter %q parse error (exit %d): %v", name, exitCode, pErr)
+		}
+		out.findings = append(out.findings, adapterFailFinding(name, spec.Optional, msg))
+		return out
+	}
+
+	out.ran = true
+	for i := range parsed {
+		if spec.Domain != "" {
+			parsed[i].DedupDomain = strings.ToLower(strings.TrimSpace(spec.Domain))
+		}
+		if spec.PromoteWarnings && parsed[i].Severity == model.SevAdvisory {
+			parsed[i].AdvisoryOnly = false
+		}
+	}
+	out.findings = append(out.findings, parsed...)
+	out.supersedes = spec.Supersedes
+	return out
 }
 
 func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string) []model.Finding {

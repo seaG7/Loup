@@ -73,7 +73,17 @@ func cmdStats(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", lErr)
 			return model.ExitRuntimeError
 		}
-		fmt.Print(analytics.FormatGainCLI(events))
+		switch *format {
+		case "json":
+			if err := writeJSON(analytics.BuildGainSummary(events)); err != nil {
+				fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", err)
+				return model.ExitRuntimeError
+			}
+		case "markdown":
+			fmt.Print(analytics.FormatGainMarkdown(events))
+		default:
+			fmt.Print(analytics.FormatGainCLI(events))
+		}
 		return model.ExitOK
 	}
 	fullRep, files, g, workingFiles := buildFullAnalyticsReport(ctx, repo, *days)
@@ -231,46 +241,6 @@ func cmdTune(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-func cmdTuneRule(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup tune rule <test|backtest [--last N]>")
-		return model.ExitRuntimeError
-	}
-	switch args[0] {
-	case "test":
-		return cmdRule(ctx, []string{"test"})
-	case "backtest":
-		fs := flag.NewFlagSet("backtest", flag.ContinueOnError)
-		lastN := fs.Int("last", 50, "Number of first-parent commits to replay")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
-		}
-		repo, _, err := openRepoAndConfig(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup tune rule backtest: %v\n", err)
-			return model.ExitRuntimeError
-		}
-		specs, err := rules.LoadDir(repo.TopLevel)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup tune rule backtest: %v\n", err)
-			return model.ExitRuntimeError
-		}
-		_, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-		results, err := tune.BacktestRules(ctx, repo, g, specs, *lastN)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup tune rule backtest: %v\n", err)
-			return model.ExitRuntimeError
-		}
-		for _, res := range results {
-			fmt.Printf("  %-32s hits=%d/%d commits\n", res.RuleID, res.Hits, res.CommitsChecked)
-		}
-		return model.ExitOK
-	default:
-		fmt.Fprintln(os.Stderr, "usage: loup tune rule <test|backtest [--last N]>")
-		return model.ExitRuntimeError
-	}
-}
-
 func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
 	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	activeRules, rErr := rules.LoadDir(repo.TopLevel)
@@ -296,8 +266,8 @@ func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int)
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: load runs.jsonl: %v\n", lErr)
 	}
 	runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
-	hotspots := analytics.ComputeHotspots(ctx, repo.TopLevel, files)
-	knowledge := analytics.ComputeKnowledgeDistribution(ctx, repo.TopLevel, hotspots)
+	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
+	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 
 	rep := &analytics.FullReport{
 		RepoName:  filepath.Base(repo.TopLevel),
@@ -389,9 +359,11 @@ func cmdInit(ctx context.Context, args []string) int {
 	ciType := fs.String("ci", "auto", "CI template: auto | github | gitlab | none")
 	hooksMode := fs.String("hooks", "auto", "Install native AI hooks: auto | all | none")
 	fullHooks := fs.Bool("full-hooks", false, "Install full 6-event hook profile instead of minimal fast profile (PreToolUse+Stop)")
-	installSkill := fs.Bool("skill", false, "Install concise (<250 tok) trigger-scoped Agent Skill (auto-enabled when .claude/.cursor detected)")
+	installSkill := fs.Bool("skill", false, "Install concise (<220 tok) conditional Agent Skill (auto-enabled when .claude/.cursor detected)")
 	installMCP := fs.Bool("mcp", false, "Merge read-only 6-tool `loup mcp` server into .mcp.json")
-	noDocs := fs.Bool("no-docs", false, "Skip initial living-docs generation (`loup docs update`)")
+	withDocs := fs.Bool("with-docs", false, "Opt-in: generate human-facing living docs (`loup docs update`)")
+	writeAgents := fs.Bool("write-agents", false, "Opt-in: create AGENTS.md pointer file if absent (default: only patch existing AGENTS.md/CLAUDE.md)")
+	noDocs := fs.Bool("no-docs", false, "Deprecated no-op alias (init skips auto-generated docs by default)")
 	uninstall := fs.Bool("uninstall", false, "Remove Loup CI/setup artifacts")
 	purge := fs.Bool("purge", false, "With --uninstall, also remove loup.toml, .loup/, docs/loup/, and local runs")
 	if err := fs.Parse(args); err != nil {
@@ -410,6 +382,11 @@ func cmdInit(ctx context.Context, args []string) int {
 			localExplicit = true
 		}
 	})
+	// Reject contradictory --local + team-only flags instead of silently ignoring them!
+	if localExplicit && (*teamMode || ciExplicit || skillExplicit || *installMCP) {
+		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team, --ci, --skill, or --mcp (use --team for tracked repo setup)")
+		return model.ExitRuntimeError
+	}
 	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`, `--skill`, `--mcp`) are given!
 	if !localExplicit && !*teamMode && !ciExplicit && !skillExplicit && !*installMCP && !*uninstall {
 		*localOnly = true
@@ -463,9 +440,13 @@ func cmdInit(ctx context.Context, args []string) int {
 	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	profile := verify.DetectProfile(repo.TopLevel, files, cfg)
 	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
+	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile)), "minimal")
+	if *fullHooks {
+		hookProf = "full"
+	}
 
 	if *localOnly {
-		localFiles, lErr := setup.InitLocal(repo.CacheDir(), *dryRun)
+		localFiles, lErr := setup.InitLocalWithProfile(repo.CacheDir(), hookProf, *dryRun)
 		if lErr != nil {
 			fmt.Fprintf(os.Stderr, "loup init --local: %v\n", lErr)
 			return model.ExitRuntimeError
@@ -473,17 +454,18 @@ func cmdInit(ctx context.Context, args []string) int {
 		var installed []string
 		var skipped []hooks.SkippedHook
 		installed = append(installed, localFiles...)
-		hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile)), "minimal")
-		if *fullHooks {
-			hookProf = "full"
-		}
 		if hMode != "none" {
-			agents := setup.DetectAgentDirs(repo.TopLevel)
-			if len(agents) == 0 {
-				agents = setup.DetectGlobalAgents()
-			}
-			if len(agents) == 0 {
-				agents = []string{"claude"}
+			var agents []string
+			if hMode == "all" {
+				agents = []string{"claude", "codex", "cursor", "opencode"}
+			} else {
+				agents = setup.DetectAgentDirs(repo.TopLevel)
+				if len(agents) == 0 {
+					agents = setup.DetectGlobalAgents()
+				}
+				if len(agents) == 0 {
+					agents = []string{"claude"}
+				}
 			}
 			for _, ag := range agents {
 				if res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "local", hookProf, *dryRun); hErr == nil && res != nil {
@@ -492,7 +474,7 @@ func cmdInit(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		if !*dryRun && !*noDocs {
+		if !*dryRun && *withDocs && !*noDocs {
 			co := gitrepo.LoadCodeowners(repo.TopLevel)
 			mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
 			enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
@@ -536,6 +518,8 @@ func cmdInit(ctx context.Context, args []string) int {
 		CI:                *ciType,
 		DryRun:            *dryRun,
 		SkipGitattributes: outMode != "committed" || profile == verify.ProfilePrototype,
+		HookProfile:       hookProf,
+		WriteAgents:       *writeAgents,
 	}
 	if profile == verify.ProfilePrototype {
 		initOpts.StartupTokenBudget = 400
@@ -561,16 +545,16 @@ func cmdInit(ctx context.Context, args []string) int {
 	if *dryRun {
 		switch hMode {
 		case "all":
-			if res, hErr := hooks.Install(repo.TopLevel, "all", true); hErr == nil {
+			if res, hErr := hooks.InstallWithProfile(repo.TopLevel, "all", "repo", hookProf, true); hErr == nil {
 				for _, f := range res.Files {
-					fmt.Printf("  - %s (hook)\n", f)
+					fmt.Printf("  - %s (hook:%s)\n", f, hookProf)
 				}
 			}
 		case "auto", "":
 			for _, ag := range detectedAgents {
-				if res, hErr := hooks.Install(repo.TopLevel, ag, true); hErr == nil {
+				if res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "repo", hookProf, true); hErr == nil {
 					for _, f := range res.Files {
-						fmt.Printf("  - %s (hook)\n", f)
+						fmt.Printf("  - %s (hook:%s)\n", f, hookProf)
 					}
 				}
 			}
@@ -599,17 +583,17 @@ func cmdInit(ctx context.Context, args []string) int {
 	var installedHooks []string
 	switch hMode {
 	case "all":
-		res, hErr := hooks.Install(repo.TopLevel, "all", false)
+		res, hErr := hooks.InstallWithProfile(repo.TopLevel, "all", "repo", hookProf, false)
 		if hErr != nil {
 			fmt.Fprintf(os.Stderr, "loup init: warning: failed to install hooks: %v\n", hErr)
 		} else if len(res.Files) > 0 {
 			installedHooks = append(installedHooks, res.Files...)
-			fmt.Printf("loup init: installed native hooks (%s)\n", strings.Join(res.Files, ", "))
+			fmt.Printf("loup init: installed native hooks (%s; profile=%s)\n", strings.Join(res.Files, ", "), hookProf)
 		}
 	case "auto", "":
 		if len(detectedAgents) > 0 {
 			for _, ag := range detectedAgents {
-				res, hErr := hooks.Install(repo.TopLevel, ag, false)
+				res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "repo", hookProf, false)
 				if hErr != nil {
 					fmt.Fprintf(os.Stderr, "loup init: warning: failed to install %s hook: %v\n", ag, hErr)
 					continue
@@ -617,7 +601,7 @@ func cmdInit(ctx context.Context, args []string) int {
 				installedHooks = append(installedHooks, res.Files...)
 			}
 			if len(installedHooks) > 0 {
-				fmt.Printf("loup init: auto-installed native hooks (%s)\n", strings.Join(installedHooks, ", "))
+				fmt.Printf("loup init: auto-installed native hooks (%s; profile=%s)\n", strings.Join(installedHooks, ", "), hookProf)
 			}
 		}
 	}
@@ -645,8 +629,8 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 	}
 
-	// Fast Day-0 docs generation reusing already-indexed files/graph (skips cold 90d survival git-log!).
-	if !*noDocs {
+	// Human-facing docs are strictly opt-in (--with-docs) so init never adds AI doc bloat!
+	if *withDocs && !*noDocs {
 		if reloaded, cErr := config.Load(repo.TopLevel); cErr == nil {
 			cfg = reloaded
 		}
@@ -723,19 +707,50 @@ func printDay1Diagnostic(repoRoot string, cfg config.Config, files []*astcore.Fi
 	}
 	fmt.Printf("Day-1 Scan: %d prod/test files | oversized(>800 LOC)=%d | top hubs: %s | doctor findings=%d\n",
 		len(files), oversized, hubStr, risks)
-	if linters := detectInstalledLinters(); len(linters) > 0 {
-		fmt.Printf("Detected Linters: %s — wire into Control Plane via [[adapters]] in loup.toml or `loup check --ingest <report>`\n",
+	if linters := detectInstalledLinters(repoRoot); len(linters) > 0 {
+		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml or run `loup check --ingest <report>`\n",
 			strings.Join(linters, ", "))
+		if snippet := adapterHintSnippet(linters[0]); snippet != "" {
+			fmt.Printf("  Example: %s\n", snippet)
+		}
 	}
 }
 
-func detectInstalledLinters() []string {
-	candidates := []string{"gitleaks", "squawk", "oasdiff", "golangci-lint", "ruff", "biome", "opengrep", "trivy"}
+func detectInstalledLinters(repoRoot string) []string {
+	candidates := []struct {
+		bin     string
+		cfgFile string
+	}{
+		{"gitleaks", ".gitleaks.toml"},
+		{"golangci-lint", ".golangci.yml"},
+		{"ruff", "ruff.toml"},
+		{"biome", "biome.json"},
+		{"squawk", ".squawk.toml"},
+		{"oasdiff", ""},
+		{"opengrep", ""},
+		{"trivy", ""},
+	}
 	var found []string
-	for _, bin := range candidates {
-		if _, err := exec.LookPath(bin); err == nil {
-			found = append(found, bin)
+	for _, c := range candidates {
+		_, inPath := exec.LookPath(c.bin)
+		hasCfg := c.cfgFile != "" && func() bool { _, err := os.Stat(filepath.Join(repoRoot, c.cfgFile)); return err == nil }()
+		if inPath == nil || hasCfg {
+			found = append(found, c.bin)
 		}
 	}
 	return found
+}
+
+func adapterHintSnippet(bin string) string {
+	switch bin {
+	case "gitleaks":
+		return `[[adapters]] name="gitleaks" format="gitleaks" command=["gitleaks","detect","--no-git","--report-format","json","--report-path","-"] domain="secret" supersedes=["HARDCODED_SECRET"]`
+	case "golangci-lint":
+		return `[[adapters]] name="golangci-lint" format="sarif" command=["golangci-lint","run","--output.sarif.path=stdout"] domain="lint"`
+	case "ruff":
+		return `[[adapters]] name="ruff" format="sarif" command=["ruff","check","--output-format","sarif"] files_arg="append" domain="lint"`
+	case "biome":
+		return `[[adapters]] name="biome" format="biome" command=["biome","check","--reporter=json"] files_arg="append" domain="lint"`
+	}
+	return ""
 }

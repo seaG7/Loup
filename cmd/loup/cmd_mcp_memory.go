@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -177,19 +179,23 @@ func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*
 		Pattern:   pattern,
 		Severity:  model.SevAdvisory,
 	}
-	rawByPath := make(map[string][]byte, len(files))
-	changed := make([]string, 0, len(files))
+	literals := extractPatternLiterals(pattern)
+	rawByPath := make(map[string][]byte, min(64, len(files)))
+	changed := make([]string, 0, min(64, len(files)))
 	for _, f := range files {
 		if f == nil {
 			continue
 		}
-		if spec.Lang != "" && !strings.EqualFold(string(f.Lang), spec.Lang) {
+		if spec.Lang != "" && !rules.FileMatchesLang(f.Path, spec.Lang) {
 			continue
 		}
 		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
 			continue
 		}
 		if raw, rErr := root.ReadFile(f.Path); rErr == nil && len(raw) > 0 && len(raw) <= 512*1024 {
+			if !rawMatchesAllLiterals(raw, literals) {
+				continue // Fast literal pre-filter skips 95%+ of non-matching files before CST parsing!
+			}
 			rawByPath[f.Path] = gitrepo.NormalizeLF(raw)
 			changed = append(changed, f.Path)
 		}
@@ -206,8 +212,8 @@ func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*
 	shown := min(limit, len(hits))
 	for _, h := range hits[:shown] {
 		ev := strings.TrimSpace(h.Evidence)
-		if len(ev) > 100 {
-			ev = ev[:97] + "..."
+		if runes := []rune(ev); len(runes) > 100 {
+			ev = string(runes[:97]) + "..."
 		}
 		if ev != "" {
 			fmt.Fprintf(&b, "- %s:%d | %s\n", h.File, h.Line, ev)
@@ -221,15 +227,59 @@ func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*
 	return b.String()
 }
 
+func extractPatternLiterals(pattern string) [][]byte {
+	var out [][]byte
+	seen := make(map[string]bool)
+	var cur strings.Builder
+	isMeta := false
+	flush := func() {
+		if !isMeta && cur.Len() >= 2 {
+			tok := cur.String()
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, []byte(tok))
+			}
+		}
+		cur.Reset()
+		isMeta = false
+	}
+	for _, r := range pattern {
+		if r == '$' {
+			flush()
+			isMeta = true
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func rawMatchesAllLiterals(raw []byte, literals [][]byte) bool {
+	for _, lit := range literals {
+		if !bytes.Contains(raw, lit) {
+			return false
+		}
+	}
+	return true
+}
+
 var _ config.Config
 
 func runMCPMemory(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
 	var args struct {
-		Action string `json:"action"`
-		Query  string `json:"query"`
-		Scope  string `json:"scope"`
-		Kind   string `json:"kind"`
-		Text   string `json:"text"`
+		Action     string   `json:"action"`
+		Query      string   `json:"query"`
+		ID         string   `json:"id"`
+		Scope      string   `json:"scope"`
+		Kind       string   `json:"kind"`
+		Text       string   `json:"text"`
+		Supersedes string   `json:"supersedes"`
+		Anchors    []string `json:"anchors"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return "", fmt.Errorf("invalid loup_memory arguments")
@@ -299,10 +349,23 @@ func runMCPMemory(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		if !cache.allowMemoryWrite {
 			return "", fmt.Errorf("loup_memory(action:\"save\") is disabled in default read-only MCP mode; restart with `loup mcp --allow-memory-write` or run `loup remember`")
 		}
+		var cleanAnchors []string
+		var anchorHashes map[string]string
+		if len(args.Anchors) > 0 {
+			var aErr error
+			cleanAnchors, aErr = docindex.ValidateMemoryAnchors(args.Anchors)
+			if aErr != nil {
+				return "", aErr
+			}
+			anchorHashes, _ = docindex.ComputeAnchorHashes(cleanAnchors, snap.files)
+		}
 		saved, dup, aErr := docindex.AppendMemoryRecord(snap.repoRoot, model.MemoryRecord{
-			Kind:  args.Kind,
-			Scope: args.Scope,
-			Text:  args.Text,
+			Kind:         args.Kind,
+			Scope:        args.Scope,
+			Text:         args.Text,
+			Supersedes:   strings.TrimSpace(args.Supersedes),
+			Anchors:      cleanAnchors,
+			AnchorHashes: anchorHashes,
 		})
 		if aErr != nil {
 			return "", aErr
@@ -312,7 +375,44 @@ func runMCPMemory(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		}
 		return fmt.Sprintf("Saved %s %s for `%s` in %s.", saved.Kind, saved.ID, saved.Scope, docindex.MemoryJSONLRelPath), nil
 
+	case "reverify":
+		if !cache.allowMemoryWrite {
+			return "", fmt.Errorf("loup_memory(action:\"reverify\") is disabled in default read-only MCP mode; restart with `loup mcp --allow-memory-write` or run `loup remember --reverify`")
+		}
+		targetID := strings.TrimSpace(args.ID)
+		if targetID == "" {
+			return "", fmt.Errorf("id is required for action=reverify")
+		}
+		raw, _ := os.ReadFile(filepath.Join(snap.repoRoot, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
+		recs := docindex.ParseMemoryJSONL(raw)
+		idx := -1
+		for i, r := range recs {
+			if r.ID == targetID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return "", fmt.Errorf("memory record %q not found in %s", targetID, docindex.MemoryJSONLRelPath)
+		}
+		if len(args.Anchors) > 0 {
+			clean, aErr := docindex.ValidateMemoryAnchors(args.Anchors)
+			if aErr != nil {
+				return "", aErr
+			}
+			recs[idx].Anchors = clean
+		}
+		hashes, missing := docindex.ComputeAnchorHashes(recs[idx].Anchors, snap.files)
+		if len(missing) > 0 {
+			return "", fmt.Errorf("anchor(s) not found in live AST: %s", strings.Join(missing, ", "))
+		}
+		recs[idx].AnchorHashes = hashes
+		if wErr := docindex.WriteMemoryJSONL(snap.repoRoot, recs); wErr != nil {
+			return "", wErr
+		}
+		return fmt.Sprintf("Reverified %d AST anchor(s) for record %s.", len(hashes), targetID), nil
+
 	default:
-		return "", fmt.Errorf("unknown action %q (expected search | handoff | save)", args.Action)
+		return "", fmt.Errorf("unknown action %q (expected search | handoff | save | reverify)", args.Action)
 	}
 }

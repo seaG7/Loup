@@ -2,6 +2,7 @@ package verify
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,8 +21,9 @@ type ExecutionStage string
 
 const (
 	StageLocal      ExecutionStage = "local"       // Hook inner-loop (fast, <500ms, low friction)
+	StageDraftPR    ExecutionStage = "draft_pr"    // Draft/WIP PRs (Core Integrity enforces; workflow/hygiene stays Advisory)
 	StagePR         ExecutionStage = "pr"          // Manual `loup check` & CI PRs (risk-tiered balanced)
-	StageMergeQueue ExecutionStage = "merge_queue" // merge_group / push to default_branch (strict)
+	StageMergeQueue ExecutionStage = "merge_queue" // merge_group / GitLab merge_train / push to default_branch (strict)
 	StageRelease    ExecutionStage = "release"     // refs/tags/* or --stage release (strict + waiver audit)
 )
 
@@ -94,6 +96,8 @@ func DetectStage(opts Options) ExecutionStage {
 	switch strings.ToLower(strings.TrimSpace(opts.Stage)) {
 	case string(StageLocal):
 		return StageLocal
+	case string(StageDraftPR):
+		return StageDraftPR
 	case string(StagePR):
 		return StagePR
 	case string(StageMergeQueue):
@@ -102,24 +106,80 @@ func DetectStage(opts Options) ExecutionStage {
 		return StageRelease
 	}
 	if opts.CI {
-		ref := strings.TrimSpace(os.Getenv("GITHUB_REF"))
-		if strings.HasPrefix(ref, "refs/tags/") || os.Getenv("CI_COMMIT_TAG") != "" {
+		// Strict precedence: Release -> MergeQueue -> DraftPR -> PR (never let draft env vars downgrade Release/MergeQueue!)
+		ghRef := strings.TrimSpace(os.Getenv("GITHUB_REF"))
+		azRef := strings.TrimSpace(os.Getenv("BUILD_SOURCEBRANCH"))
+		if strings.HasPrefix(ghRef, "refs/tags/") ||
+			os.Getenv("CI_COMMIT_TAG") != "" ||
+			os.Getenv("BITBUCKET_TAG") != "" ||
+			strings.HasPrefix(azRef, "refs/tags/") {
 			return StageRelease
 		}
-		ev := strings.ToLower(strings.TrimSpace(os.Getenv("GITHUB_EVENT_NAME")))
-		if ev == "merge_group" {
+
+		defBranch := strings.TrimSpace(opts.Config.Git.DefaultBranch)
+		isDefaultBranch := func(branch string) bool {
+			if branch == "" {
+				return false
+			}
+			return branch == "main" || branch == "master" || strings.HasPrefix(branch, "release/") ||
+				(defBranch != "" && defBranch != "auto" && branch == defBranch)
+		}
+
+		ghEv := strings.ToLower(strings.TrimSpace(os.Getenv("GITHUB_EVENT_NAME")))
+		if ghEv == "merge_group" || strings.EqualFold(strings.TrimSpace(os.Getenv("CI_MERGE_REQUEST_EVENT_TYPE")), "merge_train") {
 			return StageMergeQueue
 		}
-		if ev == "push" {
-			branch := strings.TrimPrefix(ref, "refs/heads/")
-			defBranch := strings.TrimSpace(opts.Config.Git.DefaultBranch)
-			if branch == "main" || branch == "master" || strings.HasPrefix(branch, "release/") || (defBranch != "" && defBranch != "auto" && branch == defBranch) {
+		if ghEv == "push" && isDefaultBranch(strings.TrimPrefix(ghRef, "refs/heads/")) {
+			return StageMergeQueue
+		}
+		if os.Getenv("CI_MERGE_REQUEST_IID") == "" && os.Getenv("CI_COMMIT_BRANCH") != "" {
+			glDef := strings.TrimSpace(os.Getenv("CI_DEFAULT_BRANCH"))
+			glBr := strings.TrimSpace(os.Getenv("CI_COMMIT_BRANCH"))
+			if isDefaultBranch(glBr) || (glDef != "" && glBr == glDef) {
 				return StageMergeQueue
 			}
+		}
+		if os.Getenv("BITBUCKET_PR_ID") == "" && isDefaultBranch(strings.TrimSpace(os.Getenv("BITBUCKET_BRANCH"))) {
+			return StageMergeQueue
+		}
+		if os.Getenv("BUILD_REASON") != "PullRequest" && strings.HasPrefix(azRef, "refs/heads/") &&
+			isDefaultBranch(strings.TrimPrefix(azRef, "refs/heads/")) {
+			return StageMergeQueue
+		}
+
+		if isDraftPREnv() {
+			return StageDraftPR
 		}
 		return StagePR
 	}
 	return StagePR
+}
+
+func isDraftPREnv() bool {
+	if v := strings.TrimSpace(os.Getenv("LOUP_PR_DRAFT")); v == "1" || strings.EqualFold(v, "true") {
+		return true
+	}
+	if title := strings.TrimSpace(os.Getenv("CI_MERGE_REQUEST_TITLE")); title != "" {
+		low := strings.ToLower(title)
+		if strings.HasPrefix(low, "draft:") || strings.HasPrefix(low, "wip:") || strings.HasPrefix(low, "[wip]") {
+			return true
+		}
+	}
+	if evPath := strings.TrimSpace(os.Getenv("GITHUB_EVENT_PATH")); evPath != "" {
+		if info, err := os.Stat(evPath); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= 256*1024 {
+			if raw, rErr := os.ReadFile(evPath); rErr == nil {
+				var payload struct {
+					PullRequest struct {
+						Draft bool `json:"draft"`
+					} `json:"pull_request"`
+				}
+				if json.Unmarshal(raw, &payload) == nil && payload.PullRequest.Draft {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // effectiveVerifyMode resolves `verify.mode` while honoring legacy `verify.blockers = "strict"`.
@@ -165,7 +225,9 @@ func isWorkflowHygieneBlocker(ruleID string) bool {
 		"KB_BROKEN_PATH_LINK", "KB_BROKEN_SYMBOL_LINK", "KB_BROKEN_WIKILINK", "KB_YAML_PARSE_ERROR",
 		"CIRCULAR_DEP_INTRODUCED", "GENERATED_FILE_HAND_EDIT",
 		"HARDCODED_HOME_PATH", "SNAPSHOT_AUTO_UPDATE_FLAG",
-		"ENV_TEST_BRANCH_IN_PROD", "UNSAFE_MCP_CONFIG", "PHANTOM_PACKAGE_404":
+		"ENV_TEST_BRANCH_IN_PROD", "UNSAFE_MCP_CONFIG", "PHANTOM_PACKAGE_404",
+		"PR_BLOAT_EXCEEDED",
+		"FOCUS_OUTLINE_REMOVED", "PLACEHOLDER_PERSONA_IN_PROD", "UNDEFINED_CSS_VAR", "RAW_COLOR_BYPASS":
 		return true
 	}
 	return false
@@ -175,7 +237,8 @@ func isWorkflowHygieneBlocker(ruleID string) bool {
 func applyStageAndRiskPolicy(findings []model.Finding, stage ExecutionStage, mode string, profile RepoProfile, risk model.RiskSummary) []model.Finding {
 	out := slices.Clone(findings)
 
-	promoteStrict := mode == "strict"
+	// StageLocal and StageDraftPR NEVER promote non-core advisories even under verify.mode = "strict"!
+	promoteStrict := mode == "strict" && stage != StageLocal && stage != StageDraftPR
 	if mode == "auto" {
 		switch stage {
 		case StageMergeQueue, StageRelease:
@@ -187,12 +250,11 @@ func applyStageAndRiskPolicy(findings []model.Finding, stage ExecutionStage, mod
 		}
 	}
 
-	downgradeWorkflow := mode == "fast"
+	downgradeWorkflow := mode == "fast" || stage == StageLocal || stage == StageDraftPR
 	if mode == "auto" {
 		switch stage {
-		case StageLocal:
-			// Stage 0 (hook Stop inner-loop): Core Integrity (HardBlockers, test anti-cheat, SQL drop,
-			// broken callers, user CUSTOM/ASTGREP blockers) ALWAYS enforce; workflow/doc hygiene stays Advisory!
+		case StageLocal, StageDraftPR:
+			// StageLocal & StageDraftPR: Core Integrity ALWAYS enforces; workflow/doc/UI hygiene stays Advisory!
 			downgradeWorkflow = true
 		case StagePR:
 			if risk.Tier == "low" || (profile == ProfilePrototype && risk.Score < 65) {
@@ -246,12 +308,12 @@ func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte,
 					RuleID:       "UNUSED_LOUP_ALLOW",
 					Category:     "code-health",
 					Severity:     sev,
-					AdvisoryOnly: stage == StageLocal || stage == StagePR,
+					AdvisoryOnly: stage == StageLocal || stage == StageDraftPR || stage == StagePR,
 					File:         p.Path,
 					Line:         d.Line,
 					Message:      fmt.Sprintf("Unused inline directive `// loup:allow %s` (no matching finding on line %d or %d)", d.RuleID, d.Line, d.Line+1),
 					FixHint:      "Remove the stale `// loup:allow` directive so suppressions stay clean.",
-					Fix:          buildRemoveCommentLineEdit(normSrc, d.Line),
+					Fix:          buildRemoveCommentLineEdit(p.Path, normSrc, d.Line),
 				})
 			}
 		}
@@ -259,8 +321,8 @@ func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte,
 	return out
 }
 
-func buildRemoveCommentLineEdit(normSrc string, lineNum int) *model.TextEdit {
-	if normSrc == "" || lineNum <= 0 {
+func buildRemoveCommentLineEdit(relPath, normSrc string, lineNum int) *model.TextEdit {
+	if relPath == "" || normSrc == "" || lineNum <= 0 {
 		return nil
 	}
 	start := 0
@@ -287,5 +349,5 @@ func buildRemoveCommentLineEdit(normSrc string, lineNum int) *model.TextEdit {
 	if hasNL {
 		end++
 	}
-	return &model.TextEdit{StartByte: start, EndByte: end, Replacement: ""}
+	return &model.TextEdit{File: relPath, StartByte: start, EndByte: end, Replacement: "", RuleID: "UNUSED_LOUP_ALLOW"}
 }

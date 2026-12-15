@@ -30,15 +30,24 @@ func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coC
 		}
 	}
 
+	return hubLine, loadPreEditCoChange(repo, normRel, directLinked)
+}
+
+// loadPreEditCoChange inspects cached commit changesets in `analytics-cache.json` (<2ms) to warn about
+// hidden co-change partners not already directly linked in the static import graph.
+func loadPreEditCoChange(repo *gitrepo.Repo, normRel string, directLinked map[string]bool) string {
+	if repo == nil || normRel == "" || astcore.IsTestFile(normRel) {
+		return ""
+	}
 	// Read cached commit changesets from analytics-cache.json without importing internal/analytics (preserves DAG!).
 	acPath := filepath.Join(repo.CacheDir(), "analytics-cache.json")
 	info, err := os.Stat(acPath)
 	if err != nil || info.Size() == 0 || info.Size() > maxPostFactsCacheBytes {
-		return hubLine, ""
+		return ""
 	}
 	raw, err := os.ReadFile(acPath)
 	if err != nil {
-		return hubLine, ""
+		return ""
 	}
 	var disk struct {
 		SchemaVersion int `json:"schema_version"`
@@ -47,7 +56,7 @@ func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coC
 		} `json:"changesets"`
 	}
 	if json.Unmarshal(raw, &disk) != nil || disk.SchemaVersion != 1 || len(disk.Changesets) == 0 {
-		return hubLine, ""
+		return ""
 	}
 	var bestKey string
 	for k := range disk.Changesets {
@@ -60,7 +69,7 @@ func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coC
 	}
 	cs := disk.Changesets[bestKey]
 	if len(cs) < 15 {
-		return hubLine, ""
+		return ""
 	}
 
 	fileCnt := make(map[string]int)
@@ -94,7 +103,7 @@ func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coC
 	}
 	cntA := fileCnt[normRel]
 	if validCommits < 15 || cntA < 3 {
-		return hubLine, ""
+		return ""
 	}
 
 	bestPartner := ""
@@ -117,7 +126,7 @@ func loadPreEditHubAndCoChange(repo *gitrepo.Repo, relPath string) (hubLine, coC
 		}
 	}
 	if bestPartner != "" {
-		coChangeLine = fmt.Sprintf("often edited with `%s` (%.0f%%, lift=%.1fx)", bestPartner, bestProb*100, bestLift)
+		return fmt.Sprintf("often edited with `%s` (%.0f%%, lift=%.1fx)", bestPartner, bestProb*100, bestLift)
 	}
-	return hubLine, coChangeLine
+	return ""
 }

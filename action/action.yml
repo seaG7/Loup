@@ -29,6 +29,34 @@ inputs:
     description: "Generate standalone offline HTML architecture map (`loup map`) and expose map_path output"
     required: false
     default: "false"
+  ingest:
+    description: "Optional comma-separated external scanner reports passed as --ingest (<format>:<path> or <path>)"
+    required: false
+    default: ""
+  adapters:
+    description: "Enable BaseRef-trusted [[adapters]] execution (`--adapters`)"
+    required: false
+    default: "false"
+  stage:
+    description: "Optional explicit stage override: local | draft_pr | pr | merge_queue | release"
+    required: false
+    default: ""
+  sarif-out:
+    description: "Optional path to write SARIF 2.1.0 artifact in single-pass `loup ci`"
+    required: false
+    default: ""
+  review-out:
+    description: "Optional path to write Markdown review packet in single-pass `loup ci`"
+    required: false
+    default: ""
+  fix-packet-out:
+    description: "Optional path to write machine-actionable Agent Fix Packet JSON in `loup ci`"
+    required: false
+    default: ""
+  receipt-out:
+    description: "Optional path to write deterministic Verification Receipt JSON in `loup ci`"
+    required: false
+    default: ""
 
 outputs:
   exit_code:
@@ -52,6 +80,15 @@ outputs:
   map_path:
     description: "Path to generated offline loup-map.html (when generate-map=true)"
     value: ${{ steps.loup-map.outputs.map_path }}
+  sarif_path:
+    description: "Path to generated SARIF 2.1.0 artifact (when sarif-out is set)"
+    value: ${{ steps.loup-run.outputs.sarif_path }}
+  fix_packet_path:
+    description: "Path to generated Agent Fix Packet JSON (when fix-packet-out is set)"
+    value: ${{ steps.loup-run.outputs.fix_packet_path }}
+  receipt_path:
+    description: "Path to generated Verification Receipt JSON (when receipt-out is set)"
+    value: ${{ steps.loup-run.outputs.receipt_path }}
 
 runs:
   using: "composite"
@@ -137,6 +174,13 @@ runs:
         LOUP_ARGS: ${{ inputs.args }}
         LOUP_DIFF_SUMMARY: ${{ inputs.diff-summary }}
         LOUP_ANNOTATIONS: ${{ inputs.annotations }}
+        LOUP_INGEST: ${{ inputs.ingest }}
+        LOUP_ADAPTERS: ${{ inputs.adapters }}
+        LOUP_STAGE: ${{ inputs.stage }}
+        LOUP_SARIF_OUT: ${{ inputs.sarif-out }}
+        LOUP_REVIEW_OUT: ${{ inputs.review-out }}
+        LOUP_FIX_PACKET_OUT: ${{ inputs.fix-packet-out }}
+        LOUP_RECEIPT_OUT: ${{ inputs.receipt-out }}
       run: |
         set -o pipefail
         OUT_FILE="${RUNNER_TEMP:-/tmp}/loup-summary-$$.txt"
@@ -172,9 +216,45 @@ runs:
           if [ "$LOUP_DIFF_SUMMARY" = "false" ]; then
             CI_EXTRA+=(--summary-out=)
           fi
+          if [ -n "$LOUP_INGEST" ]; then
+            IFS=',' read -ra ING_LIST <<< "$LOUP_INGEST"
+            for ing in "${ING_LIST[@]}"; do
+              ing_trim=$(printf '%s' "$ing" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+              if [ -n "$ing_trim" ]; then
+                CI_EXTRA+=(--ingest "$ing_trim")
+              fi
+            done
+          fi
+          if [ "$LOUP_ADAPTERS" = "true" ]; then
+            CI_EXTRA+=(--adapters)
+          fi
+          if [ -n "$LOUP_STAGE" ]; then
+            CI_EXTRA+=(--stage "$LOUP_STAGE")
+          fi
+          if [ -n "$LOUP_SARIF_OUT" ]; then
+            CI_EXTRA+=(--sarif-out "$LOUP_SARIF_OUT")
+          fi
+          if [ -n "$LOUP_REVIEW_OUT" ]; then
+            CI_EXTRA+=(--review-out "$LOUP_REVIEW_OUT")
+          fi
+          if [ -n "$LOUP_FIX_PACKET_OUT" ]; then
+            CI_EXTRA+=(--fix-packet-out "$LOUP_FIX_PACKET_OUT")
+          fi
+          if [ -n "$LOUP_RECEIPT_OUT" ]; then
+            CI_EXTRA+=(--receipt-out "$LOUP_RECEIPT_OUT")
+          fi
           loup ci "${CI_EXTRA[@]}" "${ARGS[@]:1}"
           STATUS=$?
           echo "exit_code=${STATUS}" >> "$GITHUB_OUTPUT"
+          if [ -n "$LOUP_SARIF_OUT" ]; then
+            echo "sarif_path=${LOUP_SARIF_OUT}" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$LOUP_FIX_PACKET_OUT" ]; then
+            echo "fix_packet_path=${LOUP_FIX_PACKET_OUT}" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$LOUP_RECEIPT_OUT" ]; then
+            echo "receipt_path=${LOUP_RECEIPT_OUT}" >> "$GITHUB_OUTPUT"
+          fi
           exit "$STATUS"
         fi
 

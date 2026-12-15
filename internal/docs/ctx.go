@@ -27,11 +27,14 @@ type ContextOptions struct {
 	DocsPreloaded bool               // True when caller already ran indexDocs (avoids re-scanning disk on 0-doc repos)
 	ActiveRules   []model.RuleSpec          // Shift-Left: `.loup/rules/*.toml` matching target scopes
 	MemoryNotes   []MemoryEntry             // Legacy `.loup/memory.md` entries (backwards-compat)
-	MemoryRecords []model.MemoryRecord      // Canonical `.loup/memory.jsonl` + `.loup/memory.md` records
-	SearchIndex   *docindex.CodeSearchIndex // Optional persistent BM25F + Trigram index (`search.cbor.zst`)
-	Hotspots      []string                  // Shift-Left: cached 14d rework / hidden co-change partners
-	TaskQuery     string                    // Shift-Left: `--task "<intent>"` natural-language pre-flight query
-	BranchHandoff []string                  // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
+	MemoryRecords  []model.MemoryRecord      // Canonical `.loup/memory.jsonl` + `.loup/memory.md` records
+	SearchIndex    *docindex.CodeSearchIndex // Optional persistent BM25F + Trigram index (`search.cbor.zst`)
+	DocSearchIndex *docindex.DocSearchIndex  // Optional pre-tokenized KB/Doc BM25 index (avoids per-call re-tokenization in MCP)
+	Hotspots       []string                  // Shift-Left: cached 14d rework / hidden co-change partners
+	TaskQuery     string   // Shift-Left: `--task "<intent>"` natural-language pre-flight query
+	BranchHandoff []string // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
+	Explain       bool     // Print deterministic budget allocation & ranking rationale
+	DesignCapsule string   // Seam S3 / Spec 12: optional <=220-tok Design System Capsule (UI targets only)
 }
 
 // ContextSlice returns sterile, targeted graph+doc context for a file, module, symbol, route, or SQL table.
@@ -124,8 +127,12 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 	// When no code files matched (concept query like `loup ctx "token rotation"`), pull in code files anchored
 	// by top BM25 KB hits (paths, symbols, routes, tables, AND env keys!).
 	var bm25Hits []docindex.BM25Hit
-	if len(targets) > 0 && (len(notes) > 0 || len(sections) > 0) {
-		bm25Hits = docindex.SearchBM25(strings.Join(targets, " "), notes, sections, 8)
+	if len(targets) > 0 && (opts.DocSearchIndex != nil || len(notes) > 0 || len(sections) > 0) {
+		if opts.DocSearchIndex != nil {
+			bm25Hits = opts.DocSearchIndex.Search(strings.Join(targets, " "), 8)
+		} else {
+			bm25Hits = docindex.SearchBM25(strings.Join(targets, " "), notes, sections, 8)
+		}
 		if len(matchedFiles) == 0 {
 			byFile := make(map[string]*astcore.FileFacts, len(files))
 			for _, f := range files {
@@ -354,7 +361,11 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		if !anyTargetIsTest && b.Len() < blastCap-60 {
 			paired := graph.FindPairedTests(g, files, workingFiles, focusPaths)
 			if len(paired) > 0 {
-				testCmds := graph.InferTestCommands(repoRoot, paired)
+				topForCmd := paired
+				if len(topForCmd) > 10 {
+					topForCmd = topForCmd[:10]
+				}
+				testCmds := graph.InferTestCommands(repoRoot, topForCmd)
 				shown := paired
 				if len(shown) > 10 {
 					shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
@@ -472,14 +483,30 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		}
 	}
 
+	if opts.DesignCapsule != "" && b.Len() < budgetChars-120 {
+		b.WriteString("[Design System Anchor]\n")
+		b.WriteString(strings.TrimSpace(opts.DesignCapsule) + "\n")
+	}
+
 	if len(matchedFiles) == 0 && len(matchedNotes) == 0 && !hasDocHits {
 		b.WriteString("(no matching files, symbols, or KB notes found)\n")
 	}
 
 	out := b.String()
+	truncated := false
 	if len(out) > budgetChars {
+		truncated = true
 		const suffix = "\n... (truncated to --budget token limit)\n"
 		out = truncateUTF8Doc(out, max(0, budgetChars-len(suffix))) + suffix
+	}
+	if opts.Explain {
+		usedTok := max(1, (len(out)+3)/4)
+		var exp strings.Builder
+		exp.WriteString("\n[Explain]\n")
+		fmt.Fprintf(&exp, "- budget: ~%d / %d tokens (truncated=%t)\n", usedTok, budgetTokens, truncated)
+		fmt.Fprintf(&exp, "- ranking: targets=%d matched_files=%d matched_kb=%d rules=%d memory=%d design_capsule=%t\n",
+			len(targets), len(matchedFiles), len(matchedNotes), len(opts.ActiveRules), len(opts.MemoryRecords), opts.DesignCapsule != "")
+		out += exp.String()
 	}
 	return out
 }
@@ -528,7 +555,7 @@ func fileMatchesCtxTarget(f *astcore.FileFacts, target, targetLower string) bool
 		return true
 	}
 	for _, s := range f.Symbols {
-		if s.Name == target || strings.HasSuffix(s.Name, "."+target) {
+		if s.Name == target || strings.HasSuffix(s.Name, "."+target) || (s.ParentSym != "" && s.ParentSym+"."+s.Name == target) {
 			return true
 		}
 	}

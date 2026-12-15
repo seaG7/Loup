@@ -1,13 +1,11 @@
 package gitrepo
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -215,9 +213,13 @@ func (r *Repo) ListWorkingFiles(ctx context.Context) ([]string, error) {
 
 // MergeBase finds the common ancestor between baseRef and headRef.
 func (r *Repo) MergeBase(ctx context.Context, baseRef, headRef string) (string, error) {
+	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
+		return "", fmt.Errorf("invalid git ref starting with '-'")
+	}
 	out, err := r.git(ctx, "merge-base", baseRef, headRef)
 	if err != nil {
-		if r.IsShallow {
+		low := strings.ToLower(err.Error())
+		if r.IsShallow && !strings.Contains(low, "not a valid object name") && !strings.Contains(low, "unknown revision") {
 			return "", fmt.Errorf("%w (base=%s head=%s): %v", ErrShallowNoMergeBase, baseRef, headRef, err)
 		}
 		return "", fmt.Errorf("merge-base %s %s: %w", baseRef, headRef, err)
@@ -228,6 +230,9 @@ func (r *Repo) MergeBase(ctx context.Context, baseRef, headRef string) (string, 
 // DiffRange compares baseRef..headRef using null-terminated raw diff with rename detection (-M40%).
 // Submodules (mode 160000) are automatically skipped.
 func (r *Repo) DiffRange(ctx context.Context, baseRef, headRef string) ([]FileChange, error) {
+	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
+		return nil, fmt.Errorf("invalid git ref starting with '-'")
+	}
 	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef, headRef)
 	if err != nil {
 		return nil, fmt.Errorf("git diff %s..%s: %w", baseRef, headRef, err)
@@ -237,6 +242,9 @@ func (r *Repo) DiffRange(ctx context.Context, baseRef, headRef string) ([]FileCh
 
 // DiffWorkingTree compares baseRef against the live working tree (staged + unstaged + untracked).
 func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChange, error) {
+	if strings.HasPrefix(baseRef, "-") {
+		return nil, fmt.Errorf("invalid git ref starting with '-'")
+	}
 	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef)
 	if err != nil {
 		return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, err)
@@ -283,7 +291,10 @@ func (r *Repo) DiffNumStat(ctx context.Context, baseRef, headRef string) int {
 // (including untracked text files when headRef == "").
 func (r *Repo) DiffNumStatByFile(ctx context.Context, baseRef, headRef string) map[string]int {
 	out := make(map[string]int)
-	args := []string{"-c", "core.quotepath=false", "diff", "--numstat", "-z"}
+	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
+		return out
+	}
+	args := []string{"-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--numstat", "-z", "-M40%"}
 	if headRef != "" {
 		args = append(args, baseRef+".."+headRef)
 	} else if baseRef != "" {
@@ -398,90 +409,6 @@ func (r *Repo) statusPaths(ctx context.Context, untrackedFlag string) (map[strin
 	return dirty, nil
 }
 
-// BatchShowFiles reads many `<ref>:<path>` object specs via a SINGLE `git cat-file --batch -Z`
-// subprocess (NUL-delimited, immune to newline-in-filename injection!). Returns (nil, err) on any failure
-// so callers cleanly fall back to per-file ShowFile instead of failing open.
-func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][]byte, error) {
-	if len(specs) == 0 {
-		return nil, nil
-	}
-	for _, s := range specs {
-		if strings.IndexByte(s, 0) >= 0 {
-			return nil, fmt.Errorf("git cat-file spec contains NUL byte")
-		}
-	}
-
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch", "-Z")
-	cmd.Dir = r.TopLevel
-
-	var stdinBuf bytes.Buffer
-	for _, s := range specs {
-		stdinBuf.WriteString(s)
-		stdinBuf.WriteByte(0)
-	}
-	cmd.Stdin = &stdinBuf
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-
-	out := make(map[string][]byte, len(specs))
-	br := bufio.NewReaderSize(stdout, 64*1024)
-	var readErr error
-	for _, spec := range specs {
-		hdr, rErr := br.ReadString(0)
-		if rErr != nil {
-			readErr = rErr
-			break
-		}
-		hdr = strings.TrimSuffix(hdr, "\x00")
-		if strings.HasSuffix(hdr, " missing") || strings.HasSuffix(hdr, " ambiguous") {
-			continue
-		}
-		fields := strings.Fields(hdr)
-		if len(fields) < 3 {
-			readErr = fmt.Errorf("unexpected cat-file header: %q", hdr)
-			break
-		}
-		size, convErr := strconv.ParseInt(fields[2], 10, 64)
-		if convErr != nil || size < 0 {
-			readErr = fmt.Errorf("invalid cat-file size in %q", hdr)
-			break
-		}
-		buf := make([]byte, size)
-		if _, rErr := io.ReadFull(br, buf); rErr != nil {
-			readErr = rErr
-			break
-		}
-		// Consume trailing NUL terminator emitted by `-Z`.
-		if _, rErr := br.ReadByte(); rErr != nil {
-			readErr = rErr
-			break
-		}
-		if fields[1] == "blob" {
-			out[spec] = NormalizeLF(buf)
-		}
-	}
-	// Drain remaining stdout so child process never blocks on Wait() after an early error.
-	if readErr != nil {
-		_, _ = io.Copy(io.Discard, br)
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		return nil, fmt.Errorf("git cat-file --batch -Z read: %w", readErr)
-	}
-	if waitErr != nil {
-		return nil, fmt.Errorf("git cat-file --batch -Z: %w (%s)", waitErr, strings.TrimSpace(stderr.String()))
-	}
-	return out, nil
-}
-
 // ShowFile reads the file content at a specific git ref, normalized to LF.
 func (r *Repo) ShowFile(ctx context.Context, ref, relPath string) ([]byte, error) {
 	spec := ref + ":" + filepath.ToSlash(relPath)
@@ -575,7 +502,7 @@ func (r *Repo) RecentCommits(ctx context.Context, n int) ([]CommitInfo, error) {
 	return commits, nil
 }
 
-// ListWorktrees returns all active git worktrees for the repository.
+// ListWorktrees returns all active non-bare git worktrees for the repository.
 func (r *Repo) ListWorktrees(ctx context.Context) ([]WorktreeInfo, error) {
 	out, err := r.git(ctx, "worktree", "list", "--porcelain")
 	if err != nil {
@@ -583,26 +510,31 @@ func (r *Repo) ListWorktrees(ctx context.Context) ([]WorktreeInfo, error) {
 	}
 	var wts []WorktreeInfo
 	var cur *WorktreeInfo
+	curBare := false
 	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
-			if cur != nil {
+			if cur != nil && !curBare {
 				wts = append(wts, *cur)
-				cur = nil
 			}
+			cur = nil
+			curBare = false
 			continue
 		}
 		if p, ok := strings.CutPrefix(line, "worktree "); ok {
 			cur = &WorktreeInfo{Path: filepath.Clean(p)}
+			curBare = false
 		} else if cur != nil {
 			if h, ok := strings.CutPrefix(line, "HEAD "); ok {
 				cur.HEAD = h
 			} else if b, ok := strings.CutPrefix(line, "branch "); ok {
 				cur.Branch = strings.TrimPrefix(b, "refs/heads/")
+			} else if line == "bare" {
+				curBare = true
 			}
 		}
 	}
-	if cur != nil {
+	if cur != nil && !curBare {
 		wts = append(wts, *cur)
 	}
 	return wts, nil

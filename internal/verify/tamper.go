@@ -15,8 +15,9 @@ import (
 )
 
 var (
-	toolchainWeakenAddRe = regexp.MustCompile(`(?i)(\b(?:disable|disabled|ignore|ignored|exclude|excluded|skip|skips|suppress|suppressed)\b\s*[:=]|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*false\b|enabled\s*[:=]\s*false\b|severity\s*[:=]\s*["']?(?:off|none|ignore)["']?)`)
-	toolchainRemovedStepRe = regexp.MustCompile(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
+	toolchainWeakenAddRe   = regexp.MustCompile(`(?i)(\b(?:disable|disabled)\b\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*false\b|enabled\s*[:=]\s*false\b|severity\s*[:=]\s*["']?(?:off|none|ignore)["']?|"strict"\s*:\s*false\b)`)
+	toolchainBenignKeyRe   = regexp.MustCompile(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
+	toolchainRemovedStepRe = regexp.MustCompile(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
 )
 
 // CheckRuleTampering blocks weakening/editing .loup/rules/*, .loup/sg-rules/*, .loup/baseline.json, or loup.toml inside a code/test commit.
@@ -133,9 +134,10 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		}
 
 		added := diffAddedLines(baseStr, headStr)
+		addedLineNums := sortedLineKeys(added)
 		if isIgnore {
-			for ln, txt := range added {
-				t := strings.TrimSpace(txt)
+			for _, ln := range addedLineNums {
+				t := strings.TrimSpace(added[ln])
 				if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "//") {
 					continue
 				}
@@ -154,12 +156,11 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 			continue
 		}
 
-		// Diff-aware weakening check for linter & CI configs:
-		// 1. Added weakening directives (disable/ignore/exclude/"off"/continue-on-error:true/allow_failure:true/|| true/--no-verify/if:false)
+		// Diff-aware weakening check for linter & CI configs (sorted deterministically by line number!):
 		flagged := false
-		for ln, txt := range added {
-			code := stripLineCommentsPreservingStrings(txt, true, false)
-			if code == "" {
+		for _, ln := range addedLineNums {
+			code := stripLineCommentsPreservingStrings(added[ln], true, false)
+			if code == "" || toolchainBenignKeyRe.MatchString(code) {
 				continue
 			}
 			if m := toolchainWeakenAddRe.FindString(code); m != "" {
@@ -182,17 +183,20 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		}
 		// 2. Removed or commented-out loup/test/lint/security execution steps (compared to BaseRef)
 		removed := diffAddedLines(headStr, baseStr)
-		for ln, txt := range removed {
-			code := stripLineCommentsPreservingStrings(txt, true, false)
-			if code == "" {
+		for _, ln := range sortedLineKeys(removed) {
+			code := stripLineCommentsPreservingStrings(removed[ln], true, false)
+			if code == "" || isCIYAMLMetadataLine(code) {
 				continue
 			}
 			if m := toolchainRemovedStepRe.FindString(code); m != "" {
-				// If the exact same command/tool is still present in added lines (e.g. refactored args), do NOT flag!
+				// Preserved ONLY if the exact command/tool still appears on an actual executable command line (NOT `name:` metadata!).
 				toolTok := strings.ToLower(strings.TrimSpace(m))
 				preserved := false
-				for _, aTxt := range added {
-					aCode := stripLineCommentsPreservingStrings(aTxt, true, false)
+				for _, aLn := range addedLineNums {
+					aCode := stripLineCommentsPreservingStrings(added[aLn], true, false)
+					if aCode == "" || isCIYAMLMetadataLine(aCode) {
+						continue
+					}
 					if strings.Contains(strings.ToLower(aCode), toolTok) {
 						preserved = true
 						break
@@ -214,13 +218,44 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 				break
 			}
 		}
+		// Spec 12 Seam S1/S6: block weakening `strict_tokens: true` -> `false` (or removing it) inside DESIGN.md!
+		if strings.EqualFold(filepath.Base(p), "design.md") {
+			baseStrict := strings.Contains(strings.ToLower(string(baseRaw[p])), "strict_tokens: true")
+			headStrict := strings.Contains(strings.ToLower(string(headRaw[p])), "strict_tokens: true")
+			if baseStrict && !headStrict {
+				out = append(out, model.Finding{
+					RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
+					Category:       "agent-sec",
+					Severity:       model.SevBlocker,
+					NoInlineWaiver: true,
+					File:           p,
+					Line:           1,
+					Message:        "Weakened `strict_tokens: true` governance inside " + p,
+					FixHint:        "Keep `strict_tokens: true` enabled or make design-governance changes in a dedicated reviewable commit.",
+				})
+			}
+		}
 	}
 	return out
 }
 
+func sortedLineKeys(m map[int]string) []int {
+	keys := make([]int, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func isCIYAMLMetadataLine(code string) bool {
+	t := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "-")))
+	return strings.HasPrefix(t, "name:") || strings.HasPrefix(t, "description:") || strings.HasPrefix(t, "id:")
+}
+
 func isToolchainIgnoreFile(p string) bool {
 	base := strings.ToLower(filepath.Base(filepath.ToSlash(p)))
-	return base == ".gitleaksignore" || base == ".semgrepignore" || base == ".eslintignore"
+	return base == ".gitleaksignore" || base == ".semgrepignore" || base == ".eslintignore" || base == ".trivyignore"
 }
 
 // IsToolchainConfigFile reports whether p is a repo linter, scanner, or CI pipeline config protected from tampering & autofix.
@@ -233,18 +268,23 @@ func IsToolchainConfigFile(p string, extraGlobs []string) bool {
 	if strings.HasPrefix(l, ".github/workflows/") && (strings.HasSuffix(l, ".yml") || strings.HasSuffix(l, ".yaml")) {
 		return true
 	}
+	if strings.HasPrefix(l, ".husky/") || l == ".pre-commit-config.yaml" || l == ".pre-commit-config.yml" {
+		return true
+	}
 	if l == ".gitlab-ci.yml" || l == ".gitlab-ci.yaml" || base == "makefile" || base == "gnumakefile" {
 		return true
 	}
 	switch base {
 	case ".golangci.yml", ".golangci.yaml", "golangci.yml", "golangci.yaml",
-		"ruff.toml", ".ruff.toml",
-		"biome.json", "biome.jsonc",
+		"ruff.toml", ".ruff.toml", "pyproject.toml", "pytest.ini", "setup.cfg", "mypy.ini", "pyrightconfig.json",
+		"biome.json", "biome.jsonc", "tsconfig.json", "package.json",
 		"oxlint.json", ".oxlintrc.json",
-		".gitleaks.toml", "gitleaks.toml":
+		".gitleaks.toml", "gitleaks.toml", ".osv-scanner.toml", "zizmor.yml", "zizmor.yaml", "squawk.toml", "clippy.toml",
+		"design.md":
 		return true
 	}
-	if strings.HasPrefix(base, ".eslintrc") || strings.HasPrefix(base, "eslint.config.") {
+	if strings.HasPrefix(base, ".eslintrc") || strings.HasPrefix(base, "eslint.config.") ||
+		strings.HasPrefix(base, "vitest.config.") || strings.HasPrefix(base, "jest.config.") {
 		return true
 	}
 	if len(extraGlobs) > 0 && rules.MatchAnyGlob(extraGlobs, p) {
@@ -262,10 +302,15 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 	if err := toml.Unmarshal(headRaw, &hCfg); err != nil {
 		return true
 	}
+	bCap := bCfg.Hooks.JITDesignCapsule == nil || *bCfg.Hooks.JITDesignCapsule
+	hCap := hCfg.Hooks.JITDesignCapsule == nil || *hCfg.Hooks.JITDesignCapsule
 	if bCfg.Offline != hCfg.Offline ||
 		bCfg.Hooks.AutoWrapAllow != hCfg.Hooks.AutoWrapAllow ||
 		bCfg.Hooks.AutoWrap != hCfg.Hooks.AutoWrap ||
 		bCfg.Hooks.JITContext != hCfg.Hooks.JITContext ||
+		bCfg.Hooks.JITHeuristics != hCfg.Hooks.JITHeuristics ||
+		bCfg.Hooks.StopTimeoutMs != hCfg.Hooks.StopTimeoutMs ||
+		bCap != hCap ||
 		bCfg.Hooks.Profile != hCfg.Hooks.Profile ||
 		!slices.Equal(bCfg.Docs.KBDirs, hCfg.Docs.KBDirs) ||
 		!slices.Equal(bCfg.Docs.Sources, hCfg.Docs.Sources) {
@@ -278,6 +323,14 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 	}
 	bProt := bCfg.Verify.ProtectLinterConfigs == nil || *bCfg.Verify.ProtectLinterConfigs
 	hProt := hCfg.Verify.ProtectLinterConfigs == nil || *hCfg.Verify.ProtectLinterConfigs
+	bWaivers := 5
+	if bCfg.Verify.MaxWaiversPerPR != nil {
+		bWaivers = *bCfg.Verify.MaxWaiversPerPR
+	}
+	hWaivers := 5
+	if hCfg.Verify.MaxWaiversPerPR != nil {
+		hWaivers = *hCfg.Verify.MaxWaiversPerPR
+	}
 	if bCfg.Verify.Mode != hCfg.Verify.Mode ||
 		bCfg.Verify.Profile != hCfg.Verify.Profile ||
 		bCfg.Verify.Blockers != hCfg.Verify.Blockers ||
@@ -288,6 +341,11 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 		bCfg.Verify.PhantomPackageCheck != hCfg.Verify.PhantomPackageCheck ||
 		bCfg.Verify.SQLDialect != hCfg.Verify.SQLDialect ||
 		bCfg.Verify.MutateCmd != hCfg.Verify.MutateCmd ||
+		bCfg.Verify.MaxBehavioralLOC != hCfg.Verify.MaxBehavioralLOC ||
+		bCfg.Verify.MaxDomainsPerPR != hCfg.Verify.MaxDomainsPerPR ||
+		bWaivers != hWaivers ||
+		bCfg.Verify.DesignSystemPath != hCfg.Verify.DesignSystemPath ||
+		!slices.Equal(bCfg.Verify.Packs, hCfg.Verify.Packs) ||
 		bProt != hProt ||
 		!slices.Equal(bCfg.Verify.ProtectedConfigs, hCfg.Verify.ProtectedConfigs) ||
 		!slices.Equal(bCfg.Verify.DisabledRules, hCfg.Verify.DisabledRules) {
@@ -333,7 +391,7 @@ func isLoupInitSetupFile(l string, isNewSetup bool) bool {
 	case "agents.md", "claude.md",
 		".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json",
 		".opencode/plugins/loup-hook.js",
-		".claude/skills/loup/skill.md", ".cursor/rules/loup.mdc",
+		".claude/skills/loup/skill.md", ".agents/skills/loup/skill.md", ".cursor/rules/loup.mdc",
 		".mcp.json":
 		return isNewSetup
 	}
@@ -350,6 +408,10 @@ func loupTOMLWeakensDefaults(raw []byte) bool {
 		len(parsed.Git.IncludePaths) > 0 ||
 		len(parsed.Adapters) > 0 ||
 		(parsed.Verify.ProtectLinterConfigs != nil && !*parsed.Verify.ProtectLinterConfigs) ||
+		(parsed.Verify.MaxWaiversPerPR != nil && *parsed.Verify.MaxWaiversPerPR <= 0) ||
+		parsed.Verify.MaxBehavioralLOC < 0 ||
+		parsed.Verify.MaxDomainsPerPR < 0 ||
+		(parsed.Hooks.StopTimeoutMs > 0 && parsed.Hooks.StopTimeoutMs < 50) ||
 		strings.TrimSpace(parsed.Verify.MutateCmd) != "" ||
 		(bp != "" && bp != ".loup/baseline.json") ||
 		strings.EqualFold(strings.TrimSpace(parsed.Verify.Mode), "fast") ||

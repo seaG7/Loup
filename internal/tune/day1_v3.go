@@ -2,7 +2,10 @@ package tune
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -13,10 +16,32 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
+func loadTunedRuleIDs(repoRoot string) map[string]bool {
+	out := make(map[string]bool)
+	if repoRoot == "" {
+		return out
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, ".loup", "rules", "tuned.toml"))
+	if err != nil || len(raw) == 0 {
+		return out
+	}
+	var doc struct {
+		Rules []model.RuleSpec `toml:"rules"`
+	}
+	if toml.Unmarshal(raw, &doc) == nil {
+		for _, r := range doc.Rules {
+			if r.ID != "" {
+				out[r.ID] = true
+			}
+		}
+	}
+	return out
+}
+
 // appendDay1AndTelemetryProposals enriches GenerateProposalsWithGraph with actionable Day-1 structural
 // proposals (`refactor_hotspot`, `break_domain_cycle`) and wired telemetry proposals (`enable_auto_wrap`,
 // `loop_breaker_hotspot`, `suppression_spike`, `digest_low_1shot`) without bloating tune.go!
-func appendDay1AndTelemetryProposals(rep *analytics.FullReport, g *graph.Graph, add func(model.TuningProposal)) {
+func appendDay1AndTelemetryProposals(repoRoot string, rep *analytics.FullReport, g *graph.Graph, add func(model.TuningProposal)) {
 	// 1. Day-1 Code Health Hotspot refactoring proposal
 	if rep != nil && rep.Hotspots != nil {
 		for _, h := range rep.Hotspots.TopHotspots {
@@ -53,6 +78,80 @@ func appendDay1AndTelemetryProposals(rep *analytics.FullReport, g *graph.Graph, 
 				},
 				HumanAction: fmt.Sprintf("Extract shared types out of %s into a leaf package and lock with a `boundary_deny` rule.", strings.Join(cycle, ", ")),
 			})
+		}
+	}
+
+	// 2b. High-Rework File -> Anchor Institutional Memory proposal (`anchor_memory`)
+	if rep != nil && rep.Survival != nil && !rep.Survival.InsufficientHistory {
+		for _, fr := range rep.Survival.TopReworkFiles {
+			if fr.ReworkRate >= 0.25 && fr.RewrittenIn14d >= 15 {
+				add(model.TuningProposal{
+					ID:          "anchor-memory-" + slug(fr.Path),
+					Kind:        "anchor_memory",
+					Title:       fmt.Sprintf("High 14d rework on %s (%.0f%%) — anchor an invariant in memory", fr.Path, fr.ReworkRate*100),
+					TargetFiles: []string{fr.Path},
+					Evidence: model.Evidence{
+						SampleSize:      fr.AddedLines,
+						RecurrenceCount: fr.RewrittenIn14d,
+						WindowDays:      14,
+						MetricsSummary:  fmt.Sprintf("%d/%d lines rewritten within 14d (%.1f%% rework)", fr.RewrittenIn14d, fr.AddedLines, fr.ReworkRate*100),
+					},
+					HumanAction: fmt.Sprintf("Run `loup remember \"<invariant>\" --for %s --anchor %s:<Symbol>` so AI sessions stop repeating rework here.", fr.Path, fr.Path),
+				})
+				break
+			}
+		}
+	}
+
+	// 2c. Unwired Repo Linter -> Control Plane Adapter suggestion (`suggest_adapter`)
+	if repoRoot != "" {
+		loupTomlRaw, _ := os.ReadFile(filepath.Join(repoRoot, "loup.toml"))
+		hasAdapters := strings.Contains(string(loupTomlRaw), "[[adapters]]")
+		if !hasAdapters {
+			for _, cand := range []struct {
+				name string
+				file string
+			}{
+				{"golangci-lint", ".golangci.yml"},
+				{"ruff", "ruff.toml"},
+				{"biome", "biome.json"},
+				{"gitleaks", ".gitleaks.toml"},
+			} {
+				if _, err := os.Stat(filepath.Join(repoRoot, cand.file)); err == nil {
+					add(model.TuningProposal{
+						ID:    "suggest-adapter-" + slug(cand.name),
+						Kind:  "suggest_adapter",
+						Title: fmt.Sprintf("Wire detected %s (%s) into Loup Control Plane via [[adapters]]", cand.name, cand.file),
+						Evidence: model.Evidence{
+							SampleSize:      1,
+							RecurrenceCount: 1,
+							MetricsSummary:  fmt.Sprintf("found %s with 0 [[adapters]] configured in loup.toml", cand.file),
+						},
+						HumanAction: fmt.Sprintf("Add a `[[adapters]]` block for %s in `loup.toml` or pass `--ingest` in CI.", cand.name),
+					})
+					break
+				}
+			}
+		}
+
+		// 2d. Large Brownfield Baseline -> Tighten proposal (`tighten_baseline`)
+		if rawBL, err := os.ReadFile(filepath.Join(repoRoot, ".loup", "baseline.json")); err == nil && len(rawBL) > 0 {
+			var bl struct {
+				Fingerprints map[string]int `json:"fingerprints"`
+			}
+			if json.Unmarshal(rawBL, &bl) == nil && len(bl.Fingerprints) >= 10 {
+				add(model.TuningProposal{
+					ID:    "tighten-baseline",
+					Kind:  "tighten_baseline",
+					Title: fmt.Sprintf("Prune stale brownfield baseline entries (%d fingerprints tracked)", len(bl.Fingerprints)),
+					Evidence: model.Evidence{
+						SampleSize:      len(bl.Fingerprints),
+						RecurrenceCount: len(bl.Fingerprints),
+						MetricsSummary:  fmt.Sprintf("%d unique baseline fingerprints in .loup/baseline.json", len(bl.Fingerprints)),
+					},
+					HumanAction: "Run `loup baseline tighten` to retire fixed or deleted baseline entries.",
+				})
+			}
 		}
 	}
 

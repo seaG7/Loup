@@ -132,58 +132,143 @@ func (r *FullReport) FormatCLI() string {
 	return b.String()
 }
 
-// FormatGainCLI renders `loup stats --gain` showing per-command-class token savings from `loup wrap` / `loup digest`.
-func FormatGainCLI(events []model.CommitRunEvent) string {
-	type agg struct {
-		cls         string
-		runs        int
-		rawLines    int
-		outLines    int
-		tokensSaved int
-	}
-	byCls := make(map[string]*agg)
-	totalSaved := 0
-	totalRuns := 0
+// GainClassRow tracks per-command-class compression & token savings from `loup wrap` / `loup digest`.
+type GainClassRow struct {
+	Class       string `json:"class"`
+	Runs        int    `json:"runs"`
+	RawLines    int    `json:"raw_lines"`
+	OutLines    int    `json:"out_lines"`
+	TokensSaved int    `json:"tokens_saved"`
+}
+
+// GainSummary is the transparent Net-Token Balance Sheet for `loup stats --gain`.
+type GainSummary struct {
+	TotalRuns        int            `json:"total_runs"`
+	TokensSaved      int            `json:"tokens_saved"`
+	TokensInjected   int            `json:"tokens_injected"`
+	NetTokenDelta    int            `json:"net_token_delta"`
+	PreCICatches     int            `json:"pre_ci_catches"`
+	LoopBreaks       int            `json:"loop_breaks"`
+	AutofixesApplied int            `json:"autofixes_applied"`
+	HookSamples      int            `json:"hook_samples"`
+	HookP50Ms        int            `json:"hook_p50_ms"`
+	HookP95Ms        int            `json:"hook_p95_ms"`
+	ByClass          []GainClassRow `json:"by_class,omitzero"`
+}
+
+// BuildGainSummary computes the honest Net-Token Balance Sheet (`TokensSaved - TokensInjected`)
+// plus pre-CI catches and hook latency percentiles from recorded CommitRunEvents.
+func BuildGainSummary(events []model.CommitRunEvent) GainSummary {
+	byCls := make(map[string]*GainClassRow)
+	var sum GainSummary
+	var hookLat []int
+
 	for _, ev := range events {
-		if ev.Source != "wrap" && ev.Source != "digest" {
-			continue
+		sum.TokensInjected += ev.TokensInjectedEst
+		sum.LoopBreaks += ev.LoopBreaks
+		sum.AutofixesApplied += ev.AutofixesApplied
+		if ev.HookBlocked > 0 {
+			sum.PreCICatches += ev.HookBlocked
+		} else if ev.Source == "check" && !ev.Passed {
+			sum.PreCICatches++
 		}
-		cls := cmp.Or(ev.CmdClass, ev.Source)
-		a := byCls[cls]
-		if a == nil {
-			a = &agg{cls: cls}
-			byCls[cls] = a
+		if ev.Source == "hook" && ev.HookDurationMs > 0 {
+			hookLat = append(hookLat, ev.HookDurationMs)
 		}
-		a.runs++
-		a.rawLines += ev.DigestRawLines
-		a.outLines += ev.DigestOutLines
-		a.tokensSaved += ev.TokensSavedEst
-		totalSaved += ev.TokensSavedEst
-		totalRuns++
+		if ev.Source == "wrap" || ev.Source == "digest" {
+			cls := cmp.Or(ev.CmdClass, ev.Source)
+			a := byCls[cls]
+			if a == nil {
+				a = &GainClassRow{Class: cls}
+				byCls[cls] = a
+			}
+			saved := ev.TokensSavedEst
+			if saved == 0 && ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
+				saved = (ev.DigestRawLines - ev.DigestOutLines) * 12
+			}
+			a.Runs++
+			a.RawLines += ev.DigestRawLines
+			a.OutLines += ev.DigestOutLines
+			a.TokensSaved += saved
+			sum.TokensSaved += saved
+			sum.TotalRuns++
+		} else if ev.TokensSavedEst > 0 {
+			sum.TokensSaved += ev.TokensSavedEst
+		}
 	}
+
+	sum.NetTokenDelta = sum.TokensSaved - sum.TokensInjected
+	if len(hookLat) > 0 {
+		slices.Sort(hookLat)
+		sum.HookSamples = len(hookLat)
+		sum.HookP50Ms = hookLat[(len(hookLat)-1)*50/100]
+		sum.HookP95Ms = hookLat[(len(hookLat)-1)*95/100]
+	}
+
+	rows := make([]GainClassRow, 0, len(byCls))
+	for _, a := range byCls {
+		rows = append(rows, *a)
+	}
+	slices.SortFunc(rows, func(a, b GainClassRow) int {
+		if c := cmp.Compare(b.TokensSaved, a.TokensSaved); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Class, b.Class)
+	})
+	sum.ByClass = rows
+	return sum
+}
+
+// FormatGainCLI renders `loup stats --gain` as a transparent Net-Token Balance Sheet.
+func FormatGainCLI(events []model.CommitRunEvent) string {
+	s := BuildGainSummary(events)
 	var b strings.Builder
-	fmt.Fprintf(&b, "=== LOUP TOKEN GAIN SUMMARY (%d wrapped/digested runs, ~%d tokens saved) ===\n", totalRuns, totalSaved)
-	if len(byCls) == 0 {
+	fmt.Fprintf(&b, "=== LOUP TOKEN GAIN SUMMARY (%d wrapped/digested runs, ~%d tokens saved) ===\n", s.TotalRuns, s.TokensSaved)
+	sign := "+"
+	if s.NetTokenDelta < 0 {
+		sign = ""
+	}
+	hookLatStr := "p50=n/a p95=n/a"
+	if s.HookSamples > 0 {
+		hookLatStr = fmt.Sprintf("p50=%dms p95=%dms (n=%d)", s.HookP50Ms, s.HookP95Ms, s.HookSamples)
+	}
+	fmt.Fprintf(&b, "  Net Token Balance: %s%d tok  (saved ~%d | injected ~%d)\n", sign, s.NetTokenDelta, s.TokensSaved, s.TokensInjected)
+	fmt.Fprintf(&b, "  Pre-CI Catches:    %d  (loop breaks=%d | autofixes=%d) | Hook latency: %s\n",
+		s.PreCICatches, s.LoopBreaks, s.AutofixesApplied, hookLatStr)
+	if len(s.ByClass) == 0 {
 		b.WriteString("  (no wrap/digest telemetry recorded yet — run `loup wrap -- <cmd>`)\n")
 		return b.String()
 	}
-	list := make([]*agg, 0, len(byCls))
-	for _, a := range byCls {
-		list = append(list, a)
-	}
-	slices.SortFunc(list, func(a, b *agg) int {
-		if c := cmp.Compare(b.tokensSaved, a.tokensSaved); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.cls, b.cls)
-	})
-	for _, a := range list {
+	for _, a := range s.ByClass {
 		pct := 0.0
-		if a.rawLines > 0 {
-			pct = float64(max(0, a.rawLines-a.outLines)) / float64(a.rawLines) * 100
+		if a.RawLines > 0 {
+			pct = float64(max(0, a.RawLines-a.OutLines)) / float64(a.RawLines) * 100
 		}
 		fmt.Fprintf(&b, "  %-20s runs=%-4d lines=%d->%d (%.0f%%)  saved~%d tok\n",
-			a.cls, a.runs, a.rawLines, a.outLines, pct, a.tokensSaved)
+			a.Class, a.Runs, a.RawLines, a.OutLines, pct, a.TokensSaved)
+	}
+	return b.String()
+}
+
+// FormatGainMarkdown renders the Net-Token Balance Sheet as a Markdown table.
+func FormatGainMarkdown(events []model.CommitRunEvent) string {
+	s := BuildGainSummary(events)
+	var b strings.Builder
+	b.WriteString("## Loup Net-Token Balance Sheet\n\n")
+	b.WriteString("| Metric | Value |\n| :--- | ---: |\n")
+	fmt.Fprintf(&b, "| Tokens Saved (`wrap` / `digest` / `ctx`) | ~%d |\n", s.TokensSaved)
+	fmt.Fprintf(&b, "| Tokens Injected (JIT / Design Capsule) | ~%d |\n", s.TokensInjected)
+	sign := "+"
+	if s.NetTokenDelta < 0 {
+		sign = ""
+	}
+	fmt.Fprintf(&b, "| **Net Token Delta** | **%s%d** |\n", sign, s.NetTokenDelta)
+	fmt.Fprintf(&b, "| Pre-CI Catches | %d |\n", s.PreCICatches)
+	fmt.Fprintf(&b, "| Loop Breaks / Autofixes | %d / %d |\n", s.LoopBreaks, s.AutofixesApplied)
+	if s.HookSamples > 0 {
+		fmt.Fprintf(&b, "| Hook Latency (p50 / p95) | %dms / %dms (n=%d) |\n", s.HookP50Ms, s.HookP95Ms, s.HookSamples)
+	} else {
+		b.WriteString("| Hook Latency (p50 / p95) | n/a |\n")
 	}
 	return b.String()
 }
@@ -194,32 +279,35 @@ func (r *FullReport) RenderMarkdown() string {
 	b.WriteString("<!-- Code generated by loup stats / loup docs update. DO NOT EDIT. -->\n")
 	fmt.Fprintf(&b, "# Engineering & AI Efficiency Metrics (%s)\n\n", r.RepoName)
 
-	// Build rework sparkline across top domains (sorted) & run pass sparkline when available.
-	var reworkVals []float64
-	if r.Survival != nil {
-		for _, m := range r.Survival.Modules {
-			reworkVals = append(reworkVals, m.ReworkRate*100)
-		}
-	}
-	reworkSpark := "—"
-	if len(reworkVals) >= 2 {
-		reworkSpark = "`" + Sparkline(reworkVals) + "`"
+	cloneSpark := "—"
+	if r.Runs != nil && len(r.Runs.ASTCloneTrend) >= 2 {
+		cloneSpark = "`" + Sparkline(r.Runs.ASTCloneTrend) + "`"
 	}
 
 	b.WriteString("| Metric | Value | Trend / Sparkline | Notes |\n| :--- | :---: | :---: | :--- |\n")
 	if r.Survival != nil && !r.Survival.InsufficientHistory {
-		fmt.Fprintf(&b, "| 14-Day Rework Rate | **%.1f%%** | %s | %d commits scanned (bulk/bot filtered) |\n",
-			r.Survival.OverallReworkRate*100, reworkSpark, r.Survival.CommitsScanned)
+		fmt.Fprintf(&b, "| 14-Day Rework Rate | **%.1f%%** | — | %d commits scanned (bulk/bot filtered) |\n",
+			r.Survival.OverallReworkRate*100, r.Survival.CommitsScanned)
 	}
 	if r.Entropy != nil {
-		fmt.Fprintf(&b, "| AST Clone Ratio (Type-2/3) | **%.1f%%** | — | %d/%d functions >=10 LOC |\n",
-			r.Entropy.ASTCloneRatio*100, r.Entropy.ClonedFunctions, r.Entropy.TotalFunctions)
+		fmt.Fprintf(&b, "| AST Clone Ratio (Type-2/3) | **%.1f%%** | %s | %d/%d functions >=10 LOC |\n",
+			r.Entropy.ASTCloneRatio*100, cloneSpark, r.Entropy.ClonedFunctions, r.Entropy.TotalFunctions)
 		fmt.Fprintf(&b, "| Hidden Co-Change Pairs | **%d** | — | Non-import CodeScene pairs (lift > 2.0) |\n",
 			len(r.Entropy.HiddenCoChanges))
 	}
 	if r.Runs != nil {
 		runSpark := "—"
-		if len(r.Runs.RecentPassSeries) >= 2 {
+		if len(r.Runs.WeeklyBuckets) >= 2 {
+			var wkFGR []float64
+			for _, wb := range r.Runs.WeeklyBuckets {
+				if wb.CompletedSessions > 0 || wb.Runs > 0 {
+					wkFGR = append(wkFGR, wb.FirstGreenRate*100)
+				}
+			}
+			if len(wkFGR) >= 2 {
+				runSpark = "`" + Sparkline(wkFGR) + "`"
+			}
+		} else if len(r.Runs.RecentPassSeries) >= 2 {
 			runSpark = "`" + Sparkline(r.Runs.RecentPassSeries) + "`"
 		}
 		if r.Runs.TotalRuns > 0 {

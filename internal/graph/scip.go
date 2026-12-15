@@ -3,8 +3,10 @@ package graph
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/model"
@@ -15,6 +17,8 @@ const (
 	maxSCIPDocuments         = 200_000
 	maxSCIPOccurrences       = 2_000_000
 	scipRoleDefinition       = 0x1
+	scipRoleImport           = 0x2
+	scipRoleForwardDef       = 0x40
 )
 
 type scipDoc struct {
@@ -28,21 +32,24 @@ type scipOccurrence struct {
 	startLine   int32
 }
 
-// overlaySCIP auto-detects `.loup/index.scip` or `index.scip` (capped at 64 MiB) and overlays
-// compiler-precision cross-file definition/reference edges (`ConfCompiler`) onto the CSR graph.
-// Zero background daemon, zero external protobuf runtime dependency.
+// overlaySCIP auto-detects `.loup/index.scip` or `index.scip` (capped at 64 MiB, confined via os.OpenRoot)
+// and overlays compiler-precision cross-file & symbol-level edges (`ConfCompiler`) onto the CSR graph.
 func (g *Graph) overlaySCIP(repoRoot string) int {
 	if g == nil || repoRoot == "" {
 		return 0
 	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return 0
+	}
+	defer root.Close()
 	for _, rel := range []string{".loup/index.scip", "index.scip"} {
-		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		info, err := os.Lstat(full)
-		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > maxSCIPFileBytes {
+		info, lErr := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if lErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > maxSCIPFileBytes {
 			continue
 		}
-		f, err := os.Open(full)
-		if err != nil {
+		f, oErr := root.Open(rel)
+		if oErr != nil {
 			continue
 		}
 		raw, rErr := io.ReadAll(io.LimitReader(f, maxSCIPFileBytes+1))
@@ -55,8 +62,9 @@ func (g *Graph) overlaySCIP(repoRoot string) int {
 	return 0
 }
 
-// OverlaySCIPBytes decodes a raw SCIP proto3 binary index and adds compiler-precision (`ConfCompiler`)
-// cross-file edges to `g`, returning the number of new/upgraded edges applied.
+// OverlaySCIPBytes decodes a raw SCIP proto3 binary index and overlays compiler-precision (`ConfCompiler`)
+// cross-file AND symbol-level edges onto `g`, updating `symFileOut`, `symFileIn`, `EdgeCalls`, and `symCallers`
+// so SymbolBlastRadius, FileCentrality, PPR, Leiden, and `loup_symbol(refs|trace)` all benefit!
 func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 	if g == nil || len(raw) == 0 || int64(len(raw)) > maxSCIPFileBytes {
 		return 0
@@ -66,8 +74,54 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 		return 0
 	}
 
-	// Pass 1: map every non-local SCIP symbol -> defining file node ID(s) in g.
-	symDefs := make(map[string][]uint32, len(docs)*8)
+	// Pre-index symbol nodes per file so SCIP occurrences map cleanly to Graph symbol nodes.
+	symsByFile := make(map[uint32][]model.Node)
+	for _, n := range g.Nodes {
+		if (n.Kind == model.NodeExportedSymbol || n.Kind == model.NodeInternalSymbol) && n.File != "" {
+			if fid, ok := g.byFile[n.File]; ok {
+				symsByFile[fid] = append(symsByFile[fid], n)
+			}
+		}
+	}
+	findClosestSymAtLine := func(fid uint32, line int32) (model.Node, bool) {
+		cands := symsByFile[fid]
+		if len(cands) == 0 || line <= 0 {
+			return model.Node{}, false
+		}
+		ul := uint32(line)
+		var best model.Node
+		bestSpan := uint32(1 << 30)
+		found := false
+		for _, n := range cands {
+			if n.StartLine == ul {
+				return n, true
+			}
+			end := n.EndLine
+			if end < n.StartLine {
+				end = n.StartLine
+			}
+			if n.StartLine > 0 && ul >= n.StartLine && ul <= end {
+				span := end - n.StartLine
+				if !found || span < bestSpan {
+					best = n
+					bestSpan = span
+					found = true
+				}
+			}
+		}
+		return best, found
+	}
+
+	type scipDef struct {
+		fileID uint32
+		file   string
+		symID  uint32
+		symKey string
+		hasSym bool
+	}
+
+	// Pass 1: map every non-local SCIP symbol -> defining file & symbol node(s) in g.
+	symDefs := make(map[string][]scipDef, len(docs)*8)
 	for _, d := range docs {
 		fid, exists := g.byFile[d.relPath]
 		if !exists {
@@ -78,9 +132,15 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 			if occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") {
 				continue
 			}
-			if occ.symbolRoles&scipRoleDefinition != 0 && !seenDef[occ.symbol] {
+			if occ.symbolRoles&scipRoleDefinition != 0 && occ.symbolRoles&scipRoleForwardDef == 0 && !seenDef[occ.symbol] {
 				seenDef[occ.symbol] = true
-				symDefs[occ.symbol] = append(symDefs[occ.symbol], fid)
+				sd := scipDef{fileID: fid, file: d.relPath}
+				if sn, ok := findClosestSymAtLine(fid, occ.startLine); ok {
+					sd.symID = sn.ID
+					sd.symKey = d.relPath + "#" + sn.Name
+					sd.hasSym = true
+				}
+				symDefs[occ.symbol] = append(symDefs[occ.symbol], sd)
 			}
 		}
 	}
@@ -88,7 +148,6 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 		return 0
 	}
 
-	// Index existing edges so we can upgrade confidence to ConfCompiler without duplicates.
 	type eKey struct {
 		from, to uint32
 		kind     model.EdgeKind
@@ -100,47 +159,111 @@ func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 	if g.symFileOut == nil {
 		g.symFileOut = make(map[uint32]map[uint32]float64)
 	}
+	if g.symFileIn == nil {
+		g.symFileIn = make(map[uint32][]uint32)
+	}
+	if g.symCallers == nil {
+		g.symCallers = make(map[string][]SymbolCaller)
+	}
 
+	addOrUpgradeEdge := func(from, to uint32, kind model.EdgeKind) bool {
+		k := eKey{from: from, to: to, kind: kind}
+		if idx, dup := edgeIdx[k]; dup {
+			if g.Edges[idx].Confidence < model.ConfCompiler {
+				g.Edges[idx].Confidence = model.ConfCompiler
+				return true
+			}
+			return false
+		}
+		edgeIdx[k] = len(g.Edges)
+		g.Edges = append(g.Edges, model.Edge{
+			From:       from,
+			To:         to,
+			Kind:       kind,
+			Confidence: model.ConfCompiler,
+		})
+		return true
+	}
+
+	// Count cross-file occurrences per (fromID, toID) so weights use bounded sqrt(cnt) scaling!
+	pairCount := make(map[[2]uint32]int)
+	seenCallerKey := make(map[string]bool)
 	added := 0
+
 	for _, d := range docs {
 		fromID, exists := g.byFile[d.relPath]
 		if !exists {
 			continue
 		}
 		for _, occ := range d.occurrences {
-			if occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") || occ.symbolRoles&scipRoleDefinition != 0 {
+			if occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") ||
+				occ.symbolRoles&scipRoleDefinition != 0 || occ.symbolRoles&scipRoleImport != 0 {
 				continue
 			}
-			defFiles := symDefs[occ.symbol]
-			for _, toID := range defFiles {
-				if toID == fromID {
+			defList := symDefs[occ.symbol]
+			if len(defList) == 0 {
+				continue
+			}
+			callerNode, hasCallerSym := findClosestSymAtLine(fromID, occ.startLine)
+			for _, def := range defList {
+				if def.fileID == fromID {
 					continue
 				}
-				// Record compiler-verified symbol reference weight for PPR & Leiden!
-				if g.symFileOut[fromID] == nil {
-					g.symFileOut[fromID] = make(map[uint32]float64)
+				pairCount[[2]uint32{fromID, def.fileID}]++
+				if addOrUpgradeEdge(fromID, def.fileID, model.EdgeImports) {
+					added++
 				}
-				g.symFileOut[fromID][toID] += 1.5
-
-				k := eKey{from: fromID, to: toID, kind: model.EdgeImports}
-				if idx, dup := edgeIdx[k]; dup {
-					if g.Edges[idx].Confidence < model.ConfCompiler {
-						g.Edges[idx].Confidence = model.ConfCompiler
+				if def.hasSym {
+					srcID := fromID
+					if hasCallerSym {
+						srcID = callerNode.ID
+					}
+					if addOrUpgradeEdge(srcID, def.symID, model.EdgeCalls) {
 						added++
 					}
-				} else {
-					edgeIdx[k] = len(g.Edges)
-					g.Edges = append(g.Edges, model.Edge{
-						From:       fromID,
-						To:         toID,
-						Kind:       model.EdgeImports,
-						Confidence: model.ConfCompiler,
-					})
-					added++
+					ck := def.symKey + "\x00" + d.relPath
+					if !seenCallerKey[ck] {
+						seenCallerKey[ck] = true
+						cSym := ""
+						if hasCallerSym {
+							cSym = callerNode.Name
+						}
+						g.symCallers[def.symKey] = append(g.symCallers[def.symKey], SymbolCaller{
+							CallerFile: d.relPath,
+							CallerSym:  cSym,
+							Line:       max(1, int(occ.startLine)),
+							Kind:       "call",
+							Confidence: model.ConfCompiler,
+						})
+					}
 				}
 			}
 		}
 	}
+
+	// Update BOTH symFileOut (bounded sqrt weight) AND symFileIn (deduped + sorted)!
+	inSets := make(map[uint32]map[uint32]bool)
+	for pair, cnt := range pairCount {
+		fromID, toID := pair[0], pair[1]
+		if g.symFileOut[fromID] == nil {
+			g.symFileOut[fromID] = make(map[uint32]float64)
+		}
+		g.symFileOut[fromID][toID] += math.Sqrt(float64(cnt))
+		if inSets[toID] == nil {
+			inSets[toID] = make(map[uint32]bool, len(g.symFileIn[toID])+2)
+			for _, existing := range g.symFileIn[toID] {
+				inSets[toID][existing] = true
+			}
+		}
+		if !inSets[toID][fromID] {
+			inSets[toID][fromID] = true
+			g.symFileIn[toID] = append(g.symFileIn[toID], fromID)
+		}
+	}
+	for toID := range inSets {
+		slices.Sort(g.symFileIn[toID])
+	}
+
 	if added > 0 && len(g.outOffsets) > 0 {
 		g.buildCSR()
 	}
@@ -251,7 +374,6 @@ func decodeSCIPOccurrence(buf []byte) (scipOccurrence, bool) {
 		wireType := tag & 0x7
 		switch {
 		case fieldNum == 1 && wireType == 2:
-			// Packed repeated int32 `range` (standard proto3 encoding!).
 			sub, nextPos, ok := readProtoBytes(buf, pos)
 			if !ok {
 				return scipOccurrence{}, false
@@ -270,7 +392,6 @@ func decodeSCIPOccurrence(buf []byte) (scipOccurrence, bool) {
 				}
 			}
 		case fieldNum == 1 && wireType == 0:
-			// Unpacked repeated int32 `range` (proto2 / non-packed encoder fallback).
 			v, vn := binary.Uvarint(buf[pos:])
 			if vn <= 0 {
 				return scipOccurrence{}, false
@@ -320,21 +441,21 @@ func readProtoBytes(buf []byte, pos int) ([]byte, int, bool) {
 
 func skipProtoField(buf []byte, pos int, wireType uint64) (int, bool) {
 	switch wireType {
-	case 0: // varint
+	case 0:
 		_, n := binary.Uvarint(buf[pos:])
 		if n <= 0 {
 			return pos, false
 		}
 		return pos + n, true
-	case 1: // 64-bit
+	case 1:
 		if pos+8 > len(buf) {
 			return pos, false
 		}
 		return pos + 8, true
-	case 2: // length-delimited
+	case 2:
 		_, nextPos, ok := readProtoBytes(buf, pos)
 		return nextPos, ok
-	case 5: // 32-bit
+	case 5:
 		if pos+4 > len(buf) {
 			return pos, false
 		}

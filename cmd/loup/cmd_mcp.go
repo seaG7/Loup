@@ -472,6 +472,8 @@ func buildDirtyStatSigWithMap(repoRoot string, dirty map[string]bool) (string, m
 	pathSet["loup.toml"] = true
 	pathSet[docindex.MemoryJSONLRelPath] = true
 	pathSet[docindex.MemoryMDRelPath] = true
+	pathSet[".loup/index.scip"] = true
+	pathSet["index.scip"] = true
 	if entries, err := os.ReadDir(filepath.Join(repoRoot, ".loup", "rules")); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".toml") {

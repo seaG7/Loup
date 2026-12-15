@@ -20,22 +20,28 @@ import (
 )
 
 var (
-	ansiRe         = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	ghTsRe         = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+`)
-	infraRe        = regexp.MustCompile(`(?i)(ETIMEDOUT|ECONNRESET|502 Bad Gateway|503 Service Unavailable|rate limit exceeded|TLS handshake timeout|Killed\s*$|exit (code|status) 137|OOMKilled|signal: killed|out of memory|connection refused|context deadline exceeded)`)
-	compileRe      = regexp.MustCompile(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types)`)
-	failStartRe     = regexp.MustCompile(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*×\s+\S|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+\(\d+,\d+\):\s*error\s+TS\d+|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:[A-Z]\d+\s|.*\([a-z0-9_-]+\)$))`)
-	blockSplitRe    = regexp.MustCompile(`^(--- FAIL:|WARNING:\s+DATA RACE|Failure/Error:|●\s+\S|FAIL\s{2,}\S|×\s+\S|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+\(\d+,\d+\):\s*error\s+TS\d+|\d+:\d+\s+error\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+\S)`)
+	ansiRe          = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ghTsRe          = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+`)
+	infraRe         = regexp.MustCompile(`(?i)(ETIMEDOUT|ECONNRESET|502 Bad Gateway|503 Service Unavailable|rate limit exceeded|TLS handshake timeout|Killed\s*$|exit (code|status) 137|OOMKilled|signal: killed|out of memory|connection refused|context deadline exceeded)`)
+	compileRe       = regexp.MustCompile(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types)`)
+	failStartRe     = regexp.MustCompile(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|fatal error:|SIGSEGV:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*×\s+\S|^\s*\d+\)\s+\[|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*error\s+TS\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css):\d+:\d+:\s+(?:[A-Z]\d+\s|lint/\S+|.*\([a-z0-9_-]+\)$|\S)|^[A-Z]{1,4}\d{3,4}\s+\S)`)
+	blockSplitRe    = regexp.MustCompile(`^(--- FAIL:|WARNING:\s+DATA RACE|Failure/Error:|fatal error:|SIGSEGV:|●\s+\S|FAIL\s{2,}\S|×\s+\S|\d+\)\s+\[|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*error\s+TS\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|\d+:\d+\s+error\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css):\d+:\d+:\s+\S|[A-Z]{1,4}\d{3,4}\s+\S)`)
 	noiseLineRe     = regexp.MustCompile(`(?i)^(\s*--- PASS:|\s*PASS(?:\s+\S|$)|go: downloading |Downloading |npm warn |added \d+ packages|##\[endgroup\]|\s*ok\s+\S+\s+\d|\s*[✓✔√]\s+|\S+::\S+\s+PASSED\b|.*?\bPASSED\s+\[\s*\d+%\]|error:\s+(?:could not compile|aborting due to)\b)`)
 	goFailPkgRe     = regexp.MustCompile(`^FAIL\t(\S+)\s+`)
+	goBuildHdrRe    = regexp.MustCompile(`^#\s+\S+`)
 	eslintFileRe    = regexp.MustCompile(`^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|svelte)$`)
 	eslintDiagRe    = regexp.MustCompile(`^\s*(\d+):(\d+)\s+error\s+`)
-	prefixedLintRe  = regexp.MustCompile(`:\d+:\d+:\s+(?:error\b|warning\b|[A-Z]\d+\b|.*\([a-z0-9_-]+\)$)`)
+	prefixedLintRe  = regexp.MustCompile(`:\d+:\d+:\s+(?:error\b|warning\b|[A-Z]\d+\b|lint/\S+|.*\([a-z0-9_-]+\)$)`)
 	failHeaderRe    = regexp.MustCompile(`^FAIL\s+\S+`)
 	pytestSummaryRe = regexp.MustCompile(`^=+\s*short test summary info\s*=+$`)
-	ownerRepoRe    = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
-	runIDRe        = regexp.MustCompile(`^\d+$`)
+	ownerRepoRe     = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
+	runIDRe         = regexp.MustCompile(`^\d+$`)
 )
+
+// StripANSI removes CSI (including private/SGR) and OSC (e.g. OSC 8 hyperlinks) terminal escape sequences.
+func StripANSI(s string) string {
+	return ansiRe.ReplaceAllString(s, "")
+}
 
 // FailureItem is a single structured failure preserving full assertion diffs and project stack frames.
 type FailureItem struct {
@@ -150,6 +156,17 @@ func ParseRawLog(raw []byte) *Brief {
 			continue
 		}
 
+		// Track Go compiler package header (`# github.com/acme/pkg`) so build errors stay grouped clearly!
+		if goBuildHdrRe.MatchString(trimmed) && !strings.HasPrefix(trimmed, "##[") {
+			flushBlock()
+			inFailure = true
+			currentBlock = append(currentBlock, line)
+			blankStreak = 0
+			tailRing[tailCount%tailCap] = line
+			tailCount++
+			continue
+		}
+
 		// Go package failure trailer (`FAIL\tgithub.com/acme/pkg\t0.02s` or `FAIL\tpkg [build failed]`):
 		// Backfill package hint onto preceding `--- FAIL:` items so EnrichWithSourceSnippets resolves Go basenames,
 		// AND emit a package failure if no `--- FAIL:` item was captured (e.g. build failure or TestMain os.Exit(1))!
@@ -235,6 +252,16 @@ func ParseRawLog(raw []byte) *Brief {
 				}
 				// 2. Do NOT let a generic `error: ...` stdout line split an active test failure block in half!
 				if strings.HasPrefix(trimmed, "error:") && isActiveTestBlock(currentBlock) {
+					if len(currentBlock) < 120 {
+						currentBlock = append(currentBlock, diagLine)
+					} else {
+						truncated = true
+					}
+					blankStreak = 0
+					continue
+				}
+				// 3. Keep Go compiler error lines (`file.go:10:2: ...`) grouped under their `# pkg` header instead of splitting into 1-line blocks!
+				if len(currentBlock) > 0 && goBuildHdrRe.MatchString(strings.TrimSpace(currentBlock[0])) {
 					if len(currentBlock) < 120 {
 						currentBlock = append(currentBlock, diagLine)
 					} else {

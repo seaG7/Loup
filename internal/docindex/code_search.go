@@ -74,8 +74,8 @@ func FindBestSnippetLine(repoRoot, relPath, query string) (int, string) {
 			bestText = trimmed
 		}
 	}
-	if len(bestText) > 110 {
-		bestText = bestText[:107] + "..."
+	if runes := []rune(bestText); len(runes) > 110 {
+		bestText = string(runes[:107]) + "..."
 	}
 	return bestLine, bestText
 }

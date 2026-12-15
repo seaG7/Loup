@@ -179,7 +179,7 @@ func computeDecayChurn90d(ctx context.Context, repoRoot string, now time.Time) (
 	}
 	cmd := exec.CommandContext(ctx, "git",
 		"-c", "core.quotepath=false",
-		"log", "--since=90.days", "--first-parent", "-M40%", "-n500",
+		"log", "--since=90.days", "--first-parent", "-m", "-M40%", "-n500",
 		"--name-status", "--format=LOUP_HS\x1f%at\x1f%an",
 	)
 	cmd.Dir = repoRoot

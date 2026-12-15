@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -76,8 +77,12 @@ func ParseSARIFWithFixes(raw []byte, repoRoot string) ([]model.Finding, error) {
 	}
 	var doc struct {
 		Runs []struct {
-			ColumnKind string `json:"columnKind"` // "utf16CodeUnits" (SARIF 2.1.0 default) | "unicodeCodePoints"
-			Tool       struct {
+			ColumnKind         string `json:"columnKind"` // "utf16CodeUnits" (SARIF 2.1.0 default) | "unicodeCodePoints"
+			OriginalUriBaseIds map[string]struct {
+				URI       string `json:"uri"`
+				URIBaseID string `json:"uriBaseId"`
+			} `json:"originalUriBaseIds"`
+			Tool struct {
 				Driver struct {
 					Name  string `json:"name"`
 					Rules []struct {
@@ -98,7 +103,8 @@ func ParseSARIFWithFixes(raw []byte, repoRoot string) ([]model.Finding, error) {
 				Locations []struct {
 					PhysicalLocation struct {
 						ArtifactLocation struct {
-							URI string `json:"uri"`
+							URI       string `json:"uri"`
+							URIBaseID string `json:"uriBaseId"`
 						} `json:"artifactLocation"`
 						Region sarifRegion `json:"region"`
 					} `json:"physicalLocation"`
@@ -109,7 +115,8 @@ func ParseSARIFWithFixes(raw []byte, repoRoot string) ([]model.Finding, error) {
 					} `json:"description"`
 					ArtifactChanges []struct {
 						ArtifactLocation struct {
-							URI string `json:"uri"`
+							URI       string `json:"uri"`
+							URIBaseID string `json:"uriBaseId"`
 						} `json:"artifactLocation"`
 						Replacements []struct {
 							DeletedRegion   sarifRegion `json:"deletedRegion"`
@@ -166,17 +173,40 @@ func ParseSARIFWithFixes(raw []byte, repoRoot string) ([]model.Finding, error) {
 				}
 			}
 			if strings.Contains(toolName, "trivy") {
-				if sevProp, ok := r.Properties["security-severity"].(string); ok && len(sevProp) > 0 && sevProp[0] >= '7' && sevProp[0] <= '9' {
-					sev = model.SevBlocker
+				if sevProp, ok := r.Properties["security-severity"].(string); ok {
+					if score, pErr := strconv.ParseFloat(strings.TrimSpace(sevProp), 64); pErr == nil && score >= 7.0 {
+						sev = model.SevBlocker
+					}
 				}
+			}
+
+			resolveBaseURI := func(uri, baseID string) string {
+				curURI := uri
+				curBase := baseID
+				for range 4 {
+					if curBase == "" {
+						break
+					}
+					entry, ok := run.OriginalUriBaseIds[curBase]
+					if !ok || entry.URI == "" {
+						break
+					}
+					baseNorm := strings.TrimRight(strings.ReplaceAll(entry.URI, `\`, "/"), "/")
+					if baseNorm != "" && !strings.HasPrefix(curURI, "file://") && !strings.HasPrefix(curURI, "/") {
+						curURI = baseNorm + "/" + strings.TrimPrefix(curURI, "./")
+					}
+					curBase = entry.URIBaseID
+				}
+				return normalizeSARIFURIInRepo(curURI, repoRoot)
 			}
 
 			file := ""
 			line := 1
 			endLine := 0
 			if len(r.Locations) > 0 {
-				file = normalizeSARIFURIInRepo(r.Locations[0].PhysicalLocation.ArtifactLocation.URI, repoRoot)
-				if file == "" && r.Locations[0].PhysicalLocation.ArtifactLocation.URI != "" {
+				loc := r.Locations[0].PhysicalLocation.ArtifactLocation
+				file = resolveBaseURI(loc.URI, loc.URIBaseID)
+				if file == "" && loc.URI != "" {
 					// Rejected path traversal or absolute out-of-repo URI!
 					continue
 				}
@@ -190,7 +220,7 @@ func ParseSARIFWithFixes(raw []byte, repoRoot string) ([]model.Finding, error) {
 			// SECURITY: Only accept single-file, single-replacement SARIF fixes where fixFile == finding.File!
 			if root != nil && file != "" && len(r.Fixes) > 0 && len(r.Fixes[0].ArtifactChanges) == 1 {
 				ac := r.Fixes[0].ArtifactChanges[0]
-				fixFile := normalizeSARIFURIInRepo(ac.ArtifactLocation.URI, repoRoot)
+				fixFile := resolveBaseURI(ac.ArtifactLocation.URI, ac.ArtifactLocation.URIBaseID)
 				if fixFile != "" && fixFile == file && len(ac.Replacements) == 1 {
 					rep := ac.Replacements[0]
 					reg := rep.DeletedRegion
@@ -255,15 +285,15 @@ func DetectAndParseExternal(format string, raw []byte, repoRoot string) ([]model
 	case "gitleaks":
 		return ParseGitleaksJSON(trimmed, repoRoot)
 	case "trufflehog":
-		return ParseTrufflehogJSON(trimmed)
+		return ParseTrufflehogJSON(trimmed, repoRoot)
 	case "squawk":
-		return ParseSquawkJSON(trimmed)
+		return ParseSquawkJSON(trimmed, repoRoot)
 	case "oasdiff":
-		return ParseOASDiffJSON(trimmed)
+		return ParseOASDiffJSON(trimmed, repoRoot)
 	case "biome":
-		return ParseBiomeJSON(trimmed)
+		return ParseBiomeJSON(trimmed, repoRoot)
 	case "ast-grep":
-		return ParseAstGrepJSON(trimmed)
+		return ParseAstGrepJSON(trimmed, repoRoot)
 	default:
 		return nil, fmt.Errorf("unsupported external format %q (expected auto|sarif|gitleaks|trufflehog|squawk|oasdiff|biome|ast-grep)", format)
 	}

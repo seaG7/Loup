@@ -31,34 +31,38 @@ type RuleHealth struct {
 
 // WeeklyBucket aggregates real weekly ROI metrics (last 8 ISO weeks) for trend sparklines.
 type WeeklyBucket struct {
-	WeekStart      string  `json:"week_start"` // YYYY-MM-DD (Monday UTC)
-	Runs           int     `json:"runs"`
-	FirstGreenRate float64 `json:"first_green_rate"`
-	TokensSaved    int     `json:"tokens_saved"`
-	PreCICatches   int     `json:"pre_ci_catches"`
+	WeekStart         string  `json:"week_start"` // YYYY-MM-DD (Monday UTC)
+	Runs              int     `json:"runs"`
+	CompletedSessions int     `json:"completed_sessions,omitzero"`
+	FirstGreenRate    float64 `json:"first_green_rate"`
+	TokensSaved       int     `json:"tokens_saved"`
+	PreCICatches      int     `json:"pre_ci_catches"`
 }
 
 // RunMetrics aggregates Metrics #2 (Failure-to-Green), #4 (Integrity & Suppression Pressure),
 // and #5 (Brutal Loup Self-Audit: Digest 1-Shot Fix Rate & Rule Health) from runs.jsonl.
 type RunMetrics struct {
-	TotalRuns            int                        `json:"total_runs"`
-	TotalSessions        int                        `json:"total_sessions,omitzero"`
-	FirstGreenRate       float64                    `json:"first_green_rate"`
-	AvgFailToGreenCycles float64                    `json:"avg_fail_to_green_cycles"`
-	MeanTriesToGreen     float64                    `json:"mean_tries_to_green,omitzero"`
-	FailureTaxonomy      map[model.FailureClass]int `json:"failure_taxonomy"`
-	InfraFlakyRatio      float64                    `json:"infra_flaky_ratio"`
-	TotalIntegrityBlocks int                        `json:"total_integrity_blocks"`
-	LoopBreaks           int                        `json:"loop_breaks,omitzero"`
-	SuppressionPressure  map[string]int             `json:"suppression_pressure"`
-	DigestRuns           int                        `json:"digest_runs"`
-	Digest1ShotFixed     int                        `json:"digest_1shot_fixed"`
-	Digest1ShotFixRate   float64                    `json:"digest_1shot_fix_rate"`
-	TotalTokensSaved     int                        `json:"total_tokens_saved,omitzero"`
-	PreCICatches         int                        `json:"pre_ci_catches,omitzero"`
-	RecentPassSeries     []float64                  `json:"recent_pass_series,omitzero"`
-	WeeklyBuckets        []WeeklyBucket             `json:"weekly_buckets,omitzero"`
-	RuleHealth           []RuleHealth               `json:"rule_health,omitzero"`
+	TotalRuns                 int                        `json:"total_runs"`
+	TotalSessions             int                        `json:"total_sessions,omitzero"`
+	FirstGreenRate            float64                    `json:"first_green_rate"`
+	AvgFailToGreenCycles      float64                    `json:"avg_fail_to_green_cycles"`
+	MeanTriesToGreen          float64                    `json:"mean_tries_to_green,omitzero"`
+	FailureTaxonomy           map[model.FailureClass]int `json:"failure_taxonomy"`
+	InfraFlakyRatio           float64                    `json:"infra_flaky_ratio"`
+	TotalIntegrityBlocks      int                        `json:"total_integrity_blocks"`
+	LoopBreaks                int                        `json:"loop_breaks,omitzero"`
+	AutofixesApplied          int                        `json:"autofixes_applied,omitzero"`
+	ExternalFindingsByAdapter map[string]int             `json:"ext_findings,omitzero"`
+	SuppressionPressure       map[string]int             `json:"suppression_pressure"`
+	DigestRuns                int                        `json:"digest_runs"`
+	Digest1ShotFixed          int                        `json:"digest_1shot_fixed"`
+	Digest1ShotFixRate        float64                    `json:"digest_1shot_fix_rate"`
+	TotalTokensSaved          int                        `json:"total_tokens_saved,omitzero"`
+	PreCICatches              int                        `json:"pre_ci_catches,omitzero"`
+	RecentPassSeries          []float64                  `json:"recent_pass_series,omitzero"`
+	ASTCloneTrend             []float64                  `json:"ast_clone_trend,omitzero"`
+	WeeklyBuckets             []WeeklyBucket             `json:"weekly_buckets,omitzero"`
+	RuleHealth                []RuleHealth               `json:"rule_health,omitzero"`
 }
 
 // AppendRunEvent scrubs PII/paths and appends a forward-compatible CommitRunEvent to <cacheDir>/runs.jsonl.
@@ -388,6 +392,21 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			m.SuppressionPressure[k] += cnt
 		}
 		m.LoopBreaks += ev.LoopBreaks
+		m.AutofixesApplied += ev.AutofixesApplied
+		if len(ev.ExternalFindingsByAdapter) > 0 {
+			if m.ExternalFindingsByAdapter == nil {
+				m.ExternalFindingsByAdapter = make(map[string]int)
+			}
+			for ad, cnt := range ev.ExternalFindingsByAdapter {
+				m.ExternalFindingsByAdapter[ad] += cnt
+			}
+		}
+		if ev.ASTCloneRatio > 0 {
+			m.ASTCloneTrend = append(m.ASTCloneTrend, ev.ASTCloneRatio*100)
+			if len(m.ASTCloneTrend) > 16 {
+				m.ASTCloneTrend = m.ASTCloneTrend[len(m.ASTCloneTrend)-16:]
+			}
+		}
 	}
 
 	if len(completedCycles) > 0 {
@@ -479,6 +498,7 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 	}
 	byWeek := make(map[string]*acc)
 	failStreak := make(map[string]int)
+	lastCheckByBranch := make(map[string]model.CommitRunEvent)
 	mondayOf := func(t time.Time) string {
 		u := t.UTC()
 		wd := int(u.Weekday())
@@ -509,20 +529,27 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 		}
 
 		if isCheck {
-			if ev.Passed {
-				if inWindow {
-					a.runs++
-					a.completed++
-					if failStreak[branch] == 0 {
-						a.firstGreens++
+			prevCheck, hadPrev := lastCheckByBranch[branch]
+			lastCheckByBranch[branch] = ev
+			dupCleanPass := ev.Passed && hadPrev && prevCheck.Passed &&
+				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
+				ev.LinesChanged == 0 && prevCheck.LinesChanged == 0
+			if !dupCleanPass {
+				if ev.Passed {
+					if inWindow {
+						a.runs++
+						a.completed++
+						if failStreak[branch] == 0 {
+							a.firstGreens++
+						}
 					}
+					failStreak[branch] = 0
+				} else {
+					if inWindow {
+						a.runs++
+					}
+					failStreak[branch]++
 				}
-				failStreak[branch] = 0
-			} else {
-				if inWindow {
-					a.runs++
-				}
-				failStreak[branch]++
 			}
 		}
 		if !inWindow {
@@ -555,11 +582,12 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 			fgr = float64(a.firstGreens) / float64(a.completed)
 		}
 		out = append(out, WeeklyBucket{
-			WeekStart:      k,
-			Runs:           a.runs,
-			FirstGreenRate: fgr,
-			TokensSaved:    a.tokens,
-			PreCICatches:   a.catches,
+			WeekStart:         k,
+			Runs:              a.runs,
+			CompletedSessions: a.completed,
+			FirstGreenRate:    fgr,
+			TokensSaved:       a.tokens,
+			PreCICatches:      a.catches,
 		})
 	}
 	return out

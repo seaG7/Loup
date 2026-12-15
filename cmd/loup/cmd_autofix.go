@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/review"
 	"github.com/seaG7/Loup/internal/rules"
+	"github.com/seaG7/Loup/internal/tune"
 	"github.com/seaG7/Loup/internal/verify"
 )
 
@@ -24,13 +26,13 @@ import (
 //   - Uses trusted BaseRef rules already verified in `rep`
 //   - Captures SHA-256 hashes of parsed HeadRawByPath for TOCTOU protection
 //   - Applies edits via verify.ApplyFixes (os.OpenRoot, hard-deny policy/AI/gen/test, post-fix parse verification).
-func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dryRun bool, parser astcore.Parser, changes []gitrepo.FileChange, rep *verify.Report) (int, int) {
+func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dryRun bool, parser astcore.Parser, changes []gitrepo.FileChange, rep *verify.Report) (int, int, map[string]bool) {
 	if ciMode || headRef != "" {
 		fmt.Fprintln(os.Stderr, "loup check --fix: refused in --ci or commit-range mode (autofix operates strictly on local working tree)")
-		return model.ExitRuntimeError, 0
+		return model.ExitRuntimeError, 0, nil
 	}
 	if rep == nil {
-		return model.ExitOK, 0
+		return model.ExitOK, 0, nil
 	}
 	expectedHashes := make(map[string]string, len(rep.HeadRawByPath)+4)
 	for p, raw := range rep.HeadRawByPath {
@@ -70,7 +72,7 @@ func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dr
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup check --fix: %v\n", err)
-		return model.ExitRuntimeError, 0
+		return model.ExitRuntimeError, 0, nil
 	}
 	modeTag := "applied"
 	if dryRun {
@@ -81,13 +83,15 @@ func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dr
 		fmt.Printf(" (%d skipped)", res.SkippedEdits)
 	}
 	fmt.Println()
+	appliedSet := make(map[string]bool, len(res.AppliedFiles))
 	for _, f := range res.AppliedFiles {
 		fmt.Printf("  - %s\n", f)
+		appliedSet[filepath.ToSlash(f)] = true
 	}
 	for _, reason := range res.SkippedReason {
 		fmt.Fprintf(os.Stderr, "  [skipped] %s\n", reason)
 	}
-	return model.ExitOK, res.AppliedEdits
+	return model.ExitOK, res.AppliedEdits, appliedSet
 }
 
 func renderSARIF210Report(rep *verify.Report) error {
@@ -100,14 +104,17 @@ func renderGitHubReviewReport(rep *verify.Report) error {
 
 func cmdRule(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup rule <test | backtest [--last N]>")
+		fmt.Fprintln(os.Stderr, "usage: loup rule <test | backtest [--last N] [--pack <name>] [--rule <id>] | pack <list|show|eject>>")
 		return model.ExitRuntimeError
 	}
-	if args[0] == "backtest" {
+	switch args[0] {
+	case "backtest":
 		return cmdTuneRule(ctx, args)
-	}
-	if args[0] != "test" {
-		fmt.Fprintln(os.Stderr, "usage: loup rule <test | backtest [--last N]>")
+	case "pack":
+		return cmdRulePack(ctx, args[1:])
+	case "test":
+	default:
+		fmt.Fprintln(os.Stderr, "usage: loup rule <test | backtest [--last N] [--pack <name>] [--rule <id>] | pack <list|show|eject>>")
 		return model.ExitRuntimeError
 	}
 	repo, _, err := openRepoAndConfig(ctx)
@@ -133,6 +140,170 @@ func cmdRule(ctx context.Context, args []string) int {
 	}
 	fmt.Printf("PASS: %d rule(s) validated and all embedded fixtures passed\n", len(specs))
 	return model.ExitOK
+}
+
+func cmdRulePack(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: loup rule pack <list | show <pack> | eject <pack> [--out <path>]>")
+		return model.ExitRuntimeError
+	}
+	switch args[0] {
+	case "list":
+		active := make(map[string]bool)
+		if _, cfg, err := openRepoAndConfig(ctx); err == nil {
+			for _, p := range cfg.Verify.Packs {
+				active[strings.ToLower(strings.TrimSpace(p))] = true
+			}
+		}
+		fmt.Println("=== LOUP ANTI-AI-SLOP PACKS ===")
+		for _, pk := range rules.BuiltinPacks() {
+			status := "inactive"
+			if active[pk.Name] {
+				status = "ACTIVE"
+			}
+			fmt.Printf("  %-18s [%-11s | %-8s | %d rule(s)] — %s\n", pk.Name, pk.Kind, status, len(pk.Rules), pk.Description)
+		}
+		return model.ExitOK
+
+	case "show":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: loup rule pack show <ui-slop|copy-slop|code-slop-strict>")
+			return model.ExitRuntimeError
+		}
+		pk, ok := rules.GetPack(args[1])
+		if !ok {
+			fmt.Fprintf(os.Stderr, "loup rule pack show: unknown pack %q\n", args[1])
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("=== PACK: %s (%s) ===\n%s\n", pk.Name, pk.Kind, pk.Description)
+		if len(pk.Rules) == 0 {
+			fmt.Println("  (built-in Go threshold preset — enable via `[verify] packs = [\"code-slop-strict\"]` in loup.toml)")
+			return model.ExitOK
+		}
+		for _, r := range pk.Rules {
+			fmt.Printf("  - %-26s kind=%-9s mode=%-20s sev=%s — %s\n", r.ID, r.Kind, cmp.Or(r.SlopMode, "cluster"), r.Severity, r.Description)
+		}
+		return model.ExitOK
+
+	case "eject":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: loup rule pack eject <ui-slop|copy-slop> [--out .loup/rules/<pack>.toml]")
+			return model.ExitRuntimeError
+		}
+		packName := strings.ToLower(strings.TrimSpace(args[1]))
+		fs := flag.NewFlagSet("rule pack eject", flag.ContinueOnError)
+		outPath := fs.String("out", "", "Output TOML file path (default: .loup/rules/<pack>.toml)")
+		if err := fs.Parse(args[2:]); err != nil {
+			return model.ExitRuntimeError
+		}
+		tomlStr, err := rules.EjectPackTOML(packName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup rule pack eject: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		repo, _, rErr := openRepoAndConfig(ctx)
+		if rErr != nil {
+			fmt.Fprintf(os.Stderr, "loup rule pack eject: %v\n", rErr)
+			return model.ExitRuntimeError
+		}
+		dst := strings.TrimSpace(*outPath)
+		if dst == "" {
+			dst = filepath.Join(repo.TopLevel, ".loup", "rules", packName+".toml")
+		} else if !filepath.IsAbs(dst) {
+			dst = filepath.Join(repo.TopLevel, filepath.FromSlash(dst))
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "loup rule pack eject: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		if err := os.WriteFile(dst, []byte(tomlStr), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "loup rule pack eject: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup rule pack eject: wrote editable pack rules to %s\n", dst)
+		return model.ExitOK
+
+	default:
+		fmt.Fprintln(os.Stderr, "usage: loup rule pack <list | show <pack> | eject <pack> [--out <path>]>")
+		return model.ExitRuntimeError
+	}
+}
+
+func cmdTuneRule(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: loup tune rule <test|backtest [--last N] [--pack <name>] [--rule <id>]>")
+		return model.ExitRuntimeError
+	}
+	switch args[0] {
+	case "test":
+		return cmdRule(ctx, []string{"test"})
+	case "backtest":
+		fs := flag.NewFlagSet("backtest", flag.ContinueOnError)
+		lastN := fs.Int("last", 50, "Number of first-parent commits to replay")
+		packFlag := fs.String("pack", "", "Backtest a built-in declarative pack (ui-slop | copy-slop)")
+		ruleFlag := fs.String("rule", "", "Filter backtest to a specific rule ID")
+		if err := fs.Parse(args[1:]); err != nil {
+			return model.ExitRuntimeError
+		}
+		repo, _, err := openRepoAndConfig(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup rule backtest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		var specs []model.RuleSpec
+		if strings.TrimSpace(*packFlag) != "" {
+			pk, ok := rules.GetPack(*packFlag)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "loup rule backtest: unknown pack %q (expected ui-slop | copy-slop)\n", *packFlag)
+				return model.ExitRuntimeError
+			}
+			if pk.Kind != "declarative" {
+				fmt.Fprintf(os.Stderr, "loup rule backtest: pack %q is a built-in Go threshold preset (backtest supports declarative packs: ui-slop | copy-slop)\n", pk.Name)
+				return model.ExitRuntimeError
+			}
+			specs = pk.Rules
+		} else {
+			specs, err = rules.LoadDir(repo.TopLevel)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "loup rule backtest: %v\n", err)
+				return model.ExitRuntimeError
+			}
+		}
+		if rf := strings.TrimSpace(*ruleFlag); rf != "" {
+			var filtered []model.RuleSpec
+			for _, s := range specs {
+				if strings.EqualFold(s.ID, rf) {
+					filtered = append(filtered, s)
+				}
+			}
+			specs = filtered
+		}
+		if len(specs) == 0 {
+			fmt.Println("loup rule backtest: 0 matching rules to replay")
+			return model.ExitOK
+		}
+		_, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+		results, err := tune.BacktestRules(ctx, repo, g, specs, *lastN)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup rule backtest: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		for _, res := range results {
+			rate := 0.0
+			if res.CommitsChecked > 0 {
+				rate = float64(res.Hits) / float64(res.CommitsChecked) * 100
+			}
+			verdict := "SAFE TO PROMOTE (<1% hit rate)"
+			if rate >= 1.0 {
+				verdict = "KEEP ADVISORY / TUNE SCOPE"
+			}
+			fmt.Printf("  %-32s hits=%d/%d (%.1f%%)  [%s]\n", res.RuleID, res.Hits, res.CommitsChecked, rate, verdict)
+		}
+		return model.ExitOK
+	default:
+		fmt.Fprintln(os.Stderr, "usage: loup tune rule <test|backtest [--last N] [--pack <name>] [--rule <id>]>")
+		return model.ExitRuntimeError
+	}
 }
 
 // resolveExplicitRange parses positional `A..B` / `A...B` or single commit `<sha>` arguments for check/review.

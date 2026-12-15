@@ -66,9 +66,16 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		if stem != "" {
 			targetStems[strings.ToLower(stem)] = true
 		}
-		// 1. Direct test importers in CSR graph
+		// 1. Direct test importers in CSR graph: for Go files, prefer symbol-resolved callers over raw
+		// package-wide EdgeImports so importing a package does not drag every unrelated consumer test into `go test ./...`!
 		if g != nil {
-			for _, dep := range g.DirectDependents(tp) {
+			var deps []string
+			if strings.HasSuffix(strings.ToLower(tp), ".go") {
+				deps = g.SymbolBlastRadius([]string{tp}, 1)
+			} else {
+				deps = g.DirectDependents(tp)
+			}
+			for _, dep := range deps {
 				if astcore.IsTestFile(dep) {
 					testScore[dep] += 5
 				}

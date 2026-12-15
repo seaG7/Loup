@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -48,8 +49,13 @@ type Decision struct {
 	Message           string   // Emitted to stderr (or agent-native JSON for Cursor) when Blocked == true
 	StdoutJSON        string   // Optional structured JSON for stdout on exit 0 (updatedInput / additionalContext)
 	AdditionalContext string   // Raw non-blocking JIT/post context text for agent-native dialect formatting
+	TokensInjectedEst int      // Estimated tokens injected into agent context (for Net-Token Balance Sheet)
 	RuleIDs           []string // Triggered blocker rule IDs for telemetry
 }
+
+// PreEditDesignCapsuleFunc is Seam S3 for Spec 12: returns a once-per-session Design System Capsule
+// (<=880 chars) strictly on UI files in repos with semantic design tokens; nil until Spec 12 wires it.
+var PreEditDesignCapsuleFunc func(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, relPath string) string
 
 // FormatAgentOutput converts a Decision into the exact exit code, stdout, and stderr expected by each agent.
 // - Cursor `stop` block: exit 0 + `{"followup_message": "..."}` (so Cursor actually re-prompts the agent!).
@@ -83,7 +89,7 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 				})
 				return model.ExitOK, string(raw), ""
 			}
-			return model.ExitOK, "", ""
+			return model.ExitOK, `{"permission":"allow"}`, ""
 		case "post":
 			if dec.Blocked {
 				return ExitHookBlock, "", dec.Message
@@ -110,9 +116,6 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 }
 
 var (
-	// Shell write/delete redirections targeting protected Loup policy files (POSIX `/` AND Windows `\`!)
-	shellPolicyWriteRe = regexp.MustCompile(`(?i)(?:>|>>|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b)[^\n|;&]*(?:loup\.toml|\.loup[/\\](?:rules|sg-rules|languages)[/\\]|\.loup[/\\](?:baseline\.json|filters\.toml)|\.claude[/\\]settings(?:\.local)?\.json|\.github[/\\]workflows[/\\]loup-check\.yml|\.gitlab-ci\.loup\.yml)`)
-
 	pkgInstallPatterns = []struct {
 		ecosystem string
 		re        *regexp.Regexp
@@ -258,7 +261,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		if blocked, reason := checkDestructiveShellCommand(cmdStr); blocked {
 			return wrapPreBlock(cmdStr, Decision{Blocked: true, Message: "loup hook pre [BLOCK]: " + reason, RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}})
 		}
-		if shellPolicyWriteRe.MatchString(cmdStr) && hasDirtyCodeFiles(ctx, repo) {
+		if checkShellPolicyWrite(cmdStr, cfg.Verify.BaselinePath) && hasDirtyCodeFiles(ctx, repo) {
 			return wrapPreBlock(cmdStr, Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.",
@@ -309,7 +312,8 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				rels = append(rels, rel)
 			}
 		}
-		// Shift-Left: parallel worktree dirty-file collision notice + JIT HEAD-trusted invariants!
+		// Shift-Left: parallel worktree dirty-file collision notice + explicit-only HEAD-trusted invariants
+		// + dedicated once-per-session Design Capsule slot (Seam S3 / Spec 12)!
 		if len(rels) > 0 && cfg.Hooks.JITContext {
 			var jitParts []string
 			totalLen := 0
@@ -321,9 +325,18 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				if len(jitParts) >= 3 || totalLen >= 900 {
 					break
 				}
-				if jit := buildPreEditJITContext(ctx, repo, cfg.Docs.KBDirs, ev, rel); jit != "" {
+				if jit := buildPreEditJITContext(ctx, repo, cfg, ev, rel); jit != "" {
 					jitParts = append(jitParts, jit)
 					totalLen += len(jit)
+				}
+			}
+			// Dedicated once-per-session slot for Design System Capsule (never clipped by KB/rules!).
+			if PreEditDesignCapsuleFunc != nil && (cfg.Hooks.JITDesignCapsule == nil || *cfg.Hooks.JITDesignCapsule) {
+				for _, rel := range rels {
+					if capText := PreEditDesignCapsuleFunc(ctx, repo, cfg, ev, rel); capText != "" {
+						jitParts = append(jitParts, capText)
+						break
+					}
 				}
 			}
 			if len(jitParts) > 0 {
@@ -332,6 +345,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 					Blocked:           false,
 					StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", combined),
 					AdditionalContext: combined,
+					TokensInjectedEst: max(1, (len(combined)+3)/4),
 				}
 			}
 		}
@@ -659,5 +673,14 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 		RuleIDs: ruleIDs,
 	}
 	sessKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel)
-	return applyHookLoopBreaker(repo.CacheDir(), sessKey, "stop:"+changes[0].Path, stopDec)
+	sortedPaths := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		sortedPaths = append(sortedPaths, filepath.ToSlash(ch.Path))
+	}
+	slices.Sort(sortedPaths)
+	sortedPaths = slices.Compact(sortedPaths)
+	if len(sortedPaths) > 12 {
+		sortedPaths = sortedPaths[:12]
+	}
+	return applyHookLoopBreaker(repo.CacheDir(), sessKey, "stop:"+strings.Join(sortedPaths, ","), stopDec)
 }

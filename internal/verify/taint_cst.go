@@ -107,7 +107,13 @@ func analyzeCSTScopeTaint(
 ) {
 	gts.Walk(scope, func(node *gts.Node, _ int) gts.WalkAction {
 		if node != scope && isCSTFuncScope(node.Type(lang)) {
-			return gts.WalkSkipChildren // nested functions get their own scope pass!
+			// Propagate cloned parent taint into nested closures/callbacks (e.g. `db.transaction(async (tx) => tx.query("SELECT " + id))`)!
+			childTainted := make(map[string]taintInfo, len(tainted))
+			for k, v := range tainted {
+				childTainted[k] = v
+			}
+			analyzeCSTScopeTaint(node, lang, src, ext, childTainted, added, emit)
+			return gts.WalkSkipChildren
 		}
 		k := node.Type(lang)
 		switch k {
@@ -350,7 +356,7 @@ func checkCSTCallSink(
 	isNodeExec := false
 	switch {
 	case callee == "execSync" || strings.HasSuffix(callee, ".execSync") ||
-		callee == "os.system" || strings.HasSuffix(callee, ".system") ||
+		callee == "os.system" || callee == "libc.system" || callee == "system" ||
 		callee == "Runtime.getRuntime().exec" || strings.HasSuffix(callee, ".getRuntime().exec") ||
 		callee == "Process.Start":
 		isShellSink = true
@@ -393,11 +399,15 @@ func checkCSTCallSink(
 		leaf = leaf[idx+1:]
 	}
 	switch leaf {
-	case "query", "queryRaw", "execute", "exec", "raw", "executeQuery", "executeUpdate", "SqlCommand":
-		// Avoid matching regex.exec(str) as SQL!
-		if leaf == "exec" && (strings.HasPrefix(callee, "/") || strings.Contains(strings.ToLower(callee), "regex") || strings.Contains(strings.ToLower(callee), "re.")) {
+	case "queryRaw", "executeQuery", "executeUpdate", "SqlCommand":
+		isSQLSink = true
+	case "query", "execute", "exec", "raw":
+		// Avoid FPs on `RegExp.exec(...)`, `searchIndex.query(...)`, `router.query(...)`:
+		// require a DB/SQL receiver hint OR an explicit SQL verb inside the 1st argument!
+		lowCallee := strings.ToLower(callee)
+		if leaf == "exec" && (strings.HasPrefix(callee, "/") || strings.Contains(lowCallee, "regex") || strings.Contains(lowCallee, "re.") || strings.Contains(lowCallee, "pattern")) {
 			isSQLSink = false
-		} else {
+		} else if isLikelySQLReceiver(lowCallee) || argLooksLikeSQL(firstArg.Text(src)) {
 			isSQLSink = true
 		}
 	}
@@ -483,4 +493,31 @@ func extractCSTCallArgs(node *gts.Node, lang *gts.Language) []*gts.Node {
 		}
 	}
 	return out
+}
+
+func isLikelySQLReceiver(lowCallee string) bool {
+	recv, _, hasDot := strings.Cut(lowCallee, ".")
+	if !hasDot {
+		return false
+	}
+	for _, hint := range []string{
+		"db", "sql", "conn", "tx", "pool", "cursor", "cur", "prisma", "knex",
+		"sequelize", "typeorm", "drizzle", "mysql", "pg", "postgres", "sqlite",
+		"session", "stmt", "statement", "datasource", "queryrunner", "database",
+	} {
+		if recv == hint || strings.HasSuffix(recv, "."+hint) || strings.HasSuffix(recv, "_"+hint) || strings.HasPrefix(recv, hint+"_") || strings.Contains(recv, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func argLooksLikeSQL(argText string) bool {
+	up := strings.ToUpper(argText)
+	for _, kw := range []string{"SELECT ", "INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "CREATE ", "WITH "} {
+		if strings.Contains(up, kw) {
+			return true
+		}
+	}
+	return false
 }
