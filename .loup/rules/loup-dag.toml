@@ -31,19 +31,25 @@ should_match = false
 
 [[rules]]
 id = "dag-layer5-verify-isolation"
-description = "Layer 5 internal/verify must not import sibling Layer 5 or higher layers"
+description = "Layer 5 internal/verify must not import presentation layout, sibling Layer 5, or higher layers"
 kind = "boundary_deny"
 scope = ["internal/verify/**"]
-deny_targets = ["internal/view/**", "internal/mapgen/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
+deny_targets = ["internal/layout/**", "internal/view/**", "internal/mapgen/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
 max_hops = 1
 severity = "blocker"
-message = "Layer 5 packages must stay mutually independent and never depend on Layers 6-7"
+message = "Layer 5 packages must stay mutually independent and never depend on internal/layout or Layers 6-7"
 origin = "init:dag"
 
 [[rules.tests]]
 name = "blocks_verify_importing_view"
 from_file = "internal/verify/engine.go"
 imports = ["internal/view/view.go"]
+should_match = true
+
+[[rules.tests]]
+name = "blocks_verify_importing_layout"
+from_file = "internal/verify/callgraph_check.go"
+imports = ["internal/layout/scc.go"]
 should_match = true
 
 [[rules.tests]]
