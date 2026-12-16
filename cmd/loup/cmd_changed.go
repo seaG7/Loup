@@ -107,9 +107,17 @@ func cmdChanged(ctx context.Context, args []string) int {
 						buckets[i%actualShards] = append(buckets[i%actualShards], tgt)
 					}
 					for i, b := range buckets {
+						quoted := make([]string, len(b))
+						for j, item := range b {
+							if strings.ContainsAny(item, " \t") {
+								quoted[j] = `"` + strings.ReplaceAll(item, `"`, `\"`) + `"`
+							} else {
+								quoted[j] = item
+							}
+						}
 						out.Include = append(out.Include, matrixShard{
 							Shard:    i + 1,
-							Packages: strings.Join(b, " "),
+							Packages: strings.Join(quoted, " "),
 						})
 					}
 				}
@@ -135,7 +143,15 @@ func cmdChanged(ctx context.Context, args []string) int {
 					}
 				}
 			}
-			safeTests := sanitizeGitHubOutputValue(strings.Join(testFiles, " "))
+			quotedTests := make([]string, len(testFiles))
+			for i, tf := range testFiles {
+				if strings.ContainsAny(tf, " \t") {
+					quotedTests[i] = `"` + strings.ReplaceAll(tf, `"`, `\"`) + `"`
+				} else {
+					quotedTests[i] = tf
+				}
+			}
+			safeTests := sanitizeGitHubOutputValue(strings.Join(quotedTests, " "))
 			safeCmds := sanitizeGitHubOutputValue(strings.Join(testCmds, " ; "))
 			fmt.Printf("workflows=%t\nsql=%t\nopenapi=%t\ncode=%t\naffected_tests=%s\ntest_commands=%s\n",
 				workflows, sqlFiles, openapi, codeChanged, safeTests, safeCmds)

@@ -151,7 +151,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 
 		// 3a. Universal Imports (Java, C#, C/C++, PHP, Ruby, Kotlin, Swift, Dart, Elixir, Scala, Zig, Lua, Proto, etc.)
 		if isUniversalImportNode(kind) {
-			if target := extractUniversalImportTarget(kind, node, tsLang, src); target != "" {
+			for _, target := range extractUniversalImportTargets(kind, node, tsLang, src) {
 				facts.Imports = append(facts.Imports, ImportSpec{
 					Target:   target,
 					Line:     line,
@@ -160,16 +160,52 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 			}
 			return gts.WalkSkipChildren
 		}
-		// Ruby/Lua/JS-like require("...") / require_relative("...") calls + universal member-call refs + TLS checks
+		// Zig `@import("foo.zig")` builtin calls
+		if kind == "builtin_function" || kind == "builtin_call_expr" {
+			if target, ok := extractZigBuiltinImport(node, tsLang, src); ok {
+				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+			}
+		}
+		// Ruby/Lua/JS/PHP require/include + Elixir alias/import/use/require + universal member-call refs + TLS checks
 		if isUniversalCallNode(kind) {
 			if target, ok := extractRequireCallTarget(node, tsLang, src); ok {
-				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, Bindings: universalImportBindings(target)})
 			}
 			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
 				tagRefs = append(tagRefs, ref)
 			}
 			if !isTest {
 				checkUniversalProdSignal(node, line, src, facts)
+			}
+		}
+		// Dart function_signature + sibling function_body expansion (fixes 1-line truncated Dart functions!)
+		if kind == "function_signature" && strings.EqualFold(entry.Name, "dart") {
+			var next *gts.Node
+			for sib := node.NextSibling(); sib != nil; sib = sib.NextSibling() {
+				if sib.IsNamed() {
+					next = sib
+					break
+				}
+			}
+			if next != nil && next.Type(tsLang) == "function_body" {
+				fnEnd := int(next.EndPoint().Row) + 1
+				fnName := extractUniversalNodeName(node, tsLang, src)
+				for idx := range facts.Symbols {
+					if facts.Symbols[idx].Name == fnName && facts.Symbols[idx].StartLine == line && facts.Symbols[idx].EndLine < fnEnd {
+						facts.Symbols[idx].EndLine = fnEnd
+						facts.Symbols[idx].LineCount = max(1, fnEnd-line+1)
+						sb, eb := int(node.StartByte()), int(next.EndByte())
+						if sb < len(src) && eb <= len(src) && sb < eb && facts.Symbols[idx].LineCount >= 5 {
+							fullSpan := string(src[sb:eb])
+							if isTest {
+								facts.Symbols[idx].BodySig, facts.Symbols[idx].HasBodySig = ComputeMinHash(fullSpan)
+							} else {
+								facts.Symbols[idx].BodySig, facts.Symbols[idx].HasBodySig = ComputeProdMinHashForLang(fullSpan, facts.Lang)
+							}
+						}
+						break
+					}
+				}
 			}
 		}
 		if !isTest && (kind == "assignment_expression" || kind == "assignment" || kind == "init_declarator" || kind == "array_element_initializer" || kind == "object_creation_expression" || kind == "class_declaration") {
@@ -206,7 +242,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 
 		// 3c. Universal Test Function/Method Extraction (Java @Test, C# [Fact]/[Theory], C++ TEST(...),
 		//     PHP test*, Ruby it/def test_, Kotlin @Test, Swift func test*, Dart test(...), Elixir test "...")
-		if isTest || isAnnotatedUniversalTest(node, kind, tsLang, src) {
+		if isTest || kind == "test_declaration" || kind == "TestDecl" || isAnnotatedUniversalTest(node, kind, tsLang, src) {
 			if tc, ok := tryExtractUniversalTest(node, kind, line, endLine, tsLang, src, isTest); ok {
 				testKey := tc.Name + ":" + strconv.Itoa(line)
 				if !seenTests[testKey] {
@@ -299,7 +335,7 @@ func applyUserSCMOverlay(langName, scm string, tsLang *gts.Language, root *gts.N
 func isUniversalImportNode(kind string) bool {
 	switch kind {
 	case "import_declaration", "import_statement", "import_header", "import_directive",
-		"import_spec", "import_from_statement", "import_or_export",
+		"import_spec", "import_from_statement", "import_or_export", "part_directive", "part_of_directive",
 		"using_directive", "preproc_include", "namespace_use_declaration",
 		"use_declaration", "open_statement", "open_module":
 		return true
@@ -307,46 +343,116 @@ func isUniversalImportNode(kind string) bool {
 	return false
 }
 
-func extractUniversalImportTarget(kind string, node *gts.Node, lang *gts.Language, src []byte) string {
+func extractUniversalImportTargets(kind string, node *gts.Node, lang *gts.Language, src []byte) []string {
 	txt := strings.TrimSpace(node.Text(src))
 	if kind == "preproc_include" {
-		// #include "foo/bar.h" or #include <foo/bar.h>
 		if idx := strings.IndexAny(txt, `"<`); idx >= 0 {
 			rest := txt[idx+1:]
 			if end := strings.IndexAny(rest, `">`); end > 0 {
-				return strings.TrimSpace(rest[:end])
+				return []string{strings.TrimSpace(rest[:end])}
 			}
 		}
-		return ""
+		return nil
 	}
-	// Strip leading keyword & trailing semicolon
+	if kind == "part_directive" || kind == "part_of_directive" {
+		if s := extractFirstUniversalString(node, lang, src); s != "" {
+			return []string{s}
+		}
+		return nil
+	}
 	txt = strings.TrimSuffix(txt, ";")
-	for _, kw := range []string{"import static ", "import ", "using static ", "using ", "use ", "open ", "include "} {
+	for _, kw := range []string{
+		"global using static ", "global using ", "using static ", "using ",
+		"import static ", "import ",
+		"use function ", "use const ", "use ",
+		"open ", "include ",
+	} {
 		if after, ok := strings.CutPrefix(txt, kw); ok {
 			txt = strings.TrimSpace(after)
 			break
 		}
 	}
-	// Handle `import foo as bar` / `use Foo\Bar as Baz`
-	if before, _, ok := strings.Cut(txt, " as "); ok {
-		txt = strings.TrimSpace(before)
+	// C# alias `using Alias = Foo.Bar.Baz`
+	if _, rhs, ok := strings.Cut(txt, "="); ok {
+		txt = strings.TrimSpace(rhs)
+	}
+	// PHP grouped `use App\Services\{Billing, Auth}` -> expand each member!
+	if ob := strings.IndexByte(txt, '{'); ob > 0 {
+		if cb := strings.IndexByte(txt[ob:], '}'); cb > 1 {
+			prefix := strings.TrimSpace(txt[:ob])
+			inner := txt[ob+1 : ob+cb]
+			var out []string
+			for part := range strings.SplitSeq(inner, ",") {
+				p := strings.TrimSpace(part)
+				if before, _, ok := strings.Cut(p, " as "); ok {
+					p = strings.TrimSpace(before)
+				}
+				if p != "" {
+					out = append(out, prefix+p)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	// Dart `import 'package:app/foo.dart' show Bar hide Baz`
+	for _, clause := range []string{" show ", " hide ", " deferred as ", " as "} {
+		if before, _, ok := strings.Cut(txt, clause); ok {
+			txt = strings.TrimSpace(before)
+		}
 	}
 	txt = strings.Trim(txt, `"'`)
 	if nl := strings.IndexByte(txt, '\n'); nl > 0 {
 		txt = strings.TrimSpace(txt[:nl])
 	}
-	return txt
+	if txt == "" {
+		return nil
+	}
+	return []string{txt}
+}
+
+func extractZigBuiltinImport(node *gts.Node, lang *gts.Language, src []byte) (string, bool) {
+	txt := strings.TrimSpace(node.Text(src))
+	if !strings.HasPrefix(txt, "@import") {
+		return "", false
+	}
+	// Search inside node OR parent call expression for string literal argument.
+	if s := extractFirstUniversalString(node, lang, src); s != "" {
+		return s, true
+	}
+	if p := node.Parent(); p != nil {
+		if s := extractFirstUniversalString(p, lang, src); s != "" {
+			return s, true
+		}
+	}
+	return "", false
 }
 
 func isUniversalCallNode(kind string) bool {
 	return kind == "call_expression" || kind == "call" || kind == "method_invocation" ||
-		kind == "invocation_expression" || kind == "function_call_expression"
+		kind == "invocation_expression" || kind == "function_call_expression" ||
+		kind == "member_call_expression" || kind == "scoped_call_expression" ||
+		kind == "include_expression" || kind == "include_once_expression" ||
+		kind == "require_expression" || kind == "require_once_expression"
 }
 
 func extractRequireCallTarget(node *gts.Node, lang *gts.Language, src []byte) (string, bool) {
 	txt := strings.TrimSpace(node.Text(src))
+	// Elixir module imports: `alias MyApp.OrderItem`, `import MyApp.Helpers`, `use GenServer`, `require Logger`
+	for _, kw := range []string{"alias ", "import ", "use ", "require "} {
+		if after, ok := strings.CutPrefix(txt, kw); ok {
+			first := strings.TrimSpace(strings.Split(after, "\n")[0])
+			if before, _, hasComma := strings.Cut(first, ","); hasComma {
+				first = strings.TrimSpace(before)
+			}
+			if first != "" && first[0] >= 'A' && first[0] <= 'Z' && !strings.ContainsAny(first, `"'()`) {
+				return first, true
+			}
+		}
+	}
 	if !(strings.HasPrefix(txt, "require_relative") || strings.HasPrefix(txt, "require(") || strings.HasPrefix(txt, "require ") ||
-		strings.HasPrefix(txt, "require_once") || strings.HasPrefix(txt, "include_once")) {
+		strings.HasPrefix(txt, "require_once") || strings.HasPrefix(txt, "include_once") || strings.HasPrefix(txt, "include(")) {
 		return "", false
 	}
 	if s := extractFirstUniversalString(node, lang, src); s != "" {
@@ -394,10 +500,23 @@ func extractUniversalNodeName(node *gts.Node, lang *gts.Language, src []byte) st
 		return strings.TrimSpace(n.Text(src))
 	}
 	if d := node.ChildByFieldName("declarator", lang); d != nil {
-		if inner := d.ChildByFieldName("declarator", lang); inner != nil {
-			return strings.TrimSpace(inner.Text(src))
+		// Unwrap nested C/C++ pointer/reference/function declarators (`char *foo()`, `void Foo::bar()`)!
+		cur := d
+		for range 4 {
+			if inner := cur.ChildByFieldName("declarator", lang); inner != nil {
+				cur = inner
+				continue
+			}
+			break
 		}
-		return strings.TrimSpace(d.Text(src))
+		name := strings.TrimSpace(cur.Text(src))
+		if idx := strings.LastIndex(name, "::"); idx >= 0 && idx+2 < len(name) {
+			name = strings.TrimSpace(name[idx+2:])
+		}
+		name = strings.TrimLeft(name, "*&")
+		if name != "" {
+			return name
+		}
 	}
 	for i := range node.NamedChildCount() {
 		ch := node.NamedChild(i)
@@ -477,8 +596,8 @@ func universalImportBindings(target string) []ImportBinding {
 	if local == "" {
 		local = leaf
 	}
-	// Only bind PascalCase or explicitly dotted/namespaced leaf symbols (avoid binding bare C# namespace roots like `System`)
-	if strings.ContainsAny(t, `.:\`) && leaf[0] >= 'A' && leaf[0] <= 'Z' {
+	// Bind PascalCase symbols OR explicit multi-segment imports (handles Java `import static` & Kotlin top-level functions)
+	if strings.ContainsAny(t, `.:\`) && ((leaf[0] >= 'A' && leaf[0] <= 'Z') || strings.Count(t, ".") >= 2) {
 		return []ImportBinding{{LocalName: local, ImportedName: leaf}}
 	}
 	return nil

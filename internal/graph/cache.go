@@ -304,7 +304,7 @@ func (c *FactsCache) Save(cacheDir string) error {
 			return err
 		}
 
-		delays := []time.Duration{5 * time.Millisecond, 15 * time.Millisecond, 40 * time.Millisecond}
+		delays := []time.Duration{5 * time.Millisecond, 15 * time.Millisecond, 30 * time.Millisecond, 50 * time.Millisecond, 80 * time.Millisecond}
 		var lastErr error
 		renamed := false
 		for i := range len(delays) + 1 {

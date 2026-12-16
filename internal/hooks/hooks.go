@@ -402,6 +402,32 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 										Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
 									})
 								}
+							} else if ent, ok := LookupJITIndex(repo.CacheDir(), rel); ok && (len(ent.Dependents) > 0 || len(ent.PairedTests) > 0) {
+								// Scale fallback (>8 MiB facts cache): serve exact precomputed dependents & paired tests from jit-index.json!
+								var parts []string
+								if len(ent.Dependents) > 0 {
+									deps := ent.Dependents
+									if len(deps) > 5 {
+										deps = append(append([]string(nil), deps[:5]...), fmt.Sprintf("+%d", len(deps)-5))
+									}
+									parts = append(parts, "direct dependents: ["+strings.Join(deps, ", ")+"]")
+								}
+								if len(ent.PairedTests) > 0 {
+									pt := ent.PairedTests
+									if len(pt) > 4 {
+										pt = append(append([]string(nil), pt[:4]...), fmt.Sprintf("+%d", len(pt)-4))
+									}
+									parts = append(parts, "paired tests: ["+strings.Join(pt, ", ")+"]")
+								}
+								markHookSeenMarker(repo.CacheDir(), sigMarker, time.Now())
+								findings = append(findings, model.Finding{
+									RuleID:   "SIGNATURE_CHANGED_IMPACT",
+									Category: "code-health",
+									Severity: model.SevAdvisory,
+									File:     rel,
+									Line:     1,
+									Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
+								})
 							}
 						}
 					}

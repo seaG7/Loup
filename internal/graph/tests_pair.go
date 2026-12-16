@@ -200,7 +200,8 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		return nil
 	}
 	goPkgs := make(map[string]struct{})
-	var tsTests, pyTests, rustIntegrationTests, jvmTestClasses, dotnetTestClasses, rubyTests, phpTests []string
+	var tsTests, pyTests, rustIntegrationTests, jvmTestClasses, dotnetTestClasses []string
+	var rubySpecTests, rubyMinitests, phpTests, cppTests, swiftTestClasses, dartTests, elixirTests, zigTests []string
 	hasRust := false
 
 	for _, tf := range testFiles {
@@ -248,10 +249,25 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			if cls != "" && !slices.Contains(dotnetTestClasses, cls) {
 				dotnetTestClasses = append(dotnetTestClasses, cls)
 			}
-		case strings.HasSuffix(l, "_spec.rb"), strings.HasSuffix(l, "_test.rb"):
-			rubyTests = append(rubyTests, tf)
-		case strings.HasSuffix(l, "test.php"):
+		case strings.HasSuffix(l, "_spec.rb"):
+			rubySpecTests = append(rubySpecTests, tf)
+		case strings.HasSuffix(l, "_test.rb"):
+			rubyMinitests = append(rubyMinitests, tf)
+		case strings.HasSuffix(l, "test.php"), strings.HasSuffix(l, "tests.php"):
 			phpTests = append(phpTests, tf)
+		case strings.HasSuffix(l, ".cpp"), strings.HasSuffix(l, ".cc"), strings.HasSuffix(l, ".c"):
+			cppTests = append(cppTests, tf)
+		case strings.HasSuffix(l, ".swift"):
+			cls := strings.TrimSuffix(path.Base(tf), ".swift")
+			if cls != "" && !slices.Contains(swiftTestClasses, cls) {
+				swiftTestClasses = append(swiftTestClasses, cls)
+			}
+		case strings.HasSuffix(l, "_test.dart"):
+			dartTests = append(dartTests, tf)
+		case strings.HasSuffix(l, "_test.exs"):
+			elixirTests = append(elixirTests, tf)
+		case strings.HasSuffix(l, ".zig"):
+			zigTests = append(zigTests, tf)
 		}
 	}
 
@@ -410,8 +426,8 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		}
 		cmds = append(cmds, TestCommand{Bin: "dotnet", Args: args})
 	}
-	if len(rubyTests) > 0 {
-		slices.Sort(rubyTests)
+	if len(rubySpecTests) > 0 {
+		slices.Sort(rubySpecTests)
 		bin := "rspec"
 		var args []string
 		if repoRoot != "" {
@@ -420,8 +436,24 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 				args = []string{"exec", "rspec"}
 			}
 		}
-		if len(rubyTests) <= 8 {
-			args = append(args, rubyTests...)
+		if len(rubySpecTests) <= 8 {
+			args = append(args, rubySpecTests...)
+		}
+		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
+	}
+	if len(rubyMinitests) > 0 {
+		slices.Sort(rubyMinitests)
+		bin := "ruby"
+		args := []string{"-Itest"}
+		if repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "Gemfile")) {
+			bin = "bundle"
+			args = []string{"exec", "ruby", "-Itest"}
+		}
+		if len(rubyMinitests) == 1 {
+			args = append(args, rubyMinitests[0])
+		} else {
+			args = append(args, "-e", "ARGV.each { |f| require File.expand_path(f) }")
+			args = append(args, rubyMinitests[:min(len(rubyMinitests), 8)]...)
 		}
 		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
 	}
@@ -443,6 +475,47 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			args = append(args, phpTests...)
 		}
 		cmds = append(cmds, TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap})
+	}
+	if len(cppTests) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "CMakeLists.txt")) {
+		cmds = append(cmds, TestCommand{Bin: "ctest", Args: []string{"--output-on-failure"}})
+	}
+	if len(swiftTestClasses) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "Package.swift")) {
+		slices.Sort(swiftTestClasses)
+		args := []string{"test"}
+		if len(swiftTestClasses) <= 6 {
+			args = append(args, "--filter", strings.Join(swiftTestClasses, "|"))
+		}
+		cmds = append(cmds, TestCommand{Bin: "swift", Args: args})
+	}
+	if len(dartTests) > 0 {
+		slices.Sort(dartTests)
+		bin := "dart"
+		if repoRoot != "" {
+			if raw, err := os.ReadFile(filepath.Join(repoRoot, "pubspec.yaml")); err == nil && strings.Contains(string(raw), "sdk: flutter") {
+				bin = "flutter"
+			}
+		}
+		args := []string{"test"}
+		if len(dartTests) <= 8 {
+			args = append(args, dartTests...)
+		}
+		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
+	}
+	if len(elixirTests) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "mix.exs")) {
+		slices.Sort(elixirTests)
+		args := []string{"test"}
+		if len(elixirTests) <= 8 {
+			args = append(args, elixirTests...)
+		}
+		cmds = append(cmds, TestCommand{Bin: "mix", Args: args})
+	}
+	if len(zigTests) > 0 {
+		slices.Sort(zigTests)
+		if repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "build.zig")) {
+			cmds = append(cmds, TestCommand{Bin: "zig", Args: []string{"build", "test"}})
+		} else {
+			cmds = append(cmds, TestCommand{Bin: "zig", Args: []string{"test", zigTests[0]}})
+		}
 	}
 	return cmds
 }
@@ -475,7 +548,11 @@ func inferJVMTestCommandSpec(repoRoot string, classes []string) TestCommand {
 				bin = "./gradlew"
 			}
 		}
-		args := []string{"test"}
+		taskName := "test"
+		if isAndroidGradleProject(repoRoot) {
+			taskName = "testDebugUnitTest"
+		}
+		args := []string{taskName}
 		if len(classes) <= 6 {
 			for _, c := range classes {
 				args = append(args, "--tests", "*"+c)
@@ -499,6 +576,21 @@ func inferJVMTestCommandSpec(repoRoot string, classes []string) TestCommand {
 		args = append(args, "-Dtest="+strings.Join(classes, ","))
 	}
 	return TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap}
+}
+
+func isAndroidGradleProject(repoRoot string) bool {
+	if repoRoot == "" {
+		return false
+	}
+	for _, rel := range []string{"build.gradle", "build.gradle.kts", "app/build.gradle", "app/build.gradle.kts"} {
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel))); err == nil {
+			s := string(raw)
+			if strings.Contains(s, "com.android.application") || strings.Contains(s, "com.android.library") || strings.Contains(s, "android {") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // shellQuote POSIX-quotes any argument containing shell metacharacters, spaces, or parens/brackets

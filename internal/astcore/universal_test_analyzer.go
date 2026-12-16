@@ -36,6 +36,15 @@ func isAnnotatedUniversalTest(node *gts.Node, kind string, lang *gts.Language, s
 }
 
 func tryExtractUniversalTest(node *gts.Node, kind string, startLine, endLine int, lang *gts.Language, src []byte, isTestFile bool) (TestCaseAST, bool) {
+	// 0. Zig inline `test "name" { ... }` blocks
+	if kind == "test_declaration" || kind == "TestDecl" {
+		first := firstLineTrimmed(strings.TrimSpace(node.Text(src)))
+		title := extractFirstUniversalString(node, lang, src)
+		if title == "" {
+			title = first
+		}
+		return buildUniversalTestCase(node, title, first, startLine, endLine, lang, src), true
+	}
 	// 1. Function/method test declaration (Java/C#/Kotlin/PHP/Ruby/Swift/C++/Elixir)
 	if kind == "method_declaration" || kind == "function_declaration" || kind == "function_definition" || kind == "method" {
 		name := extractUniversalNodeName(node, lang, src)

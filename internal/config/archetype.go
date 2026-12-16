@@ -89,10 +89,49 @@ func DetectArchetype(repoRoot string) ArchetypeInfo {
 		}
 	}
 
-	// 4. Monorepo workspace markers
-	if hasFile("pnpm-workspace.yaml") || hasFile("turbo.json") || hasFile("nx.json") ||
-		hasFile("lerna.json") || hasFile("go.work") {
-		return ArchetypeInfo{Kind: ArchetypeMonorepo, HasCLITestRunner: true, NeedsLockfile: true, NeedsCI: true}
+	// 4. Monorepo workspace markers (root OR package.json#workspaces / Cargo.toml#[workspace] / settings.gradle)
+	isWorkspaceRoot := hasFile("pnpm-workspace.yaml") || hasFile("turbo.json") || hasFile("nx.json") ||
+		hasFile("lerna.json") || hasFile("go.work") || hasFile("settings.gradle") || hasFile("settings.gradle.kts")
+	if !isWorkspaceRoot && hasFile("package.json") {
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil && strings.Contains(string(raw), `"workspaces"`) {
+			isWorkspaceRoot = true
+		}
+	}
+	if !isWorkspaceRoot && hasFile("Cargo.toml") {
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, "Cargo.toml")); err == nil && strings.Contains(string(raw), "[workspace]") {
+			isWorkspaceRoot = true
+		}
+	}
+	// Depth-1 mixed-stack / nested engine scan (catches backend/ + frontend/ + mobile/ and client/Assets/ monorepos!)
+	subManifestDirs := 0
+	var nestedEngineExcludes []string
+	for _, e := range entries {
+		if !e.IsDir() || IsEngineCacheDirName(e.Name()) {
+			continue
+		}
+		sub := e.Name()
+		if hasFile(sub+"/ProjectSettings/ProjectVersion.txt") || (hasDir(sub+"/Assets") && hasFile(sub+"/Packages/manifest.json")) {
+			subManifestDirs++
+			nestedEngineExcludes = append(nestedEngineExcludes, sub+"/Library/**", sub+"/Temp/**", sub+"/Obj/**", sub+"/Logs/**", sub+"/Builds/**")
+			continue
+		}
+		if hasFile(sub + "/project.godot") {
+			subManifestDirs++
+			nestedEngineExcludes = append(nestedEngineExcludes, sub+"/.godot/**", sub+"/addons/**")
+			continue
+		}
+		if hasAnyStackManifest(filepath.Join(repoRoot, sub)) {
+			subManifestDirs++
+		}
+	}
+	if isWorkspaceRoot || subManifestDirs >= 2 {
+		return ArchetypeInfo{
+			Kind:                ArchetypeMonorepo,
+			HasCLITestRunner:    true,
+			NeedsLockfile:       true,
+			NeedsCI:             true,
+			DefaultExcludeGlobs: nestedEngineExcludes,
+		}
 	}
 
 	// 5. Frontend framework markers
@@ -108,17 +147,14 @@ func DetectArchetype(repoRoot string) ArchetypeInfo {
 		}
 	}
 
-	// 6. Standard package/dependency manifests -> backend or CLI/bot
-	hasPkgManifest := hasFile("go.mod") || hasFile("package.json") || hasFile("Cargo.toml") ||
-		hasFile("pyproject.toml") || hasFile("requirements.txt") || hasFile("pom.xml") ||
-		hasFile("build.gradle") || hasFile("build.gradle.kts") || hasFile("composer.json") ||
-		hasFile("Gemfile") || hasFile("mix.exs") || hasFile("pubspec.yaml")
+	// 6. Standard package/dependency manifests (including .NET, Swift, Zig, C/C++, or single depth-1 subproject)
+	hasPkgManifest := hasAnyStackManifest(repoRoot) || subManifestDirs == 1
 	if !hasPkgManifest {
-		// Standalone scripts / C/C++ / early prototype without a package manager lockfile ecosystem.
+		// Standalone scripts / early prototype without a package manager lockfile ecosystem.
 		return ArchetypeInfo{Kind: ArchetypePrototype, HasCLITestRunner: true, NeedsLockfile: false, NeedsCI: false}
 	}
 
-	// Detect Go stdlib-only repos (go.mod without any `require` block -> go.sum doesn't exist by design).
+	// Detect lockfile-less ecosystems (stdlib-only Go, C/C++ CMake, Zig)
 	needsLock := true
 	if hasFile("go.mod") && !hasFile("package.json") && !hasFile("Cargo.toml") && !hasFile("pyproject.toml") {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, "go.mod")); err == nil {
@@ -126,12 +162,39 @@ func DetectArchetype(repoRoot string) ArchetypeInfo {
 				needsLock = false
 			}
 		}
+	} else if (hasFile("CMakeLists.txt") || hasFile("meson.build") || hasFile("build.zig")) &&
+		!hasFile("package.json") && !hasFile("Cargo.toml") && !hasFile("go.mod") && !hasFile("pyproject.toml") {
+		needsLock = false
 	}
 
 	if hasDir("cmd") && !hasDir("services") && !hasDir("apps") {
-		return ArchetypeInfo{Kind: ArchetypeCLIBot, HasCLITestRunner: true, NeedsLockfile: needsLock, NeedsCI: true}
+		return ArchetypeInfo{Kind: ArchetypeCLIBot, HasCLITestRunner: true, NeedsLockfile: needsLock, NeedsCI: true, DefaultExcludeGlobs: nestedEngineExcludes}
 	}
-	return ArchetypeInfo{Kind: ArchetypeBackend, HasCLITestRunner: true, NeedsLockfile: needsLock, NeedsCI: true}
+	return ArchetypeInfo{Kind: ArchetypeBackend, HasCLITestRunner: true, NeedsLockfile: needsLock, NeedsCI: true, DefaultExcludeGlobs: nestedEngineExcludes}
+}
+
+func hasAnyStackManifest(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		low := strings.ToLower(name)
+		switch low {
+		case "go.mod", "package.json", "cargo.toml", "pyproject.toml", "requirements.txt",
+			"pom.xml", "build.gradle", "build.gradle.kts", "composer.json", "gemfile",
+			"mix.exs", "pubspec.yaml", "package.swift", "build.zig", "cmakelists.txt", "meson.build":
+			return true
+		}
+		if strings.HasSuffix(low, ".sln") || strings.HasSuffix(low, ".csproj") || strings.HasSuffix(low, ".fsproj") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsEngineCacheDirName reports whether a directory basename is a build/engine/cache folder

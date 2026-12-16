@@ -300,17 +300,5 @@ func trimHookTraceFile(cacheDir, tracePath string, keepLines int) {
 		return
 	}
 	kept := strings.Join(lines[len(lines)-keepLines:], "\n") + "\n"
-	tmp, err := os.CreateTemp(cacheDir, "hook-trace-*.tmp")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	_, _ = tmp.WriteString(kept)
-	if tmp.Close() != nil {
-		_ = os.Remove(tmpName)
-		return
-	}
-	if os.Rename(tmpName, tracePath) != nil {
-		_ = os.Remove(tmpName)
-	}
+	_ = model.AtomicWriteFile(tracePath, []byte(kept), 0o600)
 }

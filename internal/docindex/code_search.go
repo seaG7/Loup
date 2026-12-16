@@ -1,6 +1,7 @@
 package docindex
 
 import (
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,15 @@ func LoadOrBuildCodeSearchIndex(cacheDir, repoRoot, digestKey string, files []*a
 		if idx := loadSearchCache(cacheDir, digestKey); idx != nil {
 			return idx
 		}
+		// Incremental fast-path: if a previous cached index exists and <=200 files changed/deleted,
+		// patch only those files via PatchCodeSearchIndex instead of re-reading 5k-50k files from disk!
+		if prev := loadSearchCacheAny(cacheDir); prev != nil && len(prev.Docs) > 0 && repoRoot != "" {
+			if patched := tryIncrementalPatchSearch(prev, repoRoot, files, memories); patched != nil {
+				patched.DigestKey = digestKey
+				_ = saveSearchCache(cacheDir, patched)
+				return patched
+			}
+		}
 	}
 	idx := BuildCodeSearchIndex(repoRoot, files, memories, repoRoot != "")
 	idx.DigestKey = digestKey
@@ -30,6 +40,59 @@ func LoadOrBuildCodeSearchIndex(cacheDir, repoRoot, digestKey string, files []*a
 		_ = saveSearchCache(cacheDir, idx)
 	}
 	return idx
+}
+
+func tryIncrementalPatchSearch(prev *CodeSearchIndex, repoRoot string, files []*astcore.FileFacts, memories []model.MemoryRecord) *CodeSearchIndex {
+	prevHash := make(map[string]uint64, len(prev.Docs))
+	for _, d := range prev.Docs {
+		prevHash[d.Path] = d.ContentHash
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+
+	seen := make(map[string]bool, len(files))
+	var updated []*astcore.FileFacts
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		seen[f.Path] = true
+		oldH, existed := prevHash[f.Path]
+		if !existed {
+			updated = append(updated, f)
+			if len(updated) > 200 {
+				return nil
+			}
+			continue
+		}
+		// Quick check: if file content hash changed (or unreadable), mark updated.
+		raw, rErr := root.ReadFile(f.Path)
+		var curH uint64
+		if rErr == nil && len(raw) > 0 && len(raw) <= maxIndexedBodyBytes && !isMinifiedSource(raw) {
+			h := fnv.New64a()
+			_, _ = h.Write(raw)
+			curH = h.Sum64()
+		}
+		if curH != oldH {
+			updated = append(updated, f)
+			if len(updated) > 200 {
+				return nil
+			}
+		}
+	}
+	var deleted []string
+	for p := range prevHash {
+		if !seen[p] {
+			deleted = append(deleted, p)
+			if len(updated)+len(deleted) > 200 {
+				return nil
+			}
+		}
+	}
+	return PatchCodeSearchIndex(prev, repoRoot, updated, deleted, memories)
 }
 
 // FindBestSnippetLine lazily reads a single top-K search hit from disk (via confined os.OpenRoot)
@@ -190,6 +253,14 @@ func isSearchStopWord(w string) bool {
 }
 
 func loadSearchCache(cacheDir, digestKey string) *CodeSearchIndex {
+	idx := loadSearchCacheAny(cacheDir)
+	if idx == nil || idx.DigestKey != digestKey {
+		return nil
+	}
+	return idx
+}
+
+func loadSearchCacheAny(cacheDir string) *CodeSearchIndex {
 	raw, err := os.ReadFile(filepath.Join(cacheDir, SearchCacheFileName))
 	if err != nil || len(raw) == 0 {
 		return nil
@@ -207,7 +278,7 @@ func loadSearchCache(cacheDir, digestKey string) *CodeSearchIndex {
 	if err := cbor.Unmarshal(plain, &idx); err != nil {
 		return nil
 	}
-	if idx.SchemaVersion != model.SearchCacheSchemaVersion || idx.DigestKey != digestKey {
+	if idx.SchemaVersion != model.SearchCacheSchemaVersion {
 		return nil
 	}
 	return &idx

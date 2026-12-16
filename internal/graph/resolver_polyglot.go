@@ -174,13 +174,56 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		}
 	}
 
-	if strings.HasPrefix(norm, "./") || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/") {
-		rel := path.Clean(path.Join(path.Dir(fromFile), norm))
-		if id, ok := r.byFile[rel]; ok {
+	// Dart `package:<pkg_name>/foo/bar.dart` -> `lib/foo/bar.dart`
+	if fam == "dart" && strings.HasPrefix(norm, "package:") {
+		if _, rest, ok := strings.Cut(strings.TrimPrefix(norm, "package:"), "/"); ok && rest != "" {
+			cand := "lib/" + rest
+			if id, ok := r.byFile[cand]; ok {
+				return []uint32{id}, model.ConfAST
+			}
+			if ids := r.bySuffix[langSuffixKey{family: fam, suffix: strings.ToLower(cand)}]; len(ids) > 0 && len(ids) <= 4 {
+				return ids, model.ConfAST
+			}
+		}
+	}
+
+	// Same-directory relative lookup FIRST for C/C++ `#include "utils.h"`, Ruby `require_relative "helper"`, Zig `@import("foo.zig")`, Dart `part "x.dart"`
+	sameDirCand := path.Clean(path.Join(path.Dir(fromFile), norm))
+	if id, ok := r.byFile[sameDirCand]; ok {
+		return []uint32{id}, model.ConfAST
+	}
+	if fam == "ruby" && !hasFileExtension(sameDirCand) {
+		if id, ok := r.byFile[sameDirCand+".rb"]; ok {
 			return []uint32{id}, model.ConfAST
 		}
+	}
+
+	if strings.HasPrefix(norm, "./") || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/") {
+		rel := sameDirCand
 		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: strings.ToLower(rel)}]; len(ids) > 0 && len(ids) <= 4 {
 			return ids, model.ConfAST
+		}
+	}
+
+	// Elixir CamelCase module path -> snake_case file path (`MyApp.OrderItem` -> `my_app/order_item.ex`)
+	if fam == "elixir" && strings.Contains(norm, ".") {
+		var snakeParts []string
+		for seg := range strings.SplitSeq(norm, ".") {
+			if s := camelToSnake(seg); s != "" {
+				snakeParts = append(snakeParts, s)
+			}
+		}
+		if len(snakeParts) > 0 {
+			cand := strings.Join(snakeParts, "/") + ".ex"
+			if ids := r.bySuffix[langSuffixKey{family: fam, suffix: cand}]; len(ids) > 0 && len(ids) <= 4 {
+				return ids, model.ConfAST
+			}
+			if len(snakeParts) >= 2 {
+				tail := strings.Join(snakeParts[1:], "/") + ".ex"
+				if ids := r.bySuffix[langSuffixKey{family: fam, suffix: tail}]; len(ids) > 0 && len(ids) <= 4 {
+					return ids, model.ConfAST
+				}
+			}
 		}
 	}
 
@@ -268,4 +311,20 @@ func findNearestRustSrcDir(relFile string) string {
 		}
 	}
 	return "src"
+}
+
+func camelToSnake(s string) string {
+	var b strings.Builder
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 && s[i-1] >= 'a' && s[i-1] <= 'z' {
+				b.WriteByte('_')
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }

@@ -76,12 +76,18 @@ func InferDomain(relPath string) string {
 	if len(parts) <= 1 {
 		return "root"
 	}
-	// Java/Kotlin/Scala Maven/Gradle standard layout:
-	// src/{main,test}/{java,kotlin,scala}/[com/org/io/<company>/]<domain>/...
+	// Java/Kotlin/Scala Maven/Gradle standard & multi-module layout:
+	// [module/]src/{main,test}/{java,kotlin,scala}/[com/org/io/<company>/]<domain>/...
+	srcIdx := -1
 	if len(parts) >= 5 && parts[0] == "src" && (parts[1] == "main" || parts[1] == "test") {
-		langDir := strings.ToLower(parts[2])
+		srcIdx = 0
+	} else if len(parts) >= 6 && parts[1] == "src" && (parts[2] == "main" || parts[2] == "test") {
+		srcIdx = 1
+	}
+	if srcIdx >= 0 {
+		langDir := strings.ToLower(parts[srcIdx+2])
 		if langDir == "java" || langDir == "kotlin" || langDir == "scala" {
-			idx := 3
+			idx := srcIdx + 3
 			switch strings.ToLower(parts[idx]) {
 			case "com", "org", "io", "net", "dev", "edu", "gov", "me", "co":
 				if idx+2 < len(parts)-1 {
@@ -91,10 +97,13 @@ func InferDomain(relPath string) string {
 				}
 			}
 			if idx < len(parts)-1 {
+				if srcIdx == 1 {
+					return parts[0] + "/" + parts[idx]
+				}
 				return parts[idx]
 			}
 		}
-		return parts[2] + "/" + parts[3]
+		return parts[srcIdx+2] + "/" + parts[srcIdx+3]
 	}
 	// Unity layout: Assets/(Scripts|_Project|Code|Game)/<domain>/... -> Assets/<domain>
 	if parts[0] == "Assets" && len(parts) >= 3 {

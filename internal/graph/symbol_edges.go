@@ -73,8 +73,8 @@ func buildSymbolEdges(
 			byFileSym[f.Path] = make(map[string]symDefTarget)
 		}
 		goDir := ""
-		if f.Lang == astcore.LangGo && !astcore.IsTestFile(f.Path) {
-			goDir = path.Dir(f.Path)
+		if isSameDirNamespaceLang(f.Lang) && !astcore.IsTestFile(f.Path) {
+			goDir = string(f.Lang) + "\x00" + path.Dir(f.Path)
 			if byGoPkgSym[goDir] == nil {
 				byGoPkgSym[goDir] = make(map[string][]symDefTarget)
 			}
@@ -340,12 +340,11 @@ func buildSymbolEdges(
 				}
 			}
 
-			// Priority 3: Same-package Go unqualified call/type ref OR same-package receiver method call
-			// Build-tag aware: prefers same-buildTag/untagged match when caller is platform-specific,
-			// or links all mutually-exclusive platform variants so `_windows.go`/`_linux.go` never false-orphan!
-			if !found && f.Lang == astcore.LangGo {
+			// Priority 3: Same-package/same-directory unqualified call/type ref (Go, C#, Java, Kotlin, Swift)
+			if !found && isSameDirNamespaceLang(f.Lang) {
+				nsDir := string(f.Lang) + "\x00" + goDir
 				if ref.Qualifier == "" {
-					if pkgMap := byGoPkgSym[goDir]; pkgMap != nil {
+					if pkgMap := byGoPkgSym[nsDir]; pkgMap != nil {
 						if cands := pkgMap[ref.Name]; len(cands) > 0 {
 							var otherFiles []symDefTarget
 							for _, c := range cands {
@@ -358,7 +357,6 @@ func buildSymbolEdges(
 								conf = model.ConfExact
 								found = true
 							} else if len(otherFiles) > 1 {
-								// If caller has a buildTag and a variant matches it, prefer that exact match; else link all platform variants!
 								matchedTag := false
 								if f.BuildTag != "" {
 									for _, c := range otherFiles {
@@ -381,7 +379,7 @@ func buildSymbolEdges(
 						}
 					}
 				} else if ref.Kind == "call" {
-					if mMap := byGoPkgMethodLeaf[goDir]; mMap != nil {
+					if mMap := byGoPkgMethodLeaf[nsDir]; mMap != nil {
 						if cands := mMap[ref.Name]; len(cands) == 1 && cands[0].file != f.Path {
 							target = cands[0]
 							conf = model.ConfAST
@@ -699,6 +697,14 @@ func isGenericSymName(name string) bool {
 	case "init", "main", "new", "get", "set", "run", "start", "stop", "close", "open",
 		"read", "write", "string", "error", "len", "size", "count", "reset", "clear",
 		"parse", "format", "build", "load", "save", "check", "test", "id", "name", "type", "value":
+		return true
+	}
+	return false
+}
+
+func isSameDirNamespaceLang(lang astcore.Language) bool {
+	switch lang {
+	case astcore.LangGo, "c_sharp", "java", "kotlin", "swift":
 		return true
 	}
 	return false
