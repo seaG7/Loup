@@ -319,6 +319,15 @@ func MineHiddenCoChanges(changesets []Changeset, g *graph.Graph, opts CoChangeOp
 			continue
 		}
 		a, b := pair[0], pair[1]
+		if g != nil {
+			// Skip deleted files no longer present in the live graph so `loup tune` never proposes dead co_change_guard rules!
+			if _, okA := g.FileNodeID(a); !okA {
+				continue
+			}
+			if _, okB := g.FileNodeID(b); !okB {
+				continue
+			}
+		}
 		if isTrivialCoChangePair(a, b) || hasDirectImportEdge(g, a, b) {
 			continue
 		}
@@ -498,14 +507,16 @@ func hasDirectImportEdge(g *graph.Graph, a, b string) bool {
 	if !okA || !okB {
 		return false
 	}
-	for _, e := range g.OutEdges(idA, model.EdgeImports) {
-		if e.To == idB {
-			return true
+	for _, kind := range []model.EdgeKind{model.EdgeImports, model.EdgeTypeImports} {
+		for _, e := range g.OutEdges(idA, kind) {
+			if e.To == idB {
+				return true
+			}
 		}
-	}
-	for _, e := range g.OutEdges(idB, model.EdgeImports) {
-		if e.To == idA {
-			return true
+		for _, e := range g.OutEdges(idB, kind) {
+			if e.To == idA {
+				return true
+			}
 		}
 	}
 	return false

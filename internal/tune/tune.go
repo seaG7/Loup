@@ -122,19 +122,25 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 	}
 
 	// 1. Flaky CI harness isolation (GEPA-Curator: NEVER generate code rules from infra_flaky!)
-	if rep.Runs != nil && rep.Runs.TotalRuns >= 5 && rep.Runs.InfraFlakyRatio > 0.15 {
-		add(model.TuningProposal{
-			ID:    "fix-flaky-harness",
-			Kind:  "fix_flaky_harness",
-			Title: fmt.Sprintf("CI infra/flaky failures account for %.0f%% of failures", rep.Runs.InfraFlakyRatio*100),
-			Evidence: model.Evidence{
-				SampleSize:      rep.Runs.TotalRuns,
-				RecurrenceCount: rep.Runs.FailureTaxonomy[model.FailInfraFlaky],
-				WindowDays:      90,
-				MetricsSummary:  fmt.Sprintf("infra_flaky=%d (%.1f%% of failures)", rep.Runs.FailureTaxonomy[model.FailInfraFlaky], rep.Runs.InfraFlakyRatio*100),
-			},
-			HumanAction: "Stabilize flaky tests / runner network timeouts before tightening static rules.",
-		})
+	if rep.Runs != nil {
+		totalFailures := 0
+		for _, cnt := range rep.Runs.FailureTaxonomy {
+			totalFailures += cnt
+		}
+		if (rep.Runs.TotalRuns+rep.Runs.WrapRuns) >= 5 && totalFailures >= 5 && rep.Runs.InfraFlakyRatio > 0.15 {
+			add(model.TuningProposal{
+				ID:    "fix-flaky-harness",
+				Kind:  "fix_flaky_harness",
+				Title: fmt.Sprintf("CI infra/flaky failures account for %.0f%% of failures", rep.Runs.InfraFlakyRatio*100),
+				Evidence: model.Evidence{
+					SampleSize:      rep.Runs.TotalRuns + rep.Runs.WrapRuns,
+					RecurrenceCount: rep.Runs.FailureTaxonomy[model.FailInfraFlaky],
+					WindowDays:      90,
+					MetricsSummary:  fmt.Sprintf("infra_flaky=%d (%.1f%% of failures)", rep.Runs.FailureTaxonomy[model.FailInfraFlaky], rep.Runs.InfraFlakyRatio*100),
+				},
+				HumanAction: "Stabilize flaky tests / runner network timeouts before tightening static rules.",
+			})
+		}
 	}
 
 	// 2. Dead rule pruning (ONLY auto-generated `analytics:*` rules OR rules whose scope matches 0 repo files —
@@ -183,7 +189,8 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 	// 2b. Downgrade noisy non-HardBlocker rules (both custom AND built-in, >=5 fires & >=50% override rate!)
 	if rep.Runs != nil {
 		for _, rh := range rep.Runs.RuleHealth {
-			if rh.FiredCount < 5 || rh.OverriddenCount*2 < rh.FiredCount {
+			denom := max(rh.FiredCount, rh.OverriddenCount)
+			if denom < 5 || rh.OverriddenCount*2 < denom {
 				continue
 			}
 			if strings.HasPrefix(rh.RuleID, "CUSTOM:") {
@@ -196,14 +203,14 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 				add(model.TuningProposal{
 					ID:         "downgrade-noisy-" + slug(ruleName),
 					Kind:       "downgrade_noisy_rule",
-					Title:      fmt.Sprintf("Downgrade noisy rule %q to advisory (%d/%d overridden)", ruleName, rh.OverriddenCount, rh.FiredCount),
+					Title:      fmt.Sprintf("Downgrade noisy rule %q to advisory (%d/%d overridden)", ruleName, rh.OverriddenCount, denom),
 					RuleTarget: ruleName,
 					Applicable: isAuto && tunedRuleIDs[ruleName],
 					Evidence: model.Evidence{
-						SampleSize:      rh.FiredCount,
+						SampleSize:      denom,
 						RecurrenceCount: rh.OverriddenCount,
 						WindowDays:      90,
-						MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, rh.FiredCount),
+						MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, denom),
 					},
 					HumanAction: fmt.Sprintf("Change severity = \"advisory\" for rule %q in .loup/rules/.", ruleName),
 				})
@@ -215,14 +222,14 @@ func GenerateProposalsWithGraph(repoRoot string, rep *analytics.FullReport, acti
 			add(model.TuningProposal{
 				ID:         "downgrade-noisy-" + slug(rh.RuleID),
 				Kind:       "downgrade_noisy_rule",
-				Title:      fmt.Sprintf("High override rate on built-in check %q (%d/%d overridden)", rh.RuleID, rh.OverriddenCount, rh.FiredCount),
+				Title:      fmt.Sprintf("High override rate on built-in check %q (%d/%d overridden)", rh.RuleID, rh.OverriddenCount, denom),
 				RuleTarget: rh.RuleID,
 				Applicable: false,
 				Evidence: model.Evidence{
-					SampleSize:      rh.FiredCount,
+					SampleSize:      denom,
 					RecurrenceCount: rh.OverriddenCount,
 					WindowDays:      90,
-					MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, rh.FiredCount),
+					MetricsSummary:  fmt.Sprintf("%d/%d fires overridden (>=50%% override pressure)", rh.OverriddenCount, denom),
 				},
 				HumanAction: fmt.Sprintf("Review loup.toml thresholds/ignores for %s or tune project conventions.", rh.RuleID),
 			})

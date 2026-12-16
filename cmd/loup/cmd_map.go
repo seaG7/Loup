@@ -385,12 +385,20 @@ func cmdMap(ctx context.Context, args []string) int {
 	for _, r := range activeRules {
 		customIDs = append(customIDs, r.ID)
 	}
+	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
+	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 	runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
+	trace := analytics.LoadHookTrace(sharedRunsDir(repo), time.Time{})
+	gain := analytics.BuildGainSummaryWithTrace(events, trace, 0)
 	fullRep := &analytics.FullReport{
-		RepoName: filepath.Base(repo.TopLevel),
-		Survival: surv,
-		Entropy:  ent,
-		Runs:     runM,
+		RepoName:  filepath.Base(repo.TopLevel),
+		Survival:  surv,
+		Entropy:   ent,
+		Hotspots:  hotspots,
+		Knowledge: knowledge,
+		Runs:      runM,
+		Gain:      &gain,
+		HookTrace: &trace,
 	}
 	props := tune.GenerateProposalsWithGraph(repo.TopLevel, fullRep, activeRules, g, workingFiles, time.Now().UTC())
 	studioHealth = buildStudioHealth(fullRep, events, props)
@@ -401,8 +409,6 @@ func cmdMap(ctx context.Context, args []string) int {
 		impacted = append(impacted, headGraph.BlastRadius(changedFiles, 2)...)
 		impactedTests = graph.FindPairedTests(headGraph, headFiles, workingFiles, impacted)
 	}
-	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
-	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 	var busByDom map[string]int
 	if knowledge != nil {
 		busByDom = knowledge.BusFactorByDomain
@@ -455,12 +461,19 @@ func cmdMap(ctx context.Context, args []string) int {
 // buildStudioHealth projects FullReport + gain summary + proposals into plain serializable mapgen.StudioHealth (0 DAG violations!).
 func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEvent, props []model.TuningProposal) *mapgen.StudioHealth {
 	sh := &mapgen.StudioHealth{}
-	gain := analytics.BuildGainSummary(events)
+	var gain analytics.GainSummary
+	if fullRep != nil && fullRep.Gain != nil {
+		gain = *fullRep.Gain
+	} else {
+		gain = analytics.BuildGainSummary(events)
+	}
 	sh.TokensSaved = gain.TokensSaved
 	sh.TokensInjected = gain.TokensInjected
 	sh.NetTokenDelta = gain.NetTokenDelta
+	sh.HookSamples = gain.HookSamples
 	sh.HookP50Ms = gain.HookP50Ms
 	sh.HookP95Ms = gain.HookP95Ms
+	sh.AutofixesApplied = gain.AutofixesApplied
 	if fullRep != nil {
 		if runM := fullRep.Runs; runM != nil {
 			sh.FirstGreenRate = runM.FirstGreenRate
@@ -471,12 +484,16 @@ func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEv
 			if sh.TokensSaved == 0 {
 				sh.TokensSaved = runM.TotalTokensSaved
 			}
+			sh.DigestRuns = runM.DigestRuns
 			sh.Digest1ShotRate = runM.Digest1ShotFixRate
 			for _, wk := range runM.WeeklyBuckets {
+				if wk.CompletedSessions == 0 {
+					continue // Never plot false 0% First-Green crashes for wrap-only weeks!
+				}
 				sh.WeeklyTrend = append(sh.WeeklyTrend, mapgen.StudioWeekPoint{
 					Week:           wk.WeekStart,
 					FirstGreenRate: wk.FirstGreenRate,
-					Sessions:       wk.Runs,
+					Sessions:       wk.CompletedSessions,
 				})
 			}
 			for cls, cnt := range runM.FailureTaxonomy {
@@ -503,9 +520,10 @@ func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEv
 			})
 			for _, rh := range runM.RuleHealth {
 				status := "Healthy"
+				denom := max(rh.FiredCount, rh.OverriddenCount)
 				if rh.DeadFor90Days {
 					status = "Dead >90d"
-				} else if rh.FiredCount >= 3 && float64(rh.OverriddenCount)/float64(rh.FiredCount) >= 0.50 {
+				} else if denom >= 5 && rh.OverriddenCount*2 >= denom {
 					status = "Noisy (>=50% override)"
 				}
 				sh.RuleHealth = append(sh.RuleHealth, mapgen.StudioRuleHealth{
@@ -519,6 +537,7 @@ func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEv
 		}
 		if fullRep.Survival != nil {
 			sh.OverallReworkRate = fullRep.Survival.OverallReworkRate
+			sh.SurvivalInsufficient = fullRep.Survival.InsufficientHistory
 		}
 		if fullRep.Entropy != nil {
 			sh.ASTCloneRatio = fullRep.Entropy.ASTCloneRatio

@@ -231,7 +231,7 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 	}
 	cachedHotspots := analytics.LoadCachedHotspots(snap.repo.CacheDir(), snap.headSHA, snap.g, cleanTargets)
 	designCapsule := maybeBuildDesignCapsuleForContext(ctx, snap.repo, snap.cfg, snap.workingFiles, cleanTargets, args.Task)
-	out := docs.ContextSliceMulti(snap.repoRoot, snap.g, snap.files, snap.workingFiles, docs.ContextOptions{
+	out, ctxStats := docs.ContextSliceMultiWithStats(snap.repoRoot, snap.g, snap.files, snap.workingFiles, docs.ContextOptions{
 		BudgetTokens:   budget,
 		Targets:        cleanTargets,
 		Seeds:          extraSeeds,
@@ -253,7 +253,13 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 		out += "\n=== WORKTREE COLLISION WARNING ===\n" + strings.Join(wtWarns, "\n") + "\n"
 	}
 	if snap.cfg.Analytics.Enabled {
-		recordContextSavings(sharedRunsDir(snap.repo), snap.headSHA, "mcp", "mcp_context", cleanTargets, snap.files, out)
+		mcpClass := "mcp_context"
+		if args.Diff {
+			mcpClass = "mcp_context_diff"
+		} else if strings.TrimSpace(args.Task) != "" {
+			mcpClass = "mcp_context_task"
+		}
+		recordContextStatsSavings(sharedRunsDir(snap.repo), resolveTelemetryBranch(snap.repo), snap.headSHA, "mcp", mcpClass, ctxStats, out)
 	}
 	return out, nil
 }
@@ -364,12 +370,12 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 			}
 			targets = append(targets, symbolTarget{RelFile: relFile, SymName: symName})
 		}
-		out, rawBytes, outLines, rErr := renderSymbolReadBatch(snap.repoRoot, snap.files, targets, args.OffsetLine, args.MaxLines, false, true)
+		out, rawBytes, rawLines, outLines, rErr := renderSymbolReadBatch(snap.repoRoot, snap.files, targets, args.OffsetLine, args.MaxLines, false, true)
 		if rErr != nil {
 			return "", rErr
 		}
 		if snap.cfg.Analytics.Enabled {
-			recordSymbolReadSavings(sharedRunsDir(snap.repo), snap.headSHA, "mcp", "mcp_symbol_read", rawBytes, out, outLines)
+			recordSymbolReadSavings(sharedRunsDir(snap.repo), resolveTelemetryBranch(snap.repo), snap.headSHA, "mcp", "mcp_symbol_read", rawBytes, rawLines, out, outLines, args.OffsetLine)
 		}
 		return out, nil
 

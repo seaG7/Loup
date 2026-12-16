@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+var cleanSubcmdRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,20}$`)
+
 // ClassifyCommand partitions wrapped commands into dual modes:
 //   - "compact": exit-0 informational commands (`git status/diff/log/show`, `gh pr/issue/run`, `ls/tree/find`, `rg/grep`, `docker ps/logs`, `kubectl get/logs`)
 //   - "gate": test/build/lint/typecheck commands (exit-0 -> 1-line PASS, non-zero -> structured Repair Brief)
@@ -40,7 +42,7 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 	}
 
 	cmdClass = base0
-	if sub1 != "" {
+	if sub1 != "" && cleanSubcmdRe.MatchString(sub1) {
 		cmdClass = base0 + " " + sub1
 	}
 

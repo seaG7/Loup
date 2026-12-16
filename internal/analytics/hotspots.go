@@ -204,12 +204,28 @@ func computeDecayChurn90d(ctx context.Context, repoRoot string, now time.Time) (
 
 	curWeight := 0.0
 	skipCommit := false
+	var curFiles []string
+	flushCommit := func() {
+		if !skipCommit && len(curFiles) > 0 && len(curFiles) <= DefaultMaxChangesetFiles {
+			seen := make(map[string]bool, len(curFiles))
+			for _, p := range curFiles {
+				if p != "" && !seen[p] {
+					seen[p] = true
+					raw[p]++
+					decay[p] += curWeight
+				}
+			}
+		}
+		curFiles = curFiles[:0]
+	}
+
 	for line := range strings.SplitSeq(out.String(), "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
 			continue
 		}
 		if hdr, ok := strings.CutPrefix(line, "LOUP_HS\x1f"); ok {
+			flushCommit()
 			parts := strings.SplitN(hdr, "\x1f", 2)
 			tsSec, _ := strconv.ParseInt(parts[0], 10, 64)
 			author := ""
@@ -236,13 +252,12 @@ func computeDecayChurn90d(ctx context.Context, repoRoot string, now time.Time) (
 			if strings.HasPrefix(st, "R") && oldP != newP {
 				alias[oldP] = canon
 			}
-			raw[canon]++
-			decay[canon] += curWeight
+			curFiles = append(curFiles, canon)
 			continue
 		}
 		p := resolve(filepath.ToSlash(fields[1]))
-		raw[p]++
-		decay[p] += curWeight
+		curFiles = append(curFiles, p)
 	}
+	flushCommit()
 	return raw, decay
 }

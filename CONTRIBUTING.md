@@ -22,11 +22,11 @@ go test -tags gotreesitter_no_copyleft -count=1 ./...
 # Build static binary
 CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -ldflags="-s -w" -o loup ./cmd/loup
 
-# Dogfood Loup on itself
+# Verify Loup with its own self-checks
 ./loup doctor
 ./loup rule test
-./loup docs check
-./loup check
+./loup docs audit
+./loup check --explain --no-record
 ```
 
 ## Pull Request Checklist
@@ -35,5 +35,5 @@ CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -ldflags="-s -w" -o loup .
 - [ ] `go test -tags gotreesitter_no_copyleft -count=1 ./...` passes (all unit, E2E, and `eval/` suites).
 - [ ] `loup doctor` reports `[PASS] oversized_files`.
 - [ ] `loup rule test` passes all embedded DAG rule fixtures.
-- [ ] `loup docs check` passes (run `loup docs update` if exported contracts or domains changed).
+- [ ] `loup docs audit` reports Grade A and `loup check --explain --no-record` passes with 0 blockers.
 - [ ] Every security or anti-cheat fix includes a regression test.

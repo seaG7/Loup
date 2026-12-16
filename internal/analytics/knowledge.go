@@ -85,6 +85,42 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 	var curAuthor string
 	var curTS time.Time
 	skipCommit := false
+	var curFiles []string
+
+	flushCommit := func() {
+		// Skip bulk formatter/migration commits (>80 files) and count repoAuthors / domAuthors ONCE per commit!
+		if !skipCommit && curAuthor != "" && len(curFiles) > 0 && len(curFiles) <= DefaultMaxChangesetFiles {
+			repoAuthors[curAuthor]++
+			seenDom := make(map[string]bool)
+			seenFile := make(map[string]bool, len(curFiles))
+			for _, fp := range curFiles {
+				if fp == "" || seenFile[fp] {
+					continue
+				}
+				seenFile[fp] = true
+				dom := graph.InferDomain(fp)
+				if !seenDom[dom] {
+					seenDom[dom] = true
+					if domAuthors[dom] == nil {
+						domAuthors[dom] = make(map[string]int)
+					}
+					domAuthors[dom][curAuthor]++
+				}
+				if fileAuthors[fp] == nil {
+					fileAuthors[fp] = make(map[string]int)
+				}
+				fileAuthors[fp][curAuthor]++
+				if !curTS.Before(cutoff30d) {
+					if fileAuthors30d[fp] == nil {
+						fileAuthors30d[fp] = make(map[string]int)
+					}
+					fileAuthors30d[fp][curAuthor]++
+					fileCommits30d[fp]++
+				}
+			}
+		}
+		curFiles = curFiles[:0]
+	}
 
 	for line := range strings.SplitSeq(out.String(), "\n") {
 		line = strings.TrimRight(line, "\r")
@@ -92,6 +128,7 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 			continue
 		}
 		if hdr, ok := strings.CutPrefix(line, "LOUP_KN\x1f"); ok {
+			flushCommit()
 			parts := strings.SplitN(hdr, "\x1f", 2)
 			tsSec, _ := strconv.ParseInt(parts[0], 10, 64)
 			curTS = time.Unix(tsSec, 0).UTC()
@@ -121,30 +158,12 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 		} else {
 			fp = resolve(filepath.ToSlash(fields[1]))
 		}
-		if fp == "" || astcore.IsTestFile(fp) {
+		if fp == "" || astcore.IsTestFile(fp) || isGeneratedOrLockFile(fp) {
 			continue
 		}
-
-		dom := graph.InferDomain(fp)
-		repoAuthors[curAuthor]++
-		if domAuthors[dom] == nil {
-			domAuthors[dom] = make(map[string]int)
-		}
-		domAuthors[dom][curAuthor]++
-
-		if fileAuthors[fp] == nil {
-			fileAuthors[fp] = make(map[string]int)
-		}
-		fileAuthors[fp][curAuthor]++
-
-		if !curTS.Before(cutoff30d) {
-			if fileAuthors30d[fp] == nil {
-				fileAuthors30d[fp] = make(map[string]int)
-			}
-			fileAuthors30d[fp][curAuthor]++
-			fileCommits30d[fp]++
-		}
+		curFiles = append(curFiles, fp)
 	}
+	flushCommit()
 
 	rep.BusFactor = computeBusFactor(repoAuthors)
 	for d, m := range domAuthors {
@@ -191,9 +210,14 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 		rep.KnowledgeIslands = rep.KnowledgeIslands[:10]
 	}
 
-	// Coordination Bottlenecks: >= 4 distinct authors touching the same file within 30 days
+	// Coordination Bottlenecks: >= 4 distinct authors touching an existing non-generated file within 30 days
 	for fp, am := range fileAuthors30d {
 		if len(am) >= 4 {
+			if hotspots != nil && len(hotspots.HotspotScoreByFile) > 0 {
+				if _, exists := hotspots.HotspotScoreByFile[fp]; !exists {
+					continue // Skip deleted or non-code files!
+				}
+			}
 			rep.Bottlenecks = append(rep.Bottlenecks, CoordinationBottleneck{
 				Path:               fp,
 				Domain:             graph.InferDomain(fp),
@@ -237,4 +261,14 @@ func computeBusFactor(authorCounts map[string]int) int {
 		}
 	}
 	return len(counts)
+}
+
+func isGeneratedOrLockFile(p string) bool {
+	low := strings.ToLower(filepath.Base(p))
+	switch low {
+	case "go.sum", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+		"uv.lock", "poetry.lock", "cargo.lock", "gemfile.lock", "composer.lock", "packages.lock.json", "gradle.lockfile":
+		return true
+	}
+	return strings.HasSuffix(low, ".pb.go") || strings.HasSuffix(low, ".gen.go") || strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css")
 }

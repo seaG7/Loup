@@ -216,7 +216,7 @@ func appendDay1AndTelemetryProposals(repoRoot string, rep *analytics.FullReport,
 			},
 			HumanAction: "Run `loup wrap discover` and add custom keep/strip patterns to `.loup/filters.toml` for noisy runners.",
 		})
-	} else if runs.TotalRuns >= 5 && runs.TotalTokensSaved == 0 {
+	} else if runs.TotalRuns >= 5 && runs.WrapRuns == 0 {
 		add(model.TuningProposal{
 			ID:    "enable-auto-wrap",
 			Kind:  "enable_auto_wrap",
@@ -225,9 +225,39 @@ func appendDay1AndTelemetryProposals(repoRoot string, rep *analytics.FullReport,
 				SampleSize:      runs.TotalRuns,
 				RecurrenceCount: runs.TotalRuns,
 				WindowDays:      90,
-				MetricsSummary:  fmt.Sprintf("%d recorded check runs with 0 wrapped token savings", runs.TotalRuns),
+				MetricsSummary:  fmt.Sprintf("%d recorded check runs with 0 wrapped/test command runs", runs.TotalRuns),
 			},
-			HumanAction: "Set `auto_wrap = true` under `[hooks]` in `loup.toml` or run tests via `loup wrap -- <cmd>`.",
+			HumanAction: "Set `auto_wrap = true` under `[hooks]` in `loup.toml` or run tests via `loup test` / `loup wrap -- <cmd>`.",
+		})
+	}
+
+	// 6. Brutal Loup Self-Audit: Negative Net-Token Balance or Slow PreToolUse Hook Latency!
+	if rep.Gain != nil && rep.Gain.NetTokenDelta < 0 && rep.Gain.HookSamples >= 10 {
+		add(model.TuningProposal{
+			ID:    "negative-net-token-balance",
+			Kind:  "token_roi_audit",
+			Title: fmt.Sprintf("Negative Net Token Balance (%d tok across %d hook samples) — trim noisy JIT notes or enable auto-wrap", rep.Gain.NetTokenDelta, rep.Gain.HookSamples),
+			Evidence: model.Evidence{
+				SampleSize:      rep.Gain.HookSamples,
+				RecurrenceCount: rep.Gain.TokensInjected,
+				WindowDays:      90,
+				MetricsSummary:  fmt.Sprintf("saved=%d injected=%d net=%d", rep.Gain.TokensSaved, rep.Gain.TokensInjected, rep.Gain.NetTokenDelta),
+			},
+			HumanAction: "Inspect `loup stats --gain`: disable noisy KB/memory scopes or use `loup test` / `loup wrap` to recover token savings.",
+		})
+	}
+	if rep.HookTrace != nil && rep.HookTrace.PreP95Ms > 25 && rep.HookTrace.TotalCalls >= 10 {
+		add(model.TuningProposal{
+			ID:    "slow-pre-hook-latency",
+			Kind:  "hook_latency_audit",
+			Title: fmt.Sprintf("PreToolUse hook p95 latency is %dms (>25ms target) — check AV exclusions or disable jit_heuristics", rep.HookTrace.PreP95Ms),
+			Evidence: model.Evidence{
+				SampleSize:      rep.HookTrace.TotalCalls,
+				RecurrenceCount: rep.HookTrace.PreP95Ms,
+				WindowDays:      90,
+				MetricsSummary:  fmt.Sprintf("pre_p95=%dms across %d total hook calls", rep.HookTrace.PreP95Ms, rep.HookTrace.TotalCalls),
+			},
+			HumanAction: "Keep `hooks.jit_heuristics = false` and install `loup` in a stable directory outside Temp.",
 		})
 	}
 }

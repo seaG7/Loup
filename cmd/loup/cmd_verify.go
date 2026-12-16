@@ -145,6 +145,13 @@ func cmdCheck(ctx context.Context, args []string) int {
 				BlockerCount: len(tamp),
 				ExitCode:     model.ExitBlocker,
 			}
+			if !*noRecord {
+				src := "check"
+				if *ciFlag {
+					src = "ci"
+				}
+				recordVerifyTelemetry(repo, cfg, src, headSHA, nil, tampRep, changes, nil, 0, 0, *record)
+			}
 			if err := renderReportWithOpts(tampRep, *format, *advisoriesFlag); err != nil {
 				fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 				return model.ExitRuntimeError
@@ -169,7 +176,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 			if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 				SchemaVersion: 1,
 				Timestamp:     time.Now().UTC(),
-				Branch:        repo.CurrentBranch(ctx),
+				Branch:        resolveTelemetryBranch(repo),
 				CommitSHA:     headSHA,
 				Passed:        true,
 				Source:        src,
@@ -305,8 +312,10 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
+	var preFixRep *verify.Report
 	appliedFixes := 0
 	if *fixFlag || *fixExternalFlag {
+		preFixRep = rep
 		fc, applied, appliedFiles := runCheckAutoFix(repo.TopLevel, headRef, *ciFlag, *fixTestsFlag, *fixExternalFlag, *dryRunFlag, parser, changes, rep)
 		if fc != model.ExitOK {
 			return fc
@@ -360,59 +369,11 @@ func cmdCheck(ctx context.Context, args []string) int {
 	}
 
 	if !*noRecord && cfg.Analytics.Enabled {
-		byRule := make(map[string]int)
-		overrides := make(map[string]int)
-		failClasses := make(map[model.FailureClass]int)
-		extByAdapter := make(map[string]int)
-		for _, f := range rep.Findings {
-			if f.External && f.OverriddenBy == "" {
-				adName := strings.TrimPrefix(f.Category, "tool:")
-				if adName == "" {
-					adName = "external"
-				}
-				extByAdapter[adName]++
-			}
-			if f.OverriddenBy != "" {
-				overrides[f.RuleID]++
-			} else if f.Severity == model.SevBlocker {
-				byRule[f.RuleID]++
-				failClasses[model.FailIntegrityBlock]++
-			}
-		}
-		changedPaths := make([]string, 0, len(changes))
-		for _, ch := range changes {
-			changedPaths = append(changedPaths, ch.Path)
-		}
-		blastNodes := 0
-		if g != nil {
-			blastNodes = len(g.BlastRadius(changedPaths, 1))
-		}
 		src := "check"
 		if *ciFlag {
 			src = "ci"
 		}
-		locChanged := 0
-		for _, n := range rep.NumStatByFile {
-			locChanged += n
-		}
-		if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
-			SchemaVersion:             1,
-			Timestamp:                 time.Now().UTC(),
-			Branch:                    repo.CurrentBranch(ctx),
-			CommitSHA:                 headSHA,
-			Passed:                    rep.ExitCode == model.ExitOK,
-			Source:                    src,
-			FailureClasses:            failClasses,
-			FindingsByRule:            byRule,
-			OverridesByRule:           overrides,
-			SuppressionPressure:       rep.SuppressionPressure,
-			LinesChanged:              locChanged,
-			BlastRadiusNodes:          blastNodes,
-			AutofixesApplied:          appliedFixes,
-			ExternalFindingsByAdapter: extByAdapter,
-		}); wErr != nil && *record {
-			fmt.Fprintf(os.Stderr, "loup check --record: %v\n", wErr)
-		}
+		recordVerifyTelemetry(repo, cfg, src, headSHA, preFixRep, rep, changes, g, appliedFixes, countStaleMemories(repo.TopLevel, files), *record)
 	}
 
 	if *reviewFlag {

@@ -307,22 +307,25 @@ type CommitRunEvent struct {
 	Branch              string               `json:"branch"`
 	CommitSHA           string               `json:"sha"`
 	ParentSHA           string               `json:"parent,omitzero"`
-	Passed              bool                 `json:"passed"`
-	FindingsByRule      map[string]int       `json:"findings,omitzero"`
-	OverridesByRule     map[string]int       `json:"overrides,omitzero"`
-	SuppressionPressure map[string]int       `json:"suppressions,omitzero"`
-	FailureClasses      map[FailureClass]int `json:"failures,omitzero"`
-	ASTCloneRatio       float64              `json:"ast_clone_ratio,omitzero"`
-	LinesChanged        int                  `json:"loc_changed,omitzero"`
-	BlastRadiusNodes    int                  `json:"blast_radius,omitzero"`
-	DigestRawLines      int                  `json:"digest_raw,omitzero"`
-	DigestOutLines      int                  `json:"digest_out,omitzero"`
-	Source              string               `json:"src,omitzero"`          // check | ci | wrap | digest | hook
-	CmdClass            string               `json:"cmd_class,omitzero"`    // Normalized command class for `loup stats --gain` & `loup wrap discover`
-	CmdTarget           string               `json:"cmd_target,omitzero"`   // Exact command target for causal Digest1ShotFixed matching
-	TokensSavedEst            int                  `json:"tokens_saved,omitzero"`      // Estimated tokens saved via wrap/digest/ctx
-	TokensInjectedEst         int                  `json:"tokens_injected,omitzero"`   // Estimated tokens injected by JIT / Design Capsule / hooks
-	HookDurationMs            int                  `json:"hook_ms,omitzero"`           // Measured hook wall-clock duration in ms
+	Passed                    bool                 `json:"passed"`
+	FindingsByRule            map[string]int       `json:"findings,omitzero"`
+	AdvisoriesByRule          map[string]int       `json:"advisories,omitzero"`
+	OverridesByRule           map[string]int       `json:"overrides,omitzero"`
+	SuppressionPressure       map[string]int       `json:"suppressions,omitzero"`
+	FailureClasses            map[FailureClass]int `json:"failures,omitzero"`
+	ASTCloneRatio             float64              `json:"ast_clone_ratio,omitzero"`
+	LinesChanged              int                  `json:"loc_changed,omitzero"`
+	BlastRadiusNodes          int                  `json:"blast_radius,omitzero"`
+	DigestRawLines            int                  `json:"digest_raw,omitzero"`
+	DigestOutLines            int                  `json:"digest_out,omitzero"`
+	Source                    string               `json:"src,omitzero"`               // check | ci | wrap | test | digest | ctx | mcp | hook | snapshot
+	CmdClass                  string               `json:"cmd_class,omitzero"`         // Normalized command class or hook:<phase>
+	CmdTarget                 string               `json:"cmd_target,omitzero"`        // PII/secret-scrubbed command target for causal Digest1ShotFixed matching
+	Agent                     string               `json:"agent,omitzero"`             // Host agent dialect (claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok)
+	TokensSavedEst            int                  `json:"tokens_saved,omitzero"`      // Estimated tokens saved via wrap/test/digest/ctx/mcp
+	TokensInjectedEst         int                  `json:"tokens_injected,omitzero"`   // Estimated tokens injected into agent context (JIT / Design Capsule / compaction restore / hook notes / wrap expansion)
+	HookDurationMs            int                  `json:"hook_ms,omitzero"`           // Measured hook wall-clock duration in ms (backwards-compat)
+	HookDurationUs            int                  `json:"hook_us,omitzero"`           // Sub-millisecond accurate hook duration in microseconds (>=1 when measured)
 	HookBlocked               int                  `json:"hook_blocked,omitzero"`      // Count of pre-CI hook blocks
 	LoopBreaks                int                  `json:"loop_breaks,omitzero"`       // Count of 3-strike hook retry-loop escalations
 	AutofixesApplied          int                  `json:"autofixes_applied,omitzero"` // Count of safe --fix edits applied

@@ -8,9 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -143,6 +141,9 @@ func cmdCI(ctx context.Context, args []string) int {
 			}
 			tampPkt := review.BuildWithOptions(changes, nil, nil, tamp, nil, review.BuildOptions{RepoRoot: repo.TopLevel})
 			emitCISinks(tampRep, tampPkt, sinks, baseSHA, headSHA, policySHA, nil)
+			if !*noRecord {
+				recordVerifyTelemetry(repo, cfg, "ci", headSHA, nil, tampRep, changes, nil, 0, 0, false)
+			}
 			if emitAnnotations {
 				emitGitHubAnnotations(tamp, 10)
 			}
@@ -202,6 +203,9 @@ func cmdCI(ctx context.Context, args []string) int {
 		}
 		fixPkt := review.BuildWithOptions(changes, nil, nil, fixtureFindings, nil, review.BuildOptions{RepoRoot: repo.TopLevel})
 		emitCISinks(fixRep, fixPkt, sinks, baseSHA, headSHA, policySHA, nil)
+		if !*noRecord {
+			recordVerifyTelemetry(repo, cfg, "ci", headSHA, nil, fixRep, changes, nil, 0, 0, false)
+		}
 		if emitAnnotations {
 			emitGitHubAnnotations(fixtureFindings, 10)
 		}
@@ -362,39 +366,7 @@ func cmdCI(ctx context.Context, args []string) int {
 
 	// 7. Record local CI telemetry when enabled
 	if !*noRecord && cfg.Analytics.Enabled {
-		byRule := make(map[string]int)
-		overrides := make(map[string]int)
-		failClasses := make(map[model.FailureClass]int)
-		for _, f := range rep.Findings {
-			if f.OverriddenBy != "" {
-				overrides[f.RuleID]++
-			} else if f.Severity == model.SevBlocker {
-				byRule[f.RuleID]++
-				failClasses[model.FailIntegrityBlock]++
-			}
-		}
-		blastNodes := 0
-		if g != nil {
-			blastNodes = len(g.BlastRadius(changedPaths, 1))
-		}
-		locChanged := 0
-		for _, n := range rep.NumStatByFile {
-			locChanged += n
-		}
-		_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
-			SchemaVersion:       1,
-			Timestamp:           time.Now().UTC(),
-			Branch:              repo.CurrentBranch(ctx),
-			CommitSHA:           headSHA,
-			Passed:              rep.ExitCode == model.ExitOK,
-			Source:              "ci",
-			FailureClasses:      failClasses,
-			FindingsByRule:      byRule,
-			OverridesByRule:     overrides,
-			SuppressionPressure: rep.SuppressionPressure,
-			LinesChanged:        locChanged,
-			BlastRadiusNodes:    blastNodes,
-		})
+		recordVerifyTelemetry(repo, cfg, "ci", headSHA, nil, rep, changes, g, 0, countStaleMemories(repo.TopLevel, files), false)
 	}
 
 	if err := renderCIReport(rep, *format); err != nil {

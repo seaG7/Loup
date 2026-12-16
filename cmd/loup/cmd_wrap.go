@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -302,15 +301,25 @@ func cmdWrap(ctx context.Context, args []string) int {
 	cmdStr := strings.Join(childArgs, " ")
 	mode, cmdClass := digest.ClassifyCommand(childArgs)
 
-	// Best-effort resolve repo ONCE via fast pure-Go OpenFast for cacheDir, HEAD filters, and snippet enrichment!
-	var cacheDir, repoTop, workCWD, wrapBranch string
+	// Best-effort resolve repo ONCE via fast pure-Go OpenFast for cacheDir, HEAD filters, snippet enrichment, and 0-fork telemetry!
+	var wrapRepo *gitrepo.Repo
+	var wrapCfg *config.Config
+	var cacheDir, repoTop, workCWD, wrapBranch, wrapHeadSHA string
 	var wrapFilters []digest.WrapFilter
 	if cwd, cErr := os.Getwd(); cErr == nil {
 		workCWD = cwd
-		if repo, _, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
+		if repo, sha, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
+			wrapRepo = repo
+			wrapHeadSHA = sha
 			cacheDir = repo.CacheDir()
 			repoTop = repo.TopLevel
-			wrapBranch = repo.CurrentBranch(ctx)
+			wrapBranch = resolveTelemetryBranch(repo)
+			if loadedCfg, cfgErr := config.Load(repo.TopLevel); cfgErr == nil {
+				if os.Getenv("CI") == "" {
+					config.ApplyLocalOverrides(&loadedCfg, cacheDir)
+				}
+				wrapCfg = &loadedCfg
+			}
 			if headFilterBytes, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml"); len(headFilterBytes) > 0 {
 				if rf, fErr := digest.ParseWrapFilters(headFilterBytes); fErr == nil {
 					wrapFilters = append(wrapFilters, rf...)
@@ -325,6 +334,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 			}
 		}
 	}
+	isSecretCmd := digest.IsSecretBearingCommand(childArgs)
 
 	if err == nil {
 		// Exit 0: Dual-Mode -> Compact-Stream for info/filter-matched commands, Gate 1-line PASS for test/build/lint!
@@ -356,11 +366,11 @@ func cmdWrap(ctx context.Context, args []string) int {
 			digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, "", true)
 		}
 		if *record && !*noRecord {
-			recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, &digest.Brief{
+			recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, &digest.Brief{
 				RawLines:       max(rawLines, 1),
 				OutLines:       max(1, strings.Count(rendered, "\n")),
 				FailureClasses: map[model.FailureClass]int{},
-			}, len(raw), rendered, explicitRecord, false)
+			}, len(raw), rendered, explicitRecord, false, isSecretCmd)
 		}
 		fmt.Print(rendered)
 		return model.ExitOK
@@ -437,7 +447,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		brief.RawLines = rawLines
 	}
 	if *record && !*noRecord {
-		recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, explicitRecord, loopBroken)
+		recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, explicitRecord, loopBroken, isSecretCmd)
 	}
 	fmt.Print(rendered)
 	return exitCode
@@ -514,7 +524,7 @@ func cmdWrapDiscover(ctx context.Context, args []string) int {
 	}
 	byCls := make(map[string]*agg)
 	for _, ev := range events {
-		if ev.Source != "wrap" && ev.Source != "digest" {
+		if ev.Source != "wrap" && ev.Source != "test" && ev.Source != "digest" {
 			continue
 		}
 		cls := cmp.Or(ev.CmdClass, ev.Source)
@@ -555,38 +565,7 @@ func cmdWrapDiscover(ctx context.Context, args []string) int {
 }
 
 func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool, loopBroken bool) {
-	repo, cfg, err := openRepoAndConfig(ctx)
-	if err != nil || !cfg.Analytics.Enabled {
-		return
-	}
-	headSHA, _ := repo.HeadSHA(ctx)
-	passed := len(brief.Failures) == 0 && len(brief.ToolFindings) == 0
-	outLines := strings.Count(rendered, "\n")
-	tokensSaved := 0
-	if rawBytes > len(rendered) {
-		tokensSaved = (rawBytes - len(rendered)) / 4
-	}
-	loopBreaks := 0
-	if loopBroken {
-		loopBreaks = 1
-	}
-	if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
-		SchemaVersion:  1,
-		Timestamp:      time.Now().UTC(),
-		Branch:         repo.CurrentBranch(ctx),
-		CommitSHA:      headSHA,
-		Source:         source,
-		CmdClass:       cmdClass,
-		CmdTarget:      cmdTarget,
-		Passed:         passed,
-		LoopBreaks:     loopBreaks,
-		FailureClasses: brief.FailureClasses,
-		DigestRawLines: max(brief.RawLines, 1),
-		DigestOutLines: outLines,
-		TokensSavedEst: tokensSaved,
-	}); wErr != nil && logErrors {
-		fmt.Fprintf(os.Stderr, "loup %s: record telemetry: %v\n", source, wErr)
-	}
+	recordDigestEventFast(ctx, nil, nil, "", "", source, cmdClass, cmdTarget, brief, rawBytes, rendered, logErrors, loopBroken, false)
 }
 
 // headTailBuffer safely captures up to headLimit + tailLimit bytes (mutex-protected),

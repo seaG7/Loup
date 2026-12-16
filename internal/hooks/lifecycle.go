@@ -248,6 +248,7 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 		Blocked:           false,
 		StdoutJSON:        buildHookAdditionalContextJSON("SessionStart", txt),
 		AdditionalContext: txt,
+		TokensInjectedEst: max(1, (len(txt)+3)/4),
 	}
 }
 

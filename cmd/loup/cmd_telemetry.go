@@ -1,0 +1,252 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/seaG7/Loup/internal/analytics"
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/digest"
+	"github.com/seaG7/Loup/internal/docindex"
+	"github.com/seaG7/Loup/internal/docs"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/verify"
+)
+
+// resolveTelemetryBranch resolves the active branch in pure Go (0 git forks!) and falls back to
+// CI PR/branch environment variables when running on a detached HEAD in GitHub Actions / GitLab CI.
+func resolveTelemetryBranch(repo *gitrepo.Repo) string {
+	br := readFastBranchName(repo)
+	if br != "" && br != "HEAD" {
+		return br
+	}
+	if ci := cmp.Or(
+		strings.TrimSpace(os.Getenv("GITHUB_HEAD_REF")),
+		strings.TrimSpace(os.Getenv("GITHUB_REF_NAME")),
+		strings.TrimSpace(os.Getenv("CI_COMMIT_REF_NAME")),
+		strings.TrimSpace(os.Getenv("BRANCH_NAME")),
+	); ci != "" {
+		return ci
+	}
+	return cmp.Or(br, "HEAD")
+}
+
+// recordVerifyTelemetry records unified, honest verification telemetry across `loup check`, `loup ci`,
+// early tampering/fixture blocks, and MCP `loup_verify`:
+//   - Counts overridden blockers in BOTH `FindingsByRule` AND `OverridesByRule` so `OverriddenCount <= FiredCount`
+//     and noisy rules are never falsely marked Dead>90d or invisible to `loup tune`!
+//   - Tracks advisory triggers in `AdvisoriesByRule` so active advisory/tuned rules update `FiredCount`/`LastFired`
+//     without inflating `TotalIntegrityBlocks`!
+//   - Preserves pre-fix blockers when `--fix` resolved issues cleanly (so `--fix` never erases `PreCICatches`
+//     or fakes a First-Green PASS!).
+func recordVerifyTelemetry(
+	repo *gitrepo.Repo,
+	cfg config.Config,
+	src string,
+	headSHA string,
+	preFixRep *verify.Report,
+	finalRep *verify.Report,
+	changes []gitrepo.FileChange,
+	g *graph.Graph,
+	appliedFixes int,
+	staleMemCount int,
+	logErrors bool,
+) {
+	if repo == nil || !cfg.Analytics.Enabled || finalRep == nil {
+		return
+	}
+	branch := resolveTelemetryBranch(repo)
+	changedPaths := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		changedPaths = append(changedPaths, ch.Path)
+	}
+	blastNodes := 0
+	if g != nil && len(changedPaths) > 0 {
+		blastNodes = len(g.BlastRadius(changedPaths, 1))
+	}
+	buildEvent := func(rep *verify.Report, ts time.Time, fixes int) model.CommitRunEvent {
+		byRule := make(map[string]int)
+		advByRule := make(map[string]int)
+		overrides := make(map[string]int)
+		failClasses := make(map[model.FailureClass]int)
+		extByAdapter := make(map[string]int)
+		for _, f := range rep.Findings {
+			if f.External && f.OverriddenBy == "" {
+				adName := strings.TrimPrefix(f.Category, "tool:")
+				if adName == "" {
+					adName = "external"
+				}
+				extByAdapter[adName]++
+			}
+			if f.OverriddenBy != "" {
+				overrides[f.RuleID]++
+				if f.Severity == model.SevBlocker {
+					byRule[f.RuleID]++
+				} else {
+					advByRule[f.RuleID]++
+				}
+				continue
+			}
+			if f.Severity == model.SevBlocker {
+				byRule[f.RuleID]++
+				failClasses[model.FailIntegrityBlock]++
+			} else {
+				advByRule[f.RuleID]++
+			}
+		}
+		locChanged := 0
+		for _, n := range rep.NumStatByFile {
+			locChanged += n
+		}
+		return model.CommitRunEvent{
+			SchemaVersion:             1,
+			Timestamp:                 ts,
+			Branch:                    branch,
+			CommitSHA:                 headSHA,
+			Passed:                    rep.ExitCode == model.ExitOK,
+			Source:                    src,
+			FailureClasses:            failClasses,
+			FindingsByRule:            byRule,
+			AdvisoriesByRule:          advByRule,
+			OverridesByRule:           overrides,
+			SuppressionPressure:       rep.SuppressionPressure,
+			LinesChanged:              locChanged,
+			BlastRadiusNodes:          blastNodes,
+			AutofixesApplied:          fixes,
+			ExternalFindingsByAdapter: extByAdapter,
+			MemoryStaleCount:          staleMemCount,
+		}
+	}
+
+	now := time.Now().UTC()
+	runsDir := sharedRunsDir(repo)
+	// When --fix applied edits on a failing pre-fix report, emit the pre-fix failure event first
+	// followed by the post-fix verification result (1ms later) so PreCICatches, RuleHealth.FiredCount,
+	// FixedInNextCommit, FirstGreenRate, AND AutofixesApplied are ALL 100% honest!
+	if appliedFixes > 0 && preFixRep != nil && preFixRep.ExitCode != model.ExitOK {
+		_ = analytics.AppendRunEvent(runsDir, buildEvent(preFixRep, now.Add(-time.Millisecond), 0))
+	}
+	if wErr := analytics.AppendRunEvent(runsDir, buildEvent(finalRep, now, appliedFixes)); wErr != nil && logErrors {
+		fmt.Fprintf(os.Stderr, "loup %s --record: %v\n", src, wErr)
+	}
+}
+
+// recordDigestEventFast writes wrap/test/digest telemetry reusing an already-opened repo/cfg/headSHA/branch
+// (0 extra git forks!), redacting secret-bearing command targets, and accounting for expansion overhead honestly!
+func recordDigestEventFast(
+	ctx context.Context,
+	repo *gitrepo.Repo,
+	cfg *config.Config,
+	headSHA string,
+	branch string,
+	source, cmdClass, cmdTarget string,
+	brief *digest.Brief,
+	rawBytes int,
+	rendered string,
+	logErrors bool,
+	loopBroken bool,
+	secretBearing bool,
+) {
+	if repo == nil || cfg == nil {
+		var err error
+		var loaded config.Config
+		repo, loaded, err = openRepoAndConfig(ctx)
+		if err != nil {
+			return
+		}
+		cfg = &loaded
+	}
+	if !cfg.Analytics.Enabled {
+		return
+	}
+	if headSHA == "" {
+		if _, sha, err := gitrepo.OpenFast(ctx, repo.TopLevel); err == nil {
+			headSHA = sha
+		}
+	}
+	if branch == "" {
+		branch = resolveTelemetryBranch(repo)
+	}
+	if secretBearing {
+		cmdTarget = ""
+	}
+	passed := len(brief.Failures) == 0 && len(brief.ToolFindings) == 0
+	outLines := max(1, strings.Count(rendered, "\n"))
+	tokensSaved := 0
+	tokensInjected := 0
+	if rawBytes > len(rendered) {
+		tokensSaved = (rawBytes - len(rendered)) / 4
+	} else if len(rendered) > rawBytes {
+		tokensInjected = (len(rendered) - rawBytes) / 4
+	}
+	loopBreaks := 0
+	if loopBroken {
+		loopBreaks = 1
+	}
+	if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
+		SchemaVersion:     1,
+		Timestamp:         time.Now().UTC(),
+		Branch:            branch,
+		CommitSHA:         headSHA,
+		Source:            source,
+		CmdClass:          cmdClass,
+		CmdTarget:         cmdTarget,
+		Passed:            passed,
+		LoopBreaks:        loopBreaks,
+		FailureClasses:    brief.FailureClasses,
+		DigestRawLines:    max(brief.RawLines, 1),
+		DigestOutLines:    outLines,
+		TokensSavedEst:    tokensSaved,
+		TokensInjectedEst: tokensInjected,
+	}); wErr != nil && logErrors {
+		fmt.Fprintf(os.Stderr, "loup %s: record telemetry: %v\n", source, wErr)
+	}
+}
+
+// recordContextStatsSavings records honest token savings for `loup ctx` (file/dir, --task, --diff, concept)
+// and MCP `loup_context` strictly from the exact files actually selected and skeletonized by ContextSliceMulti!
+func recordContextStatsSavings(runsDir, branch, headSHA, source, cmdClass string, stats docs.ContextStats, rendered string) {
+	if runsDir == "" || len(rendered) == 0 || stats.SelectedRawLines <= 0 {
+		return
+	}
+	rawTok := stats.SelectedRawLines * 10
+	outTok := max(1, (len(rendered)+3)/4)
+	saved := max(0, rawTok-outTok)
+	_ = analytics.AppendRunEvent(runsDir, model.CommitRunEvent{
+		SchemaVersion:  1,
+		Timestamp:      time.Now().UTC(),
+		Branch:         branch,
+		CommitSHA:      headSHA,
+		Source:         source,
+		CmdClass:       cmdClass,
+		Passed:         true,
+		DigestRawLines: stats.SelectedRawLines,
+		DigestOutLines: max(1, strings.Count(rendered, "\n")),
+		TokensSavedEst: saved,
+	})
+}
+
+func countStaleMemories(repoRoot string, files []*astcore.FileFacts) int {
+	recs := docindex.LoadMemoryRecords(repoRoot)
+	if len(recs) == 0 || len(files) == 0 {
+		return 0
+	}
+	byPath := buildFilesByPathMap(files)
+	stale := 0
+	for _, r := range recs {
+		if r.Status == "superseded" || r.Status == "decayed" {
+			continue
+		}
+		if isStale, _ := docindex.MemoryAnchorDriftStatus(r, byPath); isStale {
+			stale++
+		}
+	}
+	return stale
+}

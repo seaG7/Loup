@@ -76,19 +76,23 @@ type StudioRuleHealth struct {
 
 // StudioHealth carries unified offline Studio KPIs and proposals into Layer-5 mapgen without DAG violations.
 type StudioHealth struct {
-	FirstGreenRate      float64            `json:"first_green_rate,omitempty"`
-	TotalSessions       int                `json:"total_sessions,omitempty"`
-	MeanTriesToGreen    float64            `json:"mean_tries_to_green,omitempty"`
-	OverallReworkRate   float64            `json:"overall_rework_rate,omitempty"`
-	ASTCloneRatio       float64            `json:"ast_clone_ratio,omitempty"`
-	LoopBreaks          int                `json:"loop_breaks,omitempty"`
-	PreCICatches        int                `json:"pre_ci_catches,omitempty"`
-	TokensSaved         int                `json:"tokens_saved,omitempty"`
-	TokensInjected      int                `json:"tokens_injected,omitempty"`
-	NetTokenDelta       int                `json:"net_token_delta,omitempty"`
-	HookP50Ms           int                `json:"hook_p50_ms,omitempty"`
-	HookP95Ms           int                `json:"hook_p95_ms,omitempty"`
-	Digest1ShotRate     float64            `json:"digest_1shot_rate,omitempty"`
+	FirstGreenRate       float64            `json:"first_green_rate,omitempty"`
+	TotalSessions        int                `json:"total_sessions,omitempty"`
+	MeanTriesToGreen     float64            `json:"mean_tries_to_green,omitempty"`
+	OverallReworkRate    float64            `json:"overall_rework_rate,omitempty"`
+	SurvivalInsufficient bool               `json:"survival_insufficient,omitempty"`
+	ASTCloneRatio        float64            `json:"ast_clone_ratio,omitempty"`
+	LoopBreaks           int                `json:"loop_breaks,omitempty"`
+	AutofixesApplied     int                `json:"autofixes_applied,omitempty"`
+	PreCICatches         int                `json:"pre_ci_catches,omitempty"`
+	TokensSaved          int                `json:"tokens_saved,omitempty"`
+	TokensInjected       int                `json:"tokens_injected,omitempty"`
+	NetTokenDelta        int                `json:"net_token_delta,omitempty"`
+	HookSamples          int                `json:"hook_samples,omitempty"`
+	HookP50Ms            int                `json:"hook_p50_ms,omitempty"`
+	HookP95Ms            int                `json:"hook_p95_ms,omitempty"`
+	DigestRuns           int                `json:"digest_runs,omitempty"`
+	Digest1ShotRate      float64            `json:"digest_1shot_rate,omitempty"`
 	WeeklyTrend         []StudioWeekPoint  `json:"weekly_trend,omitempty"`
 	FailureTaxonomy     []StudioCountItem  `json:"failure_taxonomy,omitempty"`
 	SuppressionPressure []StudioCountItem  `json:"suppression_pressure,omitempty"`

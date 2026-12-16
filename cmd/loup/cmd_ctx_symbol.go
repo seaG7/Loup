@@ -76,9 +76,9 @@ func renderSymbolReadBatch(
 	offsetLine, maxLines int,
 	includeImports bool,
 	isMCP bool,
-) (rendered string, rawBytes int, totalOutLines int, err error) {
+) (rendered string, rawBytes int, rawLines int, totalOutLines int, err error) {
 	if len(targets) == 0 {
-		return "", 0, 0, fmt.Errorf("at least one file#Symbol target is required")
+		return "", 0, 0, 0, fmt.Errorf("at least one file#Symbol target is required")
 	}
 	if len(targets) > 6 {
 		targets = targets[:6]
@@ -90,7 +90,7 @@ func renderSymbolReadBatch(
 
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, 0, err
 	}
 	defer root.Close()
 
@@ -163,11 +163,12 @@ func renderSymbolReadBatch(
 		if !cached {
 			raw, rErr := root.ReadFile(targetFile.Path)
 			if rErr != nil {
-				return "", 0, 0, rErr
+				return "", 0, 0, 0, rErr
 			}
 			rawCache[targetFile.Path] = raw
 			rawBytes += len(raw)
 			lines = strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			rawLines += len(lines)
 			linesCache[targetFile.Path] = lines
 		}
 
@@ -213,7 +214,7 @@ func renderSymbolReadBatch(
 			}
 		}
 	}
-	return b.String(), rawBytes, totalOutLines, nil
+	return b.String(), rawBytes, rawLines, totalOutLines, nil
 }
 
 // renderSymbolRefs lists symbol-resolved 1-hop callers & references across the CSR graph.
@@ -304,17 +305,22 @@ func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symN
 	return b.String()
 }
 
-func recordSymbolReadSavings(runsDir, headSHA, source, cmdClass string, rawBytes int, rendered string, outLines int) {
-	if runsDir == "" || rawBytes <= len(rendered) {
+func recordSymbolReadSavings(runsDir, branch, headSHA, source, cmdClass string, rawBytes, rawLines int, rendered string, outLines, offsetLine int) {
+	if runsDir == "" || len(rendered) == 0 {
 		return
 	}
-	saved := (rawBytes - len(rendered)) / 4
-	if saved <= 0 {
-		return
+	// Never double-credit full-file savings on paginated `--offset` follow-up reads!
+	saved := 0
+	if offsetLine <= 1 && rawBytes > len(rendered) {
+		saved = (rawBytes - len(rendered)) / 4
 	}
-	rawLines := max(outLines, rawBytes/40)
+	if rawLines <= 0 {
+		rawLines = max(outLines, rawBytes/40)
+	}
 	_ = analytics.AppendRunEvent(runsDir, model.CommitRunEvent{
+		SchemaVersion:  1,
 		Timestamp:      time.Now().UTC(),
+		Branch:         branch,
 		CommitSHA:      headSHA,
 		Source:         source,
 		CmdClass:       cmdClass,

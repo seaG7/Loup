@@ -139,7 +139,7 @@ Core Workflow (8 Commands):
   loup test     [--base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]
   loup wrap     [discover | recall <id> | --budget N | --sarif|--junit|--go-test-json|--stdin|-] -- <cmd> [args...]
   loup map      [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
-  loup stats    [--gain [--format text|json|markdown] | merge <runs.jsonl...> | --days N --open --record --format text|json|markdown]
+  loup stats    [--gain [--format text|json|markdown] | merge <runs.jsonl...> | --days N --open --record --export <path> --format text|json|markdown]
 
 Advanced & Plumbing Commands:
   loup search   [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"
@@ -218,14 +218,11 @@ func loadRepoRunEvents(repo *gitrepo.Repo) ([]model.CommitRunEvent, error) {
 	if local != "" && !sameWorktreePath(local, shared) {
 		if legacy, lErr := analytics.LoadRunEvents(local); lErr == nil && len(legacy) > 0 {
 			seen := make(map[string]bool, len(events))
-			evKey := func(e model.CommitRunEvent) string {
-				return e.Timestamp.UTC().Format(time.RFC3339Nano) + "\x00" + e.Branch + "\x00" + e.CommitSHA + "\x00" + e.Source + "\x00" + e.CmdClass
-			}
 			for _, e := range events {
-				seen[evKey(e)] = true
+				seen[analytics.RunEventDedupKey(e)] = true
 			}
 			for _, e := range legacy {
-				k := evKey(e)
+				k := analytics.RunEventDedupKey(e)
 				if !seen[k] {
 					seen[k] = true
 					events = append(events, e)

@@ -415,6 +415,7 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 			Blocked:           false,
 			StdoutJSON:        buildHookAdditionalContextJSON("PostToolUse", note),
 			AdditionalContext: note,
+			TokensInjectedEst: max(1, (len(note)+3)/4),
 		}
 	}
 	return Decision{}

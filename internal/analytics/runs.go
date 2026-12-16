@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"time"
 
@@ -16,8 +15,6 @@ import (
 )
 
 const RunsFileName = "runs.jsonl"
-
-var piiPathRe = regexp.MustCompile(`(?i)(/Users/[^/\s]+/|/home/[^/\s]+/|[A-Z]:[/\\]Users[/\\][^/\\\s]+[/\\])`)
 
 // RuleHealth tracks brutal, ungameable signal-to-noise for a single rule.
 type RuleHealth struct {
@@ -43,6 +40,7 @@ type WeeklyBucket struct {
 // and #5 (Brutal Loup Self-Audit: Digest 1-Shot Fix Rate & Rule Health) from runs.jsonl.
 type RunMetrics struct {
 	TotalRuns                 int                        `json:"total_runs"`
+	WrapRuns                  int                        `json:"wrap_runs,omitzero"`
 	TotalSessions             int                        `json:"total_sessions,omitzero"`
 	FirstGreenRate            float64                    `json:"first_green_rate"`
 	AvgFailToGreenCycles      float64                    `json:"avg_fail_to_green_cycles"`
@@ -58,14 +56,17 @@ type RunMetrics struct {
 	Digest1ShotFixed          int                        `json:"digest_1shot_fixed"`
 	Digest1ShotFixRate        float64                    `json:"digest_1shot_fix_rate"`
 	TotalTokensSaved          int                        `json:"total_tokens_saved,omitzero"`
+	TokensInjected            int                        `json:"tokens_injected,omitzero"`
+	NetTokenDelta             int                        `json:"net_token_delta,omitzero"`
 	PreCICatches              int                        `json:"pre_ci_catches,omitzero"`
+	MemoryStaleCount          int                        `json:"memory_stale,omitzero"`
 	RecentPassSeries          []float64                  `json:"recent_pass_series,omitzero"`
 	ASTCloneTrend             []float64                  `json:"ast_clone_trend,omitzero"`
 	WeeklyBuckets             []WeeklyBucket             `json:"weekly_buckets,omitzero"`
 	RuleHealth                []RuleHealth               `json:"rule_health,omitzero"`
 }
 
-// AppendRunEvent scrubs PII/paths and appends a forward-compatible CommitRunEvent to <cacheDir>/runs.jsonl.
+// AppendRunEvent scrubs PII/secrets and appends a forward-compatible CommitRunEvent to <cacheDir>/runs.jsonl.
 func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir analytics dir: %w", err)
@@ -74,11 +75,21 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
-	ev.Branch = scrubPII(ev.Branch)
+	ScrubRunEvent(&ev)
 
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return err
+	}
+	// If a rare compaction is actively running, non-hook writers pause briefly so the append lands post-rename.
+	if ev.Source != "hook" {
+		lockPath := filepath.Join(cacheDir, runsLockFileName)
+		for range 10 {
+			if _, sErr := os.Stat(lockPath); sErr != nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 	runsPath := filepath.Join(cacheDir, RunsFileName)
 	f, err := os.OpenFile(runsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
@@ -93,9 +104,11 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 	if cErr != nil {
 		return cErr
 	}
-	// Keep local runs.jsonl bounded (<4 MiB -> trim to newest 2000 lines atomically).
-	if info, sErr := os.Stat(runsPath); sErr == nil && info.Size() > 4*1024*1024 {
-		compactRunsJSONL(cacheDir, runsPath, 2000)
+	// Keep local runs.jsonl bounded (<4 MiB -> trim safely under 3 MiB), strictly off the hook hot path!
+	if ev.Source != "hook" {
+		if info, sErr := os.Stat(runsPath); sErr == nil && info.Size() > 4*1024*1024 {
+			compactRunsJSONL(cacheDir, runsPath, 2000)
+		}
 	}
 	return nil
 }
@@ -165,29 +178,45 @@ func compactRunsJSONLAt(cacheDir, runsPath string, keepLines int, now time.Time)
 	}
 
 	cutoff := now.Add(-90 * 24 * time.Hour)
-	const max90dLines = 10000
+	const (
+		max90dLines       = 10000
+		maxCompactedBytes = 3 * 1024 * 1024 // Guarantees post-compaction file stays well below the 4 MiB trigger!
+	)
 	keepIdx := make([]bool, len(lines))
 	keptCount := 0
-	recentCount := 0
+	keptBytes := 0
 
-	// Always keep the newest `keepLines` lines first.
+	// Always keep the newest `keepLines` lines first (respecting maxCompactedBytes after newest 500 lines).
 	tailStart := max(0, len(lines)-keepLines)
-	for i := tailStart; i < len(lines); i++ {
+	for i := len(lines) - 1; i >= tailStart; i-- {
+		lineBytes := len(lines[i]) + 1
+		if keptCount >= 500 && keptBytes+lineBytes > maxCompactedBytes {
+			tailStart = i + 1
+			break
+		}
 		keepIdx[i] = true
 		keptCount++
+		keptBytes += lineBytes
 	}
 
-	// Also retain lines within the 90-day window (scanning newest-to-oldest up to max90dLines),
-	// plus at least one newest 90-day occurrence of any ruleID dropped above max90dLines!
+	// Also retain lines within the 90-day window (scanning newest-to-oldest up to max90dLines & maxCompactedBytes),
+	// plus at least one newest 90-day occurrence of any ruleID dropped above the cap!
 	seenRuleInKept := make(map[string]bool)
 	type hdr struct {
-		Timestamp      time.Time      `json:"ts"`
-		FindingsByRule map[string]int `json:"findings"`
+		Timestamp        time.Time      `json:"ts"`
+		FindingsByRule   map[string]int `json:"findings"`
+		AdvisoriesByRule map[string]int `json:"advisories"`
 	}
 	for i := tailStart; i < len(lines); i++ {
+		if !keepIdx[i] {
+			continue
+		}
 		var h hdr
 		if json.Unmarshal(lines[i], &h) == nil {
 			for rid := range h.FindingsByRule {
+				seenRuleInKept[rid] = true
+			}
+			for rid := range h.AdvisoriesByRule {
 				seenRuleInKept[rid] = true
 			}
 		}
@@ -200,18 +229,28 @@ func compactRunsJSONLAt(cacheDir, runsPath string, keepLines int, now time.Time)
 		if h.Timestamp.Before(cutoff) {
 			continue
 		}
-		recentCount++
-		if keptCount < max90dLines {
+		lineBytes := len(lines[i]) + 1
+		if keptCount < max90dLines && keptBytes+lineBytes <= maxCompactedBytes {
 			keepIdx[i] = true
 			keptCount++
+			keptBytes += lineBytes
 			for rid := range h.FindingsByRule {
+				seenRuleInKept[rid] = true
+			}
+			for rid := range h.AdvisoriesByRule {
 				seenRuleInKept[rid] = true
 			}
 			continue
 		}
-		// Over max90dLines: still preserve one newest 90d marker per unseen ruleID!
+		// Over cap: still preserve one newest 90d marker per unseen ruleID!
 		needMarker := false
 		for rid := range h.FindingsByRule {
+			if !seenRuleInKept[rid] {
+				needMarker = true
+				seenRuleInKept[rid] = true
+			}
+		}
+		for rid := range h.AdvisoriesByRule {
 			if !seenRuleInKept[rid] {
 				needMarker = true
 				seenRuleInKept[rid] = true
@@ -220,9 +259,9 @@ func compactRunsJSONLAt(cacheDir, runsPath string, keepLines int, now time.Time)
 		if needMarker {
 			keepIdx[i] = true
 			keptCount++
+			keptBytes += lineBytes
 		}
 	}
-	_ = recentCount
 	if keptCount >= len(lines) {
 		return
 	}
@@ -316,60 +355,79 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 	}
 
 	lastCheckByBranch := make(map[string]model.CommitRunEvent)
-	lastDigestByBranch := make(map[string]model.CommitRunEvent)
+	lastDigestByTarget := make(map[string]model.CommitRunEvent)
+	pendingHookRulesByBranch := make(map[string]map[string]bool)
 	creditedLocalFixes := make(map[string]bool)
 
 	for _, ev := range sorted {
 		branch := cmp.Or(ev.Branch, "default")
 		src := ev.Source
-		isCheckEvent := src == "" || src == "check" || src == "ci"
-		isDigestEvent := src == "" || src == "digest" || src == "wrap"
+		isCheckEvent := src == "" || src == "check" || src == "ci" || src == "mcp_verify"
+		isDigestEvent := src == "" || src == "digest" || src == "wrap" || src == "test"
 
-		// Aggregate ROI proof: tokens saved & pre-CI catches!
+		if src == "wrap" || src == "digest" || src == "test" {
+			m.WrapRuns++
+		}
+		if ev.MemoryStaleCount > 0 {
+			m.MemoryStaleCount = ev.MemoryStaleCount
+		}
+
+		// Aggregate honest ROI proof: tokens saved (never synthesize legacy *12 on modern wrap/test/digest/ctx/mcp!),
+		// tokens injected, and pre-CI catches!
 		if ev.TokensSavedEst > 0 {
 			m.TotalTokensSaved += ev.TokensSavedEst
-		} else if ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
+		} else if src == "" && ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
 			m.TotalTokensSaved += (ev.DigestRawLines - ev.DigestOutLines) * 12
 		}
+		m.TokensInjected += ev.TokensInjectedEst
 		if ev.HookBlocked > 0 {
 			m.PreCICatches += ev.HookBlocked
-		} else if src == "check" && !ev.Passed {
+		} else if (src == "check" || src == "mcp_verify") && !ev.Passed {
 			m.PreCICatches++
 		}
 
-		// Strictly partition per-stream prev tracking so `wrap` NEVER inflates RuleHealth.FixedInNextCommit
-		// and `check` NEVER inflates Digest1ShotFixed!
-		// Allow local working-tree fix loops (`wrap`/`check` on same HEAD SHA with advancing timestamp),
-		// while still deduplicating same-SHA CI re-runs (`src == ""` or `src == "ci"`).
+		// Key digest/wrap/test causality per (branch, CmdClass, CmdTarget) so interleaved `git diff`
+		// NEVER clobbers an in-flight `go test ./pkg` failure, and require ev.Passed == true for 1-Shot Fix!
 		if isDigestEvent {
-			if prev, hasPrev := lastDigestByBranch[branch]; hasPrev && !prev.Passed {
+			digKey := branch + "\x00" + ev.CmdClass + "\x00" + ev.CmdTarget
+			if ev.CmdClass == "" && ev.CmdTarget == "" {
+				digKey = branch
+			}
+			if prev, hasPrev := lastDigestByTarget[digKey]; hasPrev && !prev.Passed {
 				sameSHA := prev.CommitSHA != "" && prev.CommitSHA == ev.CommitSHA
-				localWrapLoop := src == "wrap" && prev.Source == "wrap" && ev.Timestamp.After(prev.Timestamp)
-				// Causal match: require same command class AND same target when recorded so
-				// `go test ./pkgA` (FAIL) followed by `go test ./pkgB` (PASS) NEVER inflates Digest1ShotFixed!
-				sameCmd := (prev.CmdClass == "" || ev.CmdClass == "" || prev.CmdClass == ev.CmdClass) &&
-					(prev.CmdTarget == "" || ev.CmdTarget == "" || prev.CmdTarget == ev.CmdTarget)
-				if sameCmd && (!sameSHA || localWrapLoop) && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
+				localLoop := (src == "wrap" || src == "test" || src == "digest") && ev.Timestamp.After(prev.Timestamp)
+				if (!sameSHA || localLoop) && prev.DigestRawLines > 0 && hasNonInfraFailure(prev) {
 					m.DigestRuns++
-					if ev.Passed || totalNonInfraFailures(ev.FailureClasses) < totalNonInfraFailures(prev.FailureClasses) {
+					if ev.Passed {
 						m.Digest1ShotFixed++
 					}
 				}
 			}
-			lastDigestByBranch[branch] = ev
+			lastDigestByTarget[digKey] = ev
 		}
+
+		// Track hook-blocked rules so they earn honest FixedInNextCommit when resolved on the next check/ci!
+		if src == "hook" && !ev.Passed && len(ev.FindingsByRule) > 0 {
+			if pendingHookRulesByBranch[branch] == nil {
+				pendingHookRulesByBranch[branch] = make(map[string]bool)
+			}
+			for ruleID := range ev.FindingsByRule {
+				pendingHookRulesByBranch[branch][ruleID] = true
+			}
+		}
+
 		prevCheck, hadPrevCheck := lastCheckByBranch[branch]
 		if isCheckEvent {
 			if hadPrevCheck && !prevCheck.Passed {
 				sameSHA := prevCheck.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA
-				localCheckLoop := src == "check" && prevCheck.Source == "check" && ev.Timestamp.After(prevCheck.Timestamp)
+				localCheckLoop := (src == "check" || src == "mcp_verify") && (prevCheck.Source == "check" || prevCheck.Source == "mcp_verify") && ev.Timestamp.After(prevCheck.Timestamp)
 				if !sameSHA || localCheckLoop {
 					for ruleID := range prevCheck.FindingsByRule {
 						if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
 							if sameSHA {
 								key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
 								if creditedLocalFixes[key] {
-									continue // Cap local working-tree fix credit to once per (branch, HEAD SHA, ruleID)
+									continue
 								}
 								creditedLocalFixes[key] = true
 							}
@@ -378,17 +436,31 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 					}
 				}
 			}
+			if pending := pendingHookRulesByBranch[branch]; len(pending) > 0 {
+				for ruleID := range pending {
+					if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
+						key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
+						if !creditedLocalFixes[key] {
+							creditedLocalFixes[key] = true
+							ensureRule(ruleID).FixedInNextCommit++
+						}
+						delete(pending, ruleID)
+					}
+				}
+			}
 			lastCheckByBranch[branch] = ev
 		}
 
-		// Strictly partition TotalRuns, FirstGreenRate & AvgFailToGreenCycles to check/ci events.
-		// Deduplicate consecutive clean-tree PASS runs on identical (branch, CommitSHA) so re-running
-		// `loup check` twice on an already-clean tree does NOT artificially inflate FirstGreenRate!
+		// Strictly partition TotalRuns, FirstGreenRate & AvgFailToGreenCycles to check/ci/mcp_verify events.
+		// Deduplicate consecutive identical-state PASS runs on the same (branch, CommitSHA, Source, LinesChanged, BlastRadius)
+		// so re-running `loup check` repeatedly on a clean OR unchanged dirty passing tree NEVER inflates FirstGreenRate!
 		if isCheckEvent {
-			dupCleanPass := ev.Passed && hadPrevCheck && prevCheck.Passed &&
+			dupSamePass := ev.Passed && hadPrevCheck && prevCheck.Passed &&
 				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
-				ev.LinesChanged == 0 && prevCheck.LinesChanged == 0
-			if !dupCleanPass {
+				ev.Source == prevCheck.Source &&
+				ev.LinesChanged == prevCheck.LinesChanged &&
+				ev.BlastRadiusNodes == prevCheck.BlastRadiusNodes
+			if !dupSamePass {
 				m.TotalRuns++
 				if ev.Passed {
 					m.RecentPassSeries = append(m.RecentPassSeries, 100)
@@ -420,8 +492,19 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			}
 			m.TotalIntegrityBlocks += cnt
 		}
+		for ruleID, cnt := range ev.AdvisoriesByRule {
+			h := ensureRule(ruleID)
+			h.FiredCount += cnt
+			if ev.Timestamp.After(h.LastFired) {
+				h.LastFired = ev.Timestamp
+			}
+		}
 		for ruleID, cnt := range ev.OverridesByRule {
-			ensureRule(ruleID).OverriddenCount += cnt
+			h := ensureRule(ruleID)
+			h.OverriddenCount += cnt
+			if ev.Timestamp.After(h.LastFired) {
+				h.LastFired = ev.Timestamp
+			}
 		}
 		for k, cnt := range ev.SuppressionPressure {
 			m.SuppressionPressure[k] += cnt
@@ -460,13 +543,15 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 	if m.DigestRuns > 0 {
 		m.Digest1ShotFixRate = float64(m.Digest1ShotFixed) / float64(m.DigestRuns)
 	}
+	m.NetTokenDelta = m.TotalTokensSaved - m.TokensInjected
 	m.WeeklyBuckets = buildWeeklyBuckets(sorted, now, 8)
 
 	cutoff90 := now.Add(-90 * 24 * time.Hour)
 	// Never flag brand-new rules as "dead for 90 days" unless runs.jsonl spans at least 90 days!
 	has90dHistory := len(sorted) > 0 && !sorted[0].Timestamp.After(cutoff90)
 	for _, h := range healthMap {
-		if (h.FiredCount == 0 && has90dHistory) || (h.FiredCount > 0 && h.LastFired.Before(cutoff90)) {
+		totalFires := max(h.FiredCount, h.OverriddenCount)
+		if (totalFires == 0 && has90dHistory) || (totalFires > 0 && !h.LastFired.IsZero() && h.LastFired.Before(cutoff90)) {
 			h.DeadFor90Days = true
 		}
 		m.RuleHealth = append(m.RuleHealth, *h)
@@ -495,18 +580,6 @@ func hasNonInfraFailure(ev model.CommitRunEvent) bool {
 	return false
 }
 
-func failureClassesReduced(prev, cur map[model.FailureClass]int) bool {
-	for fc, cnt := range prev {
-		if fc == model.FailInfraFlaky {
-			continue
-		}
-		if cnt > 0 && cur[fc] < cnt {
-			return true
-		}
-	}
-	return false
-}
-
 func totalNonInfraFailures(classes map[model.FailureClass]int) int {
 	total := 0
 	for fc, cnt := range classes {
@@ -516,10 +589,6 @@ func totalNonInfraFailures(classes map[model.FailureClass]int) int {
 		total += cnt
 	}
 	return total
-}
-
-func scrubPII(s string) string {
-	return piiPathRe.ReplaceAllString(s, "<home>/")
 }
 
 // buildWeeklyBuckets groups chronological events into the last N Monday-UTC weekly buckets
@@ -550,7 +619,7 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 		}
 		branch := cmp.Or(ev.Branch, "default")
 		src := ev.Source
-		isCheck := src == "" || src == "check" || src == "ci"
+		isCheck := src == "" || src == "check" || src == "ci" || src == "mcp_verify"
 		inWindow := !ev.Timestamp.Before(cutoff)
 
 		var a *acc
@@ -566,10 +635,12 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 		if isCheck {
 			prevCheck, hadPrev := lastCheckByBranch[branch]
 			lastCheckByBranch[branch] = ev
-			dupCleanPass := ev.Passed && hadPrev && prevCheck.Passed &&
+			dupSamePass := ev.Passed && hadPrev && prevCheck.Passed &&
 				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
-				ev.LinesChanged == 0 && prevCheck.LinesChanged == 0
-			if !dupCleanPass {
+				ev.Source == prevCheck.Source &&
+				ev.LinesChanged == prevCheck.LinesChanged &&
+				ev.BlastRadiusNodes == prevCheck.BlastRadiusNodes
+			if !dupSamePass {
 				if ev.Passed {
 					if inWindow {
 						a.runs++
@@ -592,12 +663,12 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 		}
 		if ev.TokensSavedEst > 0 {
 			a.tokens += ev.TokensSavedEst
-		} else if ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
+		} else if src == "" && ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
 			a.tokens += (ev.DigestRawLines - ev.DigestOutLines) * 12
 		}
 		if ev.HookBlocked > 0 {
 			a.catches += ev.HookBlocked
-		} else if src == "check" && !ev.Passed {
+		} else if (src == "check" || src == "mcp_verify") && !ev.Passed {
 			a.catches++
 		}
 	}
@@ -637,75 +708,82 @@ func MergeRunFiles(destCacheDir string, srcPaths []string) (int, error) {
 	destPath := filepath.Join(destCacheDir, RunsFileName)
 	destInfo, _ := os.Stat(destPath)
 
-	existing, err := LoadRunEvents(destCacheDir)
-	if err != nil {
-		return 0, err
-	}
-	eventKey := func(ev model.CommitRunEvent) string {
-		return fmt.Sprintf("%d|%s|%s|%s|%t|%d|%d", ev.Timestamp.UTC().UnixNano(), ev.Branch, ev.CommitSHA, ev.Source, ev.Passed, ev.TokensSavedEst, ev.HookBlocked)
-	}
-	seen := make(map[string]bool, len(existing))
-	for _, ev := range existing {
-		ev.Branch = scrubPII(ev.Branch)
-		seen[eventKey(ev)] = true
-	}
+	mergedCount := 0
+	var mergeErr error
+	withRunsLock(destCacheDir, func() {
+		existing, err := LoadRunEvents(destCacheDir)
+		if err != nil {
+			mergeErr = err
+			return
+		}
+		seen := make(map[string]bool, len(existing))
+		for _, ev := range existing {
+			seen[RunEventDedupKey(ev)] = true
+		}
 
-	var toAppend [][]byte
-	for _, p := range srcPaths {
-		if srcInfo, sErr := os.Stat(p); sErr == nil && destInfo != nil && os.SameFile(srcInfo, destInfo) {
-			continue // Never self-merge runs.jsonl into itself!
-		}
-		f, oErr := os.Open(p)
-		if oErr != nil {
-			return 0, fmt.Errorf("open %s: %w", p, oErr)
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
-		for sc.Scan() {
-			line := sc.Bytes()
-			if len(line) == 0 {
-				continue
+		var toAppend [][]byte
+		for _, p := range srcPaths {
+			if srcInfo, sErr := os.Stat(p); sErr == nil && destInfo != nil && os.SameFile(srcInfo, destInfo) {
+				continue // Never self-merge runs.jsonl into itself!
 			}
-			var ev model.CommitRunEvent
-			if json.Unmarshal(line, &ev) != nil || ev.SchemaVersion < 1 {
-				continue
+			f, oErr := os.Open(p)
+			if oErr != nil {
+				mergeErr = fmt.Errorf("open %s: %w", p, oErr)
+				return
 			}
-			ev.SchemaVersion = cmp.Or(ev.SchemaVersion, 1)
-			ev.Branch = scrubPII(ev.Branch)
-			k := eventKey(ev)
-			if seen[k] {
-				continue
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+			for sc.Scan() {
+				line := sc.Bytes()
+				if len(line) == 0 {
+					continue
+				}
+				var ev model.CommitRunEvent
+				if json.Unmarshal(line, &ev) != nil || ev.SchemaVersion < 1 {
+					continue
+				}
+				ev.SchemaVersion = cmp.Or(ev.SchemaVersion, 1)
+				ScrubRunEvent(&ev)
+				k := RunEventDedupKey(ev)
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				if raw, mErr := json.Marshal(ev); mErr == nil {
+					toAppend = append(toAppend, append(raw, '\n'))
+				}
 			}
-			seen[k] = true
-			if raw, mErr := json.Marshal(ev); mErr == nil {
-				toAppend = append(toAppend, append(raw, '\n'))
+			scErr := sc.Err()
+			_ = f.Close()
+			if scErr != nil {
+				mergeErr = fmt.Errorf("scan %s: %w", p, scErr)
+				return
 			}
 		}
-		scErr := sc.Err()
-		_ = f.Close()
-		if scErr != nil {
-			return 0, fmt.Errorf("scan %s: %w", p, scErr)
-		}
-	}
 
-	if len(toAppend) == 0 {
-		return 0, nil
-	}
-	outF, err := os.OpenFile(destPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return 0, err
-	}
-	for _, raw := range toAppend {
-		if _, wErr := outF.Write(raw); wErr != nil {
-			_ = outF.Close()
-			return 0, wErr
+		if len(toAppend) == 0 {
+			return
 		}
-	}
-	if err := outF.Close(); err != nil {
-		return 0, err
-	}
-	if info, sErr := os.Stat(destPath); sErr == nil && info.Size() > 4*1024*1024 {
-		compactRunsJSONL(destCacheDir, destPath, 2000)
-	}
-	return len(toAppend), nil
+		outF, err := os.OpenFile(destPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			mergeErr = err
+			return
+		}
+		for _, raw := range toAppend {
+			if _, wErr := outF.Write(raw); wErr != nil {
+				_ = outF.Close()
+				mergeErr = wErr
+				return
+			}
+		}
+		if err := outF.Close(); err != nil {
+			mergeErr = err
+			return
+		}
+		if info, sErr := os.Stat(destPath); sErr == nil && info.Size() > 4*1024*1024 {
+			compactRunsJSONLAt(destCacheDir, destPath, 2000, time.Now().UTC())
+		}
+		mergedCount = len(toAppend)
+	})
+	return mergedCount, mergeErr
 }

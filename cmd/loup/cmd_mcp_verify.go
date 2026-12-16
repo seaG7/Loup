@@ -203,6 +203,7 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	cfg = verify.LoadTrustedPolicyConfig(ctx, repo, trustedRef, cfg)
 	parser := verify.LoadTrustedParser(ctx, repo, trustedRef, astcore.NewParser())
 
+	var lastGraph *graph.Graph
 	runPass := func(curChanges []gitrepo.FileChange, useCache bool) (*verify.Report, error) {
 		var files []*astcore.FileFacts
 		var g *graph.Graph
@@ -215,6 +216,7 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		if g == nil {
 			files, g, workingFiles = indexRepo(ctx, repo, parser)
 		}
+		lastGraph = g
 		kbCfg := cfg
 		kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, trustedRef, cfg.Docs.KBDirs)
 		kbNotes, _ := indexDocs(ctx, repo, kbCfg, workingFiles)
@@ -239,8 +241,10 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	if err != nil {
 		return "", err
 	}
+	var preFixRep *verify.Report
 	appliedEdits := 0
 	if args.AutoFix && cache.allowAutofix && headRef == "" {
+		preFixRep = rep
 		allowed := make(map[string]bool, len(changes)+2)
 		for _, ch := range changes {
 			allowed[filepath.ToSlash(ch.Path)] = true
@@ -268,6 +272,7 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		}
 	}
 
+	recordVerifyTelemetry(repo, cfg, "mcp_verify", headSHA, preFixRep, rep, changes, lastGraph, appliedEdits, 0, false)
 	return marshalBoundedMCPVerifyPacket(rep, appliedEdits), nil
 }
 

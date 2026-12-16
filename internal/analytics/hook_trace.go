@@ -1,0 +1,316 @@
+package analytics
+
+import (
+	"bufio"
+	"cmp"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/seaG7/Loup/internal/model"
+)
+
+const (
+	// HookTraceFileName stores ultra-lightweight 1-line TSV hook invocation traces
+	// (`<unix_ts>\t<phase>\t<agent>\t<outcome>\t<dur_us>\n`) with zero JSON encoding or lock contention.
+	HookTraceFileName    = "hook-trace.tsv"
+	maxHookTraceBytes    = 512 * 1024
+	keepHookTraceLines   = 4000
+)
+
+var (
+	piiPathExtendedRe = regexp.MustCompile(`(?i)(/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/mnt/[a-z]/Users/[^/\s]+/|[A-Z]:[/\\]Users[/\\][^/\\\s]+[/\\])`)
+	uriCredsRe        = regexp.MustCompile(`(://)[^:@\s/]+:[^@\s/]+(@)`)
+	cliSecretFlagRe   = regexp.MustCompile(`(?i)(--?(?:token|secret|password|passwd|pwd|api[-_]?key|auth(?:orization)?|client[-_]?secret|access[-_]?key)\s*[= ]\s*)(?:"[^"]*"|'[^']*'|\S+)`)
+	bearerSecretRe    = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	knownTokenRe      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b`)
+)
+
+// ScrubPII redacts user home directories across POSIX, macOS, WSL, and Windows paths.
+func ScrubPII(s string) string {
+	return piiPathExtendedRe.ReplaceAllString(s, "<home>/")
+}
+
+// ScrubCmdText redacts home directories AND inline CLI secrets/credentials/tokens before writing to runs.jsonl or exports.
+func ScrubCmdText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = ScrubPII(s)
+	s = uriCredsRe.ReplaceAllString(s, "${1}<redacted>${2}")
+	s = cliSecretFlagRe.ReplaceAllString(s, "${1}<redacted>")
+	s = bearerSecretRe.ReplaceAllString(s, "${1}<redacted>")
+	s = knownTokenRe.ReplaceAllString(s, "<redacted>")
+	if len(s) > 256 {
+		s = s[:253] + "..."
+	}
+	return s
+}
+
+// ScrubRunEvent sanitizes all user-facing string fields in a CommitRunEvent in place.
+func ScrubRunEvent(ev *model.CommitRunEvent) {
+	if ev == nil {
+		return
+	}
+	ev.Branch = ScrubPII(ev.Branch)
+	ev.CmdClass = ScrubCmdText(ev.CmdClass)
+	ev.CmdTarget = ScrubCmdText(ev.CmdTarget)
+	ev.Agent = strings.ToLower(strings.TrimSpace(ev.Agent))
+}
+
+// RunEventDedupKey returns the single canonical deduplication key shared by MergeRunFiles and loadRepoRunEvents.
+func RunEventDedupKey(ev model.CommitRunEvent) string {
+	return fmt.Sprintf("%d|%s|%s|%s|%s|%t|%d|%d|%d|%d",
+		ev.Timestamp.UTC().UnixNano(),
+		ScrubPII(ev.Branch),
+		ev.CommitSHA,
+		ev.Source,
+		ScrubCmdText(ev.CmdClass),
+		ev.Passed,
+		ev.TokensSavedEst,
+		ev.TokensInjectedEst,
+		ev.HookBlocked,
+		ev.AutofixesApplied,
+	)
+}
+
+// FilterEventsByDays returns events with Timestamp >= now - days*24h (returns all events when days <= 0).
+func FilterEventsByDays(events []model.CommitRunEvent, days int, now time.Time) []model.CommitRunEvent {
+	if days <= 0 || len(events) == 0 {
+		return events
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := now.AddDate(0, 0, -days)
+	out := make([]model.CommitRunEvent, 0, len(events))
+	for _, ev := range events {
+		if !ev.Timestamp.IsZero() && !ev.Timestamp.Before(cutoff) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// HookPhaseStats summarizes exact invocation counts & microsecond-accurate latency percentiles for one hook phase.
+type HookPhaseStats struct {
+	Phase     string `json:"phase"`
+	Calls     int    `json:"calls"`
+	NoOp      int    `json:"noop,omitzero"`
+	JIT       int    `json:"jit,omitzero"`
+	AutoWrap  int    `json:"autowrap,omitzero"`
+	Blocked   int    `json:"blocked,omitzero"`
+	LoopBreak int    `json:"loopbreak,omitzero"`
+	Restore   int    `json:"restore,omitzero"`
+	Snapshot  int    `json:"snapshot,omitzero"`
+	Timeout   int    `json:"timeout,omitzero"`
+	P50Ms     int    `json:"p50_ms"`
+	P95Ms     int    `json:"p95_ms"`
+	P50Us     int    `json:"p50_us,omitzero"`
+	P95Us     int    `json:"p95_us,omitzero"`
+}
+
+// HookTraceSummary aggregates all hook invocations from hook-trace.tsv (including silent no-op hooks!).
+type HookTraceSummary struct {
+	TotalCalls  int              `json:"total_calls"`
+	NoOpCalls   int              `json:"noop_calls,omitzero"`
+	AutoWraps   int              `json:"autowraps,omitzero"`
+	Restores    int              `json:"restores,omitzero"`
+	Timeouts    int              `json:"timeouts,omitzero"`
+	ByPhase     []HookPhaseStats `json:"by_phase,omitzero"`
+	ByAgent     map[string]int   `json:"by_agent,omitzero"`
+	OverallP50  int              `json:"overall_p50_ms"`
+	OverallP95  int              `json:"overall_p95_ms"`
+	PreP95Ms    int              `json:"pre_p95_ms,omitzero"`
+}
+
+// AppendHookTrace appends a ~35-byte TSV line via atomic O_APPEND (<0.15ms, zero JSON, zero lock, zero rotation on hot path!).
+func AppendHookTrace(cacheDir, phase, agent, outcome string, durUs int) {
+	if cacheDir == "" || phase == "" {
+		return
+	}
+	if durUs < 1 {
+		durUs = 1
+	}
+	cleanField := func(s string) string {
+		s = strings.TrimSpace(strings.ToLower(s))
+		s = strings.NewReplacer("\t", "_", "\n", "_", "\r", "_").Replace(s)
+		if s == "" {
+			return "-"
+		}
+		return s
+	}
+	line := fmt.Sprintf("%d\t%s\t%s\t%s\t%d\n",
+		time.Now().UTC().Unix(),
+		cleanField(phase),
+		cleanField(agent),
+		cleanField(outcome),
+		durUs,
+	)
+	tracePath := filepath.Join(cacheDir, HookTraceFileName)
+	f, err := os.OpenFile(tracePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		if os.MkdirAll(cacheDir, 0o755) != nil {
+			return
+		}
+		f, err = os.OpenFile(tracePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+	}
+	_, _ = f.WriteString(line)
+	_ = f.Close()
+}
+
+// LoadHookTrace reads and aggregates `<cacheDir>/hook-trace.tsv` (filtered to `cutoff` when non-zero),
+// lazily trimming the file if it grew past 512 KiB (strictly off the hook hot path!).
+func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
+	if cacheDir == "" {
+		return HookTraceSummary{}
+	}
+	tracePath := filepath.Join(cacheDir, HookTraceFileName)
+	if info, err := os.Stat(tracePath); err == nil && info.Size() > maxHookTraceBytes {
+		trimHookTraceFile(cacheDir, tracePath, keepHookTraceLines)
+	}
+	f, err := os.Open(tracePath)
+	if err != nil {
+		return HookTraceSummary{}
+	}
+	defer f.Close()
+
+	type phaseAcc struct {
+		st   HookPhaseStats
+		durs []int
+	}
+	byPhase := make(map[string]*phaseAcc)
+	byAgent := make(map[string]int)
+	var allDurs []int
+	var sum HookTraceSummary
+	cutoffUnix := int64(0)
+	if !cutoff.IsZero() {
+		cutoffUnix = cutoff.UTC().Unix()
+	}
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), "\t")
+		if len(parts) < 5 {
+			continue
+		}
+		ts, err1 := strconv.ParseInt(parts[0], 10, 64)
+		durUs, err2 := strconv.Atoi(parts[4])
+		if err1 != nil || err2 != nil || durUs < 0 {
+			continue
+		}
+		if cutoffUnix > 0 && ts < cutoffUnix {
+			continue
+		}
+		phase := parts[1]
+		agent := parts[2]
+		outcome := parts[3]
+
+		pa := byPhase[phase]
+		if pa == nil {
+			pa = &phaseAcc{st: HookPhaseStats{Phase: phase}}
+			byPhase[phase] = pa
+		}
+		pa.st.Calls++
+		pa.durs = append(pa.durs, durUs)
+		allDurs = append(allDurs, durUs)
+		sum.TotalCalls++
+		if agent != "" && agent != "-" {
+			byAgent[agent]++
+		}
+		switch outcome {
+		case "noop":
+			pa.st.NoOp++
+			sum.NoOpCalls++
+		case "jit":
+			pa.st.JIT++
+		case "autowrap":
+			pa.st.AutoWrap++
+			sum.AutoWraps++
+		case "block":
+			pa.st.Blocked++
+		case "loopbreak":
+			pa.st.LoopBreak++
+		case "restore":
+			pa.st.Restore++
+			sum.Restores++
+		case "snapshot":
+			pa.st.Snapshot++
+		case "timeout":
+			pa.st.Timeout++
+			sum.Timeouts++
+		}
+	}
+
+	if len(allDurs) > 0 {
+		slices.Sort(allDurs)
+		sum.OverallP50 = allDurs[(len(allDurs)-1)*50/100] / 1000
+		sum.OverallP95 = allDurs[(len(allDurs)-1)*95/100] / 1000
+	}
+	if len(byAgent) > 0 {
+		sum.ByAgent = byAgent
+	}
+	phaseOrder := map[string]int{"pre": 1, "post": 2, "stop": 3, "pre-compact": 4, "session-start": 5, "subagent-stop": 6}
+	rows := make([]HookPhaseStats, 0, len(byPhase))
+	for _, pa := range byPhase {
+		slices.Sort(pa.durs)
+		p50Us := pa.durs[(len(pa.durs)-1)*50/100]
+		p95Us := pa.durs[(len(pa.durs)-1)*95/100]
+		pa.st.P50Us = p50Us
+		pa.st.P95Us = p95Us
+		pa.st.P50Ms = p50Us / 1000
+		pa.st.P95Ms = p95Us / 1000
+		if pa.st.Phase == "pre" {
+			sum.PreP95Ms = pa.st.P95Ms
+		}
+		rows = append(rows, pa.st)
+	}
+	slices.SortFunc(rows, func(a, b HookPhaseStats) int {
+		oa, ob := phaseOrder[a.Phase], phaseOrder[b.Phase]
+		if oa == 0 {
+			oa = 99
+		}
+		if ob == 0 {
+			ob = 99
+		}
+		if c := cmp.Compare(oa, ob); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Phase, b.Phase)
+	})
+	sum.ByPhase = rows
+	return sum
+}
+
+func trimHookTraceFile(cacheDir, tracePath string, keepLines int) {
+	raw, err := os.ReadFile(tracePath)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) <= keepLines {
+		return
+	}
+	kept := strings.Join(lines[len(lines)-keepLines:], "\n") + "\n"
+	tmp, err := os.CreateTemp(cacheDir, "hook-trace-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	_, _ = tmp.WriteString(kept)
+	if tmp.Close() != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if os.Rename(tmpName, tracePath) != nil {
+		_ = os.Remove(tmpName)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -201,39 +202,81 @@ func cmdHook(ctx context.Context, args []string) int {
 			}
 		}
 
-		elapsedMs := int(time.Since(startTime).Milliseconds())
-		// Record blocked hooks, loop-breaker escalations, timeouts, and non-blocking JIT token injections
-		// (keeping silent no-op hooks 0-write to preserve sub-20ms hot path!).
-		if (dec.Blocked || dec.LoopBroken || dec.TokensInjectedEst > 0 || stopTimedOut) && repo != nil && cfg.Analytics.Enabled {
-			if headSHA == "" {
-				headSHA, _ = repo.HeadSHA(ctx)
+		// Format agent output FIRST so telemetry measures strictly what was ACTUALLY emitted to the host agent
+		// (never billing discarded AdditionalContext on Antigravity/Windsurf/Grok, and accurately accounting for
+		// compaction restores, PostToolUse notes, and block messages!).
+		exitCode, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, args[0], dec)
+
+		elapsed := time.Since(startTime)
+		elapsedMs := int(elapsed.Milliseconds())
+		elapsedUs := max(1, int(elapsed.Microseconds()))
+
+		actualInjected := 0
+		if dec.Blocked {
+			if msg := cmp.Or(dec.Message, stderrMsg); msg != "" && (stdoutMsg != "" || stderrMsg != "") {
+				actualInjected = max(1, (len(msg)+3)/4)
 			}
-			evRec := model.CommitRunEvent{
-				SchemaVersion:     1,
-				Timestamp:         time.Now().UTC(),
-				Branch:            readFastBranchName(repo),
-				CommitSHA:         headSHA,
-				Passed:            !dec.Blocked && !dec.LoopBroken,
-				Source:            "hook",
-				TokensInjectedEst: dec.TokensInjectedEst,
-				HookDurationMs:    elapsedMs,
-			}
-			if dec.Blocked || dec.LoopBroken {
-				byRule := make(map[string]int, len(dec.RuleIDs))
-				for _, id := range dec.RuleIDs {
-					byRule[id]++
-				}
-				evRec.HookBlocked = 1
-				if dec.LoopBroken {
-					evRec.LoopBreaks = 1
-				}
-				evRec.FindingsByRule = byRule
-				evRec.FailureClasses = map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))}
-			}
-			_ = analytics.AppendRunEvent(sharedRunsDir(repo), evRec)
+		} else if dec.AdditionalContext != "" && stdoutMsg != "" && stdoutMsg != "{}" && stdoutMsg != `{"decision":"allow"}` {
+			actualInjected = max(1, (len(dec.AdditionalContext)+3)/4)
 		}
 
-		exitCode, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, args[0], dec)
+		hookOutcome := "noop"
+		switch {
+		case stopTimedOut:
+			hookOutcome = "timeout"
+		case dec.LoopBroken:
+			hookOutcome = "loopbreak"
+		case dec.Blocked:
+			hookOutcome = "block"
+		case args[0] == "session-start" && actualInjected > 0:
+			hookOutcome = "restore"
+		case args[0] == "pre-compact":
+			hookOutcome = "snapshot"
+		case actualInjected > 0:
+			hookOutcome = "jit"
+		case args[0] == "pre" && dec.StdoutJSON != "" && stdoutMsg != "" && stdoutMsg != "{}" && stdoutMsg != `{"decision":"allow"}`:
+			hookOutcome = "autowrap"
+		}
+
+		if repo != nil && cfg.Analytics.Enabled {
+			runsDir := sharedRunsDir(repo)
+			// Ultra-lightweight (<0.15ms, zero-lock, zero-JSON) TSV trace for EVERY hook call (incl. silent no-op & auto-wrap!).
+			analytics.AppendHookTrace(runsDir, args[0], *agent, hookOutcome, elapsedUs)
+
+			// High-signal events go into runs.jsonl (keeping silent no-op hooks 0-JSON-write!).
+			if dec.Blocked || dec.LoopBroken || actualInjected > 0 || stopTimedOut || hookOutcome == "autowrap" {
+				if headSHA == "" {
+					headSHA, _ = repo.HeadSHA(ctx)
+				}
+				evRec := model.CommitRunEvent{
+					SchemaVersion:     1,
+					Timestamp:         time.Now().UTC(),
+					Branch:            readFastBranchName(repo),
+					CommitSHA:         headSHA,
+					Passed:            !dec.Blocked && !dec.LoopBroken,
+					Source:            "hook",
+					CmdClass:          "hook:" + args[0],
+					Agent:             strings.ToLower(strings.TrimSpace(*agent)),
+					TokensInjectedEst: actualInjected,
+					HookDurationMs:    elapsedMs,
+					HookDurationUs:    elapsedUs,
+				}
+				if dec.Blocked || dec.LoopBroken {
+					byRule := make(map[string]int, len(dec.RuleIDs))
+					for _, id := range dec.RuleIDs {
+						byRule[id]++
+					}
+					evRec.HookBlocked = 1
+					if dec.LoopBroken {
+						evRec.LoopBreaks = 1
+					}
+					evRec.FindingsByRule = byRule
+					evRec.FailureClasses = map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))}
+				}
+				_ = analytics.AppendRunEvent(runsDir, evRec)
+			}
+		}
+
 		if stdoutMsg != "" {
 			fmt.Println(stdoutMsg)
 		}
@@ -311,7 +354,7 @@ func collectPreCompactHints(ctx context.Context, repo *gitrepo.Repo) hooks.PreCo
 	var hints hooks.PreCompactHints
 	hints.LastWrapFailure = digest.ReadLastWrapThrash(repo.CacheDir(), branch)
 	hints.SessionHandoff = readBoundedSessionHandoff(repo.CacheDir(), branch, 3)
-	if events, err := analytics.LoadRunEvents(sharedRunsDir(repo)); err == nil {
+	if events, err := loadRepoRunEvents(repo); err == nil {
 		for i := len(events) - 1; i >= 0; i-- {
 			ev := events[i]
 			if branch != "" && ev.Branch != "" && ev.Branch != branch {

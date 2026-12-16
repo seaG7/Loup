@@ -76,9 +76,10 @@ func cmdTest(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	wrapBranch := "HEAD"
-	if br := repo.CurrentBranch(ctx); br != "" {
-		wrapBranch = br
+	wrapBranch := resolveTelemetryBranch(repo)
+	testHeadSHA := ""
+	if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
+		testHeadSHA = sha
 	}
 	cacheDir := repo.CacheDir()
 
@@ -151,7 +152,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			rendered := fmt.Sprintf("loup test PASS: %s (%d raw lines%s, %s)\n", cmdStr, rawLines, stats, elapsed.Round(time.Millisecond))
 			if !*noRecord {
 				brief := &digest.Brief{RawLines: rawLines, FailureClasses: map[model.FailureClass]int{}}
-				recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, false, false)
+				recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(raw), rendered, false, false, digest.IsSecretBearingCommand(fullArgs))
 			}
 			fmt.Print(rendered)
 			continue
@@ -211,7 +212,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			brief.RawLines = rawLines
 		}
 		if !*noRecord {
-			recordDigestEvent(ctx, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, false, loopBroken)
+			recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(raw), rendered, false, loopBroken, digest.IsSecretBearingCommand(fullArgs))
 		}
 		fmt.Print(rendered)
 		return exitCode

@@ -176,7 +176,7 @@ func buildDocsEnrichment(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	}
 
 	headSHA, _ := repo.HeadSHA(ctx)
-	surv, _ := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 90, 50)
+	surv, _ := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 104, 50)
 	ent, _ := analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
 
 	if surv != nil && !surv.InsufficientHistory {
@@ -198,11 +198,19 @@ func buildDocsEnrichment(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	if cfg.Analytics.Enabled {
 		events, _ := loadRepoRunEvents(repo)
 		runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
+		trace := analytics.LoadHookTrace(sharedRunsDir(repo), time.Time{})
+		gain := analytics.BuildGainSummaryWithTrace(events, trace, 0)
+		hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
+		knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 		fullRep := &analytics.FullReport{
-			RepoName: filepath.Base(repo.TopLevel),
-			Survival: surv,
-			Entropy:  ent,
-			Runs:     runM,
+			RepoName:  filepath.Base(repo.TopLevel),
+			Survival:  surv,
+			Entropy:   ent,
+			Hotspots:  hotspots,
+			Knowledge: knowledge,
+			Runs:      runM,
+			Gain:      &gain,
+			HookTrace: &trace,
 		}
 		enrich.MetricsMarkdown = fullRep.RenderMarkdown()
 	}
@@ -296,7 +304,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 	if !*diffMode && strings.TrimSpace(*taskFlag) == "" {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
-			out, rawBytes, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, files, symTargets, *offsetFlag, *maxLinesFlag, true, false)
+			out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, files, symTargets, *offsetFlag, *maxLinesFlag, true, false)
 			if sErr != nil {
 				fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
 				return model.ExitRuntimeError
@@ -304,7 +312,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 			fmt.Print(out)
 			if cfg.Analytics.Enabled {
 				headSHA, _ := repo.HeadSHA(ctx)
-				recordSymbolReadSavings(sharedRunsDir(repo), headSHA, "ctx", "ctx_symbol", rawBytes, out, outLines)
+				recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
 			}
 			return model.ExitOK
 		}
@@ -357,7 +365,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	cachedHotspots := analytics.LoadCachedHotspots(repo.CacheDir(), headSHA, g, posArgs)
 	// Layer 1 Shift-Left Design Capsule: included ONLY when target files include a UI file or whole-word UI task token (0 tokens on backend!).
 	designCapsule := maybeBuildDesignCapsuleForContext(ctx, repo, cfg, workingFiles, posArgs, *taskFlag)
-	out := docs.ContextSliceMulti(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
+	out, ctxStats := docs.ContextSliceMultiWithStats(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
 		BudgetTokens:  *budget,
 		Targets:       posArgs,
 		Seeds:         extraSeeds,
@@ -378,60 +386,15 @@ func cmdCtx(ctx context.Context, args []string) int {
 	})
 	fmt.Print(out)
 	if cfg.Analytics.Enabled {
-		recordContextSavings(sharedRunsDir(repo), headSHA, "ctx", "ctx", posArgs, files, out)
+		ctxClass := "ctx"
+		if *diffMode {
+			ctxClass = "ctx_diff"
+		} else if strings.TrimSpace(*taskFlag) != "" {
+			ctxClass = "ctx_task"
+		}
+		recordContextStatsSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", ctxClass, ctxStats, out)
 	}
 	return model.ExitOK
-}
-
-// recordContextSavings logs honest estimated token savings (`rawSelectedFileTokens - outputTokens`, only when > 0)
-// for `loup ctx` and MCP `loup_context` without spawning any extra git commands.
-func recordContextSavings(cacheDir, headSHA, source, cmdClass string, targets []string, files []*astcore.FileFacts, rendered string) {
-	if cacheDir == "" || len(rendered) == 0 || len(targets) == 0 {
-		return
-	}
-	// Sum exact raw lines of directly matched target files (capped at 10 files to keep estimate strictly honest!).
-	rawLines := 0
-	matched := 0
-	for _, t := range targets {
-		clean := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(t)), "./"), "/")
-		if clean == "" {
-			continue
-		}
-		for _, f := range files {
-			if f == nil {
-				continue
-			}
-			if f.Path == clean || strings.HasPrefix(f.Path, clean+"/") {
-				rawLines += f.LineCount
-				matched++
-				if matched >= 10 {
-					break
-				}
-			}
-		}
-		if matched >= 10 {
-			break
-		}
-	}
-	if rawLines <= 0 {
-		return
-	}
-	rawTok := rawLines * 10 // conservative ~10 tokens/line (~40 chars/line)
-	outTok := max(1, len(rendered)/4)
-	saved := rawTok - outTok
-	if saved <= 0 {
-		return
-	}
-	_ = analytics.AppendRunEvent(cacheDir, model.CommitRunEvent{
-		Timestamp:      time.Now().UTC(),
-		CommitSHA:      headSHA,
-		Source:         source,
-		CmdClass:       cmdClass,
-		Passed:         true,
-		DigestRawLines: rawLines,
-		DigestOutLines: strings.Count(rendered, "\n") + 1,
-		TokensSavedEst: saved,
-	})
 }
 
 // buildDiffContextBundle resolves diff targets, deleted-file caller seeds, and a compact

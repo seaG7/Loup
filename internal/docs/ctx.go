@@ -50,11 +50,24 @@ func ContextSliceWithOptions(repoRoot string, g *graph.Graph, files []*astcore.F
 	return ContextSliceMulti(repoRoot, g, files, workingFiles, opts)
 }
 
+// ContextStats reports exact file/line counts selected by ContextSliceMultiWithStats
+// for honest `loup stats --gain` telemetry across file, directory, `--diff`, `--task`, and concept queries.
+type ContextStats struct {
+	SelectedFiles    []string
+	SelectedRawLines int
+}
+
 // ContextSliceMulti returns 1-shot structured context for one or more targets (or concept queries via BM25):
 // Query-Personalized PageRank ranking, line ranges, exported/internal signatures, outgoing imports,
 // direct dependents, paired tests + runnable test commands, top 1-2 inline KB notes (<=25% budget),
 // backlinks, and remaining retrievable doc/ADR pointers — strictly bounded within BudgetTokens.
 func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFacts, workingFiles []string, opts ContextOptions) string {
+	out, _ := ContextSliceMultiWithStats(repoRoot, g, files, workingFiles, opts)
+	return out
+}
+
+// ContextSliceMultiWithStats returns the rendered context slice along with exact selected-file stats.
+func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcore.FileFacts, workingFiles []string, opts ContextOptions) (string, ContextStats) {
 	targets := make([]string, 0, len(opts.Targets)+1)
 	for _, t := range opts.Targets {
 		nt := normalizeCtxTarget(t)
@@ -524,7 +537,19 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 			len(targets), len(matchedFiles), len(matchedNotes), len(opts.ActiveRules), len(opts.MemoryRecords), opts.DesignCapsule != "")
 		out += exp.String()
 	}
-	return out
+	var stats ContextStats
+	seenStats := make(map[string]bool, len(shownPaths))
+	for _, sp := range shownPaths {
+		if seenStats[sp] {
+			continue
+		}
+		seenStats[sp] = true
+		stats.SelectedFiles = append(stats.SelectedFiles, sp)
+		if f := byFileMap[sp]; f != nil && f.LineCount > 0 {
+			stats.SelectedRawLines += f.LineCount
+		}
+	}
+	return out, stats
 }
 
 func normalizeCtxTarget(target string) string {

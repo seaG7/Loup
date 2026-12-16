@@ -19,14 +19,21 @@ function renderMetricsPanel(){
   const kpiGrid = el("div", "m-grid");
   const netTok = (h.net_token_delta || 0);
   const netStr = (netTok >= 0 ? "+" : "") + netTok + " tok";
-  const hookStr = h.hook_p50_ms ? ("p50 " + h.hook_p50_ms + "ms / p95 " + (h.hook_p95_ms || h.hook_p50_ms) + "ms") : "hook latency n/a";
+  const hookStr = (h.hook_samples || 0) > 0
+    ? ("p50 " + (h.hook_p50_ms || 0) + "ms / p95 " + (h.hook_p95_ms || 0) + "ms (n=" + h.hook_samples + ")")
+    : "hook latency n/a";
+  const reworkVal = h.survival_insufficient ? "n/a" : Math.round((h.overall_rework_rate || 0) * 100) + "%";
+  const digestSub = (h.digest_runs || 0) > 0
+    ? ("digest 1-shot: " + Math.round((h.digest_1shot_rate || 0) * 100) + "% (" + h.digest_runs + " runs)")
+    : "digest 1-shot: n/a";
+  const catchSub = (h.autofixes_applied || 0) > 0 ? (hookStr + " | autofixes " + h.autofixes_applied) : hookStr;
   const kpis = [
     ["First-Green Rate", h.total_sessions ? Math.round((h.first_green_rate || 0) * 100) + "%" : "n/a", (h.total_sessions || 0) + " sessions"],
     ["Net Token Balance", netStr, "saved " + (h.tokens_saved || 0) + " | injected " + (h.tokens_injected || 0)],
-    ["14d Rework Rate", Math.round((h.overall_rework_rate || 0) * 100) + "%", "lines rewritten <14d"],
+    ["14d Rework Rate", reworkVal, h.survival_insufficient ? "need >=50 commits" : "lines rewritten <14d"],
     ["AST Clone Ratio", ((h.ast_clone_ratio || 0) * 100).toFixed(1) + "%", "MinHash structural dupes"],
-    ["Pre-CI Catches", String(h.pre_ci_catches || 0), hookStr],
-    ["Loop Breaks", String(h.loop_breaks || 0), "digest 1-shot: " + Math.round((h.digest_1shot_rate || 0) * 100) + "%"]
+    ["Pre-CI Catches", String(h.pre_ci_catches || 0), catchSub],
+    ["Loop Breaks", String(h.loop_breaks || 0), digestSub]
   ];
   kpis.forEach(([label, val, sub]) => {
     const c = el("div", "m-card");

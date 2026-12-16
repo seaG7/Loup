@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -52,6 +54,12 @@ func cmdStats(ctx context.Context, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
+	daysExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "days" {
+			daysExplicit = true
+		}
+	})
 	if err := validateFormat(*format, "text", "json", "markdown"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup stats: %v\n", err)
 		return model.ExitRuntimeError
@@ -62,26 +70,37 @@ func cmdStats(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup stats: %v\n", err)
 		return model.ExitRuntimeError
 	}
+	winDays := 0
+	var traceCutoff time.Time
+	if daysExplicit && *days > 0 {
+		winDays = *days
+		traceCutoff = time.Now().UTC().AddDate(0, 0, -winDays)
+	}
 	if *gainOnly {
 		events, lErr := loadRepoRunEvents(repo)
 		if lErr != nil {
 			fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", lErr)
 			return model.ExitRuntimeError
 		}
+		if winDays > 0 {
+			events = analytics.FilterEventsByDays(events, winDays, time.Now().UTC())
+		}
+		trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
+		sum := analytics.BuildGainSummaryWithTrace(events, trace, winDays)
 		switch *format {
 		case "json":
-			if err := writeJSON(analytics.BuildGainSummary(events)); err != nil {
+			if err := writeJSON(sum); err != nil {
 				fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", err)
 				return model.ExitRuntimeError
 			}
 		case "markdown":
-			fmt.Print(analytics.FormatGainMarkdown(events))
+			fmt.Print(analytics.FormatGainSummaryMarkdown(sum))
 		default:
-			fmt.Print(analytics.FormatGainCLI(events))
+			fmt.Print(analytics.FormatGainSummaryCLI(sum))
 		}
 		return model.ExitOK
 	}
-	fullRep, files, g, workingFiles := buildFullAnalyticsReport(ctx, repo, *days)
+	fullRep, files, g, workingFiles := buildFullAnalyticsReportWithWindow(ctx, repo, *days, winDays)
 
 	if *record && cfg.Analytics.Enabled {
 		headSHA, _ := repo.HeadSHA(ctx)
@@ -92,7 +111,7 @@ func cmdStats(ctx context.Context, args []string) int {
 		if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 			SchemaVersion: 1,
 			Timestamp:     time.Now().UTC(),
-			Branch:        repo.CurrentBranch(ctx),
+			Branch:        resolveTelemetryBranch(repo),
 			CommitSHA:     headSHA,
 			Passed:        true,
 			Source:        "snapshot", // Never inflates FirstGreenRate or resets fail streaks!
@@ -107,12 +126,23 @@ func cmdStats(ctx context.Context, args []string) int {
 		if dst == "" {
 			dst = filepath.Join(repo.TopLevel, ".loup", "analytics-artifact.jsonl")
 		}
-		if srcRaw, rErr := os.ReadFile(filepath.Join(sharedRunsDir(repo), analytics.RunsFileName)); rErr == nil {
+		if allEvs, rErr := loadRepoRunEvents(repo); rErr == nil {
+			if winDays > 0 {
+				allEvs = analytics.FilterEventsByDays(allEvs, winDays, time.Now().UTC())
+			}
+			var buf bytes.Buffer
+			for _, ev := range allEvs {
+				analytics.ScrubRunEvent(&ev)
+				if raw, mErr := json.Marshal(ev); mErr == nil {
+					buf.Write(raw)
+					buf.WriteByte('\n')
+				}
+			}
 			if mErr := os.MkdirAll(filepath.Dir(dst), 0o755); mErr == nil {
-				if wErr := os.WriteFile(dst, srcRaw, 0o644); wErr != nil {
+				if wErr := os.WriteFile(dst, buf.Bytes(), 0o644); wErr != nil {
 					fmt.Fprintf(os.Stderr, "loup stats export: %v\n", wErr)
 				} else {
-					fmt.Fprintf(os.Stderr, "loup stats: exported analytics artifact -> %s\n", dst)
+					fmt.Fprintf(os.Stderr, "loup stats: exported %d scrubbed event(s) -> %s\n", len(allEvs), dst)
 				}
 			}
 		}
@@ -237,6 +267,10 @@ func cmdTune(ctx context.Context, args []string) int {
 }
 
 func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
+	return buildFullAnalyticsReportWithWindow(ctx, repo, days, 0)
+}
+
+func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo, survivalDays, runWindowDays int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
 	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	activeRules, rErr := rules.LoadDir(repo.TopLevel)
 	if rErr != nil {
@@ -247,8 +281,9 @@ func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int)
 		customIDs = append(customIDs, r.ID)
 	}
 
+	now := time.Now().UTC()
 	headSHA, _ := repo.HeadSHA(ctx)
-	surv, sErr := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, days, 50)
+	surv, sErr := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, survivalDays, 50)
 	if sErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: code survival: %v\n", sErr)
 	}
@@ -260,19 +295,29 @@ func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int)
 	if lErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: load runs.jsonl: %v\n", lErr)
 	}
-	runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
+	var traceCutoff time.Time
+	if runWindowDays > 0 {
+		events = analytics.FilterEventsByDays(events, runWindowDays, now)
+		traceCutoff = now.AddDate(0, 0, -runWindowDays)
+	}
+	runM := analytics.AggregateRuns(events, customIDs, now)
+	trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
+	gain := analytics.BuildGainSummaryWithTrace(events, trace, runWindowDays)
 	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
 	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 
 	rep := &analytics.FullReport{
-		RepoName:  filepath.Base(repo.TopLevel),
-		Survival:  surv,
-		Entropy:   ent,
-		Hotspots:  hotspots,
-		Knowledge: knowledge,
-		Runs:      runM,
+		RepoName:   filepath.Base(repo.TopLevel),
+		WindowDays: runWindowDays,
+		Survival:   surv,
+		Entropy:    ent,
+		Hotspots:   hotspots,
+		Knowledge:  knowledge,
+		Runs:       runM,
+		Gain:       &gain,
+		HookTrace:  &trace,
 	}
-	rep.Proposals = tune.GenerateProposalsWithGraph(repo.TopLevel, rep, activeRules, g, workingFiles, time.Now().UTC())
+	rep.Proposals = tune.GenerateProposalsWithGraph(repo.TopLevel, rep, activeRules, g, workingFiles, now)
 	return rep, files, g, workingFiles
 }
 
