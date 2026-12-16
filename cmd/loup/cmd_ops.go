@@ -200,7 +200,7 @@ func cmdTune(ctx context.Context, args []string) int {
 					if bt, bErr := tune.BacktestRules(ctx, repo, g, []model.RuleSpec{*p.RulePatch}, 30); bErr == nil && len(bt) > 0 && bt[0].CommitsChecked >= 5 {
 						hitRate := float64(bt[0].Hits) / float64(bt[0].CommitsChecked)
 						if hitRate > 0.20 {
-							fmt.Fprintf(os.Stderr, "loup tune --apply: refused %q вЂ” backtest hit %.0f%% (%d/%d commits > 20%% noise threshold). Re-run with --force to override.\n",
+							fmt.Fprintf(os.Stderr, "loup tune --apply: refused %q — backtest hit %.0f%% (%d/%d commits > 20%% noise threshold). Re-run with --force to override.\n",
 								p.ID, hitRate*100, bt[0].Hits, bt[0].CommitsChecked)
 							return model.ExitBlocker
 						}
@@ -231,7 +231,7 @@ func cmdTune(ctx context.Context, args []string) int {
 	}
 	fmt.Printf("=== LOUP ZERO-RULE TUNING PROPOSALS (%d) ===\n", len(fullRep.Proposals))
 	for _, p := range fullRep.Proposals {
-		fmt.Printf("  [%s] %s вЂ” %s\n    evidence: %s\n    action:   %s\n", p.Kind, p.ID, p.Title, p.Evidence.MetricsSummary, p.HumanAction)
+		fmt.Printf("  [%s] %s — %s\n    evidence: %s\n    action:   %s\n", p.Kind, p.ID, p.Title, p.Evidence.MetricsSummary, p.HumanAction)
 	}
 	return model.ExitOK
 }
@@ -301,7 +301,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 				items = append(items, setup.DoctorItem{
 					Status:  "RISK",
 					Check:   "config_drift",
-					Message: "Working-tree loup.toml diverges from HEAD:loup.toml вЂ” commit loup.toml so hooks/CI enforce your updated policy",
+					Message: "Working-tree loup.toml diverges from HEAD:loup.toml — commit loup.toml so hooks/CI enforce your updated policy",
 				})
 			}
 		}
@@ -329,7 +329,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		items = append(items, setup.DoctorItem{
 			Status:  "RISK",
 			Check:   "redundant_prose",
-			Message: fmt.Sprintf("%d AI instruction section(s) duplicate active linters/rules (e.g. %s:%d вЂ” duplicates %s)", len(red), red[0].DocFile, red[0].StartLine, red[0].Source),
+			Message: fmt.Sprintf("%d AI instruction section(s) duplicate active linters/rules (e.g. %s:%d — duplicates %s)", len(red), red[0].DocFile, red[0].StartLine, red[0].Source),
 		})
 	}
 	if lErr := config.ValidateLocalOverrides(repo.CacheDir()); lErr != nil {

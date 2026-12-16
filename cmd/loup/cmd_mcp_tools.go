@@ -5,16 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
-	"github.com/seaG7/Loup/internal/model"
 )
 
 func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
@@ -30,9 +27,20 @@ func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
 	}
 	memActions := []string{"search", "handoff"}
 	memDesc := "Search institutional memory or record ephemeral session handoff notes."
+	memProps := map[string]any{
+		"action": map[string]any{"type": "string", "enum": memActions},
+		"query":  map[string]any{"type": "string"},
+		"text":   map[string]any{"type": "string"},
+	}
 	if allowMemoryWrite {
 		memActions = append(memActions, "save", "reverify")
 		memDesc = "Search institutional memory, record ephemeral session handoff notes, save an AST-anchored invariant, or reverify stale anchors."
+		memProps["action"] = map[string]any{"type": "string", "enum": memActions}
+		memProps["id"] = map[string]any{"type": "string"}
+		memProps["scope"] = map[string]any{"type": "string"}
+		memProps["kind"] = map[string]any{"type": "string"}
+		memProps["supersedes"] = map[string]any{"type": "string"}
+		memProps["anchors"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	}
 	return []map[string]any{
 		{
@@ -61,6 +69,7 @@ func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
 					"query":       map[string]any{"type": "string"},
 					"file":        map[string]any{"type": "string"},
 					"name":        map[string]any{"type": "string"},
+					"targets":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"depth":       map[string]any{"type": "integer"},
 					"offset_line": map[string]any{"type": "integer"},
 					"max_lines":   map[string]any{"type": "integer"},
@@ -108,18 +117,9 @@ func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
 			"description": memDesc,
 			"annotations": map[string]any{"readOnlyHint": false, "idempotentHint": true, "destructiveHint": false},
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"action"},
-				"properties": map[string]any{
-					"action":     map[string]any{"type": "string", "enum": memActions},
-					"query":      map[string]any{"type": "string"},
-					"id":         map[string]any{"type": "string"},
-					"scope":      map[string]any{"type": "string"},
-					"kind":       map[string]any{"type": "string"},
-					"text":       map[string]any{"type": "string"},
-					"supersedes": map[string]any{"type": "string"},
-					"anchors":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				},
+				"type":       "object",
+				"required":   []string{"action"},
+				"properties": memProps,
 			},
 		},
 	}
@@ -253,20 +253,21 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 		out += "\n=== WORKTREE COLLISION WARNING ===\n" + strings.Join(wtWarns, "\n") + "\n"
 	}
 	if snap.cfg.Analytics.Enabled {
-		recordContextSavings(snap.repo.CacheDir(), snap.headSHA, "mcp", "mcp_context", cleanTargets, snap.files, out)
+		recordContextSavings(sharedRunsDir(snap.repo), snap.headSHA, "mcp", "mcp_context", cleanTargets, snap.files, out)
 	}
 	return out, nil
 }
 
 func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
 	var args struct {
-		Mode       string `json:"mode"`
-		Query      string `json:"query"`
-		File       string `json:"file"`
-		Name       string `json:"name"`
-		Depth      int    `json:"depth"`
-		OffsetLine int    `json:"offset_line"`
-		MaxLines   int    `json:"max_lines"`
+		Mode       string   `json:"mode"`
+		Query      string   `json:"query"`
+		File       string   `json:"file"`
+		Name       string   `json:"name"`
+		Targets    []string `json:"targets"`
+		Depth      int      `json:"depth"`
+		OffsetLine int      `json:"offset_line"`
+		MaxLines   int      `json:"max_lines"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return "", fmt.Errorf("invalid loup_symbol arguments")
@@ -350,89 +351,25 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		return b.String(), nil
 
 	case "read":
-		symName := strings.TrimSpace(cmp.Or(args.Name, args.Query))
-		if symName == "" {
-			return "", fmt.Errorf("name is required for mode=read")
-		}
-		type symMatch struct {
-			file *astcore.FileFacts
-			sym  *astcore.SymbolDecl
-		}
-		var matches []symMatch
-		for _, f := range snap.files {
-			if f == nil || (relFile != "" && f.Path != relFile) {
-				continue
-			}
-			for i := range f.Symbols {
-				s := &f.Symbols[i]
-				qual := s.Name
-				if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
-					qual = s.ParentSym + "." + s.Name
-				}
-				if s.Name == symName || qual == symName || strings.HasSuffix(qual, "."+symName) {
-					matches = append(matches, symMatch{file: f, sym: s})
-				}
+		var targets []symbolTarget
+		for _, rawT := range args.Targets {
+			if st, ok := parseSymbolTarget(snap.repoRoot, rawT); ok {
+				targets = append(targets, st)
 			}
 		}
-		if len(matches) == 0 {
-			return fmt.Sprintf("Symbol %q not found.", symName), nil
-		}
-		// Disambiguate when file is omitted and >1 symbol matches instead of silently picking an arbitrary file!
-		if relFile == "" && len(matches) > 1 {
-			fmt.Fprintf(&b, "Multiple symbols match %q (%d matches); re-call with `file`:\n", symName, len(matches))
-			for _, m := range matches[:min(15, len(matches))] {
-				fmt.Fprintf(&b, "- %s#L%d-L%d [%s]: %s\n", m.file.Path, m.sym.StartLine, m.sym.EndLine, m.sym.Kind, cmp.Or(m.sym.Signature, m.sym.Name))
+		if len(targets) == 0 {
+			symName := strings.TrimSpace(cmp.Or(args.Name, args.Query))
+			if symName == "" {
+				return "", fmt.Errorf("name or targets is required for mode=read")
 			}
-			return b.String(), nil
+			targets = append(targets, symbolTarget{RelFile: relFile, SymName: symName})
 		}
-		targetFile := matches[0].file
-		targetSym := matches[0].sym
-		// SECURITY: strictly confined via os.OpenRoot (rejects symlink escapes!)
-		root, rErr := os.OpenRoot(snap.repoRoot)
+		out, rawBytes, outLines, rErr := renderSymbolReadBatch(snap.repoRoot, snap.files, targets, args.OffsetLine, args.MaxLines, false, true)
 		if rErr != nil {
 			return "", rErr
 		}
-		defer root.Close()
-		raw, rErr := root.ReadFile(targetFile.Path)
-		if rErr != nil {
-			return "", rErr
-		}
-		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-		symStart := max(1, targetSym.StartLine)
-		symEnd := min(len(lines), max(symStart, targetSym.EndLine))
-		sl := symStart
-		if args.OffsetLine > sl {
-			sl = min(args.OffsetLine, symEnd)
-		}
-		maxLines := args.MaxLines
-		if maxLines <= 0 {
-			maxLines = 250
-		}
-		maxLines = min(maxLines, 250)
-		el := min(symEnd, sl+maxLines-1)
-		fmt.Fprintf(&b, "=== %s#%s (L%d-L%d of L%d-L%d) ===\n", targetFile.Path, targetSym.Name, sl, el, symStart, symEnd)
-		for ln := sl; ln <= el; ln++ {
-			fmt.Fprintf(&b, "%4d | %s\n", ln, lines[ln-1])
-		}
-		if el < symEnd {
-			fmt.Fprintf(&b, "... (%d more lines; call loup_symbol(mode=\"read\", file=%q, name=%q, offset_line=%d) to continue)\n",
-				symEnd-el, targetFile.Path, targetSym.Name, el+1)
-		}
-		out := b.String()
-		if snap.cfg.Analytics.Enabled && len(raw) > len(out) {
-			saved := (len(raw) - len(out)) / 4
-			if saved > 0 {
-				_ = analytics.AppendRunEvent(snap.repo.CacheDir(), model.CommitRunEvent{
-					Timestamp:      time.Now().UTC(),
-					CommitSHA:      snap.headSHA,
-					Source:         "mcp",
-					CmdClass:       "mcp_symbol_read",
-					Passed:         true,
-					DigestRawLines: len(lines),
-					DigestOutLines: el - sl + 1,
-					TokensSavedEst: saved,
-				})
-			}
+		if snap.cfg.Analytics.Enabled {
+			recordSymbolReadSavings(sharedRunsDir(snap.repo), snap.headSHA, "mcp", "mcp_symbol_read", rawBytes, out, outLines)
 		}
 		return out, nil
 
@@ -441,89 +378,13 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 		if symName == "" {
 			return "", fmt.Errorf("name is required for mode=refs")
 		}
-		type refTarget struct {
-			file string
-			sym  string
-		}
-		var targets []refTarget
-		if relFile != "" {
-			matchedCanonical := false
-			if ff, ok := snap.filesByPath[relFile]; ok && ff != nil {
-				for _, s := range ff.Symbols {
-					if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
-						targets = append(targets, refTarget{file: relFile, sym: s.Name})
-						matchedCanonical = true
-					}
-				}
-			}
-			if !matchedCanonical {
-				targets = append(targets, refTarget{file: relFile, sym: symName})
-			}
-		} else {
-			for _, f := range snap.files {
-				if f == nil {
-					continue
-				}
-				for _, s := range f.Symbols {
-					if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
-						targets = append(targets, refTarget{file: f.Path, sym: s.Name})
-					}
-				}
-			}
-		}
-		if len(targets) == 0 {
-			return fmt.Sprintf("No symbol %q found.", symName), nil
-		}
-		total := 0
-		for _, mt := range targets[:min(5, len(targets))] {
-			callers := snap.g.CallersOfSymbol(mt.file, mt.sym)
-			fmt.Fprintf(&b, "=== REFS TO %s#%s (%d caller(s)) ===\n", mt.file, mt.sym, len(callers))
-			for _, c := range callers[:min(25, len(callers))] {
-				enc := ""
-				if c.CallerSym != "" {
-					enc = " in " + c.CallerSym
-				}
-				fmt.Fprintf(&b, "- %s:%d%s [%s, conf=%s]\n", c.CallerFile, c.Line, enc, c.Kind, c.Confidence.Label())
-				total++
-			}
-		}
-		if total == 0 {
-			b.WriteString("(0 resolved callers)\n")
-		}
-		return b.String(), nil
+		return renderSymbolRefs(snap.g, snap.files, snap.filesByPath, relFile, symName), nil
 
 	case "trace":
 		if relFile == "" && strings.TrimSpace(args.Name) == "" {
 			return "", fmt.Errorf("file or name is required for mode=trace")
 		}
-		startFile := relFile
-		startSym := strings.TrimSpace(args.Name)
-		if startFile == "" {
-			for _, f := range snap.files {
-				if f == nil {
-					continue
-				}
-				for _, s := range f.Symbols {
-					if s.Name == startSym {
-						startFile = f.Path
-						break
-					}
-				}
-				if startFile != "" {
-					break
-				}
-			}
-		}
-		depth := min(max(cmp.Or(args.Depth, 4), 1), 6)
-		edges := snap.g.TraceSymbolFlow(startFile, startSym, depth)
-		if len(edges) == 0 {
-			return fmt.Sprintf("No outgoing call chain resolved from %s#%s.", startFile, startSym), nil
-		}
-		fmt.Fprintf(&b, "=== CALL TRACE: %s#%s (depth <= %d) ===\n", startFile, startSym, depth)
-		for _, e := range edges {
-			fmt.Fprintf(&b, "  [d=%d] %s#%s -> %s#%s (%s)\n", e.Depth, e.FromFile, e.FromSym, e.ToFile, e.ToSym, e.Confidence.Label())
-		}
-		return b.String(), nil
+		return renderSymbolTrace(snap.g, snap.files, relFile, args.Name, args.Depth), nil
 
 	default:
 		return "", fmt.Errorf("unknown mode %q (expected find | read | refs | trace)", args.Mode)

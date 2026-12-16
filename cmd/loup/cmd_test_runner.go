@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -21,12 +23,13 @@ import (
 
 // cmdTest implements `loup test [--base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]`:
 // computes diff-scoped paired tests via CSR symbol blast radius and runs each structured command directly
-// via exec.CommandContext (zero shell string parsing!) with Loup wrap compression on PASS / Repair Brief on FAIL.
+// via exec.CommandContext (zero shell string parsing, monorepo per-package Dir, bounded buffer + heartbeat,
+// and BaseRef wrapper trust verification!) with Loup wrap compression on PASS / Repair Brief on FAIL.
 func cmdTest(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: working tree against HEAD or merge-base)")
 	dryRun := fs.Bool("dry-run", false, "Print selected test files and commands without executing them")
-	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./vendor/bin/phpunit)")
+	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw, ./vendor/bin/phpunit)")
 	budget := fs.Int("budget", 1500, "Max token budget for failure Repair Brief (~4 chars/token)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry recording")
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true})
@@ -39,7 +42,7 @@ func cmdTest(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup test: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	changes, _, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, false)
+	changes, diffBase, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, false)
 	if code != -1 {
 		return code
 	}
@@ -81,8 +84,9 @@ func cmdTest(ctx context.Context, args []string) int {
 
 	for _, spec := range specs {
 		if spec.UsesLocalWrapper && !*allowWrappers {
-			if !isLocalWrapperCleanAgainstHEAD(ctx, repo, spec.Bin) {
-				fmt.Fprintf(os.Stderr, "loup test: refusing to execute modified/untracked local wrapper %q without --allow-wrappers\n", spec.Bin)
+			if !isLocalWrapperCleanAgainstBase(ctx, repo, diffBase, spec.Dir, spec.Bin) {
+				fmt.Fprintf(os.Stderr, "loup test: refusing to execute modified/untrusted local wrapper %q (against base %q) without --allow-wrappers\n",
+					path.Join(spec.Dir, strings.TrimPrefix(filepath.ToSlash(spec.Bin), "./")), diffBase)
 				return model.ExitRuntimeError
 			}
 		}
@@ -91,21 +95,45 @@ func cmdTest(ctx context.Context, args []string) int {
 		fullArgs := append([]string{spec.Bin}, spec.Args...)
 		_, cmdClass := digest.ClassifyCommand(fullArgs)
 
+		workDir := repo.TopLevel
+		if spec.Dir != "" {
+			workDir = filepath.Join(repo.TopLevel, filepath.FromSlash(spec.Dir))
+		}
+		execBin := spec.Bin
+		if spec.UsesLocalWrapper {
+			// Resolve explicit path inside workDir to avoid Go's exec.ErrDot on Windows/POSIX!
+			execBin = filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(spec.Bin), "./")))
+		}
+
 		start := time.Now()
-		cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
-		cmd.Dir = repo.TopLevel
+		cmd := exec.CommandContext(ctx, execBin, spec.Args...)
+		cmd.Dir = workDir
 		cmd.Env = append(os.Environ(), "LOUP_IN_WRAP=1")
-		var outBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &outBuf
+		cmd.WaitDelay = 3 * time.Second
+		buf := newHeadTailBuffer(16*1024*1024, 2*1024*1024)
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+
+		doneCh := make(chan struct{})
+		go func() {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-doneCh:
+					return
+				case <-t.C:
+					fmt.Fprintf(os.Stderr, "[loup test running: %s (%s elapsed, %d lines)...]\n", cmdStr, time.Since(start).Round(time.Second), buf.TotalLines())
+				}
+			}
+		}()
+
 		runErr := cmd.Run()
+		close(doneCh)
 		elapsed := time.Since(start)
 
-		raw := outBuf.Bytes()
-		rawLines := bytes.Count(raw, []byte{'\n'})
-		if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-			rawLines++
-		}
+		raw := buf.Bytes()
+		rawLines := buf.TotalLines()
 		exitCode := 0
 		if runErr != nil {
 			var ee *exec.ExitError
@@ -130,7 +158,7 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 
 		logID := ""
-		if cacheDir != "" && len(raw) > 0 {
+		if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) {
 			logID, _ = digest.SaveWrapLog(cacheDir, fullArgs, raw)
 		}
 		brief := digest.ParseRawLog(raw)
@@ -156,7 +184,7 @@ func cmdTest(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		brief.EnrichWithSourceSnippetsDirs(repo.TopLevel, repo.TopLevel)
+		brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
 		rendered := brief.FormatTextWithBudget(*budget)
 		loopBroken := false
 		if cacheDir != "" && len(brief.Failures) > 0 {
@@ -172,6 +200,8 @@ func cmdTest(ctx context.Context, args []string) int {
 				if pivot := buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief); pivot != "" {
 					rendered += pivot
 				}
+			} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
+				rendered += mini
 			}
 		}
 		if logID != "" {
@@ -189,23 +219,54 @@ func cmdTest(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-// isLocalWrapperCleanAgainstHEAD returns true ONLY when the wrapper file is tracked and clean in git.
-func isLocalWrapperCleanAgainstHEAD(ctx context.Context, repo *gitrepo.Repo, bin string) bool {
-	if repo == nil {
+// isLocalWrapperCleanAgainstBase (Spec 15B P0-5) verifies that a local repo wrapper (and its
+// sibling gradle/maven wrapper properties!) exists in diffBase and matches the symlink-safe
+// working-tree bytes identically — preventing PR-committed backdoored wrappers in monorepos!
+func isLocalWrapperCleanAgainstBase(ctx context.Context, repo *gitrepo.Repo, diffBase, specDir, bin string) bool {
+	if repo == nil || diffBase == "" {
 		return false
 	}
-	rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(bin)), "./")
-	if rel == "" || strings.Contains(rel, "..") {
+	relBin := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(bin)), "./")
+	if relBin == "" || strings.Contains(relBin, "..") {
 		return false
 	}
-	// Must exist in HEAD commit!
-	if _, err := repo.ShowFile(ctx, "HEAD", rel); err != nil {
+	wrapperRel := path.Clean(path.Join(specDir, relBin))
+	if strings.HasPrefix(wrapperRel, "..") || strings.HasPrefix(wrapperRel, "/") {
 		return false
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repo.TopLevel, "status", "--porcelain", "--", rel)
-	out, err := cmd.Output()
-	if err != nil {
+	verifySame := func(rel string) bool {
+		baseBytes, bErr := repo.ShowFile(ctx, diffBase, rel)
+		if bErr != nil || len(baseBytes) == 0 {
+			return false
+		}
+		workBytes, wErr := repo.ReadWorkingFile(rel)
+		if wErr != nil {
+			return false
+		}
+		return bytes.Equal(gitrepo.NormalizeLF(baseBytes), gitrepo.NormalizeLF(workBytes))
+	}
+	if !verifySame(wrapperRel) {
 		return false
 	}
-	return len(bytes.TrimSpace(out)) == 0
+	// Also verify wrapper config files if present on disk!
+	lowBase := strings.ToLower(path.Base(relBin))
+	if strings.HasPrefix(lowBase, "gradlew") {
+		for _, sub := range []string{"gradle/wrapper/gradle-wrapper.properties", "gradle/wrapper/gradle-wrapper.jar"} {
+			propRel := path.Join(specDir, sub)
+			if _, err := os.Stat(filepath.Join(repo.TopLevel, filepath.FromSlash(propRel))); err == nil {
+				if !verifySame(propRel) {
+					return false
+				}
+			}
+		}
+	} else if strings.HasPrefix(lowBase, "mvnw") {
+		propRel := path.Join(specDir, ".mvn/wrapper/maven-wrapper.properties")
+		if _, err := os.Stat(filepath.Join(repo.TopLevel, filepath.FromSlash(propRel))); err == nil {
+			if !verifySame(propRel) {
+				return false
+			}
+		}
+	}
+	_ = runtime.GOOS
+	return true
 }

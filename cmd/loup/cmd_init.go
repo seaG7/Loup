@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -417,10 +418,24 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 		for pair := range edges {
 			inDeg[pair[1]]++
 		}
+		type hubPair struct {
+			dom string
+			deg int
+		}
+		var ranked []hubPair
 		for _, d := range domains {
 			if inDeg[d] >= 4 {
-				hubs = append(hubs, fmt.Sprintf("%s(fan-in=%d)", d, inDeg[d]))
+				ranked = append(ranked, hubPair{dom: d, deg: inDeg[d]})
 			}
+		}
+		slices.SortFunc(ranked, func(a, b hubPair) int {
+			if c := cmp.Compare(b.deg, a.deg); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.dom, b.dom)
+		})
+		for _, hp := range ranked {
+			hubs = append(hubs, fmt.Sprintf("%s(fan-in=%d)", hp.dom, hp.deg))
 		}
 	}
 	risks := 0
@@ -439,7 +454,7 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml or run `loup check --ingest <report>`\n",
 			strings.Join(linters, ", "))
 		if snippet := adapterHintSnippet(linters[0]); snippet != "" {
-			fmt.Printf("  Example: %s\n", snippet)
+			fmt.Printf("  Example (loup.toml):\n%s\n", snippet)
 		}
 	}
 	// Spec 14C §3.4: Surface discovered Design System & Anti-AI-Slop packs on UI repos!
@@ -490,13 +505,13 @@ func detectInstalledLinters(repoRoot string) []string {
 func adapterHintSnippet(bin string) string {
 	switch bin {
 	case "gitleaks":
-		return `[[adapters]] name="gitleaks" format="gitleaks" command=["gitleaks","detect","--no-git","--report-format","json","--report-path","-"] domain="secret" supersedes=["HARDCODED_SECRET"]`
+		return "    [[adapters]]\n    name = \"gitleaks\"\n    format = \"gitleaks\"\n    command = [\"gitleaks\", \"detect\", \"--no-git\", \"--report-format\", \"json\", \"--report-path\", \"-\"]\n    domain = \"secret\"\n    supersedes = [\"HARDCODED_SECRET\"]"
 	case "golangci-lint":
-		return `[[adapters]] name="golangci-lint" format="sarif" command=["golangci-lint","run","--output.sarif.path=stdout"] domain="lint"`
+		return "    [[adapters]]\n    name = \"golangci-lint\"\n    format = \"sarif\"\n    command = [\"golangci-lint\", \"run\", \"--output.sarif.path=stdout\"]\n    domain = \"lint\""
 	case "ruff":
-		return `[[adapters]] name="ruff" format="sarif" command=["ruff","check","--output-format","sarif"] files_arg="append" domain="lint"`
+		return "    [[adapters]]\n    name = \"ruff\"\n    format = \"sarif\"\n    command = [\"ruff\", \"check\", \"--output-format\", \"sarif\"]\n    files_arg = \"append\"\n    domain = \"lint\""
 	case "biome":
-		return `[[adapters]] name="biome" format="biome" command=["biome","check","--reporter=json"] files_arg="append" domain="lint"`
+		return "    [[adapters]]\n    name = \"biome\"\n    format = \"biome\"\n    command = [\"biome\", \"check\", \"--reporter=json\"]\n    files_arg = \"append\"\n    domain = \"lint\""
 	}
 	return ""
 }

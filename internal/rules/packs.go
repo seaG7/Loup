@@ -223,7 +223,7 @@ func BuiltinPacks() []PackMeta {
 		{
 			Name:        "code-slop-strict",
 			Kind:        "preset",
-			Description: "Built-in Go threshold preset tightening Layer 2 code-slop checks (NARRATING_COMMENT_SLOP >=1, DIFF_CHURN_BLOAT >60%, strict PROD_DEBUG_LEFTOVER)",
+			Description: "Built-in Go threshold preset enabling NARRATING_COMMENT_SLOP & TRIVIAL_PASSTHROUGH_WRAPPER and tightening DIFF_CHURN_BLOAT (>60%) & PROD_DEBUG_LEFTOVER",
 		},
 	}
 }

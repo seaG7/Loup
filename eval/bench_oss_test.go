@@ -3,10 +3,15 @@
 package eval
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,8 +107,14 @@ func TestOSSBenchmarkHarness(t *testing.T) {
 	rendered := dig.FormatTextWithBudget(300)
 	compRatio := 100.0 * (1.0 - float64(len(rendered))/float64(len(rawLog.String())))
 
-	// 4. Historical blocker FP scan across last 20 first-parent commits
-	commits, _ := repo.RecentCommits(ctx, 20)
+	// 4. Historical blocker FP scan across recent first-parent commits (default 8; override via LOUP_BENCH_COMMITS)
+	commitLimit := 8
+	if v := strings.TrimSpace(os.Getenv("LOUP_BENCH_COMMITS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			commitLimit = n
+		}
+	}
+	commits, _ := repo.RecentCommits(ctx, commitLimit)
 	blockCommits := 0
 	for _, c := range commits {
 		if c.ParentSHA == "" {
@@ -127,6 +138,40 @@ func TestOSSBenchmarkHarness(t *testing.T) {
 		}
 	}
 
-	t.Logf("REPO=%s files=%d parsed=%d cold_index=%dms pre_cold_p50=%v pre_warm_p50=%v pre_warm_p95=%v digest_compress=%.1f%% hist_blockers=%d/%d",
-		filepath.Base(repo.TopLevel), len(paths), len(facts), coldMs, coldP50, p50, p95, compRatio, blockCommits, len(commits))
+	// 5. Real subprocess hook latency (builds static binary once and measures end-to-end `loup hook pre|post|stop`)
+	binName := "loup-bench"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-tags", "gotreesitter_no_copyleft", "-o", binPath, "./cmd/loup")
+	buildCmd.Dir = repo.TopLevel
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	var subPreP50, subPostP50, subStopP50 time.Duration
+	if err := buildCmd.Run(); err == nil && len(sample) > 0 {
+		samplePath := filepath.Join(repo.TopLevel, filepath.FromSlash(sample[0].Path))
+		prePayload, _ := json.Marshal(map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": samplePath}, "session_id": "bench-sub"})
+		stopPayload := []byte(`{"hook_event_name":"Stop","stop_hook_active":true}`)
+		runHookSub := func(phase string, payload []byte) time.Duration {
+			var durs []time.Duration
+			for range 3 {
+				subCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				st := time.Now()
+				c := exec.CommandContext(subCtx, binPath, "hook", phase, "--agent", "claude")
+				c.Dir = repo.TopLevel
+				c.Stdin = bytes.NewReader(payload)
+				_ = c.Run()
+				durs = append(durs, time.Since(st))
+				cancel()
+			}
+			slices.Sort(durs)
+			return durs[len(durs)/2]
+		}
+		subPreP50 = runHookSub("pre", prePayload)
+		subPostP50 = runHookSub("post", prePayload)
+		subStopP50 = runHookSub("stop", stopPayload)
+	}
+
+	t.Logf("REPO=%s files=%d parsed=%d cold_index=%dms pre_cold_p50=%v pre_warm_p50=%v pre_warm_p95=%v sub_pre_p50=%v sub_post_p50=%v sub_stop_p50=%v digest_compress=%.1f%% hist_blockers=%d/%d",
+		filepath.Base(repo.TopLevel), len(paths), len(facts), coldMs, coldP50, p50, p95, subPreP50, subPostP50, subStopP50, compRatio, blockCommits, len(commits))
 }

@@ -193,10 +193,10 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	}
 
 	for _, f := range []string{
-		"facts.cbor.zst", "graph.cbor.zst", "docs.cbor.zst",
+		"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
 		"dashboard.html", "map.html",
 		"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
-		"local.toml", "manifest.json", "jit-index.json",
+		"local.toml", "manifest.json", "jit-index.json", "session-state.jsonl",
 	} {
 		if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
 			removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
@@ -204,7 +204,7 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	}
 	if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
 		for _, e := range entries {
-			if !e.IsDir() && (strings.HasPrefix(e.Name(), "hook-") || strings.HasPrefix(e.Name(), "compact-") || strings.HasPrefix(e.Name(), "head-config-") || strings.HasPrefix(e.Name(), "design-profile-")) {
+			if !e.IsDir() && (strings.HasPrefix(e.Name(), "hook-") || strings.HasPrefix(e.Name(), "compact-") || strings.HasPrefix(e.Name(), "head-config-") || strings.HasPrefix(e.Name(), "design-profile-") || strings.HasPrefix(e.Name(), "wrap-thrash-")) {
 				if os.Remove(filepath.Join(cacheDir, e.Name())) == nil {
 					removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, e.Name())))
 				}
@@ -348,7 +348,7 @@ func dirExists(p string) bool {
 func ensurePointerInFile(repoRoot, fileName string) (bool, error) {
 	p := filepath.Join(repoRoot, fileName)
 	block := agentsMarkStart + "\n" +
-		"Before editing: `loup ctx --task \"<goal>\"` or `loup search --ast \"<pat>\"`. Before finishing: `loup check`. Visual map: `loup map --open`.\n" +
+		"For multi-file refactors or unfamiliar modules (skip on trivial edits): `loup ctx --task \"<goal>\"` or `loup ctx <file#Symbol>`. Before finishing: `loup check`.\n" +
 		agentsMarkEnd + "\n"
 
 	raw, err := os.ReadFile(p)
@@ -595,7 +595,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          filter: blob:none
       - uses: actions/cache@v4
         with:
           path: .git/loup
@@ -632,6 +631,13 @@ func gitlabCIYAML() string {
   interruptible: true
   variables:
     GIT_DEPTH: "0"
+    LOUP_VERSION: "v0.3.0"
+  before_script:
+    - |
+      if ! command -v loup >/dev/null 2>&1; then
+        curl -fsSL "https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.sh" | LOUP_VERSION="${LOUP_VERSION}" sh
+        export PATH="$HOME/.local/bin:$PATH"
+      fi
   script:
     - loup ci --format gitlab-codequality > gl-code-quality-report.json
   artifacts:

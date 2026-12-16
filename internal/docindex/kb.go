@@ -30,6 +30,7 @@ type kbFrontmatter struct {
 	KB          bool        `yaml:"kb"`
 	AppliesTo   kbAppliesTo `yaml:"applies_to"`
 	Paths       []string    `yaml:"paths"` // Claude Code `.claude/rules/*.md` paths frontmatter
+	Scope       []string    `yaml:"scope"` // Backwards-compatible alias for `applies_to.paths`
 	Globs       any         `yaml:"globs"` // Cursor `.cursor/rules/*.mdc` globs (string or []string)
 	Tags        []string    `yaml:"tags"`
 }
@@ -107,6 +108,7 @@ func ParseKBNote(relPath string, src []byte, kbDirs []string) (model.KBNote, boo
 			}
 		} else {
 			nativePaths := append([]string(nil), fm.Paths...)
+			nativePaths = append(nativePaths, fm.Scope...)
 			switch gVal := fm.Globs.(type) {
 			case string:
 				for part := range strings.SplitSeq(gVal, ",") {

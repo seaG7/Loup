@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/modfile"
 )
 
@@ -33,6 +32,21 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 			seen[dir] = true
 			out = append(out, goModuleEntry{modPath: mp, dir: dir})
 		}
+		// Parse local `replace old/mod => ./local/path` directives so local monorepo replaces resolve cleanly!
+		if mf, pErr := modfile.ParseLax(p, raw, nil); pErr == nil && mf != nil {
+			for _, rep := range mf.Replace {
+				if rep == nil || rep.New.Version != "" || rep.Old.Path == "" || rep.New.Path == "" {
+					continue
+				}
+				targetDir := path.Clean(path.Join(dir, filepath.ToSlash(rep.New.Path)))
+				if !strings.HasPrefix(targetDir, "..") {
+					if targetDir == "." {
+						targetDir = ""
+					}
+					out = append(out, goModuleEntry{modPath: rep.Old.Path, dir: targetDir})
+				}
+			}
+		}
 	}
 	addMod("")
 	if raw, err := os.ReadFile(filepath.Join(repoRoot, "go.work")); err == nil {
@@ -42,8 +56,8 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 			}
 		}
 	}
-	// Also discover nested go.mod modules up to depth 4 (monorepo services/packages without go.work)!
-	walkManifestDirs(repoRoot, 4, func(relDir string) {
+	// Also discover nested go.mod modules up to depth 6 (monorepo services/packages without go.work)!
+	walkManifestDirs(repoRoot, 6, func(relDir string) {
 		addMod(relDir)
 	})
 	// Longest module path first so nested modules win over root module prefix!
@@ -56,104 +70,28 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 	return out
 }
 
-func discoverRustCrates(repoRoot string) map[string]string {
-	crates := make(map[string]string)
-	visited := make(map[string]bool)
-	var readCrate func(dir string)
-	readCrate = func(dir string) {
-		dir = strings.Trim(filepath.ToSlash(dir), "/")
-		if dir == "." {
-			dir = ""
-		}
-		if visited[dir] {
-			return
-		}
-		visited[dir] = true
-		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(dir), "Cargo.toml"))
-		if err != nil {
-			return
-		}
-		var cargo struct {
-			Package struct {
-				Name string `toml:"name"`
-			} `toml:"package"`
-			Lib struct {
-				Path string `toml:"path"`
-			} `toml:"lib"`
-			Workspace struct {
-				Members []string `toml:"members"`
-			} `toml:"workspace"`
-		}
-		if err := toml.Unmarshal(raw, &cargo); err != nil {
-			return
-		}
-		if cargo.Package.Name != "" {
-			name := strings.ReplaceAll(cargo.Package.Name, "-", "_")
-			srcDir := "src"
-			if cargo.Lib.Path != "" {
-				lp := path.Dir(filepath.ToSlash(cargo.Lib.Path))
-				if lp != "." && lp != "" {
-					srcDir = lp
-				} else {
-					srcDir = ""
-				}
-			}
-			if dir != "" {
-				srcDir = path.Join(dir, srcDir)
-			}
-			crates[name] = srcDir
-		}
-		// Actually walk Cargo.toml [workspace].members (including glob patterns like `core/*`, `bins/*`)!
-		for _, member := range cargo.Workspace.Members {
-			m := strings.Trim(filepath.ToSlash(strings.TrimSpace(member)), "/")
-			if m == "" || strings.HasPrefix(m, "!") {
-				continue
-			}
-			base := dir
-			pattern := m
-			if base != "" {
-				pattern = base + "/" + m
-			}
-			if strings.ContainsAny(pattern, "*?[") {
-				matches, _ := filepath.Glob(filepath.Join(repoRoot, filepath.FromSlash(pattern)))
-				for _, match := range matches {
-					if rel, rErr := filepath.Rel(repoRoot, match); rErr == nil && filepath.IsLocal(rel) {
-						readCrate(filepath.ToSlash(rel))
-					}
-				}
-			} else {
-				cleanMem := filepath.Clean(filepath.FromSlash(pattern))
-				if filepath.IsLocal(cleanMem) {
-					readCrate(filepath.ToSlash(cleanMem))
-				}
-			}
-		}
-	}
-	readCrate("")
-	for _, parent := range []string{"crates", "packages", "services", "libs"} {
-		entries, err := os.ReadDir(filepath.Join(repoRoot, parent))
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				readCrate(parent + "/" + e.Name())
-			}
-		}
-	}
-	return crates
-}
-
-func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, []tsPathRule) {
+func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, map[string]string, []tsPathRule) {
 	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, 0)
-	// Also discover nested tsconfig*.json files up to depth 4 across monorepo packages/apps/services!
-	walkManifestDirs(repoRoot, 4, func(relDir string) {
+	if baseURL == "" || len(rules) == 0 {
+		if b2, r2 := readSingleTSConfig(repoRoot, "", "tsconfig.base.json", "", workspaces, 0); b2 != "" || len(r2) > 0 {
+			if baseURL == "" {
+				baseURL = b2
+			}
+			rules = append(rules, r2...)
+		}
+	}
+	subBaseURLs := make(map[string]string)
+	// Also discover nested tsconfig*.json files up to depth 6 across monorepo packages/apps/services!
+	walkManifestDirs(repoRoot, 6, func(relDir string) {
 		if relDir == "" {
 			return
 		}
 		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.base.json"} {
 			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(relDir), name)); err == nil {
-				_, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, 0)
+				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, 0)
+				if subBase != "" && subBaseURLs[relDir] == "" {
+					subBaseURLs[relDir] = path.Clean(path.Join(relDir, subBase))
+				}
 				rules = append(rules, subRules...)
 			}
 		}
@@ -168,7 +106,7 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 		}
 		return cmp.Compare(len(b.prefix), len(a.prefix))
 	})
-	return baseURL, rules
+	return baseURL, subBaseURLs, rules
 }
 
 func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) {
@@ -344,245 +282,6 @@ func resolveTSConfigExtends(relDir, ext string, workspaces map[string]tsWorkspac
 }
 
 // discoverPythonSourceRoots finds Python import source roots from pyproject.toml and __init__.py layouts.
-func discoverPythonSourceRoots(repoRoot string, byFile map[string]uint32) []string {
-	seen := map[string]bool{"": true, "src/": true}
-	roots := []string{"", "src/"}
-	addRoot := func(dir string) {
-		dir = strings.Trim(filepath.ToSlash(strings.TrimSpace(dir)), "/")
-		if dir == "" || dir == "." {
-			return
-		}
-		pref := dir + "/"
-		if !seen[pref] && len(roots) < 24 {
-			seen[pref] = true
-			roots = append(roots, pref)
-		}
-	}
-	if repoRoot != "" {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, "pyproject.toml")); err == nil {
-			var py struct {
-				Tool struct {
-					Poetry struct {
-						Packages []struct {
-							From string `toml:"from"`
-						} `toml:"packages"`
-					} `toml:"poetry"`
-					Setuptools struct {
-						Packages struct {
-							Find struct {
-								Where []string `toml:"where"`
-							} `toml:"find"`
-						} `toml:"packages"`
-					} `toml:"setuptools"`
-					UV struct {
-						Workspace struct {
-							Members []string `toml:"members"`
-						} `toml:"workspace"`
-					} `toml:"uv"`
-					Pytest struct {
-						IniOptions struct {
-							Pythonpath []string `toml:"pythonpath"`
-						} `toml:"ini_options"`
-					} `toml:"pytest"`
-				} `toml:"tool"`
-			}
-			if toml.Unmarshal(raw, &py) == nil {
-				for _, p := range py.Tool.Poetry.Packages {
-					addRoot(p.From)
-				}
-				for _, w := range py.Tool.Setuptools.Packages.Find.Where {
-					addRoot(w)
-				}
-				for _, pp := range py.Tool.Pytest.IniOptions.Pythonpath {
-					addRoot(pp)
-				}
-				for _, mem := range py.Tool.UV.Workspace.Members {
-					m := strings.Trim(filepath.ToSlash(strings.TrimSpace(mem)), "/")
-					if m == "" || strings.HasPrefix(m, "!") {
-						continue
-					}
-					if strings.ContainsAny(m, "*?[") {
-						if matches, err := filepath.Glob(filepath.Join(repoRoot, filepath.FromSlash(m))); err == nil {
-							for _, match := range matches {
-								if rel, rErr := filepath.Rel(repoRoot, match); rErr == nil && filepath.IsLocal(rel) {
-									relSlash := filepath.ToSlash(rel)
-									addRoot(relSlash)
-									addRoot(path.Join(relSlash, "src"))
-								}
-							}
-						}
-					} else {
-						addRoot(m)
-						addRoot(path.Join(m, "src"))
-					}
-				}
-			}
-		}
-	}
-	// Auto-discover parent dirs of top-level Python packages containing __init__.py (e.g. backend/app/__init__.py -> backend/)
-	var initFiles []string
-	for fp := range byFile {
-		if path.Base(fp) == "__init__.py" {
-			initFiles = append(initFiles, fp)
-		}
-	}
-	slices.Sort(initFiles)
-	for _, fp := range initFiles {
-		pkgDir := path.Dir(fp)
-		parent := path.Dir(pkgDir)
-		if parent != "." && parent != "" {
-			// Only add parent if parent itself is NOT a Python package (i.e. it's a source root like backend/ or packages/api/src)
-			if _, parentIsPkg := byFile[path.Join(parent, "__init__.py")]; !parentIsPkg {
-				addRoot(parent)
-			}
-		}
-	}
-	return roots
-}
-
-// discoverJSWorkspaces resolves monorepo workspace package names (`@acme/auth` -> `packages/auth`)
-// from root package.json `workspaces`, pnpm-workspace.yaml, and standard workspace directories.
-func discoverJSWorkspaces(repoRoot string) map[string]tsWorkspacePkg {
-	pkgs := make(map[string]tsWorkspacePkg)
-	var patterns []string
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil {
-		var rootPkg struct {
-			Workspaces any `json:"workspaces"`
-		}
-		if json.Unmarshal(raw, &rootPkg) == nil {
-			switch w := rootPkg.Workspaces.(type) {
-			case []any:
-				for _, item := range w {
-					if s, ok := item.(string); ok {
-						patterns = append(patterns, s)
-					}
-				}
-			case map[string]any:
-				if arr, ok := w["packages"].([]any); ok {
-					for _, item := range arr {
-						if s, ok := item.(string); ok {
-							patterns = append(patterns, s)
-						}
-					}
-				}
-			}
-		}
-	}
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, "pnpm-workspace.yaml")); err == nil {
-		inPackages := false
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			t := strings.TrimSpace(stripYAMLInlineComment(line))
-			if t == "" {
-				continue
-			}
-			if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && strings.HasSuffix(t, ":") {
-				inPackages = t == "packages:"
-				continue
-			}
-			if inPackages && strings.HasPrefix(t, "- ") {
-				p := strings.Trim(strings.TrimSpace(strings.TrimPrefix(t, "- ")), `"'`)
-				if p != "" && !strings.HasPrefix(p, "!") {
-					patterns = append(patterns, p)
-				}
-			}
-		}
-	}
-	patterns = append(patterns, "packages/*", "apps/*", "libs/*", "services/*")
-	seenDir := make(map[string]bool)
-	for _, pat := range patterns {
-		pat = strings.Trim(filepath.ToSlash(strings.TrimSpace(pat)), "/")
-		if pat == "" || strings.HasPrefix(pat, "!") {
-			continue
-		}
-		pat = strings.TrimSuffix(pat, "/**")
-		matches, _ := filepath.Glob(filepath.Join(repoRoot, filepath.FromSlash(pat)))
-		for _, m := range matches {
-			rel, err := filepath.Rel(repoRoot, m)
-			if err != nil || !filepath.IsLocal(rel) {
-				continue
-			}
-			relSlash := filepath.ToSlash(rel)
-			if seenDir[relSlash] {
-				continue
-			}
-			seenDir[relSlash] = true
-			rawPkg, rErr := os.ReadFile(filepath.Join(m, "package.json"))
-			if rErr != nil {
-				continue
-			}
-			var meta struct {
-				Name    string `json:"name"`
-				Main    string `json:"main"`
-				Module  string `json:"module"`
-				Exports any    `json:"exports"`
-			}
-			if json.Unmarshal(rawPkg, &meta) != nil || meta.Name == "" {
-				continue
-			}
-			exports := parsePackageJSONExports(meta.Exports)
-			entry := strings.TrimPrefix(filepath.ToSlash(cmp.Or(exports["."], meta.Module, meta.Main)), "./")
-			pkgs[meta.Name] = tsWorkspacePkg{dir: relSlash, entry: entry, exports: exports}
-		}
-	}
-	return pkgs
-}
-
-func parsePackageJSONExports(raw any) map[string]string {
-	if raw == nil {
-		return nil
-	}
-	out := make(map[string]string)
-	var pickTarget func(v any) string
-	pickTarget = func(v any) string {
-		switch x := v.(type) {
-		case string:
-			return strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(x)), "./")
-		case map[string]any:
-			for _, cond := range []string{"import", "types", "default", "node", "require", "browser"} {
-				if sub, ok := x[cond]; ok {
-					if t := pickTarget(sub); t != "" {
-						return t
-					}
-				}
-			}
-		case []any:
-			for _, item := range x {
-				if t := pickTarget(item); t != "" {
-					return t
-				}
-			}
-		}
-		return ""
-	}
-	switch e := raw.(type) {
-	case string:
-		if t := pickTarget(e); t != "" {
-			out["."] = t
-		}
-	case map[string]any:
-		hasSubpaths := false
-		for k := range e {
-			if strings.HasPrefix(k, ".") {
-				hasSubpaths = true
-				break
-			}
-		}
-		if hasSubpaths {
-			for k, v := range e {
-				if t := pickTarget(v); t != "" {
-					out[k] = t
-				}
-			}
-		} else if t := pickTarget(e); t != "" {
-			out["."] = t
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 func stripYAMLInlineComment(line string) string {
 	inQuote := byte(0)
 	for i := 0; i < len(line); i++ {

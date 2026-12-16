@@ -175,36 +175,33 @@ func CheckCodeSlop(
 			}
 		}
 
-		// 2c. NARRATING_COMMENT_SLOP (cluster-gated: >=2 per file, or >=1 under strictPreset)
-		narrMin := 2
+		// 2c-2d. NARRATING_COMMENT_SLOP & TRIVIAL_PASSTHROUGH_WRAPPER:
+		// Strictly gated behind `profile == "platform"` or `packs = ["code-slop-strict"]` (zero noise in prototype/product!).
 		if strictPreset {
-			narrMin = 1
-		}
-		if narrLine, narrCount := detectNarratingComments(lines, addedNums); narrCount >= narrMin {
-			out = append(out, model.Finding{
-				RuleID:       "NARRATING_COMMENT_SLOP",
-				Category:     "slop-guard",
-				Severity:     model.SevAdvisory,
-				AdvisoryOnly: true,
-				File:         p.Path,
-				Line:         narrLine,
-				Message:      fmt.Sprintf("%d added comment(s) merely restate the next line of code without explaining WHY", narrCount),
-				FixHint:      "Delete narrating comments and keep only non-obvious invariants, edge cases, or rationale.",
-			})
-		}
-
-		// 2d. TRIVIAL_PASSTHROUGH_WRAPPER (unexported free functions only; intra-file reference count!)
-		if wLine, wName := detectTrivialPassthroughWrapper(p.Path, lines, added); wLine > 0 {
-			out = append(out, model.Finding{
-				RuleID:       "TRIVIAL_PASSTHROUGH_WRAPPER",
-				Category:     "slop-guard",
-				Severity:     model.SevAdvisory,
-				AdvisoryOnly: true,
-				File:         p.Path,
-				Line:         wLine,
-				Message:      fmt.Sprintf("Unexported free function `%s` is a single-caller pass-through wrapper adding no logic", wName),
-				FixHint:      "Call the target function directly unless this wrapper adds error context, domain naming, or reuse.",
-			})
+			if narrLine, narrCount := detectNarratingComments(lines, addedNums); narrCount >= 1 {
+				out = append(out, model.Finding{
+					RuleID:       "NARRATING_COMMENT_SLOP",
+					Category:     "slop-guard",
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
+					File:         p.Path,
+					Line:         narrLine,
+					Message:      fmt.Sprintf("%d added comment(s) merely restate the next line of code without explaining WHY", narrCount),
+					FixHint:      "Delete narrating comments and keep only non-obvious invariants, edge cases, or rationale.",
+				})
+			}
+			if wLine, wName := detectTrivialPassthroughWrapper(p.Path, lines, added); wLine > 0 {
+				out = append(out, model.Finding{
+					RuleID:       "TRIVIAL_PASSTHROUGH_WRAPPER",
+					Category:     "slop-guard",
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
+					File:         p.Path,
+					Line:         wLine,
+					Message:      fmt.Sprintf("Unexported free function `%s` is a single-caller pass-through wrapper adding no logic", wName),
+					FixHint:      "Call the target function directly unless this wrapper adds error context, domain naming, or reuse.",
+				})
+			}
 		}
 	}
 

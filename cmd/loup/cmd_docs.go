@@ -44,68 +44,8 @@ func cmdDocs(ctx context.Context, args []string) int {
 	}
 
 	// Zero-write Day-0 wedge: `loup docs audit` works even WITHOUT `loup init` or a git repo and writes 0 bytes!
-	// Optional `--migrate` previews (or with `--apply` executes) safe H2 extraction into `docs/kb/<domain>.md`.
 	if sub == "audit" {
-		fs := flag.NewFlagSet("docs audit", flag.ContinueOnError)
-		format := fs.String("format", "text", "Output format: text | json")
-		strict := fs.Bool("strict", false, "Exit 1 if any context bloat, redundancy, or staleness issue is found")
-		migrate := fs.Bool("migrate", false, "Preview migrating oversized AGENTS.md/CLAUDE.md domain sections into docs/kb/<domain>.md")
-		apply := fs.Bool("apply", false, "Write migrated docs/kb/<domain>.md files (requires --migrate)")
-		dropRedundant := fs.Bool("drop-redundant", false, "Also delete linter-duplicate prose sections during --migrate --apply")
-		force := fs.Bool("force", false, "Allow overwriting existing docs/kb/<domain>.md files during --migrate --apply")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
-		}
-		if err := validateFormat(*format, "text", "json"); err != nil {
-			fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
-			return model.ExitRuntimeError
-		}
-		root, err := os.Getwd()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
-			return model.ExitRuntimeError
-		}
-		var repo *gitrepo.Repo
-		if r, _, gErr := gitrepo.OpenFast(ctx, root); gErr == nil && r != nil {
-			repo = r
-			root = r.TopLevel
-		}
-		activeRules, _ := rules.LoadDir(root)
-		if *migrate {
-			mRes, mErr := docs.MigrateContextFiles(root, activeRules, docs.MigrateOptions{
-				Apply:         *apply,
-				DropRedundant: *dropRedundant,
-				Force:         *force,
-			})
-			if mErr != nil {
-				fmt.Fprintf(os.Stderr, "loup docs audit --migrate: %v\n", mErr)
-				return model.ExitRuntimeError
-			}
-			if *format == "json" {
-				if err := writeJSON(mRes); err != nil {
-					return model.ExitRuntimeError
-				}
-			} else {
-				fmt.Print(mRes.FormatText())
-			}
-			return model.ExitOK
-		}
-		var g *graph.Graph
-		if repo != nil {
-			_, g, _ = indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-		}
-		rep := docs.AuditContextFiles(root, g, activeRules)
-		if *format == "json" {
-			if err := writeJSON(rep); err != nil {
-				return model.ExitRuntimeError
-			}
-		} else {
-			fmt.Print(rep.FormatText())
-		}
-		if *strict && !rep.Passed {
-			return model.ExitBlocker
-		}
-		return model.ExitOK
+		return cmdDocsAudit(ctx, args[1:])
 	}
 
 	repo, cfg, err := openRepoAndConfig(ctx)
@@ -303,7 +243,12 @@ func cmdCtx(ctx context.Context, args []string) int {
 	taskFlag := fs.String("task", "", "Pre-flight brief for a natural-language task intent (default <=800 tok)")
 	noInlineKB := fs.Bool("no-inline-kb", false, "Show KB note pointers only instead of inlining top 1-2 active KB notes")
 	explainFlag := fs.Bool("explain", false, "Print token budget allocation and ranking rationale")
-	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "task": true})
+	refsFlag := fs.Bool("refs", false, "List 1-hop symbol-resolved callers/references for <file>#<Symbol> or <Symbol>")
+	traceFlag := fs.Bool("trace", false, "Trace outgoing symbol call chain for <file>#<Symbol>")
+	depthFlag := fs.Int("depth", 4, "Max call-chain depth for --trace (1..6)")
+	offsetFlag := fs.Int("offset", 0, "Start line offset for surgical <file>#<Symbol> body pagination")
+	maxLinesFlag := fs.Int("max-lines", 250, "Max lines per symbol body for <file>#<Symbol> (cap 250)")
+	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "task": true, "depth": true, "offset": true, "max-lines": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -318,7 +263,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		*budget = 800
 	}
 	if len(posArgs) == 0 && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--task \"<intent>\"] [--no-inline-kb] [target1 target2 ...]")
+		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--task \"<intent>\"] [--refs|--trace] [target1 target2 | file#Symbol ...]")
 		return model.ExitRuntimeError
 	}
 	repo, cfg, err := openRepoAndConfig(ctx)
@@ -328,6 +273,43 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
+
+	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
+	//   - `loup ctx <file>#<Symbol> [<file2>#<Symbol2> ...]` -> batch AST body read + compact imports
+	//   - `loup ctx --refs <file>#<Symbol>`                  -> 1-hop symbol callers
+	//   - `loup ctx --trace <file>#<Symbol> [--depth N]`     -> outgoing call chain
+	if *refsFlag || *traceFlag {
+		if len(posArgs) == 0 {
+			fmt.Fprintln(os.Stderr, "loup ctx: --refs/--trace requires a <file>#<Symbol> or <Symbol> target")
+			return model.ExitRuntimeError
+		}
+		st, ok := parseSymbolTarget(repo.TopLevel, posArgs[0])
+		if !ok {
+			st = symbolTarget{SymName: strings.TrimSpace(posArgs[0])}
+		}
+		if *refsFlag {
+			fmt.Print(renderSymbolRefs(g, files, buildFilesByPathMap(files), st.RelFile, st.SymName))
+			return model.ExitOK
+		}
+		fmt.Print(renderSymbolTrace(g, files, st.RelFile, st.SymName, *depthFlag))
+		return model.ExitOK
+	}
+	if !*diffMode && strings.TrimSpace(*taskFlag) == "" {
+		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
+			out, rawBytes, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, files, symTargets, *offsetFlag, *maxLinesFlag, true, false)
+			if sErr != nil {
+				fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
+				return model.ExitRuntimeError
+			}
+			fmt.Print(out)
+			if cfg.Analytics.Enabled {
+				headSHA, _ := repo.HeadSHA(ctx)
+				recordSymbolReadSavings(sharedRunsDir(repo), headSHA, "ctx", "ctx_symbol", rawBytes, out, outLines)
+			}
+			return model.ExitOK
+		}
+	}
+
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	if g != nil {
 		g.AttachDocs(sections, notes)
@@ -396,7 +378,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	})
 	fmt.Print(out)
 	if cfg.Analytics.Enabled {
-		recordContextSavings(repo.CacheDir(), headSHA, "ctx", "ctx", posArgs, files, out)
+		recordContextSavings(sharedRunsDir(repo), headSHA, "ctx", "ctx", posArgs, files, out)
 	}
 	return model.ExitOK
 }

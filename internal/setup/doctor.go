@@ -24,13 +24,14 @@ type DoctorItem struct {
 func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) []DoctorItem {
 	var items []DoctorItem
 
-	// 1. Lockfile presence (universal across Go, JS/TS, Python, Rust, Java, .NET, PHP, Ruby, Swift, Dart, Elixir)
-	hasLockfile := anyFileExists(repoRoot,
+	// 1. Lockfile presence (root OR monorepo workspace sub-packages across all ecosystems!)
+	lockNames := []string{
 		"go.sum", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb",
 		"uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock",
 		"gradle.lockfile", "packages.lock.json", "composer.lock", "Gemfile.lock",
 		"Package.resolved", "pubspec.lock", "mix.lock", "flake.lock",
-	)
+	}
+	hasLockfile := anyFileExists(repoRoot, lockNames...) || anyWorkspaceFileExists(repoRoot, lockNames...)
 	if hasLockfile {
 		items = append(items, DoctorItem{Status: "PASS", Check: "lockfile", Message: "Deterministic dependency lockfile detected"})
 	} else {
@@ -109,10 +110,10 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 
 	// 6. Native AI agent hooks (repo + local + global) & PATH readiness
-	installedHooks, missingHooks := inspectAgentHooks(repoRoot)
+	installedHooks, missingHooks, hasAbsoluteBin := inspectAgentHooks(repoRoot)
 	_, onPathErr := exec.LookPath("loup")
 	if len(installedHooks) > 0 {
-		if onPathErr != nil {
+		if onPathErr != nil && !hasAbsoluteBin {
 			items = append(items, DoctorItem{
 				Status:  "RISK",
 				Check:   "agent_hooks",
@@ -122,7 +123,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 			items = append(items, DoctorItem{
 				Status:  "PASS",
 				Check:   "agent_hooks",
-				Message: fmt.Sprintf("Native Loup hooks installed for [%s] and `loup` is resolvable on PATH", strings.Join(installedHooks, ", ")),
+				Message: fmt.Sprintf("Native Loup hooks installed for [%s] and `loup` binary is resolvable", strings.Join(installedHooks, ", ")),
 			})
 		}
 	}
@@ -155,6 +156,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 }
 
 // DetectAgentDirs returns AI agent dialects whose project config directories exist in repoRoot.
+// Note: detects local `antigravity` ONLY via `.agents/hooks.json` (never bare `.agents/` which is shared by open Agent Skills!).
 func DetectAgentDirs(repoRoot string) []string {
 	candidates := []struct {
 		agent string
@@ -164,6 +166,9 @@ func DetectAgentDirs(repoRoot string) []string {
 		{"codex", ".codex"},
 		{"cursor", ".cursor"},
 		{"opencode", ".opencode"},
+		{"gemini", ".gemini"},
+		{"windsurf", ".windsurf"},
+		{"grok", ".grok"},
 	}
 	var found []string
 	for _, c := range candidates {
@@ -171,10 +176,13 @@ func DetectAgentDirs(repoRoot string) []string {
 			found = append(found, c.agent)
 		}
 	}
+	if fileExists(filepath.Join(repoRoot, ".agents", "hooks.json")) {
+		found = append(found, "antigravity")
+	}
 	return found
 }
 
-func inspectAgentHooks(repoRoot string) (installed, missing []string) {
+func inspectAgentHooks(repoRoot string) (installed, missing []string, hasAbsBin bool) {
 	home, _ := os.UserHomeDir()
 	checks := []struct {
 		agent string
@@ -198,6 +206,22 @@ func inspectAgentHooks(repoRoot string) (installed, missing []string) {
 			filepath.Join(repoRoot, ".opencode", "plugins", "loup-hook.js"),
 			filepath.Join(home, ".config", "opencode", "plugins", "loup-hook.js"),
 		}},
+		{"gemini", ".gemini", []string{
+			filepath.Join(repoRoot, ".gemini", "settings.json"),
+			filepath.Join(home, ".gemini", "settings.json"),
+		}},
+		{"antigravity", "", []string{
+			filepath.Join(repoRoot, ".agents", "hooks.json"),
+			filepath.Join(home, ".gemini", "config", "hooks.json"),
+		}},
+		{"windsurf", ".windsurf", []string{
+			filepath.Join(repoRoot, ".windsurf", "hooks.json"),
+			filepath.Join(home, ".codeium", "windsurf", "hooks.json"),
+		}},
+		{"grok", ".grok", []string{
+			filepath.Join(repoRoot, ".grok", "hooks", "loup.json"),
+			filepath.Join(home, ".grok", "hooks", "loup.json"),
+		}},
 	}
 	for _, c := range checks {
 		found := false
@@ -209,8 +233,12 @@ func inspectAgentHooks(repoRoot string) (installed, missing []string) {
 			if err != nil {
 				continue
 			}
-			if strings.Contains(string(raw), "loup hook") || (c.agent == "opencode" && strings.Contains(string(raw), "LoupPlugin")) {
+			s := string(raw)
+			if hasLoupHookText(s) || (c.agent == "opencode" && strings.Contains(s, "LoupPlugin")) {
 				found = true
+				if strings.Contains(s, string(filepath.Separator)+"loup") || strings.Contains(s, "/loup") || strings.Contains(s, "loup.exe") {
+					hasAbsBin = true
+				}
 				break
 			}
 		}
@@ -218,9 +246,40 @@ func inspectAgentHooks(repoRoot string) (installed, missing []string) {
 			installed = append(installed, c.agent)
 			continue
 		}
-		if info, sErr := os.Stat(filepath.Join(repoRoot, c.dir)); sErr == nil && info.IsDir() {
-			missing = append(missing, c.agent)
+		if c.dir != "" {
+			if info, sErr := os.Stat(filepath.Join(repoRoot, c.dir)); sErr == nil && info.IsDir() {
+				missing = append(missing, c.agent)
+			}
 		}
 	}
-	return installed, missing
+	return installed, missing, hasAbsBin
+}
+
+func hasLoupHookText(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "loup hook") || strings.Contains(low, `loup" hook`) ||
+		strings.Contains(low, "loup.exe hook") || strings.Contains(low, `loup.exe" hook`)
+}
+
+// anyWorkspaceFileExists checks immediate monorepo package subdirs for lockfiles/configs
+// so polyglot monorepos without a root lockfile never suffer false `loup doctor` GAPs.
+func anyWorkspaceFileExists(repoRoot string, names ...string) bool {
+	for _, parent := range []string{"apps", "services", "packages", "libs", "web", "api", "backend", "frontend", "server", "client"} {
+		pDir := filepath.Join(repoRoot, parent)
+		if anyFileExists(pDir, names...) {
+			return true
+		}
+		entries, err := os.ReadDir(pDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && e.Name() != "node_modules" {
+				if anyFileExists(filepath.Join(pDir, e.Name()), names...) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

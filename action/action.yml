@@ -117,6 +117,7 @@ runs:
         case "$ARCH" in
           x86_64|amd64) ARCH="amd64" ;;
           aarch64|arm64) ARCH="arm64" ;;
+          *) echo "Unsupported arch: $ARCH" >&2; exit 3 ;;
         esac
 
         BIN_DIR="${RUNNER_TOOL_CACHE}/loup/${LOUP_VERSION}/${ARCH}"
@@ -201,10 +202,23 @@ runs:
         ARGS_FILE="${RUNNER_TEMP:-/tmp}/loup-args-$$.bin"
         trap 'rm -f "$OUT_FILE" "$ARGS_FILE"' EXIT
 
-        # Fail-closed quote-aware argument split (ZERO eval; probes python3 cleanly so Windows Store stub never silently fails-open!)
+        # Fail-closed quote-aware argument split (ZERO eval; preserves Windows backslashes while stripping matching outer quotes!)
         ARGS=()
         if command -v python3 >/dev/null 2>&1 && python3 -c 'import shlex' >/dev/null 2>&1; then
-          if ! python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode() + b"\0") for t in shlex.split(os.environ.get("LOUP_ARGS", ""))]' > "$ARGS_FILE"; then
+          if ! python3 -c '
+import os, shlex, sys
+raw = os.environ.get("LOUP_ARGS", "")
+if os.name == "nt":
+    toks = []
+    for t in shlex.split(raw, posix=False):
+        if len(t) >= 2 and t[0] == t[-1] and t[0] in ("\"", "\x27"):
+            t = t[1:-1]
+        toks.append(t)
+else:
+    toks = shlex.split(raw, posix=True)
+for t in toks:
+    sys.stdout.buffer.write(t.encode("utf-8") + b"\0")
+' > "$ARGS_FILE"; then
             echo "loup action: invalid quoting in inputs.args" >&2
             exit 3
           fi

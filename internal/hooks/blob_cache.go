@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -16,9 +17,30 @@ const (
 	maxCachedBlobSize = 2 * 1024 * 1024 // 2 MiB max single cached HEAD blob
 )
 
+var (
+	blobZstdDecPool = sync.Pool{
+		New: func() any {
+			d, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(8*1024*1024))
+			if err != nil {
+				return nil
+			}
+			return d
+		},
+	}
+	blobZstdEncPool = sync.Pool{
+		New: func() any {
+			e, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true))
+			if err != nil {
+				return nil
+			}
+			return e
+		},
+	}
+)
+
 // loadHeadBlobCached returns committed `HEAD:<rel>` bytes using `<cacheDir>/head-blobs/<headSHA[:12]>-<pathHash>.zst`.
 // First edit of a file per commit pays 1 `git show`; every subsequent edit on the same HEAD hits disk in <3ms
-// with zero git subprocess forks and 100% Git format fidelity (packs, deltas, reftables, SHA-256)!
+// with zero git subprocess forks and pooled zstd codecs!
 func loadHeadBlobCached(ctx context.Context, repo *gitrepo.Repo, rel string) []byte {
 	if repo == nil || rel == "" {
 		return nil
@@ -40,9 +62,9 @@ func loadHeadBlobCached(ctx context.Context, repo *gitrepo.Repo, rel string) []b
 		return nil
 	}
 	if comp, err := os.ReadFile(dataPath); err == nil && len(comp) > 0 {
-		if dec, dErr := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(8*1024*1024)); dErr == nil {
+		if dec, ok := blobZstdDecPool.Get().(*zstd.Decoder); ok && dec != nil {
 			raw, decErr := dec.DecodeAll(comp, nil)
-			dec.Close()
+			blobZstdDecPool.Put(dec)
 			if decErr == nil {
 				return raw
 			}
@@ -57,9 +79,9 @@ func loadHeadBlobCached(ctx context.Context, repo *gitrepo.Repo, rel string) []b
 		return nil
 	}
 	if len(raw) <= maxCachedBlobSize {
-		if enc, eErr := zstd.NewWriter(nil); eErr == nil {
+		if enc, ok := blobZstdEncPool.Get().(*zstd.Encoder); ok && enc != nil {
 			comp := enc.EncodeAll(raw, make([]byte, 0, len(raw)/3))
-			_ = enc.Close()
+			blobZstdEncPool.Put(enc)
 			writeHookTempAtomic(dataPath, comp)
 		}
 	}

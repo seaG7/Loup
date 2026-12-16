@@ -43,7 +43,7 @@ Four empirical findings from 2025–2026 define hard product boundaries that exp
 ### 2.1 Hard Separation: Human Docs vs. AI Harness
 
 **Current self-contradictions to remove:**
-- `README.md` advertises "auto-generated living documentation" linking `.loup/context/REPO_MAP.md`, `docs/loup/OVERVIEW.md`, `ARCHITECTURE.md`, `DATA.md`, and `docs/loup/METRICS.md`.
+- `README.md` advertises "auto-generated living documentation" linking legacy `REPO_MAP.md`, `docs/loup/OVERVIEW.md`, `ARCHITECTURE.md`, `DATA.md`, and `docs/loup/METRICS.md`.
 - Loup's own `loup.toml` sets `output_mode = "committed"` and tracks 4 generated files under `docs/loup/` (including `METRICS.md` full of `0.0%` zeros).
 - `loup init` (`cmd/loup/cmd_ops.go`) generates all 4 living docs by default and auto-creates `AGENTS.md` (`internal/setup/init.go`).
 - `internal/setup/skill.go` prescribes unconditional *"Before editing: run `loup ctx --task`..."*.
@@ -56,7 +56,7 @@ Four empirical findings from 2025–2026 define hard product boundaries that exp
    - Stop auto-generating `OVERVIEW.md`, `ARCHITECTURE.md`, `DATA.md`, `REPO_MAP.md`, or `METRICS.md` during `loup init`. Only generate when `--with-docs` is explicitly passed (keep `--no-docs` as a deprecated no-op alias for backward compatibility).
    - Stop auto-creating `AGENTS.md` from scratch unless `--write-agents` is explicitly passed. If `AGENTS.md` or `CLAUDE.md` already exists, append ONLY a minimal <=6-line pointer block (idempotent).
    - Keep `config.Default().Docs.OutputMode = ""` so `docs.ResolveOutputMode` preserves backward-compatible migration for existing repos while defaulting fresh repos to `"ephemeral"`, and have `loup init` explicitly write `output_mode = "ephemeral"` in newly generated `loup.toml`.
-   - Dogfood cleanliness in Loup's own repo: switch `loup.toml` to `output_mode = "ephemeral"`, delete all 4 tracked generated files under `docs/loup/` (`ARCHITECTURE.md`, `DATA.md`, `METRICS.md`, `OVERVIEW.md`), and untrack `.loup/context/REPO_MAP.md` (keeping it ignored in `.gitignore`).
+   - Dogfood cleanliness in Loup's own repo: switch `loup.toml` to `output_mode = "ephemeral"`, delete all 4 tracked generated files under `docs/loup/` (`ARCHITECTURE.md`, `DATA.md`, `METRICS.md`, `OVERVIEW.md`), and untrack the legacy generated `REPO_MAP.md` (keeping it ignored in `.gitignore`).
 3. **Conditional Skill Triggers (`internal/setup/skill.go`):**
    - Rewrite generated skill instructions for Claude Code, Codex, Cursor, and OpenCode from unconditional *"Before editing: run `loup ctx`"* to strictly conditional:
      - Call `loup ctx --task "..."` **only** when refactoring exported symbols across files, navigating unfamiliar modules, or estimating high-blast-radius changes. Never call it before trivial single-file edits.

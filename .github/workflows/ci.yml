@@ -72,7 +72,17 @@ jobs:
         run: |
           go vet -tags gotreesitter_no_copyleft ./...
           go test -tags gotreesitter_no_copyleft -count=1 -p 4 ./...
-      - name: Build static binary (${{ matrix.os }})
+      - name: Build & smoke-test static binary (${{ matrix.os }})
+        shell: bash
         env:
           CGO_ENABLED: "0"
-        run: go build -tags gotreesitter_no_copyleft -ldflags="-s -w -X main.version=ci" -o loup-bin ./cmd/loup
+          LOUP_OFFLINE: "1"
+        run: |
+          BIN="loup-bin"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            BIN="loup-bin.exe"
+          fi
+          go build -tags gotreesitter_no_copyleft -ldflags="-s -w -X main.version=ci" -o "$BIN" ./cmd/loup
+          "./$BIN" version
+          "./$BIN" doctor
+          "./$BIN" docs audit

@@ -407,13 +407,14 @@ func cmdCI(ctx context.Context, args []string) int {
 // cmdBaseline manages `.loup/baseline.json` brownfield adoption snapshots (`capture` and `tighten`).
 func cmdBaseline(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup baseline <capture [--base <ref>] [--repo-kb] [--allow-dirty] | tighten>")
+		fmt.Fprintln(os.Stderr, "usage: loup baseline <capture [--base <ref>] [--repo] [--repo-kb] [--allow-dirty] | tighten>")
 		return model.ExitRuntimeError
 	}
 	switch args[0] {
 	case "capture":
 		fs := flag.NewFlagSet("baseline capture", flag.ContinueOnError)
 		baseFlag := fs.String("base", "", "Base git ref for capturing current diff findings")
+		repoWide := fs.Bool("repo", false, "Capture existing repo-wide custom-rule & KB findings across all tracked files (for legacy onboarding)")
 		repoKB := fs.Bool("repo-kb", false, "Capture existing repo-wide KB integrity issues into baseline")
 		allowDirty := fs.Bool("allow-dirty", false, "Allow capturing baseline while working tree has uncommitted changes")
 		var ingestFlags stringSliceFlag
@@ -441,7 +442,36 @@ func cmdBaseline(ctx context.Context, args []string) int {
 
 		var findings []model.Finding
 		rawByPath := make(map[string][]byte)
-		if *repoKB {
+		if *repoWide {
+			// Legacy onboarding: capture repo-wide KB integrity + stateless boundary_deny custom-rule violations + ingested advisories!
+			findings = append(findings, verify.CheckKBIntegrity(kbNotes, files, workingFiles, nil)...)
+			var boundaryOnly []model.RuleSpec
+			for _, r := range customRules {
+				if r.Kind == model.RuleBoundaryDeny {
+					boundaryOnly = append(boundaryOnly, r)
+				}
+			}
+			if len(boundaryOnly) > 0 && g != nil {
+				allPaths := make([]string, 0, len(files))
+				for _, ff := range files {
+					if ff == nil {
+						continue
+					}
+					rel := filepath.ToSlash(ff.Path)
+					allPaths = append(allPaths, rel)
+					if raw, rErr := repo.ReadWorkingFile(rel); rErr == nil {
+						rawByPath[rel] = raw
+					}
+				}
+				findings = append(findings, rules.Evaluate(boundaryOnly, rules.EvalContext{Graph: g, ChangedFiles: allPaths})...)
+			}
+			extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
+			if ingErr != nil {
+				fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", ingErr)
+				return model.ExitRuntimeError
+			}
+			findings = append(findings, extFindings...)
+		} else if *repoKB {
 			findings = append(findings, verify.CheckKBIntegrity(kbNotes, files, workingFiles, nil)...)
 		} else {
 			extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
@@ -650,6 +680,7 @@ func isStatelessTightenRule(ruleID string, boundaryRuleIDs map[string]bool) bool
 }
 
 func splitFingerprintRuleAndPath(prefix string) (ruleID, rel string, ok bool) {
+	prefix = strings.TrimPrefix(prefix, "adv:")
 	prefix = strings.TrimPrefix(prefix, "ast:")
 	for _, pref := range []string{"CUSTOM:", "ASTGREP:", "WORKTREE:"} {
 		if strings.HasPrefix(prefix, pref) {

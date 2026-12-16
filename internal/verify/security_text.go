@@ -117,8 +117,8 @@ func checkTextFileWithAdded(path, headStr string, added map[int]string) (finding
 		}
 	}
 
-	// 5. UNSAFE_MCP_CONFIG in *mcp.json, claude_desktop_config.json, opencode.json, and .codex/config.toml!
-	isJSONMCP := strings.HasSuffix(lower, "mcp.json") || strings.HasSuffix(lower, "claude_desktop_config.json") || lower == "opencode.json"
+	// 5. UNSAFE_MCP_CONFIG in *mcp.json, claude_desktop_config.json, opencode.json, .gemini/settings.json, and .codex/config.toml!
+	isJSONMCP := strings.HasSuffix(lower, "mcp.json") || strings.HasSuffix(lower, "claude_desktop_config.json") || lower == "opencode.json" || lower == ".gemini/settings.json"
 	isCodexMCP := lower == ".codex/config.toml"
 	if isJSONMCP || isCodexMCP {
 		unpinnedMCP := false

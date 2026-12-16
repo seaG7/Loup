@@ -2,10 +2,6 @@ version: 2
 
 project_name: loup
 
-before:
-  hooks:
-    - go mod tidy
-
 builds:
   - id: loup
     main: ./cmd/loup

@@ -88,7 +88,9 @@ func IsSecretBearingCommand(args []string) bool {
 	joined := strings.ToLower(strings.Join(args, " "))
 	for _, needle := range []string{
 		"secretsmanager", "get-secret-value", "get-parameter", "ssm get",
-		"get secret", "get secrets", "auth token", "print-access-token",
+		"get secret", "get secrets", "get sec", "get cm", "get configmap", "get configmaps",
+		",secret", ",cm", "/secret", "--raw",
+		"auth token", "print-access-token",
 		"credentials", "id_rsa", "id_ed25519", ".pem", ".key",
 	} {
 		if strings.Contains(joined, needle) {

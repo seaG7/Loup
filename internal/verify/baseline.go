@@ -173,17 +173,22 @@ func ApplyBaselineWithFacts(findings []model.Finding, headRawByPath map[string][
 	for i := range out {
 		f := &out[i]
 		// Tier A HardBlockers are NEVER suppressed by baseline.json!
-		if f.HardBlocker || f.OverriddenBy != "" || f.Severity != model.SevBlocker {
+		if f.HardBlocker || f.OverriddenBy != "" || (f.Severity != model.SevBlocker && f.Severity != model.SevAdvisory) {
 			continue
+		}
+		keyPref := ""
+		if f.Severity == model.SevAdvisory {
+			// Spec 15B P0-10: Namespace advisory baselines (`adv:`) so a baselined advisory can NEVER mask a promoted SevBlocker!
+			keyPref = "adv:"
 		}
 		lt := lineAt(f.File, f.Line)
 		encSym := enclosingSymbolForLine(factsByPath[filepath.ToSlash(f.File)], f.Line)
-		occKey := strings.ToUpper(f.RuleID) + "\x00" + filepath.ToSlash(f.File) + "\x00" + encSym + "\x00" + normalizeStructuralTokens(lt)
+		occKey := keyPref + strings.ToUpper(f.RuleID) + "\x00" + filepath.ToSlash(f.File) + "\x00" + encSym + "\x00" + normalizeStructuralTokens(lt)
 		occ := occCount[occKey]
 		occCount[occKey]++
 
 		// Dual-key match: AST structural fingerprint (with enclosing symbol), empty-sym structural, line fingerprint, legacy bare!
-		sfp := StructuralFingerprint(*f, encSym, lt, occ)
+		sfp := keyPref + StructuralFingerprint(*f, encSym, lt, occ)
 		if remaining[sfp] > 0 {
 			remaining[sfp]--
 			f.OverriddenBy = "baseline"
@@ -191,24 +196,26 @@ func ApplyBaselineWithFacts(findings []model.Finding, headRawByPath map[string][
 			continue
 		}
 		if encSym != "" {
-			if sfpNoSym := StructuralFingerprint(*f, "", lt, occ); remaining[sfpNoSym] > 0 {
+			if sfpNoSym := keyPref + StructuralFingerprint(*f, "", lt, occ); remaining[sfpNoSym] > 0 {
 				remaining[sfpNoSym]--
 				f.OverriddenBy = "baseline"
 				matchedCount++
 				continue
 			}
 		}
-		fp := FindingFingerprint(*f, lt)
+		fp := keyPref + FindingFingerprint(*f, lt)
 		if remaining[fp] > 0 {
 			remaining[fp]--
 			f.OverriddenBy = "baseline"
 			matchedCount++
 			continue
 		}
-		if leg := legacyBareFingerprint(*f, lt); remaining[leg] > 0 {
-			remaining[leg]--
-			f.OverriddenBy = "baseline"
-			matchedCount++
+		if keyPref == "" {
+			if leg := legacyBareFingerprint(*f, lt); remaining[leg] > 0 {
+				remaining[leg]--
+				f.OverriddenBy = "baseline"
+				matchedCount++
+			}
 		}
 	}
 	return out, matchedCount
@@ -292,8 +299,12 @@ func BuildBaselineFromFindings(findings []model.Finding, rawByPath map[string][]
 	linesCache := make(map[string][]string)
 	occCount := make(map[string]int)
 	for _, f := range findings {
-		if f.HardBlocker || f.Severity != model.SevBlocker {
+		if f.HardBlocker || (f.Severity != model.SevBlocker && f.Severity != model.SevAdvisory) {
 			continue
+		}
+		keyPref := ""
+		if f.Severity == model.SevAdvisory {
+			keyPref = "adv:"
 		}
 		rel := filepath.ToSlash(f.File)
 		lines, ok := linesCache[rel]
@@ -309,12 +320,12 @@ func BuildBaselineFromFindings(findings []model.Finding, rawByPath map[string][]
 		}
 		if fm != nil {
 			encSym := enclosingSymbolForLine(fm[rel], f.Line)
-			occKey := strings.ToUpper(f.RuleID) + "\x00" + rel + "\x00" + encSym + "\x00" + normalizeStructuralTokens(lineText)
+			occKey := keyPref + strings.ToUpper(f.RuleID) + "\x00" + rel + "\x00" + encSym + "\x00" + normalizeStructuralTokens(lineText)
 			occ := occCount[occKey]
 			occCount[occKey]++
-			bf.Fingerprints[StructuralFingerprint(f, encSym, lineText, occ)]++
+			bf.Fingerprints[keyPref+StructuralFingerprint(f, encSym, lineText, occ)]++
 		} else {
-			bf.Fingerprints[FindingFingerprint(f, lineText)]++
+			bf.Fingerprints[keyPref+FindingFingerprint(f, lineText)]++
 		}
 	}
 	return bf

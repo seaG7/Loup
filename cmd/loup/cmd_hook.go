@@ -29,7 +29,7 @@ func cmdHook(ctx context.Context, args []string) int {
 	switch args[0] {
 	case "install":
 		fs := flag.NewFlagSet("hook install", flag.ContinueOnError)
-		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | all")
+		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok | all")
 		scope := fs.String("scope", "local", "Config scope: local | repo | global")
 		profile := fs.String("profile", "minimal", "Hook profile: minimal (PreToolUse+Stop) | standard | full")
 		dryRun := fs.Bool("dry-run", false, "Preview files without writing")
@@ -64,7 +64,7 @@ func cmdHook(ctx context.Context, args []string) int {
 
 	case "uninstall":
 		fs := flag.NewFlagSet("hook uninstall", flag.ContinueOnError)
-		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | all")
+		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok | all")
 		scope := fs.String("scope", "local", "Config scope: local | repo | global")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
@@ -108,7 +108,7 @@ func cmdHook(ctx context.Context, args []string) int {
 
 	case "pre", "post", "stop", "pre-compact", "session-start", "subagent-stop":
 		fs := flag.NewFlagSet("hook "+args[0], flag.ContinueOnError)
-		agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode")
+		agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok")
 		_ = fs.Parse(args[1:])
 
 		startTime := time.Now()
@@ -130,14 +130,12 @@ func cmdHook(ctx context.Context, args []string) int {
 				dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
 			}
 		case "pre-compact":
-			if prof != "minimal" && prof != "standard" {
-				hints := collectPreCompactHints(ctx, repo)
-				dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
-			}
+			// Promoted to minimal (default) profile: 0ms on normal calls, fires ONLY on compaction!
+			hints := collectPreCompactHints(ctx, repo)
+			dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
 		case "session-start":
-			if prof != "minimal" && prof != "standard" {
-				dec = hooks.HandleSessionStart(ctx, repo, ev)
-			}
+			// Promoted to minimal (default) profile: restores <=350-tok snapshot ONLY after compaction!
+			dec = hooks.HandleSessionStart(ctx, repo, ev)
 		case "subagent-stop":
 			if prof != "minimal" {
 				parser := loadTrustedHookParser(ctx, repo)
@@ -165,7 +163,9 @@ func cmdHook(ctx context.Context, args []string) int {
 						budgetMs = 150
 					}
 					budget := time.Duration(budgetMs) * time.Millisecond
+					coldFactsMissing := false
 					if _, sErr := os.Stat(filepath.Join(repo.CacheDir(), "facts.cbor.zst")); sErr != nil {
+						coldFactsMissing = true
 						budget = min(budget*4, 600*time.Millisecond)
 					}
 					idxCtx, idxCancel := context.WithTimeout(ctx, budget)
@@ -173,8 +173,8 @@ func cmdHook(ctx context.Context, args []string) int {
 					var g *graph.Graph
 					var workingFiles []string
 					if hasCodeChange || hasDocChange {
-						// Non-blocking Stop hook: spend 100% of the 150ms budget on verification, NEVER compressing facts.cbor.zst!
-						files, g, workingFiles = indexRepoWithOpts(idxCtx, repo, parser, indexOpts{SkipSave: true})
+						// Persist cold facts.cbor.zst ONLY when absent so subsequent Stop calls run warm (<150ms)!
+						files, g, workingFiles = indexRepoWithOpts(idxCtx, repo, parser, indexOpts{SkipSave: !coldFactsMissing})
 					}
 					var kbNotes []model.KBNote
 					if hasDocChange && idxCtx.Err() == nil {
@@ -211,7 +211,7 @@ func cmdHook(ctx context.Context, args []string) int {
 			evRec := model.CommitRunEvent{
 				SchemaVersion:     1,
 				Timestamp:         time.Now().UTC(),
-				Branch:            repo.CurrentBranch(ctx),
+				Branch:            readFastBranchName(repo),
 				CommitSHA:         headSHA,
 				Passed:            !dec.Blocked && !dec.LoopBroken,
 				Source:            "hook",
@@ -284,15 +284,33 @@ func loadTrustedParserAtRef(ctx context.Context, repo *gitrepo.Repo, ref string)
 	return verify.LoadTrustedParser(ctx, repo, ref, astcore.NewParser())
 }
 
+// readFastBranchName resolves the active branch directly from `<gitDir>/HEAD` in pure Go (0 git forks!).
+func readFastBranchName(repo *gitrepo.Repo) string {
+	if repo == nil || repo.GitDir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(repo.GitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		return strings.TrimPrefix(ref, "refs/heads/")
+	}
+	return "HEAD"
+}
+
 // collectPreCompactHints gathers recent failing wrap/check context strictly in Layer 8
 // so internal/hooks never imports internal/analytics or internal/digest!
 func collectPreCompactHints(ctx context.Context, repo *gitrepo.Repo) hooks.PreCompactHints {
 	if repo == nil {
 		return hooks.PreCompactHints{}
 	}
-	branch := repo.CurrentBranch(ctx)
+	branch := readFastBranchName(repo)
 	var hints hooks.PreCompactHints
 	hints.LastWrapFailure = digest.ReadLastWrapThrash(repo.CacheDir(), branch)
+	hints.SessionHandoff = readBoundedSessionHandoff(repo.CacheDir(), branch, 3)
 	if events, err := analytics.LoadRunEvents(sharedRunsDir(repo)); err == nil {
 		for i := len(events) - 1; i >= 0; i-- {
 			ev := events[i]

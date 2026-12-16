@@ -108,8 +108,15 @@ func MigrateContextFiles(repoRoot string, activeRules []model.RuleSpec, opts Mig
 				continue
 			}
 
-			// 1. Redundant linter/rule prose
-			if matchedID, isRed := redundantByFile[rel][sec.startLine]; isRed {
+			// 1. Redundant linter/rule prose (matches both H2 start line AND any nested H3 line inside [startLine..endLine]!)
+			matchedID := ""
+			for redLine, id := range redundantByFile[rel] {
+				if redLine >= sec.startLine && redLine <= sec.endLine {
+					matchedID = id
+					break
+				}
+			}
+			if matchedID != "" {
 				act := MigrateAction{
 					SourceFile:      rel,
 					Heading:         sec.heading,
@@ -185,9 +192,27 @@ func MigrateContextFiles(repoRoot string, activeRules []model.RuleSpec, opts Mig
 			for _, targetRel := range targets {
 				secs := pendingKB[targetRel]
 				dom := strings.TrimSuffix(filepath.Base(targetRel), ".md")
-				_, scopeGlob := inferSectionDomain(secs[0].heading, strings.Join(secs[0].rawLines, "\n"))
+				// Merge ALL unique inferred scope globs across every section targeting this KB file!
+				var scopes []string
+				seenScope := make(map[string]bool)
+				for _, s := range secs {
+					_, sg := inferSectionDomain(s.heading, strings.Join(s.rawLines, "\n"))
+					if sg != "" && !seenScope[sg] {
+						seenScope[sg] = true
+						scopes = append(scopes, sg)
+					}
+				}
+				slices.Sort(scopes)
+				title := secs[0].heading
+				if title == "" {
+					title = dom
+				}
 				var kb strings.Builder
-				fmt.Fprintf(&kb, "---\nid: %s-notes\nkind: domain\nscope:\n  - %q\n---\n\n", dom, scopeGlob)
+				fmt.Fprintf(&kb, "---\nid: %s-notes\ntitle: %q\nstatus: active\napplies_to:\n  paths:\n", dom, title)
+				for _, sg := range scopes {
+					fmt.Fprintf(&kb, "    - %q\n", sg)
+				}
+				kb.WriteString("---\n\n")
 				for i, s := range secs {
 					if i > 0 {
 						kb.WriteString("\n\n")
@@ -201,7 +226,17 @@ func MigrateContextFiles(repoRoot string, activeRules []model.RuleSpec, opts Mig
 				res.FilesWritten = append(res.FilesWritten, targetRel)
 			}
 			if len(pointers) > 0 {
-				keptBlocks = append(keptBlocks, "## On-Demand Domain Notes\n\n"+strings.Join(pointers, "\n"))
+				mergedPointers := false
+				for i, blk := range keptBlocks {
+					if strings.HasPrefix(strings.TrimSpace(blk), "## On-Demand Domain Notes") {
+						keptBlocks[i] = strings.TrimRight(blk, "\n") + "\n" + strings.Join(pointers, "\n")
+						mergedPointers = true
+						break
+					}
+				}
+				if !mergedPointers {
+					keptBlocks = append(keptBlocks, "## On-Demand Domain Notes\n\n"+strings.Join(pointers, "\n"))
+				}
 			}
 			updated := strings.TrimRight(strings.Join(keptBlocks, "\n\n"), "\n") + "\n"
 			if err := root.WriteFile(rel, []byte(updated), 0o644); err != nil {
@@ -251,14 +286,27 @@ func (r MigrateResult) FormatText() string {
 
 func splitRawH2Sections(text string) (preamble []string, sections []rawH2Section) {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
 	curIdx := -1
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "```") {
-			inFence = !inFence
+		if len(t) >= 3 && (t[0] == '`' || t[0] == '~') {
+			run := 0
+			for run < len(t) && t[run] == t[0] {
+				run++
+			}
+			if run >= 3 {
+				if fenceChar == 0 {
+					fenceChar = t[0]
+					fenceLen = run
+				} else if t[0] == fenceChar && run >= fenceLen && strings.TrimSpace(t[run:]) == "" {
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
 		}
-		if !inFence && strings.HasPrefix(line, "## ") {
+		if fenceChar == 0 && strings.HasPrefix(line, "## ") {
 			heading := strings.TrimSpace(strings.TrimPrefix(line, "## "))
 			sections = append(sections, rawH2Section{
 				heading:   heading,

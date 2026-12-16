@@ -259,12 +259,50 @@ func Discover(files map[string][]byte, treePaths []string, explicitDesignMD stri
 	// 5. Zero-blob UI component primitives derived strictly from tree filenames!
 	discoverPrimitivesFromPaths(&p, treePaths)
 
+	// 6. Spec 15A P0-6: Prevent vanilla Next.js 14/15 (`--background` + `--foreground` / `@theme inline` starter)
+	//    from falsely triggering Design Capsule & SPECTRAL_TAILWIND_BYPASS when no real design system exists!
+	p.HasSemanticTokens = hasRealSemanticDesignSystem(p)
+
 	slices.Sort(p.Sources)
 	slices.Sort(p.BrandColors)
 	slices.Sort(p.Fonts)
 	slices.Sort(p.Radii)
 	slices.Sort(p.Primitives)
 	return p
+}
+
+// hasRealSemanticDesignSystem requires either Tailwind v4 strict palette reset (`--color-*: initial`),
+// an explicit DESIGN.md, OR at least 1 non-trivial semantic brand/surface/accent/border color token
+// (NOT just bare `--background` + `--foreground` shipped by `create-next-app`!).
+func hasRealSemanticDesignSystem(p model.DesignProfile) bool {
+	if p.StrictTailwindV4 || p.HasDESIGNMD {
+		return true
+	}
+	for _, tok := range p.Colors {
+		if isNonTrivialSemanticColorName(tok.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonTrivialSemanticColorName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimPrefix(n, "--color-")
+	n = strings.TrimPrefix(n, "--")
+	if n == "" || n == "background" || n == "foreground" || n == "bg" || n == "fg" {
+		return false
+	}
+	for _, key := range []string{
+		"primary", "secondary", "accent", "surface", "card", "popover",
+		"muted", "destructive", "danger", "border", "ring", "input",
+		"brand", "ink", "canvas", "success", "warning", "error", "info",
+	} {
+		if n == key || strings.HasPrefix(n, key+"-") || strings.HasSuffix(n, "-"+key) {
+			return true
+		}
+	}
+	return false
 }
 
 // MergeForVerify enforces the split trust boundary for CI (`BaseRef..HeadRef`):
@@ -591,6 +629,7 @@ func discoverPrimitivesFromPaths(p *model.DesignProfile, treePaths []string) {
 		if strings.Contains(low, ".test.") || strings.Contains(low, ".spec.") || strings.Contains(low, ".stories.") {
 			continue
 		}
+		matched := false
 		for _, pref := range prefixes {
 			if strings.HasPrefix(low, strings.ToLower(pref)) {
 				rest := rel[len(pref):]
@@ -616,7 +655,27 @@ func discoverPrimitivesFromPaths(p *model.DesignProfile, treePaths []string) {
 						}
 					}
 				}
+				matched = true
 				break
+			}
+		}
+		// Monorepo support: also discover nested `apps/*/src/components/ui/*.tsx` or `packages/*/components/ui/*.tsx`!
+		if !matched {
+			if idx := strings.Index(low, "/components/ui/"); idx > 0 {
+				rest := rel[idx+len("/components/ui/"):]
+				if !strings.Contains(rest, "/") {
+					stem := strings.TrimSuffix(rest, filepath.Ext(rest))
+					if !strings.EqualFold(stem, "index") && !strings.EqualFold(stem, "utils") {
+						compName := kebabToPascal(stem)
+						if compName != "" && !seen[compName] {
+							seen[compName] = true
+							p.Primitives = append(p.Primitives, compName)
+							if p.PrimitivesDir == "" {
+								p.PrimitivesDir = rel[:idx+len("/components/ui")]
+							}
+						}
+					}
+				}
 			}
 		}
 	}

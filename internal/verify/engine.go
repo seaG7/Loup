@@ -481,7 +481,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 
 	// Spec 12 Layers 2 & 3: Anti-AI-Slop universal code/UI mechanics + project-anchored design-token drift!
-	hasStrictCodeSlop := false
+	hasStrictCodeSlop := strings.EqualFold(strings.TrimSpace(policyCfg.Verify.Profile), "platform")
 	hasAnyPack := len(policyCfg.Verify.Packs) > 0
 	for _, pk := range policyCfg.Verify.Packs {
 		if strings.EqualFold(strings.TrimSpace(pk), "code-slop-strict") {

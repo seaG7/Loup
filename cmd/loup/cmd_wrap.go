@@ -426,6 +426,8 @@ func cmdWrap(ctx context.Context, args []string) int {
 			if pivot := buildStrike3PivotBrief(repoTop, cacheDir, brief); pivot != "" {
 				rendered += pivot
 			}
+		} else if hint := buildStrike1MiniBrief(repoTop, cacheDir, brief); hint != "" {
+			rendered += "\n" + hint
 		}
 	}
 	if logID != "" {

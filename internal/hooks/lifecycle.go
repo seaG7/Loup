@@ -46,20 +46,22 @@ func sessionHashKey(sessKey string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// PreCompactHints carries optional failure/blocker context assembled in Layer 8 (`cmd/loup`)
+// PreCompactHints carries optional failure/blocker/session-handoff context assembled in Layer 8 (`cmd/loup`)
 // so `internal/hooks` stays cleanly decoupled from `internal/analytics` and `internal/digest`!
 type PreCompactHints struct {
 	LastWrapFailure   string
 	LastCheckBlockers []string
+	SessionHandoff    []string
 }
 
-// CompactSnapshot persists compact pre-compaction context across Claude/Codex context window resets.
+// CompactSnapshot persists compact pre-compaction context across Claude/Codex/Gemini context window resets.
 type CompactSnapshot struct {
 	SavedAt           time.Time `json:"saved_at"`
 	Branch            string    `json:"branch"`
 	HeadSHA           string    `json:"head_sha,omitempty"`
 	DirtyFiles        []string  `json:"dirty_files,omitempty"`
 	Memories          []string  `json:"memories,omitempty"`
+	SessionHandoff    []string  `json:"session_handoff,omitempty"`
 	LastWrapFailure   string    `json:"last_wrap_failure,omitempty"`
 	LastCheckBlockers []string  `json:"last_check_blockers,omitempty"`
 }
@@ -101,7 +103,16 @@ func HandlePreCompactWithHints(ctx context.Context, repo *gitrepo.Repo, ev Event
 			snap.LastCheckBlockers = append(snap.LastCheckBlockers, s)
 		}
 	}
-	snap.HeadSHA, _ = repo.HeadSHA(ctx)
+	for _, hn := range hints.SessionHandoff[:min(len(hints.SessionHandoff), 3)] {
+		if s := sanitizeUntrustedContextLine(hn); s != "" {
+			snap.SessionHandoff = append(snap.SessionHandoff, s)
+		}
+	}
+	if ev.HeadSHA != "" {
+		snap.HeadSHA = ev.HeadSHA
+	} else {
+		snap.HeadSHA, _ = repo.HeadSHA(ctx)
+	}
 	if dirty, err := repo.DiffWorkingTree(ctx, "HEAD"); err == nil {
 		for _, ch := range dirty[:min(len(dirty), 15)] {
 			snap.DirtyFiles = append(snap.DirtyFiles, ch.Path)
@@ -114,14 +125,43 @@ func HandlePreCompactWithHints(ctx context.Context, repo *gitrepo.Repo, ev Event
 	if rawMD, err := repo.ShowFile(ctx, "HEAD", docindex.MemoryMDRelPath); err == nil && len(rawMD) > 0 {
 		entries = append(entries, docindex.ParseMemoryMD(rawMD)...)
 	}
+	// Prefer memories scoped to current dirty files; only fall back to top 3 general notes if none match!
+	var scopedMems, fallbackMems []string
 	for _, m := range entries {
-		if len(snap.Memories) >= 6 {
-			break
+		if m.Status == "superseded" || m.Status == "decayed" {
+			continue
 		}
 		txt := sanitizeUntrustedContextLine(m.Text)
-		if txt != "" {
-			snap.Memories = append(snap.Memories, fmt.Sprintf("[%s] %s", cmp.Or(m.Kind, "note"), txt))
+		if txt == "" {
+			continue
 		}
+		formatted := fmt.Sprintf("[%s] %s", cmp.Or(m.Kind, "note"), txt)
+		matchedDirty := false
+		for _, df := range snap.DirtyFiles {
+			if m.Scope != "" && docindex.MemoryScopeMatchesPath(df, m.Scope) {
+				matchedDirty = true
+				break
+			}
+			for _, anc := range m.Anchors {
+				if strings.HasPrefix(anc, df) {
+					matchedDirty = true
+					break
+				}
+			}
+			if matchedDirty {
+				break
+			}
+		}
+		if matchedDirty {
+			scopedMems = append(scopedMems, formatted)
+		} else if len(fallbackMems) < 3 {
+			fallbackMems = append(fallbackMems, formatted)
+		}
+	}
+	if len(scopedMems) > 0 {
+		snap.Memories = scopedMems[:min(len(scopedMems), 6)]
+	} else {
+		snap.Memories = fallbackMems
 	}
 
 	if encoded, err := json.Marshal(snap); err == nil {
@@ -180,6 +220,14 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 		}
 		if len(cleanB) > 0 {
 			fmt.Fprintf(&b, "Recent blockers: %s\n", strings.Join(cleanB, ", "))
+		}
+	}
+	if len(snap.SessionHandoff) > 0 {
+		b.WriteString("Session handoff:\n")
+		for _, hn := range snap.SessionHandoff {
+			if s := sanitizeUntrustedContextLine(hn); s != "" {
+				fmt.Fprintf(&b, "  - %s\n", s)
+			}
 		}
 	}
 	if len(snap.Memories) > 0 {

@@ -3,7 +3,6 @@ package hooks
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,105 +19,9 @@ import (
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-// ExitHookBlock is the standard Claude Code / Codex / Cursor / OpenCode exit code
-// that feeds stderr directly back into the agent without spending system-prompt tokens.
-const ExitHookBlock = 2
-
-// Event represents a normalized agent hook payload parsed from stdin JSON across
-// Claude Code, Codex CLI, Cursor, and OpenCode.
-type Event struct {
-	HookEventName  string         `json:"hook_event_name"`
-	ToolName       string         `json:"tool_name"`
-	ToolInput      map[string]any `json:"tool_input"`
-	FilePath       string         `json:"file_path"`
-	Command        string         `json:"command"`
-	SessionID      string         `json:"session_id"`
-	ConversationID string         `json:"conversation_id"`
-	StopHookActive bool           `json:"stop_hook_active"`
-	LoopCount      int            `json:"loop_count"` // Cursor stop hook loop counter!
-	Agent          string         `json:"-"`          // Populated from CLI `--agent` flag
-	HeadSHA        string         `json:"-"`          // Populated from zero-fork OpenFast so PreToolUse avoids duplicate git rev-parse!
-}
-
-// Decision is the sub-20ms deterministic outcome of a hook invocation.
-// Returns RuleIDs cleanly so Layer 8 cmd/loup can record telemetry without hooks importing analytics!
-type Decision struct {
-	Blocked           bool
-	LoopBroken        bool     // True when 3-strike loop breaker triggered (logged to runs.jsonl!)
-	LoopCount         int      // Consecutive repeat count for this session/target/rule
-	Message           string   // Emitted to stderr (or agent-native JSON for Cursor) when Blocked == true
-	StdoutJSON        string   // Optional structured JSON for stdout on exit 0 (updatedInput / additionalContext)
-	AdditionalContext string   // Raw non-blocking JIT/post context text for agent-native dialect formatting
-	TokensInjectedEst int      // Estimated tokens injected into agent context (for Net-Token Balance Sheet)
-	RuleIDs           []string // Triggered blocker rule IDs for telemetry
-}
-
 // PreEditDesignCapsuleFunc is Seam S3 for Spec 12: returns a once-per-session Design System Capsule
 // (<=880 chars) strictly on UI files in repos with semantic design tokens; nil until Spec 12 wires it.
 var PreEditDesignCapsuleFunc func(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, relPath string) string
-
-// FormatAgentOutput converts a Decision into the exact exit code, stdout, and stderr expected by each agent.
-// - Cursor `stop` block: exit 0 + `{"followup_message": "..."}` (so Cursor actually re-prompts the agent!).
-// - Cursor `pre` block: exit 0 + `{"permission": "deny", "user_message": "...", "agent_message": "..."}`.
-// - Cursor `pre` allow with JIT: exit 0 + `{"permission": "allow", "additional_context": "..."}`.
-// - Claude / Codex / OpenCode: exit 2 + stderr on block; exit 0 + StdoutJSON on allow.
-func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout string, stderr string) {
-	if strings.EqualFold(strings.TrimSpace(agent), "cursor") {
-		switch strings.ToLower(strings.TrimSpace(phase)) {
-		case "stop":
-			if dec.Blocked {
-				raw, _ := json.Marshal(map[string]any{
-					"followup_message": dec.Message,
-				})
-				return model.ExitOK, string(raw), ""
-			}
-			return model.ExitOK, "", ""
-		case "pre":
-			if dec.Blocked {
-				raw, _ := json.Marshal(map[string]any{
-					"permission":    "deny",
-					"user_message":  "Blocked by Loup guardrail",
-					"agent_message": dec.Message,
-				})
-				return model.ExitOK, string(raw), ""
-			}
-			if dec.StdoutJSON != "" {
-				return model.ExitOK, dec.StdoutJSON, ""
-			}
-			if dec.AdditionalContext != "" {
-				raw, _ := json.Marshal(map[string]any{
-					"permission":         "allow",
-					"additional_context": dec.AdditionalContext,
-				})
-				return model.ExitOK, string(raw), ""
-			}
-			// Never emit a blind `{"permission":"allow"}` passthrough on Cursor shell hooks
-			// (let Cursor's own user-approval policy govern when Loup neither blocks nor rewrites!).
-			return model.ExitOK, "{}", ""
-		case "post":
-			if dec.Blocked {
-				return ExitHookBlock, "", dec.Message
-			}
-			if dec.AdditionalContext != "" {
-				raw, _ := json.Marshal(map[string]any{
-					"additional_context": dec.AdditionalContext,
-				})
-				return model.ExitOK, string(raw), ""
-			}
-			return model.ExitOK, "", ""
-		}
-	}
-	if dec.Blocked {
-		return ExitHookBlock, "", dec.Message
-	}
-	if dec.StdoutJSON != "" {
-		return model.ExitOK, dec.StdoutJSON, ""
-	}
-	if dec.Message != "" {
-		return model.ExitOK, "", dec.Message
-	}
-	return model.ExitOK, "", ""
-}
 
 var (
 	pkgInstallPatterns = []struct {
@@ -131,115 +34,6 @@ var (
 		{"go", regexp.MustCompile(`\bgo\s+get\s+([^\n|;&]+)`)},
 	}
 )
-
-// ParseEvent decodes hook stdin JSON defensively (empty/invalid stdin returns zero Event instead of crashing).
-func ParseEvent(raw []byte) Event {
-	var ev Event
-	if len(raw) == 0 {
-		return ev
-	}
-	_ = json.Unmarshal(raw, &ev)
-	return ev
-}
-
-// IsPatchTool reports whether this hook invocation is a Codex/OpenCode unified patch tool (`apply_patch`).
-func (e Event) IsPatchTool() bool {
-	tn := strings.ToLower(strings.TrimSpace(e.ToolName))
-	return tn == "apply_patch" || tn == "patch"
-}
-
-// isReadOnlyTool reports whether the tool is strictly read-only (must NEVER trigger edit guards, JIT markers, or PostToolUse).
-func isReadOnlyTool(toolName string) bool {
-	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "read", "read_file", "view_file", "glob", "grep", "ripgrep", "rg", "ls", "list", "list_dir", "find", "search", "webfetch", "websearch":
-		return true
-	}
-	return false
-}
-
-// ExtractCommand returns the shell command from either Claude/Codex `tool_input.command` or top-level `command`.
-// Returns empty string for `apply_patch` so patch diff payloads inside `tool_input.command` are never treated as shell commands!
-func (e Event) ExtractCommand() string {
-	if e.IsPatchTool() {
-		return ""
-	}
-	if e.Command != "" {
-		return e.Command
-	}
-	for _, k := range []string{"command", "cmd"} {
-		if v, ok := e.ToolInput[k].(string); ok && v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-// ExtractFilePath returns the first target file path from `file_path`, `tool_input`, or Codex `apply_patch`.
-func (e Event) ExtractFilePath() string {
-	paths := e.ExtractFilePaths()
-	if len(paths) > 0 {
-		return paths[0]
-	}
-	return ""
-}
-
-// ExtractFilePaths returns all target file paths for single-file edit tools AND multi-file Codex `apply_patch` payloads!
-func (e Event) ExtractFilePaths() []string {
-	if e.IsPatchTool() {
-		var rawPatch string
-		for _, k := range []string{"patch", "patchText", "input", "command", "diff"} {
-			if v, ok := e.ToolInput[k].(string); ok && v != "" {
-				rawPatch = v
-				break
-			}
-		}
-		if rawPatch == "" {
-			rawPatch = e.Command
-		}
-		if paths := parseApplyPatchPaths(rawPatch); len(paths) > 0 {
-			return paths
-		}
-	}
-	if e.FilePath != "" {
-		return []string{e.FilePath}
-	}
-	for _, k := range []string{"file_path", "path", "filePath", "target_file"} {
-		if v, ok := e.ToolInput[k].(string); ok && v != "" {
-			return []string{v}
-		}
-	}
-	return nil
-}
-
-// parseApplyPatchPaths extracts all file paths touched by a Codex `apply_patch` payload
-// (`*** Update File:`, `*** Add File:`, `*** Delete File:`, `*** Move to:`).
-func parseApplyPatchPaths(raw string) []string {
-	if raw == "" {
-		return nil
-	}
-	prefixes := []string{
-		"*** Update File:",
-		"*** Add File:",
-		"*** Delete File:",
-		"*** Move to:",
-	}
-	seen := make(map[string]bool)
-	var out []string
-	for line := range strings.SplitSeq(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		for _, pref := range prefixes {
-			if strings.HasPrefix(trimmed, pref) {
-				p := strings.TrimSpace(strings.TrimPrefix(trimmed, pref))
-				if p != "" && !seen[p] {
-					seen[p] = true
-					out = append(out, p)
-				}
-				break
-			}
-		}
-	}
-	return out
-}
 
 // PackageProber checks whether a package returns HTTP 404 (possible slopsquatting).
 // Injected as a callback so internal/hooks stays cleanly decoupled from net/http!
@@ -656,7 +450,10 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 		return Decision{}
 	}
 	customRules := loadHeadRules(ctx, repo)
-	headSHA, _ := repo.HeadSHA(ctx)
+	headSHA := ev.HeadSHA
+	if headSHA == "" {
+		headSHA, _ = repo.HeadSHA(ctx)
+	}
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:     "HEAD",
 		CurrentSHA:  headSHA,
@@ -681,7 +478,11 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 		}
 		ruleIDs = append(ruleIDs, f.RuleID)
 		if len(lines) < 6 {
-			lines = append(lines, fmt.Sprintf("  [BLOCKER] %s %s:%d — %s", f.RuleID, f.File, f.Line, f.Message))
+			entry := fmt.Sprintf("  [BLOCKER] %s %s:%d — %s", f.RuleID, f.File, f.Line, f.Message)
+			if f.FixHint != "" {
+				entry += " (fix: " + f.FixHint + ")"
+			}
+			lines = append(lines, entry)
 		}
 	}
 	stopDec := Decision{

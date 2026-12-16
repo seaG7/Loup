@@ -388,9 +388,10 @@ func isLoupInitSetupFile(l string, isNewSetup bool) bool {
 	switch l {
 	case "readme.md", ".gitattributes", ".loup/.manifest.json", ".loup/tuning-state.toml", ".loup/memory.md", ".loup/memory.jsonl":
 		return true
-	case "agents.md", "claude.md",
+	case "agents.md", "claude.md", "gemini.md",
 		".claude/settings.json", ".codex/hooks.json", ".cursor/hooks.json",
 		".opencode/plugins/loup-hook.js",
+		".gemini/settings.json", ".agents/hooks.json", ".windsurf/hooks.json", ".grok/hooks/loup.json",
 		".claude/skills/loup/skill.md", ".agents/skills/loup/skill.md", ".cursor/rules/loup.mdc",
 		".mcp.json", ".cursor/mcp.json", "opencode.json", ".codex/config.toml":
 		return isNewSetup
@@ -436,7 +437,12 @@ func isAIInstructionFile(l string) bool {
 		strings.HasPrefix(l, ".claude/skills/") ||
 		strings.HasPrefix(l, ".claude/commands/") ||
 		strings.HasPrefix(l, ".agents/skills/") ||
+		strings.HasPrefix(l, ".agents/rules/") ||
+		l == ".agents/hooks.json" ||
 		strings.HasPrefix(l, ".codex/") ||
+		strings.HasPrefix(l, ".gemini/") ||
+		strings.HasPrefix(l, ".windsurf/") ||
+		strings.HasPrefix(l, ".grok/") ||
 		strings.HasPrefix(l, ".github/instructions/") ||
 		l == ".github/copilot-instructions.md"
 }
@@ -452,6 +458,10 @@ func isPolicyFile(p string) bool {
 		l == ".loup/baseline.json" ||
 		l == ".loup/filters.toml" ||
 		l == ".claude/settings.local.json" ||
+		l == ".gemini/settings.json" ||
+		l == ".agents/hooks.json" ||
+		l == ".windsurf/hooks.json" ||
+		l == ".grok/hooks/loup.json" ||
 		strings.HasPrefix(l, ".loup/rules/") ||
 		strings.HasPrefix(l, ".loup/sg-rules/") ||
 		strings.HasPrefix(l, ".loup/languages/") ||

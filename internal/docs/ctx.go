@@ -341,53 +341,64 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 		renderBranchHandoff(&b, handoffCap, opts.BranchHandoff)
 	}
 
-	// 4. Blast Radius, Paired Tests, & Hotspots (<=20% budget, respecting file floor).
-	blastCap := min(b.Len()+max(budgetChars*20/100, 260), preFileCeiling)
-	if len(focusPaths) > 0 {
-		if g != nil && b.Len() < blastCap-60 {
-			if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0]); clusLine != "" {
-				b.WriteString(clusLine)
-			}
-		}
-		if g != nil && b.Len() < blastCap-60 {
-			br := g.RankedBlastRadius(focusPaths, 1)
-			if len(br) > 0 {
-				if len(br) > 12 {
-					br = append(br[:12], fmt.Sprintf("+%d more", len(br)-12))
-				}
-				fmt.Fprintf(&b, "[Direct Dependents (1-hop)] %s\n", strings.Join(br, ", "))
-			}
-		}
-		if !anyTargetIsTest && b.Len() < blastCap-60 {
-			paired := graph.FindPairedTests(g, files, workingFiles, focusPaths)
-			if len(paired) > 0 {
-				topForCmd := paired
-				if len(topForCmd) > 10 {
-					topForCmd = topForCmd[:10]
-				}
-				testCmds := graph.InferTestCommands(repoRoot, topForCmd)
-				shown := paired
-				if len(shown) > 10 {
-					shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
-				}
-				fmt.Fprintf(&b, "[Paired Tests] %s\n", strings.Join(shown, ", "))
-				if len(testCmds) > 0 && b.Len() < blastCap-40 {
-					fmt.Fprintf(&b, "[Run Tests] %s\n", strings.Join(testCmds, " ; "))
+	renderBlastAndHelpers := func(blastLimit, helpersLimit int) {
+		if len(focusPaths) > 0 {
+			if g != nil && b.Len() < blastLimit-60 {
+				if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0]); clusLine != "" {
+					b.WriteString(clusLine)
 				}
 			}
+			if g != nil && b.Len() < blastLimit-60 {
+				br := g.RankedBlastRadius(focusPaths, 1)
+				if len(br) > 0 {
+					if len(br) > 12 {
+						br = append(br[:12], fmt.Sprintf("+%d more", len(br)-12))
+					}
+					fmt.Fprintf(&b, "[Direct Dependents (1-hop)] %s\n", strings.Join(br, ", "))
+				}
+			}
+			if !anyTargetIsTest && b.Len() < blastLimit-60 {
+				paired := graph.FindPairedTests(g, files, workingFiles, focusPaths)
+				if len(paired) > 0 {
+					topForCmd := paired
+					if len(topForCmd) > 10 {
+						topForCmd = topForCmd[:10]
+					}
+					testCmds := graph.InferTestCommands(repoRoot, topForCmd)
+					shown := paired
+					if len(shown) > 10 {
+						shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
+					}
+					fmt.Fprintf(&b, "[Paired Tests] %s\n", strings.Join(shown, ", "))
+					if len(testCmds) > 0 && b.Len() < blastLimit-40 {
+						fmt.Fprintf(&b, "[Run Tests] %s\n", strings.Join(testCmds, " ; "))
+					}
+				}
+			}
 		}
+		renderHotspotsSection(&b, blastLimit, opts.Hotspots)
+		renderReusableHelpers(&b, helpersLimit, files, focusFiles, focusPaths, queryText)
 	}
-	renderHotspotsSection(&b, blastCap, opts.Hotspots)
 
-	// 5. BM25-Ranked Reusable Domain Helpers (<=15% budget, respecting file floor).
-	helpersCap := min(b.Len()+max(budgetChars*15/100, 220), preFileCeiling)
-	renderReusableHelpers(&b, helpersCap, files, focusFiles, focusPaths, queryText)
+	// Tight-budget mode (<=1000 tok, e.g. `--task` 800-tok brief): prioritize target `[File]` skeletons
+	// BEFORE `[Subsystem Cluster]` & `[Reusable Helpers]` so exact signatures/lines are never crowded out!
+	tightFileFirst := budgetTokens <= 1000 && len(matchedFiles) > 0
+	if !tightFileFirst {
+		// 4. Blast Radius, Paired Tests, & Hotspots (<=20% budget, respecting file floor).
+		blastCap := min(b.Len()+max(budgetChars*20/100, 260), preFileCeiling)
+		// 5. BM25-Ranked Reusable Domain Helpers (<=15% budget, respecting file floor).
+		helpersCap := min(blastCap+max(budgetChars*15/100, 220), preFileCeiling)
+		renderBlastAndHelpers(blastCap, helpersCap)
+	}
 
 	// 6. File Contracts (uses ALL remaining budget minus compact tail reserve for imports & doc pointers!).
 	var shownPaths []string
 	if len(matchedFiles) > 0 {
 		tailReserve := 180
-		if g == nil && len(remainingNotes) == 0 && len(sections) == 0 {
+		if tightFileFirst {
+			tailReserve = max(240, budgetChars*22/100)
+		}
+		if g == nil && len(remainingNotes) == 0 && len(sections) == 0 && !tightFileFirst {
 			tailReserve = 0
 		}
 		filesCharCap := max(b.Len()+minFileChars, budgetChars-tailReserve)
@@ -441,6 +452,11 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 				fmt.Fprintf(&b, "[Outgoing Imports] %s\n", strings.Join(outDeps, ", "))
 			}
 		}
+	}
+	if tightFileFirst && b.Len() < budgetChars-100 {
+		blastCap := min(b.Len()+max(budgetChars*20/100, 220), budgetChars-80)
+		helpersCap := min(budgetChars-80, blastCap+180)
+		renderBlastAndHelpers(blastCap, helpersCap)
 	}
 
 	// 8. Remaining un-inlined KB Note pointers & Doc Sections

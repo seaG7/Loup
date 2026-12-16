@@ -338,11 +338,11 @@ description: On-demand architecture contracts, blast radius, structural AST sear
 	}
 	return `---
 name: loup
-description: On-demand architecture contracts, blast radius, structural AST search, paired test selection, and commit integrity checks.
+description: On-demand architecture contracts, surgical symbol reads, blast radius, paired test selection, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
-- **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): run ` + "`loup ctx --task \"<goal>\"`" + `, ` + "`loup search --ast \"<pattern>\"`" + `, or ` + "`loup changed --tests`" + `.
+- **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): run ` + "`loup ctx --task \"<goal>\"`" + `, surgical ` + "`loup ctx <file#Symbol>`" + ` (` + "`--refs`" + `/` + "`--trace`" + `), or ` + "`loup search --ast \"<pattern>\"`" + `.
 - **Run impacted tests cleanly:** run ` + "`loup test`" + ` or wrap commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
 - **Before finishing:** run ` + "`loup check --format agent`" + ` to confirm 0 integrity blockers.
 - **Record durable invariants:** ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
@@ -361,10 +361,10 @@ alwaysApply: false
 `
 	}
 	return `---
-description: Use Loup CLI on demand for cross-file refactors, blast radius, paired test selection, and commit integrity checks.
+description: Use Loup CLI on demand for cross-file refactors, surgical symbol reads, paired test selection, and commit integrity checks.
 alwaysApply: false
 ---
-- When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup search --ast \"<pat>\"`" + `.
+- When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <file#Symbol>`" + ` (` + "`--refs`" + `/` + "`--trace`" + `).
 - Run impacted tests cleanly: ` + "`loup test`" + ` or ` + "`loup wrap -- <cmd>`" + `.
 - Before finishing: ` + "`loup check --format agent`" + `; record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + `.
 `

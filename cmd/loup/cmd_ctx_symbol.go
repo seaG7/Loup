@@ -1,0 +1,347 @@
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/seaG7/Loup/internal/analytics"
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
+)
+
+var lineRangeAnchorRe = regexp.MustCompile(`^(?:[Ll]\d+(?:-[Ll]?\d+)?|\d+(?:-\d+)?)$`)
+
+type symbolTarget struct {
+	RelFile string
+	SymName string
+}
+
+// parseSymbolTarget parses `<file>#<Symbol>` (or `#<Symbol>`) using LastIndexByte('#'),
+// rejects `#L10-L20` line-range anchors (P1-1), normalizes slashes, and confines `file` inside repoRoot.
+func parseSymbolTarget(repoRoot, raw string) (symbolTarget, bool) {
+	trimmed := strings.TrimSpace(raw)
+	idx := strings.LastIndexByte(trimmed, '#')
+	if idx < 0 {
+		return symbolTarget{}, false
+	}
+	filePart := strings.TrimSpace(trimmed[:idx])
+	symPart := strings.TrimSpace(trimmed[idx+1:])
+	if symPart == "" || lineRangeAnchorRe.MatchString(symPart) {
+		return symbolTarget{}, false
+	}
+	relFile := ""
+	if filePart != "" {
+		norm := strings.ReplaceAll(filePart, `\`, "/")
+		relFile = gitrepo.ToRepoRel(repoRoot, norm)
+		if relFile == "" {
+			// Also allow plain relative paths without leading ./
+			relFile = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(norm)), "./")
+			if strings.HasPrefix(relFile, "/") || strings.HasPrefix(relFile, "../") || relFile == ".." {
+				return symbolTarget{}, false
+			}
+		}
+	}
+	return symbolTarget{RelFile: relFile, SymName: symPart}, true
+}
+
+func allTargetsAreSymbols(repoRoot string, args []string) ([]symbolTarget, bool) {
+	if len(args) == 0 {
+		return nil, false
+	}
+	out := make([]symbolTarget, 0, len(args))
+	for _, a := range args {
+		st, ok := parseSymbolTarget(repoRoot, a)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, st)
+	}
+	return out, true
+}
+
+// renderSymbolReadBatch reads 1..6 symbols surgically via os.OpenRoot (symlink-safe!) with compact
+// 1-line imports summary and paginated AST bodies. Lists all ambiguous matches instead of guessing (P1-1).
+func renderSymbolReadBatch(
+	repoRoot string,
+	files []*astcore.FileFacts,
+	targets []symbolTarget,
+	offsetLine, maxLines int,
+	includeImports bool,
+	isMCP bool,
+) (rendered string, rawBytes int, totalOutLines int, err error) {
+	if len(targets) == 0 {
+		return "", 0, 0, fmt.Errorf("at least one file#Symbol target is required")
+	}
+	if len(targets) > 6 {
+		targets = targets[:6]
+	}
+	if maxLines <= 0 {
+		maxLines = 250
+	}
+	maxLines = min(maxLines, 250)
+
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	defer root.Close()
+
+	type symMatch struct {
+		file *astcore.FileFacts
+		sym  *astcore.SymbolDecl
+	}
+	rawCache := make(map[string][]byte)
+	linesCache := make(map[string][]string)
+	var b strings.Builder
+
+	for ti, t := range targets {
+		if ti > 0 {
+			b.WriteByte('\n')
+		}
+		var matches []symMatch
+		for _, f := range files {
+			if f == nil || (t.RelFile != "" && f.Path != t.RelFile) {
+				continue
+			}
+			for i := range f.Symbols {
+				s := &f.Symbols[i]
+				qual := s.Name
+				if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+					qual = s.ParentSym + "." + s.Name
+				}
+				if s.Name == t.SymName || qual == t.SymName || strings.HasSuffix(qual, "."+t.SymName) {
+					matches = append(matches, symMatch{file: f, sym: s})
+				}
+			}
+		}
+		if len(matches) == 0 {
+			if t.RelFile != "" {
+				fmt.Fprintf(&b, "Symbol %q not found in %s.\n", t.SymName, t.RelFile)
+			} else {
+				fmt.Fprintf(&b, "Symbol %q not found.\n", t.SymName)
+			}
+			continue
+		}
+		// P1-1: Disambiguate whenever >1 symbol matches (even inside the same file, e.g. overloaded methods/structs!).
+		if len(matches) > 1 {
+			exact := make([]symMatch, 0, len(matches))
+			for _, m := range matches {
+				qual := m.sym.Name
+				if m.sym.ParentSym != "" && !strings.Contains(m.sym.Name, ".") {
+					qual = m.sym.ParentSym + "." + m.sym.Name
+				}
+				if qual == t.SymName || (t.RelFile != "" && m.sym.Name == t.SymName && m.sym.ParentSym == "") {
+					exact = append(exact, m)
+				}
+			}
+			if len(exact) == 1 {
+				matches = exact
+			} else {
+				fmt.Fprintf(&b, "Multiple symbols match %q (%d matches); qualify as <file>#<Parent.Method>:\n", t.SymName, len(matches))
+				for _, m := range matches[:min(15, len(matches))] {
+					qual := m.sym.Name
+					if m.sym.ParentSym != "" && !strings.Contains(m.sym.Name, ".") {
+						qual = m.sym.ParentSym + "." + m.sym.Name
+					}
+					fmt.Fprintf(&b, "- %s#%s (L%d-L%d, %s): %s\n", m.file.Path, qual, m.sym.StartLine, m.sym.EndLine, m.sym.Kind, cmp.Or(m.sym.Signature, qual))
+				}
+				continue
+			}
+		}
+
+		targetFile := matches[0].file
+		targetSym := matches[0].sym
+		lines, cached := linesCache[targetFile.Path]
+		if !cached {
+			raw, rErr := root.ReadFile(targetFile.Path)
+			if rErr != nil {
+				return "", 0, 0, rErr
+			}
+			rawCache[targetFile.Path] = raw
+			rawBytes += len(raw)
+			lines = strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			linesCache[targetFile.Path] = lines
+		}
+
+		symStart := max(1, targetSym.StartLine)
+		symEnd := min(len(lines), max(symStart, targetSym.EndLine))
+		sl := symStart
+		if offsetLine > sl {
+			sl = min(offsetLine, symEnd)
+		}
+		el := min(symEnd, sl+maxLines-1)
+		fmt.Fprintf(&b, "=== %s#%s (L%d-L%d of L%d-L%d) ===\n", targetFile.Path, targetSym.Name, sl, el, symStart, symEnd)
+		if includeImports && len(targetFile.Imports) > 0 {
+			imps := make([]string, 0, min(len(targetFile.Imports), 10))
+			seenImp := make(map[string]bool)
+			for _, imp := range targetFile.Imports {
+				if imp.Target != "" && !seenImp[imp.Target] {
+					seenImp[imp.Target] = true
+					imps = append(imps, imp.Target)
+					if len(imps) >= 10 {
+						break
+					}
+				}
+			}
+			if len(imps) > 0 {
+				more := ""
+				if len(targetFile.Imports) > len(imps) {
+					more = fmt.Sprintf(" (+%d)", len(targetFile.Imports)-len(imps))
+				}
+				fmt.Fprintf(&b, "Imports: %s%s\n", strings.Join(imps, ", "), more)
+			}
+		}
+		for ln := sl; ln <= el; ln++ {
+			fmt.Fprintf(&b, "%4d | %s\n", ln, lines[ln-1])
+		}
+		totalOutLines += el - sl + 1
+		if el < symEnd {
+			if isMCP {
+				fmt.Fprintf(&b, "... (%d more lines; call loup_symbol(mode=\"read\", file=%q, name=%q, offset_line=%d) to continue)\n",
+					symEnd-el, targetFile.Path, targetSym.Name, el+1)
+			} else {
+				fmt.Fprintf(&b, "... (%d more lines; run `loup ctx %s#%s --offset %d` to continue)\n",
+					symEnd-el, targetFile.Path, targetSym.Name, el+1)
+			}
+		}
+	}
+	return b.String(), rawBytes, totalOutLines, nil
+}
+
+// renderSymbolRefs lists symbol-resolved 1-hop callers & references across the CSR graph.
+func renderSymbolRefs(g *graph.Graph, files []*astcore.FileFacts, filesByPath map[string]*astcore.FileFacts, relFile, symName string) string {
+	type refTarget struct {
+		file string
+		sym  string
+	}
+	var targets []refTarget
+	if relFile != "" {
+		matchedCanonical := false
+		if ff := filesByPath[relFile]; ff != nil {
+			for _, s := range ff.Symbols {
+				if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
+					targets = append(targets, refTarget{file: relFile, sym: s.Name})
+					matchedCanonical = true
+				}
+			}
+		}
+		if !matchedCanonical {
+			targets = append(targets, refTarget{file: relFile, sym: symName})
+		}
+	} else {
+		for _, f := range files {
+			if f == nil {
+				continue
+			}
+			for _, s := range f.Symbols {
+				if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
+					targets = append(targets, refTarget{file: f.Path, sym: s.Name})
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return fmt.Sprintf("No symbol %q found.\n", symName)
+	}
+	var b strings.Builder
+	total := 0
+	for _, mt := range targets[:min(5, len(targets))] {
+		callers := g.CallersOfSymbol(mt.file, mt.sym)
+		fmt.Fprintf(&b, "=== REFS TO %s#%s (%d caller(s)) ===\n", mt.file, mt.sym, len(callers))
+		for _, c := range callers[:min(25, len(callers))] {
+			enc := ""
+			if c.CallerSym != "" {
+				enc = " in " + c.CallerSym
+			}
+			fmt.Fprintf(&b, "- %s:%d%s [%s, conf=%s]\n", c.CallerFile, c.Line, enc, c.Kind, c.Confidence.Label())
+			total++
+		}
+	}
+	if total == 0 {
+		b.WriteString("(0 resolved callers)\n")
+	}
+	return b.String()
+}
+
+// renderSymbolTrace traces outgoing call chains from a symbol up to `depth` hops.
+func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symName string, depth int) string {
+	startFile := relFile
+	startSym := strings.TrimSpace(symName)
+	if startFile == "" {
+		for _, f := range files {
+			if f == nil {
+				continue
+			}
+			for _, s := range f.Symbols {
+				if s.Name == startSym {
+					startFile = f.Path
+					break
+				}
+			}
+			if startFile != "" {
+				break
+			}
+		}
+	}
+	depth = min(max(cmp.Or(depth, 4), 1), 6)
+	edges := g.TraceSymbolFlow(startFile, startSym, depth)
+	if len(edges) == 0 {
+		return fmt.Sprintf("No outgoing call chain resolved from %s#%s.\n", startFile, startSym)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== CALL TRACE: %s#%s (depth <= %d) ===\n", startFile, startSym, depth)
+	for _, e := range edges {
+		fmt.Fprintf(&b, "  [d=%d] %s#%s -> %s#%s (%s)\n", e.Depth, e.FromFile, e.FromSym, e.ToFile, e.ToSym, e.Confidence.Label())
+	}
+	return b.String()
+}
+
+func recordSymbolReadSavings(runsDir, headSHA, source, cmdClass string, rawBytes int, rendered string, outLines int) {
+	if runsDir == "" || rawBytes <= len(rendered) {
+		return
+	}
+	saved := (rawBytes - len(rendered)) / 4
+	if saved <= 0 {
+		return
+	}
+	rawLines := max(outLines, rawBytes/40)
+	_ = analytics.AppendRunEvent(runsDir, model.CommitRunEvent{
+		Timestamp:      time.Now().UTC(),
+		CommitSHA:      headSHA,
+		Source:         source,
+		CmdClass:       cmdClass,
+		Passed:         true,
+		DigestRawLines: rawLines,
+		DigestOutLines: max(1, outLines),
+		TokensSavedEst: saved,
+	})
+}
+
+func buildFilesByPathMap(files []*astcore.FileFacts) map[string]*astcore.FileFacts {
+	out := make(map[string]*astcore.FileFacts, len(files))
+	for _, f := range files {
+		if f != nil {
+			out[f.Path] = f
+		}
+	}
+	return out
+}
+
+func sortSymbolMatchesByFile(files []*astcore.FileFacts) []*astcore.FileFacts {
+	cp := slices.Clone(files)
+	slices.SortFunc(cp, func(a, b *astcore.FileFacts) int {
+		if a == nil || b == nil {
+			return 0
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	return cp
+}

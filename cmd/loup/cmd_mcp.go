@@ -240,11 +240,27 @@ func runMCPServerWithFlags(ctx context.Context, in io.Reader, out io.Writer, all
 }
 
 func (c *mcpSessionCache) getSnapshot(ctx context.Context) (*mcpSnapshot, error) {
-	repo, cfg, err := openRepoAndConfig(ctx)
+	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, err
 	}
-	headSHA, _ := repo.HeadSHA(ctx)
+	// Spec 15B P0-4: Pure-Go OpenFast eliminates 2 git subprocess forks (`rev-parse --show-toplevel` + `HeadSHA`)
+	// on every warm MCP call while STILL calling DirtyAndUntrackedPaths so working-tree edits are never stale!
+	repo, headSHA, err := gitrepo.OpenFast(ctx, cwd)
+	if err != nil {
+		repo, err = gitrepo.Open(ctx, cwd)
+		if err != nil {
+			return nil, err
+		}
+		headSHA, _ = repo.HeadSHA(ctx)
+	}
+	cfg, err := config.Load(repo.TopLevel)
+	if err != nil {
+		return nil, err
+	}
+	if os.Getenv("CI") == "" {
+		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+	}
 	dirtyMap, dirtyErr := repo.DirtyAndUntrackedPaths(ctx)
 	dirtySig, curStats := buildDirtyStatSigWithMap(repo.TopLevel, dirtyMap)
 
@@ -679,83 +695,4 @@ func truncateUTF8Safe(s string, maxBytes int) string {
 		i--
 	}
 	return s[:i]
-}
-
-var mcpHandoffMu sync.Mutex
-
-// appendBoundedSessionHandoff serializes ephemeral handoff writes and bounds session-state.jsonl to the last 50 entries.
-func appendBoundedSessionHandoff(cacheDir, branch, note string) error {
-	mcpHandoffMu.Lock()
-	defer mcpHandoffMu.Unlock()
-
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return err
-	}
-	statePath := filepath.Join(cacheDir, "session-state.jsonl")
-	var lines []string
-	if raw, err := os.ReadFile(statePath); err == nil {
-		for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-			if t := strings.TrimSpace(line); t != "" {
-				lines = append(lines, t)
-			}
-		}
-	}
-	entry, err := json.Marshal(map[string]string{
-		"ts":     time.Now().UTC().Format(time.RFC3339),
-		"branch": branch,
-		"kind":   "handoff",
-		"text":   note,
-	})
-	if err != nil {
-		return err
-	}
-	lines = append(lines, string(entry))
-	const maxHandoffEntries = 50
-	if len(lines) > maxHandoffEntries {
-		lines = lines[len(lines)-maxHandoffEntries:]
-	}
-	payload := strings.Join(lines, "\n") + "\n"
-	tmpPath := fmt.Sprintf("%s.tmp.%d", statePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, []byte(payload), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, statePath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
-}
-
-// readBoundedSessionHandoff reads the latest `limit` ephemeral handoff notes from `<cacheDir>/session-state.jsonl`
-// matching `branch` (or entries without a branch stamp for backwards compatibility).
-func readBoundedSessionHandoff(cacheDir, branch string, limit int) []string {
-	if cacheDir == "" || limit <= 0 {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(cacheDir, "session-state.jsonl"))
-	if err != nil || len(raw) == 0 {
-		return nil
-	}
-	var all []string
-	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" {
-			continue
-		}
-		var rec struct {
-			Branch string `json:"branch"`
-			Text   string `json:"text"`
-		}
-		if json.Unmarshal([]byte(t), &rec) != nil || strings.TrimSpace(rec.Text) == "" {
-			continue
-		}
-		if branch != "" && rec.Branch != "" && rec.Branch != branch {
-			continue
-		}
-		all = append(all, rec.Text)
-	}
-	if len(all) > limit {
-		all = all[len(all)-limit:]
-	}
-	return all
 }

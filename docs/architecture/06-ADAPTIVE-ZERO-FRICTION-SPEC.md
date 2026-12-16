@@ -184,13 +184,13 @@ Tiers: `0–34 = "low"`, `35–64 = "medium"`, `65–84 = "high"`, `85–100 = "
   - `AGENTS.md` / `CLAUDE.md` 2-line pointer points to **CLI commands** (`loup ctx <file|symbol|domain>` / `loup ctx --diff`), NEVER `.git/` paths!
   - `loup docs check` in `ephemeral` mode runs `loup docs audit` staleness check cleanly (never fails CI for missing committed generated files).
 - **Existing-Repo Migration Safety:**
-  - When `docs.output_mode == ""` in an existing `loup.toml` AND `.loup/context/REPO_MAP.md` or `<view.output_dir>/ARCHITECTURE.md` already exists on disk -> auto-resolves to `"committed"` (with churn-proofing!) + 1-line migration hint so tracked docs never rot silently.
+  - When `docs.output_mode == ""` in an existing `loup.toml` AND committed `REPO_MAP.md` or `<view.output_dir>/ARCHITECTURE.md` already exists on disk -> auto-resolves to `"committed"` (with churn-proofing!) + 1-line migration hint so tracked docs never rot silently.
 - **`committed` (opt-in / migrated repos) — Churn-Proofed:**
   - Strips volatile per-file LOC counts (`(730)`) from `ARCHITECTURE.md` and domain LOC totals.
   - Strips volatile symbol line numbers (`L51`) and rolling 14-day git rework/co-change stats from committed `REPO_MAP.md` and `DATA.md`.
   - **NEVER writes `METRICS.md` into Git** during `loup docs update` (local telemetry stays in `<cacheDir>/docs/METRICS.md` or `loup stats --format markdown`).
   - Caps `DATA.md` (max 150 routes / 100 tables / 100 env vars with `... (+N more)`).
-  - Adds `.loup/context/REPO_MAP.md linguist-generated=true` to `.gitattributes`.
+  - Adds committed `REPO_MAP.md` (`linguist-generated=true`) to `.gitattributes`.
 - **`ci-artifact`:** `loup docs update --out <dir>` writes rich standalone markdown into any CI artifact/Pages folder with 0 commits.
 
 ### 4.2 Startup AI Context Diet (`internal/docs/docs.go`)

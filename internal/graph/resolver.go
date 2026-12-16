@@ -71,11 +71,13 @@ type depResolver struct {
 	byPkgSym        map[langPkgSymKey][]uint32
 	goModules       []goModuleEntry
 	tsBaseURL       string
+	tsSubBaseURLs   map[string]string // per-package tsconfig baseUrl (pkgDir -> resolved base dir)
 	tsPaths         []tsPathRule
 	tsWorkspaces    map[string]tsWorkspacePkg // npm workspace pkg name -> package dir/entry
 	tsWorkspaceKeys []string                  // sorted longest-first for deterministic prefix resolution
 	rustCrates      map[string]string         // crate_name -> src dir (POSIX)
 	pySourceRoots   []string                  // Python import roots from pyproject.toml & __init__.py layout
+	phpPSR4         []phpPSR4Prefix           // composer.json PSR-4 namespace prefixes
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
@@ -112,8 +114,9 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 			}
 			return cmp.Compare(a, b)
 		})
-		r.tsBaseURL, r.tsPaths = readTSConfigPaths(repoRoot, r.tsWorkspaces)
+		r.tsBaseURL, r.tsSubBaseURLs, r.tsPaths = readTSConfigPaths(repoRoot, r.tsWorkspaces)
 		r.rustCrates = discoverRustCrates(repoRoot)
+		r.phpPSR4 = discoverPHPPSR4(repoRoot)
 	}
 	r.pySourceRoots = discoverPythonSourceRoots(repoRoot, byFile)
 	return r
@@ -180,11 +183,13 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 		byPkgSym:        make(map[langPkgSymKey][]uint32, len(r.byPkgSym)+len(overrides)*2),
 		goModules:       r.goModules,
 		tsBaseURL:       r.tsBaseURL,
+		tsSubBaseURLs:   r.tsSubBaseURLs,
 		tsPaths:         r.tsPaths,
 		tsWorkspaces:    r.tsWorkspaces,
 		tsWorkspaceKeys: r.tsWorkspaceKeys,
 		rustCrates:      r.rustCrates,
 		pySourceRoots:   r.pySourceRoots,
+		phpPSR4:         r.phpPSR4,
 	}
 	for k, v := range r.pkgByLang {
 		if fv := filterIDs(v); len(fv) > 0 {
@@ -302,7 +307,7 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 			candidates = append(candidates, trimmed+".cts")
 		}
 		for _, c := range candidates {
-			for _, ext := range []string{"", ".ts", ".tsx", ".js", ".jsx", ".mts", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"} {
+			for _, ext := range []string{"", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".cts", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs", "/index.cjs"} {
 				if id, ok := r.byFile[c+ext]; ok {
 					return []uint32{id}, true
 				}
@@ -335,14 +340,30 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 					return ids, true
 				}
 			}
-			for expKey, expVal := range ws.exports {
-				if pre, suf, hasWild := strings.Cut(expKey, "*"); hasWild {
-					subKey := "./" + sub
-					if strings.HasPrefix(subKey, pre) && strings.HasSuffix(subKey, suf) {
-						mid := strings.TrimSuffix(strings.TrimPrefix(subKey, pre), suf)
-						mapped := strings.Replace(expVal, "*", mid, 1)
-						if ids, found := tryBase(path.Join(ws.dir, mapped)); found {
-							return ids, true
+			// Deterministic sorted wildcard exports iteration (never random Go map order!)
+			if len(ws.exports) > 0 {
+				expKeys := make([]string, 0, len(ws.exports))
+				for k := range ws.exports {
+					if strings.ContainsRune(k, '*') {
+						expKeys = append(expKeys, k)
+					}
+				}
+				slices.SortFunc(expKeys, func(a, b string) int {
+					if c := cmp.Compare(len(b), len(a)); c != 0 {
+						return c
+					}
+					return cmp.Compare(a, b)
+				})
+				for _, expKey := range expKeys {
+					expVal := ws.exports[expKey]
+					if pre, suf, hasWild := strings.Cut(expKey, "*"); hasWild {
+						subKey := "./" + sub
+						if strings.HasPrefix(subKey, pre) && strings.HasSuffix(subKey, suf) {
+							mid := strings.TrimSuffix(strings.TrimPrefix(subKey, pre), suf)
+							mapped := strings.Replace(expVal, "*", mid, 1)
+							if ids, found := tryBase(path.Join(ws.dir, mapped)); found {
+								return ids, true
+							}
 						}
 					}
 				}
@@ -383,6 +404,21 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 				cand = path.Join(r.tsBaseURL, cand)
 			}
 			if ids, found := tryBase(cand); found {
+				return ids, true
+			}
+		}
+	}
+	if len(r.tsSubBaseURLs) > 0 {
+		bestScope := ""
+		bestBase := ""
+		for scopeDir, subBase := range r.tsSubBaseURLs {
+			if strings.HasPrefix(fromFile, scopeDir+"/") && len(scopeDir) > len(bestScope) {
+				bestScope = scopeDir
+				bestBase = subBase
+			}
+		}
+		if bestBase != "" {
+			if ids, found := tryBase(path.Join(bestBase, target)); found {
 				return ids, true
 			}
 		}
@@ -529,6 +565,13 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				out = append(out, id)
 				break
 			}
+			// Prefer package `__init__.py` for `from pkg import Sym` instead of linking every unrelated sibling file!
+			if len(importedNames) > 0 {
+				if id, ok := r.byFile[prefix+clean+"/__init__.py"]; ok {
+					out = append(out, id)
+					break
+				}
+			}
 			if ids := pyPkg(prefix + clean); len(ids) > 0 {
 				out = append(out, ids...)
 				break
@@ -561,164 +604,4 @@ func stepUpDir(dir string, levels int) string {
 		return ""
 	}
 	return dir
-}
-
-func (r *depResolver) resolveRust(fromFile, target string) ([]uint32, bool) {
-	clean := target
-	if idx := strings.IndexByte(clean, '{'); idx > 0 {
-		clean = strings.TrimSuffix(strings.TrimSpace(clean[:idx]), "::")
-	}
-	clean = strings.TrimSuffix(clean, "::*")
-	if before, _, ok := strings.Cut(clean, " as "); ok {
-		clean = strings.TrimSpace(before)
-	}
-	segs := strings.Split(clean, "::")
-	if len(segs) == 0 {
-		return nil, false
-	}
-
-	tryRustPaths := func(baseDir string, modSegs []string) ([]uint32, bool) {
-		for n := len(modSegs); n >= 1; n-- {
-			rel := path.Join(append([]string{baseDir}, modSegs[:n]...)...)
-			rel = path.Clean(rel)
-			for _, cand := range []string{rel + ".rs", rel + "/mod.rs", rel + "/lib.rs"} {
-				if id, ok := r.byFile[cand]; ok {
-					return []uint32{id}, true
-				}
-			}
-		}
-		return nil, false
-	}
-
-	switch segs[0] {
-	case "mod":
-		// External Rust `mod foo;` declaration resolves relative to the declaring file's module directory.
-		if len(segs) >= 2 {
-			modName := segs[1]
-			baseDir := path.Dir(fromFile)
-			baseFile := path.Base(fromFile)
-			if baseFile != "lib.rs" && baseFile != "main.rs" && baseFile != "mod.rs" {
-				stem := strings.TrimSuffix(baseFile, ".rs")
-				if ids, ok := tryRustPaths(path.Join(baseDir, stem), []string{modName}); ok {
-					return ids, true
-				}
-			}
-			return tryRustPaths(baseDir, []string{modName})
-		}
-		return nil, false
-	case "crate":
-		srcRoot := findNearestRustSrcDir(fromFile)
-		return tryRustPaths(srcRoot, segs[1:])
-	case "self":
-		return tryRustPaths(path.Dir(fromFile), segs[1:])
-	case "super":
-		// Count chained `super::super::...`:
-		// For `src/billing/charge.rs`, the parent module IS `src/billing` (0 extra dir hops for first `super`);
-		// for `src/billing/mod.rs` (or `lib.rs`/`main.rs`), the parent module is `src` (1 extra dir hop for first `super`)!
-		baseName := path.Base(fromFile)
-		dir := path.Dir(fromFile)
-		superCount := 0
-		for superCount < len(segs) && segs[superCount] == "super" {
-			superCount++
-		}
-		hops := superCount - 1
-		if baseName == "mod.rs" || baseName == "lib.rs" || baseName == "main.rs" {
-			hops = superCount
-		}
-		for range hops {
-			dir = path.Dir(dir)
-		}
-		return tryRustPaths(dir, segs[superCount:])
-	default:
-		if crateSrc, ok := r.rustCrates[segs[0]]; ok {
-			if len(segs) == 1 {
-				if id, ok := r.byFile[path.Join(crateSrc, "lib.rs")]; ok {
-					return []uint32{id}, true
-				}
-			}
-			return tryRustPaths(crateSrc, segs[1:])
-		}
-	}
-	return nil, false
-}
-
-// resolveUniversal resolves imports strictly within the SAME language family using relative paths + Repo Suffix-Trie!
-func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, target string) ([]uint32, model.EdgeConfidence) {
-	fam := langFamily(lang)
-	norm := strings.ReplaceAll(target, `\`, "/")
-	if strings.HasPrefix(norm, "./") || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/") {
-		rel := path.Clean(path.Join(path.Dir(fromFile), norm))
-		if id, ok := r.byFile[rel]; ok {
-			return []uint32{id}, model.ConfAST
-		}
-		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: strings.ToLower(rel)}]; len(ids) > 0 && len(ids) <= 4 {
-			return ids, model.ConfAST
-		}
-	}
-
-	slash := strings.ReplaceAll(norm, "::", "/")
-	if !hasFileExtension(slash) {
-		slash = strings.ReplaceAll(slash, ".", "/")
-	}
-	slash = strings.Trim(strings.ToLower(slash), "/")
-	if slash == "" {
-		return nil, model.ConfAST
-	}
-
-	// Exact (family, pkgDirSuffix, symbolName) match for Java/C#/Kotlin packages of ANY size (>6 files!)
-	parts := strings.Split(slash, "/")
-	if len(parts) >= 2 && !hasFileExtension(slash) {
-		symLow := parts[len(parts)-1]
-		pkgParts := parts[:len(parts)-1]
-		for start := 0; start < len(pkgParts); start++ {
-			dirSuf := strings.Join(pkgParts[start:], "/")
-			if ids := r.byPkgSym[langPkgSymKey{family: fam, dirSuf: dirSuf, sym: symLow}]; len(ids) > 0 && len(ids) <= 4 {
-				return ids, model.ConfAST
-			}
-		}
-	}
-
-	// Only match full or >=2-segment suffixes within the SAME language family!
-	for start := 0; start < len(parts); start++ {
-		sub := strings.Join(parts[start:], "/")
-		if len(parts)-start < 2 && !hasFileExtension(sub) {
-			continue
-		}
-		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 4 {
-			return ids, model.ConfAST
-		}
-		if ids := r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 64 {
-			return ids, model.ConfAST
-		}
-	}
-	if len(parts) >= 3 {
-		parent := strings.Join(parts[:len(parts)-1], "/")
-		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: parent}]; len(ids) > 0 && len(ids) <= 4 {
-			return ids, model.ConfAST
-		}
-	}
-	return nil, model.ConfAST
-}
-
-func hasFileExtension(s string) bool {
-	ext := path.Ext(s)
-	if ext == "" || len(ext) > 6 {
-		return false
-	}
-	switch strings.ToLower(ext) {
-	case ".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".cs", ".java", ".kt", ".py", ".rb", ".php",
-		".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".swift", ".dart", ".ex", ".exs", ".zig", ".lua", ".proto", ".bsl":
-		return true
-	}
-	return false
-}
-
-func findNearestRustSrcDir(relFile string) string {
-	parts := strings.Split(relFile, "/")
-	for i := len(parts) - 1; i >= 0; i-- {
-		if parts[i] == "src" {
-			return strings.Join(parts[:i+1], "/")
-		}
-	}
-	return "src"
 }

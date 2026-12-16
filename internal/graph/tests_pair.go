@@ -154,6 +154,7 @@ func normalizeTestStem(lowerBase string) string {
 // tailored to the repository's language runners (Go, Vitest/Jest, Pytest, Cargo).
 // TestCommand is a structured, shell-free executable test invocation returned by InferTestCommandSpecs.
 type TestCommand struct {
+	Dir              string   `json:"dir,omitempty"` // Repo-relative working directory ("" = repo root) for monorepo sub-packages
 	Bin              string   `json:"bin"`
 	Args             []string `json:"args"`
 	UsesLocalWrapper bool     `json:"uses_local_wrapper,omitempty"`
@@ -172,7 +173,11 @@ func (tc TestCommand) ShellString() string {
 		}
 		parts = append(parts, shellQuote(a))
 	}
-	return strings.Join(parts, " ")
+	cmd := strings.Join(parts, " ")
+	if tc.Dir != "" {
+		return "cd " + shellQuote(tc.Dir) + " && " + cmd
+	}
+	return cmd
 }
 
 // InferTestCommands formats InferTestCommandSpecs as POSIX-quoted shell strings for display/CI outputs.
@@ -251,35 +256,135 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 
 	var cmds []TestCommand
 	if len(goPkgs) > 0 {
-		pkgs := make([]string, 0, len(goPkgs))
+		// Group Go packages by nearest `go.mod` directory when no root `go.work` exists (monorepo Go sub-modules!).
+		hasGoWork := repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "go.work"))
+		byModDir := make(map[string][]string)
 		for p := range goPkgs {
-			pkgs = append(pkgs, p)
+			cleanP := strings.TrimPrefix(p, "./")
+			if cleanP == "." {
+				cleanP = ""
+			}
+			modDir := ""
+			if repoRoot != "" && !hasGoWork {
+				modDir = findNearestManifestDir(repoRoot, cleanP, "go.mod")
+			}
+			relPkg := p
+			if modDir != "" {
+				if cleanP == modDir {
+					relPkg = "."
+				} else if sub, ok := strings.CutPrefix(cleanP, modDir+"/"); ok {
+					relPkg = "./" + sub
+				}
+			}
+			byModDir[modDir] = append(byModDir[modDir], relPkg)
 		}
-		slices.Sort(pkgs)
-		if len(pkgs) > 12 {
-			pkgs = []string{"./..."}
+		modDirs := make([]string, 0, len(byModDir))
+		for md := range byModDir {
+			modDirs = append(modDirs, md)
 		}
-		cmds = append(cmds, TestCommand{Bin: "go", Args: append([]string{"test"}, pkgs...)})
+		slices.Sort(modDirs)
+		for _, md := range modDirs {
+			pkgs := byModDir[md]
+			slices.Sort(pkgs)
+			pkgs = slices.Compact(pkgs)
+			if len(pkgs) > 12 {
+				pkgs = []string{"./..."}
+			}
+			cmds = append(cmds, TestCommand{Dir: md, Bin: "go", Args: append([]string{"test"}, pkgs...)})
+		}
 	}
 	if len(tsTests) > 0 {
-		slices.Sort(tsTests)
-		bin, baseArgs := detectJSTestRunnerSpec(repoRoot)
-		args := slices.Clone(baseArgs)
-		if len(tsTests) <= 8 {
-			args = append(args, tsTests...)
+		// Group JS/TS tests by nearest `package.json` directory so monorepo apps/packages use their own runner & config!
+		byPkgDir := make(map[string][]string)
+		for _, tf := range tsTests {
+			pkgDir := ""
+			if repoRoot != "" {
+				pkgDir = findNearestManifestDir(repoRoot, path.Dir(tf), "package.json")
+			}
+			relTest := tf
+			if pkgDir != "" {
+				relTest = strings.TrimPrefix(tf, pkgDir+"/")
+			}
+			byPkgDir[pkgDir] = append(byPkgDir[pkgDir], relTest)
 		}
-		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
+		pkgDirs := make([]string, 0, len(byPkgDir))
+		for pd := range byPkgDir {
+			pkgDirs = append(pkgDirs, pd)
+		}
+		slices.Sort(pkgDirs)
+		for _, pd := range pkgDirs {
+			tests := byPkgDir[pd]
+			slices.Sort(tests)
+			effRoot := repoRoot
+			if pd != "" && repoRoot != "" {
+				effRoot = filepath.Join(repoRoot, filepath.FromSlash(pd))
+			}
+			bin, baseArgs := detectJSTestRunnerSpec(effRoot, repoRoot)
+			args := slices.Clone(baseArgs)
+			if len(tests) <= 8 {
+				args = append(args, tests...)
+			}
+			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
+		}
 	}
 	if len(pyTests) > 0 {
-		slices.Sort(pyTests)
-		var args []string
-		if len(pyTests) <= 8 {
-			args = append(args, pyTests...)
+		// Group Python tests by nearest `pyproject.toml` / `setup.cfg` and detect `uv` / `poetry` cleanly!
+		byPyDir := make(map[string][]string)
+		for _, tf := range pyTests {
+			pyDir := ""
+			if repoRoot != "" {
+				pyDir = findNearestManifestDir(repoRoot, path.Dir(tf), "pyproject.toml", "setup.cfg")
+			}
+			relTest := tf
+			if pyDir != "" {
+				relTest = strings.TrimPrefix(tf, pyDir+"/")
+			}
+			byPyDir[pyDir] = append(byPyDir[pyDir], relTest)
 		}
-		cmds = append(cmds, TestCommand{Bin: "pytest", Args: args})
+		pyDirs := make([]string, 0, len(byPyDir))
+		for pd := range byPyDir {
+			pyDirs = append(pyDirs, pd)
+		}
+		slices.Sort(pyDirs)
+		for _, pd := range pyDirs {
+			tests := byPyDir[pd]
+			slices.Sort(tests)
+			effRoot := repoRoot
+			if pd != "" && repoRoot != "" {
+				effRoot = filepath.Join(repoRoot, filepath.FromSlash(pd))
+			}
+			bin, baseArgs := detectPythonTestRunnerSpec(effRoot, repoRoot)
+			args := slices.Clone(baseArgs)
+			if len(tests) <= 8 {
+				args = append(args, tests...)
+			}
+			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
+		}
 	}
 	if hasRust {
 		args := []string{"test"}
+		// Scope Rust workspace runs to affected crate(s) via `-p <crate>` when Cargo.toml package names exist!
+		if repoRoot != "" {
+			crateSet := make(map[string]bool)
+			for _, tf := range testFiles {
+				if strings.HasSuffix(strings.ToLower(tf), ".rs") {
+					cDir := findNearestManifestDir(repoRoot, path.Dir(tf), "Cargo.toml")
+					if cName := readCargoPackageName(filepath.Join(repoRoot, filepath.FromSlash(cDir), "Cargo.toml")); cName != "" {
+						crateSet[cName] = true
+					}
+				}
+			}
+			if len(crateSet) > 0 && len(crateSet) <= 4 {
+				crates := make([]string, 0, len(crateSet))
+				for cn := range crateSet {
+					crates = append(crates, cn)
+				}
+				slices.Sort(crates)
+				for _, cn := range crates {
+					args = append(args, "-p", cn)
+				}
+			}
+		}
 		if len(rustIntegrationTests) > 0 && len(rustIntegrationTests) <= 4 {
 			slices.Sort(rustIntegrationTests)
 			for _, st := range rustIntegrationTests {
@@ -324,7 +429,10 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		bin := "phpunit"
 		localWrap := false
 		if repoRoot != "" {
-			if _, err := os.Stat(filepath.Join(repoRoot, "vendor", "bin", "phpunit")); err == nil {
+			if runtime.GOOS == "windows" && fileExistsSimple(filepath.Join(repoRoot, "vendor", "bin", "phpunit.bat")) {
+				bin = "./vendor/bin/phpunit.bat"
+				localWrap = true
+			} else if fileExistsSimple(filepath.Join(repoRoot, "vendor", "bin", "phpunit")) {
 				bin = "./vendor/bin/phpunit"
 				localWrap = true
 			}
@@ -374,11 +482,22 @@ func inferJVMTestCommandSpec(repoRoot string, classes []string) TestCommand {
 		}
 		return TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap}
 	}
+	bin := "mvn"
+	localWrap := false
+	if repoRoot != "" {
+		if runtime.GOOS == "windows" && fileExistsSimple(filepath.Join(repoRoot, "mvnw.cmd")) {
+			bin = "mvnw.cmd"
+			localWrap = true
+		} else if fileExistsSimple(filepath.Join(repoRoot, "mvnw")) {
+			bin = "./mvnw"
+			localWrap = true
+		}
+	}
 	args := []string{"test"}
 	if len(classes) <= 8 {
 		args = append(args, "-Dtest="+strings.Join(classes, ","))
 	}
-	return TestCommand{Bin: "mvn", Args: args}
+	return TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap}
 }
 
 // shellQuote POSIX-quotes any argument containing shell metacharacters, spaces, or parens/brackets
@@ -400,14 +519,103 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func detectJSTestRunnerSpec(repoRoot string) (string, []string) {
-	if repoRoot != "" {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil {
-			s := strings.ToLower(string(raw))
-			if strings.Contains(s, `"vitest"`) {
-				return "npx", []string{"vitest", "run"}
+func detectJSTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
+	if pkgRoot == "" {
+		return "npx", []string{"jest"}
+	}
+	hasBun := fileExistsSimple(filepath.Join(pkgRoot, "bun.lock")) || fileExistsSimple(filepath.Join(pkgRoot, "bun.lockb")) ||
+		(repoRoot != "" && (fileExistsSimple(filepath.Join(repoRoot, "bun.lock")) || fileExistsSimple(filepath.Join(repoRoot, "bun.lockb"))))
+	hasVitestCfg := fileExistsSimple(filepath.Join(pkgRoot, "vitest.config.ts")) ||
+		fileExistsSimple(filepath.Join(pkgRoot, "vitest.config.mts")) ||
+		fileExistsSimple(filepath.Join(pkgRoot, "vitest.config.js"))
+	pkgStr := ""
+	if raw, err := os.ReadFile(filepath.Join(pkgRoot, "package.json")); err == nil {
+		pkgStr = strings.ToLower(string(raw))
+	}
+	if hasBun && !hasVitestCfg && !strings.Contains(pkgStr, `"vitest"`) && !strings.Contains(pkgStr, `"jest"`) {
+		return "bun", []string{"test"}
+	}
+	isVitest := hasVitestCfg || strings.Contains(pkgStr, `"vitest"`)
+	if !isVitest && repoRoot != "" && repoRoot != pkgRoot {
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil && strings.Contains(strings.ToLower(string(raw)), `"vitest"`) {
+			isVitest = true
+		}
+	}
+	runner := "npx"
+	execPrefix := []string{}
+	if fileExistsSimple(filepath.Join(pkgRoot, "pnpm-lock.yaml")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "pnpm-lock.yaml"))) {
+		runner = "pnpm"
+		execPrefix = []string{"exec"}
+	} else if fileExistsSimple(filepath.Join(pkgRoot, "yarn.lock")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "yarn.lock"))) {
+		runner = "yarn"
+	}
+	if isVitest {
+		return runner, append(execPrefix, "vitest", "run")
+	}
+	return runner, append(execPrefix, "jest")
+}
+
+func detectPythonTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
+	if pkgRoot != "" {
+		if fileExistsSimple(filepath.Join(pkgRoot, "uv.lock")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "uv.lock"))) {
+			return "uv", []string{"run", "pytest"}
+		}
+		if fileExistsSimple(filepath.Join(pkgRoot, "poetry.lock")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "poetry.lock"))) {
+			return "poetry", []string{"run", "pytest"}
+		}
+	}
+	return "pytest", nil
+}
+
+func findNearestManifestDir(repoRoot, relDir string, filenames ...string) string {
+	cur := strings.Trim(filepath.ToSlash(strings.TrimSpace(relDir)), "/")
+	if cur == "." {
+		cur = ""
+	}
+	for {
+		dirPath := repoRoot
+		if cur != "" {
+			dirPath = filepath.Join(repoRoot, filepath.FromSlash(cur))
+		}
+		for _, fn := range filenames {
+			if fileExistsSimple(filepath.Join(dirPath, fn)) {
+				return cur
+			}
+		}
+		if cur == "" {
+			return ""
+		}
+		parent := path.Dir(cur)
+		if parent == "." || parent == cur {
+			cur = ""
+		} else {
+			cur = parent
+		}
+	}
+}
+
+func readCargoPackageName(cargoPath string) string {
+	raw, err := os.ReadFile(cargoPath)
+	if err != nil {
+		return ""
+	}
+	inPkg := false
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "[") {
+			inPkg = t == "[package]"
+			continue
+		}
+		if inPkg && strings.HasPrefix(t, "name") {
+			if _, v, ok := strings.Cut(t, "="); ok {
+				return strings.Trim(strings.TrimSpace(v), `"'`)
 			}
 		}
 	}
-	return "npx", []string{"jest"}
+	return ""
+}
+
+func fileExistsSimple(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
 }

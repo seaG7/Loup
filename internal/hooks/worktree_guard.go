@@ -141,7 +141,7 @@ func loadSiblingWorktreeDirty(ctx context.Context, repo *gitrepo.Repo) []sibling
 		}
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	tctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
 
 	cmd := exec.CommandContext(tctx, "git", "-C", repo.TopLevel, "worktree", "list", "--porcelain")
@@ -168,7 +168,7 @@ func loadSiblingWorktreeDirty(ctx context.Context, repo *gitrepo.Repo) []sibling
 			if resolved == "" {
 				resolved = filepath.Clean(cur.path)
 			}
-			if !strings.EqualFold(resolved, curTop) {
+			if !sameWorktreeDir(resolved, curTop) {
 				others = append(others, cur)
 			}
 		}

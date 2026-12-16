@@ -31,7 +31,7 @@ func AutoWrapCommand(cmdStr, agent string, lookPath func(string) (string, error)
 // while hard-exempting secret-bearing commands and dangerous flags.
 func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, agent string, lookPath func(string) (string, error)) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "claude", "opencode", "codex", "cursor":
+	case "claude", "opencode", "codex", "cursor", "antigravity":
 	default:
 		return "", false
 	}
@@ -404,6 +404,24 @@ func hasVitestRunArg(args []string) bool {
 //   `updated_input` with `"permission": "allow"` iff allowAuto == true, else `"ask"`.
 func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent string, hookEventName string, allowAuto bool) string {
 	ag := strings.ToLower(strings.TrimSpace(agent))
+	if ag == "antigravity" {
+		dec := "ask"
+		if allowAuto {
+			dec = "allow"
+		}
+		cmdKey := "CommandLine"
+		if _, hasLower := origInput["command"]; hasLower {
+			if _, hasCamel := origInput["CommandLine"]; !hasCamel {
+				cmdKey = "command"
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"decision":  dec,
+			"overwrite": map[string]any{cmdKey: wrappedCmd},
+		})
+		return string(payload)
+	}
+
 	if ag == "cursor" {
 		// Cursor `beforeShellExecution` does NOT support `updated_input`; only rewrite on `preToolUse`!
 		if !strings.EqualFold(strings.TrimSpace(hookEventName), "preToolUse") {
@@ -418,6 +436,24 @@ func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent str
 		updated["cmd"] = wrappedCmd
 	} else {
 		updated["command"] = wrappedCmd
+	}
+
+	if ag == "antigravity" {
+		dec := "ask"
+		if allowAuto {
+			dec = "allow"
+		}
+		cmdKey := "CommandLine"
+		if _, hasLower := origInput["command"]; hasLower {
+			if _, hasCamel := origInput["CommandLine"]; !hasCamel {
+				cmdKey = "command"
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"decision":  dec,
+			"overwrite": map[string]any{cmdKey: wrappedCmd},
+		})
+		return string(payload)
 	}
 
 	if ag == "cursor" {

@@ -10,11 +10,128 @@ import (
 	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/hooks"
+	"github.com/seaG7/Loup/internal/model"
 )
 
-const maxPivotBriefChars = 1200 // <=300 tokens hard ceiling!
+const (
+	maxPivotBriefChars  = 1200 // <=300 tokens hard ceiling!
+	maxStrike1MiniChars = 480  // <=120 tokens hard ceiling!
+)
 
 var pivotFileLineRe = regexp.MustCompile(`(?:^|[\s("'])([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|cs|rb|php|vue|svelte)):\d+`)
+
+// buildStrike1MiniBrief returns a compact (<=120 tok, <2ms) diagnostic hint on the FIRST failure
+// ONLY for non-trivial runtime/assertion/contract failures (skipping syntax/lint typos!) or when
+// a pinned project invariant directly matches the failing file.
+func buildStrike1MiniBrief(repoRoot, cacheDir string, brief *digest.Brief) string {
+	if brief == nil || len(brief.Failures) == 0 {
+		return ""
+	}
+	deepFailure := false
+	for _, f := range brief.Failures {
+		switch f.FailureClass {
+		case model.FailTestAssertion, model.FailContractBreak, model.FailIntegrityBlock:
+			deepFailure = true
+		}
+	}
+	failFiles := extractFailureFiles(brief, 4)
+	if len(failFiles) == 0 {
+		return ""
+	}
+	var memHit string
+	if repoRoot != "" {
+		for _, r := range docindex.LoadMemoryRecords(repoRoot) {
+			if r.Status == "superseded" || r.Status == "decayed" {
+				continue
+			}
+			if matchFailureFileToMemory(failFiles, r) {
+				txt := strings.TrimSpace(r.Text)
+				if len(txt) > 120 {
+					txt = txt[:117] + "..."
+				}
+				memHit = fmt.Sprintf("[%s] %s", r.Kind, txt)
+				break
+			}
+		}
+	}
+	if !deepFailure && memHit == "" {
+		return ""
+	}
+	var callers []string
+	if deepFailure && cacheDir != "" {
+		seen := make(map[string]bool)
+		for _, ff := range failFiles {
+			if ent, ok := hooks.LookupJITIndex(cacheDir, ff); ok {
+				for _, dep := range ent.Dependents {
+					if !seen[dep] {
+						seen[dep] = true
+						callers = append(callers, dep)
+					}
+				}
+			}
+		}
+		slices.Sort(callers)
+		if len(callers) > 2 {
+			callers = callers[:2]
+		}
+	}
+	if len(callers) == 0 && memHit == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[HINT]")
+	if len(callers) > 0 {
+		fmt.Fprintf(&b, " callers: %s", strings.Join(callers, ", "))
+	}
+	if memHit != "" {
+		if len(callers) > 0 {
+			b.WriteString(" |")
+		}
+		fmt.Fprintf(&b, " invariant: %s", memHit)
+	}
+	b.WriteString("\n")
+	out := b.String()
+	if rs := []rune(out); len(rs) > maxStrike1MiniChars {
+		out = string(rs[:maxStrike1MiniChars-4]) + "...\n"
+	}
+	return out
+}
+
+func extractFailureFiles(brief *digest.Brief, limit int) []string {
+	var failFiles []string
+	seen := make(map[string]bool)
+	for _, f := range brief.Failures {
+		blob := f.Title + "\n" + f.Details
+		for _, m := range pivotFileLineRe.FindAllStringSubmatch(blob, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			rel := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(m[1])), `\`, "/"), "./")
+			if rel != "" && !strings.HasPrefix(rel, "/") && !strings.Contains(rel, "..") && !seen[rel] {
+				seen[rel] = true
+				failFiles = append(failFiles, rel)
+				if len(failFiles) >= limit {
+					return failFiles
+				}
+			}
+		}
+	}
+	return failFiles
+}
+
+func matchFailureFileToMemory(failFiles []string, r model.MemoryRecord) bool {
+	for _, ff := range failFiles {
+		if r.Scope != "" && (strings.HasPrefix(ff, strings.TrimSuffix(r.Scope, "/")) || strings.Contains(ff, r.Scope)) {
+			return true
+		}
+		for _, anc := range r.Anchors {
+			if strings.HasPrefix(anc, ff) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // buildStrike3PivotBrief produces a fast (<5ms, fail-open) Layer-8 diagnostic brief on strike >= 3
 // combining 1-hop callers from precomputed `jit-index.json` and matching institutional memory records

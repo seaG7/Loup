@@ -47,7 +47,7 @@ try {
 
     Write-Host "Installed loup ($Version) to $(Join-Path $InstallDir 'loup.exe')"
     if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $InstallDir })) {
-        Write-Host "Add to PATH: [Environment]::SetEnvironmentVariable('Path', `$env:Path + ';$InstallDir', 'User')"
+        Write-Host "Add to User PATH (PowerShell): `$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', ((@(`$u, '$InstallDir') | Where-Object { `$_ }) -join ';'), 'User')"
     }
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -178,6 +178,29 @@ func isSymbolReferencedInFiles(ctx context.Context, repo *gitrepo.Repo, repoRoot
 	}
 	// 2. Check function-value / callback references (`http.HandleFunc("/", myHandler)`, `slices.SortFunc(xs, cmpFn)`)
 	//    strictly from HeadRef snapshot when headRef != "", with comments & string literals masked!
+	//    Batch-fetch uncached HeadRef blobs in ONE git cat-file --batch call (avoids N+1 git show forks!).
+	if headRef != "" && repo != nil {
+		var missingSpecs, missingKeys []string
+		for _, pf := range scopeFiles {
+			k := filepath.ToSlash(pf.Path)
+			if _, ok := rawCache[k]; !ok {
+				missingSpecs = append(missingSpecs, headRef+":"+k)
+				missingKeys = append(missingKeys, k)
+			}
+		}
+		if len(missingSpecs) > 1 {
+			if blobs, bErr := repo.BatchShowFiles(ctx, missingSpecs); bErr == nil {
+				for i, spec := range missingSpecs {
+					k := missingKeys[i]
+					if raw := blobs[spec]; len(raw) > 0 {
+						rawCache[k] = maskCommentsAndStringsByLine(string(raw), k)
+					} else {
+						rawCache[k] = nil
+					}
+				}
+			}
+		}
+	}
 	for _, pf := range scopeFiles {
 		lines := loadMaskedLinesCached(ctx, repo, repoRoot, headRef, pf.Path, rawCache)
 		for i, maskedLine := range lines {

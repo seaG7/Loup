@@ -152,8 +152,83 @@ func cmdWTNew(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup wt new: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	fmt.Printf("loup wt new: created worktree %q -> %s\n", fs.Arg(0), wtPath)
+	copiedHooks := propagateLocalHooksToWorktree(ctx, repo, wtPath)
+	if copiedHooks > 0 {
+		fmt.Printf("loup wt new: created worktree %q -> %s (propagated %d local hook/config file(s))\n", fs.Arg(0), wtPath, copiedHooks)
+	} else {
+		fmt.Printf("loup wt new: created worktree %q -> %s\n", fs.Arg(0), wtPath)
+	}
 	return model.ExitOK
+}
+
+// propagateLocalHooksToWorktree safely copies untracked local Loup hook files (allowlisted, absent in dest,
+// symlink-safe via os.OpenRoot, <=256 KiB, 0o600) AND `<srcCacheDir>/local.toml` into the new worktree.
+func propagateLocalHooksToWorktree(ctx context.Context, srcRepo *gitrepo.Repo, dstPath string) int {
+	if srcRepo == nil || dstPath == "" {
+		return 0
+	}
+	const maxLocalHookBytes = 256 * 1024
+	allowlist := []string{
+		".claude/settings.local.json",
+		".codex/hooks.json",
+		".cursor/hooks.json",
+		".opencode/plugins/loup-hook.js",
+		".gemini/settings.json",
+		".agents/hooks.json",
+		".windsurf/hooks.json",
+		".grok/hooks/loup.json",
+	}
+	srcRoot, err := os.OpenRoot(srcRepo.TopLevel)
+	if err != nil {
+		return 0
+	}
+	defer srcRoot.Close()
+	dstRoot, err := os.OpenRoot(dstPath)
+	if err != nil {
+		return 0
+	}
+	defer dstRoot.Close()
+
+	copied := 0
+	for _, rel := range allowlist {
+		// Copy ONLY if untracked in source repo (tracked files are already checked out by git worktree add!).
+		if tracked, _ := srcRepo.ShowFile(ctx, "HEAD", rel); len(tracked) > 0 {
+			continue
+		}
+		if _, existsDst := dstRoot.Stat(rel); existsDst == nil {
+			continue
+		}
+		info, sErr := srcRoot.Stat(rel)
+		if sErr != nil || info.IsDir() || info.Size() == 0 || info.Size() > maxLocalHookBytes {
+			continue
+		}
+		raw, rErr := srcRoot.ReadFile(rel)
+		if rErr != nil || len(raw) > maxLocalHookBytes {
+			continue
+		}
+		if dir := filepath.Dir(rel); dir != "." && dir != "" {
+			_ = os.MkdirAll(filepath.Join(dstPath, filepath.FromSlash(dir)), 0o755)
+		}
+		if wErr := dstRoot.WriteFile(rel, raw, 0o600); wErr == nil {
+			copied++
+		}
+	}
+	// Propagate `<srcCacheDir>/local.toml` into the new worktree's per-worktree cache dir if present.
+	srcLocal := filepath.Join(srcRepo.CacheDir(), "local.toml")
+	if info, err := os.Stat(srcLocal); err == nil && !info.IsDir() && info.Size() <= maxLocalHookBytes {
+		if dstRepo, _, oErr := gitrepo.OpenFast(ctx, dstPath); oErr == nil && dstRepo != nil && dstRepo.CacheDir() != srcRepo.CacheDir() {
+			dstLocal := filepath.Join(dstRepo.CacheDir(), "local.toml")
+			if _, exists := os.Stat(dstLocal); os.IsNotExist(exists) {
+				if raw, rErr := os.ReadFile(srcLocal); rErr == nil {
+					_ = os.MkdirAll(dstRepo.CacheDir(), 0o755)
+					if os.WriteFile(dstLocal, raw, 0o600) == nil {
+						copied++
+					}
+				}
+			}
+		}
+	}
+	return copied
 }
 
 func cmdWTMerge(ctx context.Context, args []string) int {

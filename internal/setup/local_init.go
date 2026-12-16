@@ -79,8 +79,10 @@ func WriteCacheManifest(cacheDir, mode string, files []string) error {
 	return os.WriteFile(filepath.Join(cacheDir, cacheManifestFile), append(raw, '\n'), 0o644)
 }
 
-// DetectGlobalAgents detects AI coding agents installed on the developer's machine via home directories
-// (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`) OR executables on `PATH`.
+// DetectGlobalAgents detects hook-capable AI coding agents installed on the developer's machine
+// via home directories (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`, `~/.gemini`,
+// `~/.gemini/antigravity-cli`, `~/.codeium/windsurf`, `~/.grok`) OR executables on `PATH`.
+// Skill-only CLIs (kimi, aider, etc.) are intentionally excluded here so callers can pass results directly to `hooks.Install*`.
 func DetectGlobalAgents() []string {
 	found := make(map[string]bool)
 	if home, err := os.UserHomeDir(); err == nil {
@@ -92,16 +94,33 @@ func DetectGlobalAgents() []string {
 			{"codex", filepath.Join(home, ".codex")},
 			{"cursor", filepath.Join(home, ".cursor")},
 			{"opencode", filepath.Join(home, ".config", "opencode")},
+			{"gemini", filepath.Join(home, ".gemini")},
+			{"antigravity", filepath.Join(home, ".gemini", "antigravity-cli")},
+			{"windsurf", filepath.Join(home, ".codeium", "windsurf")},
+			{"grok", filepath.Join(home, ".grok")},
 		}
 		for _, c := range checks {
 			if dirExists(c.dir) {
 				found[c.agent] = true
 			}
 		}
+		if fileExists(filepath.Join(home, ".gemini", "config", "hooks.json")) {
+			found["antigravity"] = true
+		}
 	}
-	for _, bin := range []string{"claude", "codex", "cursor", "opencode"} {
+	binMap := map[string]string{
+		"claude":   "claude",
+		"codex":    "codex",
+		"cursor":   "cursor",
+		"opencode": "opencode",
+		"gemini":   "gemini",
+		"agy":      "antigravity",
+		"windsurf": "windsurf",
+		"grok":     "grok",
+	}
+	for bin, agent := range binMap {
 		if _, err := exec.LookPath(bin); err == nil {
-			found[bin] = true
+			found[agent] = true
 		}
 	}
 	out := make([]string, 0, len(found))
