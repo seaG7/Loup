@@ -348,12 +348,15 @@ func cmdInit(ctx context.Context, args []string) int {
 	if len(installedHooks) > 0 {
 		hooksLabel = fmt.Sprintf("%d file(s)", len(installedHooks))
 	}
-	fmt.Printf("\nReady: profile=%s | %d files, %d exports | docs=%s | hooks=%s\n",
-		profile, len(files), totalExports, outMode, hooksLabel)
+	arch := config.DetectArchetype(repo.TopLevel)
+	fmt.Printf("\nReady: profile=%s | archetype=%s | %d files, %d exports | docs=%s | hooks=%s\n",
+		profile, arch.Kind, len(files), totalExports, outMode, hooksLabel)
 	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles)
 	fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
-	fmt.Println("       loup test                  (graph-targeted compressed test run)")
-	fmt.Println("       loup check                 (fast integrity gate before finishing)")
+	if arch.HasCLITestRunner {
+		fmt.Println("       loup test                  (graph-targeted compressed test run)")
+	}
+	fmt.Println("       loup check                 (fast integrity gate)")
 	fmt.Println("       loup map --open            (interactive architecture & metrics studio)")
 	return model.ExitOK
 }

@@ -67,12 +67,7 @@ func DetectProfile(repoRoot string, files []*astcore.FileFacts, cfg config.Confi
 				break
 			}
 		}
-		for _, cand := range []string{".github/workflows", ".gitlab-ci.yml", ".circleci"} {
-			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(cand))); err == nil {
-				hasCI = true
-				break
-			}
-		}
+		hasCI = hasNonLoupCI(repoRoot)
 		if entries, err := os.ReadDir(filepath.Join(repoRoot, ".loup", "rules")); err == nil {
 			for _, e := range entries {
 				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".toml") {
@@ -89,6 +84,23 @@ func DetectProfile(repoRoot string, files []*astcore.FileFacts, cfg config.Confi
 		return ProfilePrototype
 	}
 	return ProfileProduct
+}
+
+func hasNonLoupCI(repoRoot string) bool {
+	if entries, err := os.ReadDir(filepath.Join(repoRoot, ".github", "workflows")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && !strings.EqualFold(e.Name(), "loup-check.yml") {
+				return true
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, ".gitlab-ci.yml")); err == nil {
+		return true
+	}
+	if entries, err := os.ReadDir(filepath.Join(repoRoot, ".circleci")); err == nil && len(entries) > 0 {
+		return true
+	}
+	return false
 }
 
 // DetectProfileAtRef infers repo maturity strictly from BaseRef tree metadata in CI mode so an
@@ -121,7 +133,9 @@ func DetectProfileAtRef(ctx context.Context, repo *gitrepo.Repo, baseRef, repoRo
 			if low == "codeowners" || low == ".github/codeowners" || low == "docs/codeowners" {
 				hasCodeowners = true
 			}
-			if strings.HasPrefix(low, ".github/workflows/") || low == ".gitlab-ci.yml" || strings.HasPrefix(low, ".circleci/") {
+			if (strings.HasPrefix(low, ".github/workflows/") && low != ".github/workflows/loup-check.yml") ||
+				(low == ".gitlab-ci.yml") ||
+				strings.HasPrefix(low, ".circleci/") {
 				hasCI = true
 			}
 			if strings.HasPrefix(low, ".loup/rules/") && strings.HasSuffix(low, ".toml") {
@@ -278,6 +292,7 @@ func isWorkflowHygieneBlocker(ruleID string) bool {
 		"HARDCODED_HOME_PATH", "SNAPSHOT_AUTO_UPDATE_FLAG",
 		"ENV_TEST_BRANCH_IN_PROD", "PHANTOM_PACKAGE_404",
 		"PR_BLOAT_EXCEEDED",
+		"PROD_STUB_PLACEHOLDER", "PROD_DEBUG_LEFTOVER",
 		"FOCUS_OUTLINE_REMOVED", "PLACEHOLDER_PERSONA_IN_PROD", "UNDEFINED_CSS_VAR", "RAW_COLOR_BYPASS":
 		return true
 	}

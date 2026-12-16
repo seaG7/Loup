@@ -277,8 +277,20 @@ func detectWorkspaceStack(repoRoot string) []string {
 		{"zig", []string{"build.zig"}},
 	}
 
+	arch := config.DetectArchetype(repoRoot)
 	var stack []string
+	switch arch.Kind {
+	case config.ArchetypeUnity:
+		stack = append(stack, "unity/csharp")
+	case config.ArchetypeGodot:
+		stack = append(stack, "godot/gdscript")
+	case config.ArchetypeUnreal:
+		stack = append(stack, "unreal/cpp")
+	}
 	for _, c := range checks {
+		if arch.Kind == config.ArchetypeUnity && c.label == "dotnet/csharp" {
+			continue
+		}
 		for _, d := range dirs {
 			if anyFileExists(d, c.files...) {
 				stack = append(stack, c.label)
@@ -349,7 +361,7 @@ func dirExists(p string) bool {
 func ensurePointerInFile(repoRoot, fileName string) (bool, error) {
 	p := filepath.Join(repoRoot, fileName)
 	block := agentsMarkStart + "\n" +
-		"For multi-file refactors or unfamiliar modules (skip on trivial edits): `loup ctx --task \"<goal>\"` or `loup ctx <file#Symbol>`. Before finishing: `loup check`.\n" +
+		"For multi-file refactors or unfamiliar modules (skip on trivial edits): `loup ctx --task \"<goal>\"` or `loup ctx <file#Symbol>`.\n" +
 		agentsMarkEnd + "\n"
 
 	raw, err := os.ReadFile(p)

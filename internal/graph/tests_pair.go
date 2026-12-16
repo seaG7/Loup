@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 )
 
 // FindPairedTests discovers test files covering targetPaths across Go, TS/JS, Python, Rust, Java, C#, etc.
@@ -397,7 +398,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		slices.Sort(jvmTestClasses)
 		cmds = append(cmds, inferJVMTestCommandSpec(repoRoot, jvmTestClasses))
 	}
-	if len(dotnetTestClasses) > 0 {
+	if len(dotnetTestClasses) > 0 && config.DetectArchetype(repoRoot).Kind != config.ArchetypeUnity {
 		slices.Sort(dotnetTestClasses)
 		args := []string{"test"}
 		if len(dotnetTestClasses) <= 6 {

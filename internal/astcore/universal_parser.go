@@ -19,10 +19,14 @@ var nonCodeGrammarNames = map[string]bool{
 	"markdown": true, "markdown_inline": true, "json": true, "json5": true, "jsonc": true,
 	"yaml": true, "toml": true, "ini": true, "xml": true, "csv": true, "tsv": true,
 	"diff": true, "gitcommit": true, "gitignore": true, "gitattributes": true, "git_rebase": true,
-	"text": true, "rst": true, "org": true, "bibtex": true, "latex": true,
-	"css": true, "scss": true, "html": true, "svg": true, "comment": true,
+	"git_config": true, "text": true, "rst": true, "org": true, "bibtex": true, "latex": true,
+	"css": true, "scss": true, "less": true, "html": true, "svg": true, "comment": true,
 	"requirements": true, "properties": true, "dotenv": true, "editorconfig": true,
 	"robots": true, "ssh_config": true, "hosts": true,
+	"godot_resource": true, "pem": true, "hyprlang": true, "desktop": true,
+	"mermaid": true, "dot": true, "djot": true, "norg": true, "todotxt": true,
+	"vimdoc": true, "beancount": true, "ledger": true, "cooklang": true,
+	"ron": true, "textproto": true, "gomod": true,
 }
 
 // isSupportedUniversalEntry reports whether a gotreesitter LangEntry represents a real code/schema language.

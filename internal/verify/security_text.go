@@ -239,6 +239,11 @@ func CheckGeneratedHandEdit(path string, baseSrc, headSrc []byte, changedPaths [
 		default:
 			if strings.HasSuffix(l, ".proto") || strings.HasSuffix(l, ".sql") ||
 				strings.HasSuffix(l, ".graphql") || strings.HasSuffix(l, ".prisma") ||
+				strings.HasSuffix(l, ".inputactions") || strings.HasSuffix(l, ".tt") ||
+				strings.HasSuffix(l, ".fbs") || strings.HasSuffix(l, ".capnp") ||
+				strings.HasSuffix(l, ".thrift") || strings.HasSuffix(l, ".g4") ||
+				strings.HasSuffix(l, ".xaml") || strings.HasSuffix(l, ".resx") ||
+				strings.HasSuffix(l, "/build.rs") || l == "build.rs" ||
 				strings.HasSuffix(l, "openapi.yaml") || strings.HasSuffix(l, "openapi.yml") || strings.HasSuffix(l, "openapi.json") ||
 				strings.HasSuffix(l, "buf.gen.yaml") || strings.HasSuffix(l, "sqlc.yaml") ||
 				(filepath.ToSlash(filepath.Dir(l)) == genDir && strings.HasSuffix(l, ".go") && !strings.Contains(l, "_gen")) {

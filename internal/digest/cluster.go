@@ -26,11 +26,13 @@ var (
 	normHexRe      = model.NewLazyRegexp(`0x[0-9a-fA-F]+`)
 	normUUIDRe     = model.NewLazyRegexp(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	normDurationRe = model.NewLazyRegexp(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
-	normFileLineRe = model.NewLazyRegexp(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
-	normDigitsRe   = model.NewLazyRegexp(`\b\d{5,}\b`)
+	normFileLineRe      = model.NewLazyRegexp(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
+	normCompileFilePref = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.[a-zA-Z0-9]{1,8}(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*(?:-\s*)?:\s*`)
+	normMSBuildProj     = model.NewLazyRegexp(`\s+\[[^\]]+\.(?:csproj|vbproj|fsproj|vcxproj|sln)\]$`)
+	normDigitsRe    = model.NewLazyRegexp(`\b\d{5,}\b`)
 
-	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Python `File "...", line N`, and `tsc` `file.ts(line,col)`).
-	fileLineRe = model.NewLazyRegexp(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|php|rb|swift|dart|ex|exs|scala|sql))(?::(\d+)|\((\d+),\d+\)))`)
+	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Python `File "...", line N`, and `tsc`/`msbuild` `file.cs(line,col)`).
+	fileLineRe = model.NewLazyRegexp(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|hpp|php|rb|swift|dart|ex|exs|scala|zig|sql))(?::(\d+)|\((\d+),\d+\)))`)
 )
 
 func classifyText(text string) model.FailureClass {
@@ -105,6 +107,10 @@ func failureFingerprint(f FailureItem) string {
 	if core == "" {
 		core = f.Title
 	}
+	core = normMSBuildProj.ReplaceAllString(core, "")
+	if f.FailureClass == model.FailCompileType {
+		core = normCompileFilePref.ReplaceAllString(core, "")
+	}
 	core = normUUIDRe.ReplaceAllString(core, "<UUID>")
 	core = normHexRe.ReplaceAllString(core, "<HEX>")
 	core = normDurationRe.ReplaceAllString(core, "<DUR>")
@@ -113,6 +119,36 @@ func failureFingerprint(f FailureItem) string {
 	core = strings.Join(strings.Fields(strings.ToLower(core)), " ")
 	core = truncateUTF8(core, 200)
 	return string(f.FailureClass) + "::" + core
+}
+
+// ExtractFailureFiles returns deduplicated relative source file paths referenced in raw failure text
+// across Go/JS/TS/Rust/C#/Unity/MSBuild (`file.cs(line,col)`), Python (`File "...", line N`), and GCC/Clang/Java/Kotlin/Swift/Dart/Zig.
+func ExtractFailureFiles(text string, limit int) []string {
+	if limit <= 0 {
+		limit = 8
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, m := range fileLineRe.FindAllStringSubmatch(text, -1) {
+		rawFile := cmp.Or(m[1], m[3])
+		if rawFile == "" {
+			continue
+		}
+		rel := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(rawFile)), `\`, "/"), "./")
+		if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") || seen[rel] {
+			continue
+		}
+		// Strip Windows drive prefix if outside relative path check
+		if len(rel) >= 2 && rel[1] == ':' {
+			continue
+		}
+		seen[rel] = true
+		out = append(out, rel)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 // EnrichWithSourceSnippets attaches a 5-line source snippet (±2 lines around file:line)
@@ -201,8 +237,10 @@ func buildRepoBasenameIndex(absRoot string) *repoBasenameIndex {
 			return filepath.SkipAll
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", "vendor", "dist", "build", "target", ".venv", "__pycache__":
+			switch strings.ToLower(d.Name()) {
+			case ".git", "node_modules", "vendor", "dist", "build", "builds", "target", ".venv", "venv",
+				"__pycache__", "library", "temp", "obj", "bin", "logs", "usersettings",
+				"intermediate", "saved", "deriveddatacache", "binaries":
 				return filepath.SkipDir
 			}
 			return nil

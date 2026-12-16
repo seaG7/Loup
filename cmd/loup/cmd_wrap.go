@@ -320,7 +320,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 				}
 				wrapCfg = &loadedCfg
 			}
-			if headFilterBytes, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml"); len(headFilterBytes) > 0 {
+			if headFilterBytes := loadHeadWrapFiltersCached(ctx, repo, cacheDir, sha); len(headFilterBytes) > 0 {
 				if rf, fErr := digest.ParseWrapFilters(headFilterBytes); fErr == nil {
 					wrapFilters = append(wrapFilters, rf...)
 				}
@@ -345,12 +345,15 @@ func cmdWrap(ctx context.Context, args []string) int {
 			if cacheDir != "" && rawLines > outLines+5 {
 				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
 			}
-			footer := fmt.Sprintf("[loup wrap: %s | %d -> %d lines | %s", cmdClass, rawLines, outLines, elapsed)
-			if logID != "" {
-				footer += " | recall: loup wrap recall " + logID
+			rendered = compact
+			if rawLines > outLines {
+				footer := fmt.Sprintf("[loup wrap: %s | %d -> %d lines | %s", cmdClass, rawLines, outLines, elapsed)
+				if logID != "" {
+					footer += " | recall: loup wrap recall " + logID
+				}
+				footer += "]\n"
+				rendered += footer
 			}
-			footer += "]\n"
-			rendered = compact + footer
 		} else {
 			if cacheDir != "" && rawLines > 20 {
 				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
@@ -430,7 +433,11 @@ func cmdWrap(ctx context.Context, args []string) int {
 				primarySig += " | " + errLine
 			}
 		}
-		loopBroken, _ = digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, primarySig, false)
+		reproForThrash := cmdStr
+		if isSecretCmd {
+			reproForThrash = ""
+		}
+		loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
 		if loopBroken {
 			rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
 			if pivot := buildStrike3PivotBrief(repoTop, cacheDir, brief); pivot != "" {
@@ -730,4 +737,31 @@ func firstMeaningfulErrorLine(details string) string {
 		}
 	}
 	return ""
+}
+
+// loadHeadWrapFiltersCached reads HEAD:.loup/filters.toml once per HEAD SHA (caching negative
+// absence too so 99.9% of `loup wrap` runs spawn 0 extra git subprocesses!).
+func loadHeadWrapFiltersCached(ctx context.Context, repo *gitrepo.Repo, cacheDir, headSHA string) []byte {
+	if repo == nil {
+		return nil
+	}
+	if cacheDir != "" && len(headSHA) >= 8 {
+		cachePath := filepath.Join(cacheDir, "filters-head-"+headSHA[:12]+".cache")
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			if string(raw) == "__LOUP_NONE__" {
+				return nil
+			}
+			return raw
+		}
+		data, err := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml")
+		_ = os.MkdirAll(cacheDir, 0o700)
+		if err != nil || len(data) == 0 {
+			_ = os.WriteFile(cachePath, []byte("__LOUP_NONE__"), 0o600)
+			return nil
+		}
+		_ = os.WriteFile(cachePath, data, 0o600)
+		return data
+	}
+	data, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml")
+	return data
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -37,7 +38,11 @@ func IsMechanicalPath(relPath string) bool {
 	switch base {
 	case "go.sum", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
 		"bun.lock", "bun.lockb", "cargo.lock", "uv.lock", "poetry.lock",
-		"gemfile.lock", "composer.lock", "packages.lock.json", "gradle.lockfile":
+		"gemfile.lock", "composer.lock", "packages.lock.json", "packages-lock.json",
+		"gradle.lockfile", "mix.lock", "rebar.lock", "podfile.lock", "flake.lock":
+		return true
+	}
+	if config.IsEngineOrIDEAssetPath(p) {
 		return true
 	}
 	for _, suf := range []string{

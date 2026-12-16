@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
@@ -64,6 +65,11 @@ func cmdTest(ctx context.Context, args []string) int {
 	pairedTests := graph.FindPairedTests(g, files, workingFiles, impacted)
 	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
 	if len(specs) == 0 {
+		arch := config.DetectArchetype(repo.TopLevel)
+		if !arch.HasCLITestRunner {
+			fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", arch.Kind, arch.Kind)
+			return model.ExitOK
+		}
 		fmt.Printf("loup test: no paired tests matched %d changed file(s).\n", len(changedPaths))
 		return model.ExitOK
 	}

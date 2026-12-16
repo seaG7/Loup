@@ -363,8 +363,8 @@ func checkOrphanedNewFiles(pairs []FilePair, headFiles []*astcore.FileFacts, hea
 		if len(headGraph.SymbolBlastRadius([]string{norm}, 1)) > 0 {
 			continue
 		}
-		// Go sibling check: if any exported/unexported symbol in this new file is referenced by another file in the same Go package, NOT orphaned!
-		if p.Head.Lang == astcore.LangGo {
+		// Same-directory sibling check: languages where files in the same directory/package share a namespace without explicit imports (Go, C#, Java, Kotlin).
+		if p.Head.Lang == astcore.LangGo || p.Head.Lang == "c_sharp" || p.Head.Lang == "java" || p.Head.Lang == "kotlin" {
 			dir := path.Dir(norm)
 			if len(filesByDir[dir]) > 1 {
 				symNames := make(map[string]bool, len(p.Head.Symbols))
@@ -422,8 +422,20 @@ func isOrphanedFileExempt(norm string, ff *astcore.FileFacts) bool {
 	}
 	low := strings.ToLower(norm)
 	base := path.Base(low)
-	if strings.HasSuffix(low, ".d.ts") || strings.Contains(base, ".config.") || base == "main.go" || base == "index.ts" || base == "index.js" || base == "mod.rs" || base == "lib.rs" || base == "__init__.py" || base == "manage.py" || base == "wsgi.py" || base == "asgi.py" {
+	if strings.HasSuffix(low, ".d.ts") || strings.HasSuffix(low, ".gd") ||
+		strings.Contains(base, ".config.") || base == "main.go" || base == "index.ts" || base == "index.js" || base == "mod.rs" || base == "lib.rs" || base == "__init__.py" || base == "manage.py" || base == "wsgi.py" || base == "asgi.py" {
 		return true
+	}
+	// Game engine scripts wired via scene/prefab/actor serialization (Unity, Unreal, Godot).
+	if strings.HasPrefix(low, "assets/") || strings.HasPrefix(low, "source/") {
+		return true
+	}
+	for _, s := range ff.Symbols {
+		sig := s.Signature
+		if strings.Contains(sig, "MonoBehaviour") || strings.Contains(sig, "ScriptableObject") ||
+			strings.Contains(sig, "EditorWindow") || strings.Contains(sig, "NetworkBehaviour") {
+			return true
+		}
 	}
 	// Framework file-based routers (Next.js App Router, Remix, SvelteKit, Nuxt) + public entrypoints
 	for _, seg := range []string{"cmd/", "pkg/", "migrations/", "scripts/", "bin/", "pages/", "routes/", "eval/"} {

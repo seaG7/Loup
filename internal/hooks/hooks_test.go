@@ -229,8 +229,8 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 			if !strings.Contains(dec.StdoutJSON, `"timeout":120000`) || !strings.Contains(dec.StdoutJSON, `"description":"run tests"`) {
 				t.Fatalf("agent=%s cmd=%q dropped sibling tool_input fields: %s", agent, cmd, dec.StdoutJSON)
 			}
-			if agent == "claude" && !strings.Contains(dec.StdoutJSON, `"permissionDecision":"ask"`) {
-				t.Fatalf("Claude auto-wrap MUST default to permissionDecision=ask (never silently bypassing user approval): %s", dec.StdoutJSON)
+			if agent == "claude" && (strings.Contains(dec.StdoutJSON, `"permissionDecision":"allow"`) || strings.Contains(dec.StdoutJSON, `"permissionDecision":"ask"`)) {
+				t.Fatalf("Claude auto-wrap MUST omit permissionDecision when auto_wrap_allow=false (delegating to host allowlist without forcing ask): %s", dec.StdoutJSON)
 			}
 			if agent == "opencode" && strings.Contains(dec.StdoutJSON, "permissionDecision") {
 				t.Fatalf("OpenCode auto-wrap should not emit Claude-only permissionDecision: %s", dec.StdoutJSON)
@@ -245,14 +245,14 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 		t.Fatalf("Claude auto_wrap_allow=true must emit permissionDecision=allow: %s", decAllow.StdoutJSON)
 	}
 
-	// 2. Codex & Cursor ALSO support auto-wrap when AutoWrap=true (Cursor ONLY on preToolUse, NEVER beforeShellExecution, and defaults to permission="ask"!).
+	// 2. Codex & Cursor ALSO support auto-wrap when AutoWrap=true (Cursor ONLY on preToolUse, NEVER beforeShellExecution, and omits permission when auto_wrap_allow=false!).
 	decCodexWrap := HandlePreWithLookPath(ctx, repo, cfg, Event{
 		Agent:     "codex",
 		ToolName:  "Bash",
 		ToolInput: map[string]any{"command": "go test ./..."},
 	}, nil, fakeLookPath)
-	if !strings.Contains(decCodexWrap.StdoutJSON, "loup wrap -- go test ./...") || !strings.Contains(decCodexWrap.StdoutJSON, `"permissionDecision":"ask"`) {
-		t.Fatalf("codex expected auto-wrap JSON with permissionDecision=ask, got: %s", decCodexWrap.StdoutJSON)
+	if !strings.Contains(decCodexWrap.StdoutJSON, "loup wrap -- go test ./...") || strings.Contains(decCodexWrap.StdoutJSON, `"permissionDecision"`) {
+		t.Fatalf("codex expected neutral auto-wrap JSON without forced permissionDecision, got: %s", decCodexWrap.StdoutJSON)
 	}
 	decCursorWrap := HandlePreWithLookPath(ctx, repo, cfg, Event{
 		Agent:         "cursor",
@@ -261,9 +261,9 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 		ToolInput:     map[string]any{"command": "go test ./..."},
 	}, nil, fakeLookPath)
 	if !strings.Contains(decCursorWrap.StdoutJSON, `"updated_input"`) ||
-		!strings.Contains(decCursorWrap.StdoutJSON, `"permission":"ask"`) ||
+		strings.Contains(decCursorWrap.StdoutJSON, `"permission"`) ||
 		!strings.Contains(decCursorWrap.StdoutJSON, "loup wrap -- go test ./...") {
-		t.Fatalf("cursor preToolUse expected native updated_input + permission=ask auto-wrap JSON, got: %s", decCursorWrap.StdoutJSON)
+		t.Fatalf("cursor preToolUse expected native updated_input without forced permission, got: %s", decCursorWrap.StdoutJSON)
 	}
 	decCursorBeforeShell := HandlePreWithLookPath(ctx, repo, cfg, Event{
 		Agent:         "cursor",

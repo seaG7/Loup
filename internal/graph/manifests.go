@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+
+	"github.com/seaG7/Loup/internal/config"
 )
 
 func discoverGoModules(repoRoot string) []goModuleEntry {
@@ -128,8 +130,7 @@ func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) 
 				continue
 			}
 			name := e.Name()
-			if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" ||
-				name == "dist" || name == "build" || name == "target" || name == "out" || name == "__pycache__" {
+			if config.IsEngineCacheDirName(name) {
 				continue
 			}
 			child := name

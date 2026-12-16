@@ -24,25 +24,27 @@ type DoctorItem struct {
 func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) []DoctorItem {
 	var items []DoctorItem
 
+	arch := config.DetectArchetype(repoRoot)
+
 	// 1. Lockfile presence (root OR monorepo workspace sub-packages across all ecosystems!)
 	lockNames := []string{
 		"go.sum", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb",
 		"uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock",
-		"gradle.lockfile", "packages.lock.json", "composer.lock", "Gemfile.lock",
+		"gradle.lockfile", "packages.lock.json", "Packages/packages-lock.json", "composer.lock", "Gemfile.lock",
 		"Package.resolved", "pubspec.lock", "mix.lock", "flake.lock",
 	}
 	hasLockfile := anyFileExists(repoRoot, lockNames...) || anyWorkspaceFileExists(repoRoot, lockNames...)
 	if hasLockfile {
 		items = append(items, DoctorItem{Status: "PASS", Check: "lockfile", Message: "Deterministic dependency lockfile detected"})
-	} else {
-		items = append(items, DoctorItem{Status: "GAP", Check: "lockfile", Message: "No dependency lockfile found (go.sum/pnpm-lock.yaml/uv.lock/Cargo.lock/composer.lock/Gemfile.lock/etc.)"})
+	} else if arch.NeedsLockfile {
+		items = append(items, DoctorItem{Status: "GAP", Check: "lockfile", Message: "No dependency lockfile found (go.sum/pnpm-lock.yaml/uv.lock/Cargo.lock/Packages/packages-lock.json/etc.)"})
 	}
 
 	// 2. CI workflow presence
 	hasCI := dirHasFiles(filepath.Join(repoRoot, ".github", "workflows")) || fileExists(filepath.Join(repoRoot, ".gitlab-ci.yml"))
 	if hasCI {
 		items = append(items, DoctorItem{Status: "PASS", Check: "ci_config", Message: "CI pipeline configuration detected"})
-	} else {
+	} else if arch.NeedsCI {
 		items = append(items, DoctorItem{Status: "GAP", Check: "ci_config", Message: "No GitHub Actions or GitLab CI pipeline found"})
 	}
 
@@ -84,7 +86,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 	var oversized []bigFile
 	for _, f := range files {
-		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) {
+		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) && !config.IsEngineOrIDEAssetPath(f.Path) {
 			oversized = append(oversized, bigFile{path: f.Path, loc: f.LineCount})
 		}
 	}

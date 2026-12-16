@@ -427,28 +427,29 @@ func parseGitSubcommand(args []string) (string, []string) {
 
 // parseSafeCDCompound validates `cd <dir> && <single-cmd>` with ZERO shell expansions, redirections,
 // or pipes so AutoWrapCommand can safely wrap only the RHS: `cd <dir> && loup wrap -- <cmd>`!
-func parseSafeCDCompound(cmdStr string) (cdPrefix, cdDir, rhsCmd string, ok bool) {
+func parseSafeCDCompound(cmdStr string) (cdPrefix, cdDir, rhsCmd, op string, ok bool) {
 	segs := tokenizePOSIXShell(cmdStr)
-	if len(segs) != 2 || segs[0].opAfter != "&&" || segs[1].opAfter != "" {
-		return "", "", "", false
+	if len(segs) != 2 || (segs[0].opAfter != "&&" && segs[0].opAfter != ";") || segs[1].opAfter != "" {
+		return "", "", "", "", false
 	}
 	if segs[0].hasExpansion || segs[0].hasRedir || segs[0].hasSubprocess ||
 		segs[1].hasExpansion || segs[1].hasRedir || segs[1].hasSubprocess {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	if len(segs[0].tokens) != 2 || segs[0].tokens[0] != "cd" {
-		return "", "", "", false
+	if len(segs[0].tokens) != 2 || !strings.EqualFold(segs[0].tokens[0], "cd") {
+		return "", "", "", "", false
 	}
-	lhs, rhs, found := strings.Cut(cmdStr, "&&")
+	sep := segs[0].opAfter
+	lhs, rhs, found := strings.Cut(cmdStr, sep)
 	if !found {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	lhs = strings.TrimSpace(lhs)
 	rhs = strings.TrimSpace(rhs)
 	if lhs == "" || rhs == "" || strings.ContainsAny(rhs, "|&;><`\n\r(){}") || strings.Contains(rhs, "$") {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	return lhs, segs[0].tokens[1], rhs, true
+	return lhs, segs[0].tokens[1], rhs, sep, true
 }
 
 // checkShellPolicyWrite inspects a shell command via the POSIX tokenizer (NEVER matching quoted commit messages or grep/rg args!)

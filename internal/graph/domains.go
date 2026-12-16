@@ -84,6 +84,18 @@ func InferDomain(relPath string) string {
 		}
 		return parts[2] + "/" + parts[3]
 	}
+	// Unity layout: Assets/(Scripts|_Project|Code|Game)/<domain>/... -> Assets/<domain>
+	if parts[0] == "Assets" && len(parts) >= 3 {
+		sub := strings.ToLower(parts[1])
+		if (sub == "scripts" || sub == "_project" || sub == "code" || sub == "game" || sub == "runtime" || sub == "editor") && len(parts) >= 4 {
+			return "Assets/" + parts[2]
+		}
+		return "Assets/" + parts[1]
+	}
+	// Unreal layout: Source/<Module>/<domain>/...
+	if parts[0] == "Source" && len(parts) >= 4 {
+		return parts[1] + "/" + parts[2]
+	}
 	switch parts[0] {
 	case "internal", "pkg", "cmd", "src", "packages", "services", "apps", "eval",
 		"crates", "libs", "lib", "backend", "frontend", "modules", "components":
@@ -140,7 +152,8 @@ func computeAdaptiveDomains(files []*astcore.FileFacts) map[string]string {
 		idx := 0
 		for idx < len(parts)-1 {
 			seg := strings.ToLower(parts[idx])
-			if seg == "src" || seg == "lib" || seg == "app" || seg == "features" || seg == "modules" {
+			if seg == "src" || seg == "lib" || seg == "app" || seg == "features" || seg == "modules" ||
+				seg == "scripts" || seg == "_project" || seg == "runtime" {
 				idx++
 				continue
 			}

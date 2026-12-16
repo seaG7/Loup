@@ -244,6 +244,17 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 	}
 	// Consume snapshot once so stale pre-compaction state never replays on unrelated fresh sessions!
 	_ = os.Remove(snapPath)
+	// Stamp hook-seen markers for dirty files whose memories were just restored so the next Edit stays 0-token silent.
+	if len(snap.Memories) > 0 && len(snap.DirtyFiles) > 0 {
+		barePaths := make([]string, 0, len(snap.DirtyFiles))
+		for _, df := range snap.DirtyFiles {
+			if sp := strings.IndexByte(df, ' '); sp > 0 {
+				df = df[:sp]
+			}
+			barePaths = append(barePaths, df)
+		}
+		MarkFilesHookSeen(repo.CacheDir(), sessKey, barePaths)
+	}
 	return Decision{
 		Blocked:           false,
 		StdoutJSON:        buildHookAdditionalContextJSON("SessionStart", txt),
@@ -266,6 +277,21 @@ func HandleSubagentStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 	changes, err := repo.DiffWorkingTree(ctx, "HEAD")
 	if err != nil || len(changes) == 0 {
 		return Decision{} // Read-only subagent with 0 edits -> instant 0-cost allow!
+	}
+	// Scope SubagentStop strictly to files touched by this subagent session in a shared worktree!
+	if ev.SessionID != "" {
+		if edited := LoadSessionEditedPaths(repo.CacheDir(), ev.SessionID); len(edited) > 0 {
+			var scoped []gitrepo.FileChange
+			for _, ch := range changes {
+				if edited[strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")] {
+					scoped = append(scoped, ch)
+				}
+			}
+			if len(scoped) == 0 {
+				return Decision{}
+			}
+			changes = scoped
+		}
 	}
 	cachedFiles := loadBoundedPostFacts(repo, parser, "")
 	var g *graph.Graph

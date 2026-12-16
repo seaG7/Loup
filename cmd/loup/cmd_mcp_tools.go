@@ -370,7 +370,7 @@ func runMCPSymbol(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 			}
 			targets = append(targets, symbolTarget{RelFile: relFile, SymName: symName})
 		}
-		out, rawBytes, rawLines, outLines, rErr := renderSymbolReadBatch(snap.repoRoot, snap.files, targets, args.OffsetLine, args.MaxLines, false, true)
+		out, rawBytes, rawLines, outLines, rErr := renderSymbolReadBatch(snap.repoRoot, snap.files, targets, args.OffsetLine, args.MaxLines, true, true)
 		if rErr != nil {
 			return "", rErr
 		}

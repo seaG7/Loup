@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,6 +51,93 @@ func parseSymbolTarget(repoRoot, raw string) (symbolTarget, bool) {
 		}
 	}
 	return symbolTarget{RelFile: relFile, SymName: symPart}, true
+}
+
+type lineRangeTarget struct {
+	RelFile   string
+	StartLine int
+	EndLine   int
+}
+
+// parseLineRangeTarget parses `<file>#L10-L40` or `<file>#L10` (or `<file>#10-40`) for surgical range reads.
+func parseLineRangeTarget(repoRoot, raw string) (lineRangeTarget, bool) {
+	trimmed := strings.TrimSpace(raw)
+	idx := strings.LastIndexByte(trimmed, '#')
+	if idx <= 0 {
+		return lineRangeTarget{}, false
+	}
+	filePart := strings.TrimSpace(trimmed[:idx])
+	rangePart := strings.TrimSpace(trimmed[idx+1:])
+	if !lineRangeAnchorRe.MatchString(rangePart) {
+		return lineRangeTarget{}, false
+	}
+	norm := strings.ReplaceAll(filePart, `\`, "/")
+	relFile := gitrepo.ToRepoRel(repoRoot, norm)
+	if relFile == "" {
+		relFile = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(norm)), "./")
+		if strings.HasPrefix(relFile, "/") || strings.HasPrefix(relFile, "../") || relFile == ".." {
+			return lineRangeTarget{}, false
+		}
+	}
+	parseNum := func(s string) int {
+		s = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s), "L"), "l")
+		n, _ := strconv.Atoi(s)
+		return n
+	}
+	startStr, endStr, hasDash := strings.Cut(rangePart, "-")
+	start := parseNum(startStr)
+	if start <= 0 {
+		return lineRangeTarget{}, false
+	}
+	end := start + 60
+	if hasDash {
+		end = parseNum(endStr)
+	}
+	if end < start {
+		end = start
+	}
+	return lineRangeTarget{RelFile: relFile, StartLine: start, EndLine: end}, true
+}
+
+func renderLineRangeRead(repoRoot string, files []*astcore.FileFacts, target lineRangeTarget, maxLines int) (string, int, int, int, error) {
+	if maxLines <= 0 {
+		maxLines = 250
+	}
+	maxLines = min(maxLines, 250)
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return "", 0, 0, 0, err
+	}
+	defer root.Close()
+	raw, err := root.ReadFile(filepath.FromSlash(target.RelFile))
+	if err != nil {
+		return "", 0, 0, 0, err
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	rawLines := len(lines)
+	start := max(1, min(target.StartLine, rawLines))
+	end := min(rawLines, min(target.EndLine, start+maxLines-1))
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== %s#L%d-L%d (file: %d lines) ===\n", target.RelFile, start, end, rawLines)
+	for _, f := range files {
+		if f != nil && filepath.ToSlash(f.Path) == target.RelFile && len(f.Imports) > 0 {
+			imps := make([]string, 0, min(len(f.Imports), 12))
+			for _, imp := range f.Imports {
+				if len(imps) >= 12 {
+					break
+				}
+				imps = append(imps, imp.Target)
+			}
+			fmt.Fprintf(&b, "imports: %s\n", strings.Join(imps, ", "))
+			break
+		}
+	}
+	for ln := start; ln <= end; ln++ {
+		fmt.Fprintf(&b, "%4d | %s\n", ln, lines[ln-1])
+	}
+	outLines := end - start + 1
+	return b.String(), len(raw), rawLines, outLines, nil
 }
 
 func allTargetsAreSymbols(repoRoot string, args []string) ([]symbolTarget, bool) {

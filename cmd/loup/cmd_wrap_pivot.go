@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
-
 	"slices"
 	"strings"
 
@@ -17,8 +15,6 @@ const (
 	maxPivotBriefChars  = 1200 // <=300 tokens hard ceiling!
 	maxStrike1MiniChars = 480  // <=120 tokens hard ceiling!
 )
-
-var pivotFileLineRe = model.NewLazyRegexp(`(?:^|[\s("'])([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|cs|rb|php|vue|svelte)):\d+`)
 
 // buildStrike1MiniBrief returns a compact (<=120 tok, <2ms) diagnostic hint on the FIRST failure
 // ONLY for non-trivial runtime/assertion/contract failures (skipping syntax/lint typos!) or when
@@ -102,12 +98,8 @@ func extractFailureFiles(brief *digest.Brief, limit int) []string {
 	seen := make(map[string]bool)
 	for _, f := range brief.Failures {
 		blob := f.Title + "\n" + f.Details
-		for _, m := range pivotFileLineRe.FindAllStringSubmatch(blob, -1) {
-			if len(m) < 2 {
-				continue
-			}
-			rel := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(m[1])), `\`, "/"), "./")
-			if rel != "" && !strings.HasPrefix(rel, "/") && !strings.Contains(rel, "..") && !seen[rel] {
+		for _, rel := range digest.ExtractFailureFiles(blob, limit) {
+			if !seen[rel] {
 				seen[rel] = true
 				failFiles = append(failFiles, rel)
 				if len(failFiles) >= limit {
@@ -140,24 +132,7 @@ func buildStrike3PivotBrief(repoRoot, cacheDir string, brief *digest.Brief) stri
 	if brief == nil || len(brief.Failures) == 0 {
 		return ""
 	}
-	var failFiles []string
-	seen := make(map[string]bool)
-	for _, f := range brief.Failures {
-		blob := f.Title + "\n" + f.Details
-		for _, m := range pivotFileLineRe.FindAllStringSubmatch(blob, -1) {
-			if len(m) < 2 {
-				continue
-			}
-			rel := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(m[1])), `\`, "/"), "./")
-			if rel != "" && !strings.HasPrefix(rel, "/") && !strings.Contains(rel, "..") && !seen[rel] {
-				seen[rel] = true
-				failFiles = append(failFiles, rel)
-				if len(failFiles) >= 8 {
-					break
-				}
-			}
-		}
-	}
+	failFiles := extractFailureFiles(brief, 8)
 	if len(failFiles) == 0 {
 		return ""
 	}

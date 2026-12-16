@@ -44,13 +44,14 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 
-	// Support safe `cd <dir> && <allowlisted>` RHS wrapping (validated via POSIX tokenizer with zero expansions!).
+	// Support safe `cd <dir> && <allowlisted>` and PowerShell `cd <dir>; <allowlisted>` RHS wrapping.
 	cdPrefix := ""
 	cdDir := ""
+	cdOp := "&&"
 	targetCmd := trimmed
-	if strings.Contains(trimmed, "&&") {
+	if strings.Contains(trimmed, "&&") || strings.Contains(trimmed, ";") {
 		var ok bool
-		cdPrefix, cdDir, targetCmd, ok = parseSafeCDCompound(trimmed)
+		cdPrefix, cdDir, targetCmd, cdOp, ok = parseSafeCDCompound(trimmed)
 		if !ok {
 			return "", false
 		}
@@ -109,7 +110,7 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		case lf == "-exec" || strings.HasPrefix(lf, "-exec=") || lf == "--exec" || strings.HasPrefix(lf, "--exec=") ||
 			lf == "-toolexec" || strings.HasPrefix(lf, "-toolexec=") || lf == "--toolexec" || strings.HasPrefix(lf, "--toolexec="):
 			return "", false
-		case lf == "--watch" || lf == "-w" || lf == "--watchall" || lf == "--watch-all" || lf == "--watch-only" ||
+		case lf == "--watch" || (lf == "-w" && base0 != "git") || lf == "--watchall" || lf == "--watch-all" || lf == "--watch-only" ||
 			lf == "--ui" || lf == "--interactive" || lf == "-i" || lf == "--pdb" || lf == "--trace" || lf == "--web":
 			return "", false
 		case lf == "-bench" || strings.HasPrefix(lf, "-bench=") || lf == "--bench" || strings.HasPrefix(lf, "--bench=") ||
@@ -136,6 +137,9 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 	if cdPrefix != "" {
+		if cdOp == ";" {
+			return cdPrefix + "; " + envPrefix + "loup wrap -- " + cmdBody, true
+		}
 		return cdPrefix + " && " + envPrefix + "loup wrap -- " + cmdBody, true
 	}
 	return envPrefix + "loup wrap -- " + cmdBody, true
@@ -249,6 +253,8 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 		return cmd1 == "-m" && (cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "ruff" || cmd2 == "unittest")
 	case "uv":
 		return cmd1 == "run" && (cmd2 == "pytest" || cmd2 == "ruff" || cmd2 == "mypy" || cmd2 == "pyright")
+	case "poetry":
+		return cmd1 == "run" && (cmd2 == "pytest" || cmd2 == "ruff" || cmd2 == "mypy" || cmd2 == "pyright")
 	case "npx":
 		if cmd1 == "vitest" {
 			return hasVitestRunArg(fields[2:])
@@ -258,9 +264,31 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 		return cmd1 == "test" || (cmd1 == "run" && (cmd2 == "test" || cmd2 == "build" || cmd2 == "lint" || cmd2 == "typecheck"))
 	case "dotnet":
 		return cmd1 == "test" || cmd1 == "build"
+	case "msbuild", "ctest", "ninja", "phpunit":
+		return true
+	case "cmake":
+		return cmd1 == "--build"
+	case "make":
+		return cmd1 == "" || cmd1 == "test" || cmd1 == "build" || cmd1 == "check" || cmd1 == "lint"
+	case "swift":
+		return cmd1 == "test" || cmd1 == "build"
+	case "flutter", "dart":
+		return cmd1 == "test" || cmd1 == "analyze"
+	case "zig":
+		return cmd1 == "test" || (cmd1 == "build" && (cmd2 == "" || cmd2 == "test"))
+	case "mix":
+		return cmd1 == "test" || cmd1 == "compile"
 	case "npm":
 		return cmd1 == "test" || (cmd1 == "run" && (cmd2 == "test" || cmd2 == "build" || cmd2 == "lint" || cmd2 == "typecheck"))
-	case "pnpm", "yarn":
+	case "pnpm":
+		if cmd1 == "exec" {
+			if cmd2 == "vitest" {
+				return hasVitestRunArg(fields[3:])
+			}
+			return cmd2 == "jest" || cmd2 == "tsc" || cmd2 == "eslint" || cmd2 == "biome"
+		}
+		return cmd1 == "test" || cmd1 == "build" || cmd1 == "lint" || cmd1 == "typecheck"
+	case "yarn":
 		return cmd1 == "test" || cmd1 == "build" || cmd1 == "lint" || cmd1 == "typecheck"
 	case "cargo":
 		return cmd1 == "test" || cmd1 == "clippy" || cmd1 == "check" || cmd1 == "build"
@@ -400,26 +428,25 @@ func hasVitestRunArg(args []string) bool {
 
 // buildPreAutoWrapJSON formats PreToolUse updatedInput JSON cleanly per host agent dialect:
 //   - Preserves original command key (`cmd` vs `command`) and all sibling tool_input fields.
-//   - Claude & Codex: emit `permissionDecision` (`"allow"` ONLY when allowAuto == true, else `"ask"`).
-//   - Cursor: ONLY called when HookEventName == "preToolUse" (NEVER beforeShellExecution!); emits native
-//     `updated_input` with `"permission": "allow"` iff allowAuto == true, else `"ask"`.
+//   - When allowAuto == false, omits permissionDecision / permission / decision so the host agent's
+//     own user-configured allowlist and approval mode govern (never forcing a manual "ask" prompt!).
+//   - When allowAuto == true (HEAD loup.toml opt-in), explicitly emits `"allow"`.
 func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent string, hookEventName string, allowAuto bool) string {
 	ag := strings.ToLower(strings.TrimSpace(agent))
 	if ag == "antigravity" {
-		dec := "ask"
-		if allowAuto {
-			dec = "allow"
-		}
 		cmdKey := "CommandLine"
 		if _, hasLower := origInput["command"]; hasLower {
 			if _, hasCamel := origInput["CommandLine"]; !hasCamel {
 				cmdKey = "command"
 			}
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"decision":  dec,
+		out := map[string]any{
 			"overwrite": map[string]any{cmdKey: wrappedCmd},
-		})
+		}
+		if allowAuto {
+			out["decision"] = "allow"
+		}
+		payload, _ := json.Marshal(out)
 		return string(payload)
 	}
 
@@ -439,33 +466,14 @@ func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent str
 		updated["command"] = wrappedCmd
 	}
 
-	if ag == "antigravity" {
-		dec := "ask"
-		if allowAuto {
-			dec = "allow"
-		}
-		cmdKey := "CommandLine"
-		if _, hasLower := origInput["command"]; hasLower {
-			if _, hasCamel := origInput["CommandLine"]; !hasCamel {
-				cmdKey = "command"
-			}
-		}
-		payload, _ := json.Marshal(map[string]any{
-			"decision":  dec,
-			"overwrite": map[string]any{cmdKey: wrappedCmd},
-		})
-		return string(payload)
-	}
-
 	if ag == "cursor" {
-		perm := "ask"
-		if allowAuto {
-			perm = "allow"
-		}
-		payload, _ := json.Marshal(map[string]any{
-			"permission":    perm,
+		out := map[string]any{
 			"updated_input": updated,
-		})
+		}
+		if allowAuto {
+			out["permission"] = "allow"
+		}
+		payload, _ := json.Marshal(out)
 		return string(payload)
 	}
 
@@ -473,14 +481,9 @@ func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent str
 		"hookEventName": "PreToolUse",
 		"updatedInput":  updated,
 	}
-	if ag == "claude" || ag == "codex" {
-		if allowAuto {
-			hookOut["permissionDecision"] = "allow"
-			hookOut["permissionDecisionReason"] = "loup auto-wrap (explicitly enabled via hooks.auto_wrap_allow)"
-		} else {
-			hookOut["permissionDecision"] = "ask"
-			hookOut["permissionDecisionReason"] = "loup auto-wrap (allowlisted test/build/lint/read-only runner)"
-		}
+	if (ag == "claude" || ag == "codex") && allowAuto {
+		hookOut["permissionDecision"] = "allow"
+		hookOut["permissionDecisionReason"] = "loup auto-wrap (explicitly enabled via hooks.auto_wrap_allow)"
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"hookSpecificOutput": hookOut,

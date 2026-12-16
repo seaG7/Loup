@@ -26,6 +26,8 @@ var (
 type WrapThrashState struct {
 	CmdClass  string    `json:"cmd_class"`
 	Signature string    `json:"signature"`
+	ReproCmd  string    `json:"repro_cmd,omitempty"`
+	RecallID  string    `json:"recall_id,omitempty"`
 	Count     int       `json:"count"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -68,6 +70,12 @@ func NormalizeFailureSignature(raw string) string {
 // RecordWrapOutcome updates per-(branch, cmdClass) wrap-thrash state atomically via unique CreateTemp.
 // Resets cleanly on PASS or new failure signature; returns (true, count) when count >= 3.
 func RecordWrapOutcome(cacheDir, branch, cmdClass, primarySig string, passed bool) (loopBroken bool, count int) {
+	return RecordWrapOutcomeWithMeta(cacheDir, branch, cmdClass, primarySig, "", "", passed)
+}
+
+// RecordWrapOutcomeWithMeta persists the failure signature plus optional repro command and recall ID
+// so PreCompact/SessionStart can restore exact actionable debugging context without re-running tests.
+func RecordWrapOutcomeWithMeta(cacheDir, branch, cmdClass, primarySig, reproCmd, recallID string, passed bool) (loopBroken bool, count int) {
 	p := wrapThrashPath(cacheDir, branch, cmdClass)
 	if p == "" {
 		return false, 0
@@ -92,6 +100,8 @@ func RecordWrapOutcome(cacheDir, branch, cmdClass, primarySig string, passed boo
 		st.Signature = normSig
 		st.Count = 1
 	}
+	st.ReproCmd = strings.TrimSpace(reproCmd)
+	st.RecallID = strings.TrimSpace(recallID)
 	st.UpdatedAt = time.Now().UTC()
 
 	_ = os.MkdirAll(cacheDir, 0o755)
@@ -141,6 +151,16 @@ func ReadLastWrapThrash(cacheDir, branch string) string {
 		}
 		if bestSig == "" || st.UpdatedAt.After(bestTime) {
 			bestSig = st.Signature
+			var extras []string
+			if st.ReproCmd != "" {
+				extras = append(extras, "repro: "+st.ReproCmd)
+			}
+			if st.RecallID != "" {
+				extras = append(extras, "recall: loup wrap recall "+st.RecallID)
+			}
+			if len(extras) > 0 {
+				bestSig += " (" + strings.Join(extras, " | ") + ")"
+			}
 			bestTime = st.UpdatedAt
 		}
 	}

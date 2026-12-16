@@ -13,7 +13,8 @@ func isAnnotatedUniversalTest(node *gts.Node, kind string, lang *gts.Language, s
 	// Inspect full multi-line header (handles `@Disabled\n@Test\nvoid foo()` and `[Trait]\n[Fact]\nvoid Bar()`)!
 	hdr := declHeaderUntilBody(node.Text(src))
 	if strings.Contains(hdr, "@Test") || strings.Contains(hdr, "@ParameterizedTest") ||
-		strings.Contains(hdr, "[Fact") || strings.Contains(hdr, "[Theory") || strings.Contains(hdr, "[Test") {
+		strings.Contains(hdr, "[Fact") || strings.Contains(hdr, "[Theory") ||
+		strings.Contains(hdr, "[Test") || strings.Contains(hdr, "[UnityTest") {
 		return true
 	}
 	for prev := node.PrevSibling(); prev != nil; prev = prev.PrevSibling() {
@@ -23,7 +24,8 @@ func isAnnotatedUniversalTest(node *gts.Node, kind string, lang *gts.Language, s
 		}
 		if strings.Contains(pk, "annotation") || strings.Contains(pk, "attribute") || pk == "modifiers" {
 			pt := prev.Text(src)
-			if strings.Contains(pt, "@Test") || strings.Contains(pt, "[Fact") || strings.Contains(pt, "[Theory") || strings.Contains(pt, "[Test") {
+			if strings.Contains(pt, "@Test") || strings.Contains(pt, "[Fact") || strings.Contains(pt, "[Theory") ||
+				strings.Contains(pt, "[Test") || strings.Contains(pt, "[UnityTest") {
 				return true
 			}
 			continue

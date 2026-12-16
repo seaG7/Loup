@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -50,6 +51,20 @@ func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Ev
 func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, prober PackageProber, lookPath func(string) (string, error)) Decision {
 	cmdStr := strings.TrimSpace(ev.ExtractCommand())
 	if isReadOnlyTool(ev.ToolName) && cmdStr == "" {
+		if repo != nil && cfg.Hooks.JITContext && AgentSupportsAdditionalContext(ev.Agent) {
+			if fps := ev.ExtractFilePaths(); len(fps) == 1 {
+				if rel := toRepoRel(repo.TopLevel, fps[0]); rel != "" {
+					if symMap := buildLargeFileReadSymbolMap(repo, ev, rel); symMap != "" {
+						return Decision{
+							Blocked:           false,
+							StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", symMap),
+							AdditionalContext: symMap,
+							TokensInjectedEst: max(1, (len(symMap)+3)/4),
+						}
+					}
+				}
+			}
+		}
 		return Decision{}
 	}
 	wrapPreBlock := func(target string, dec Decision) Decision {
@@ -122,9 +137,12 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				rels = append(rels, rel)
 			}
 		}
+		if len(rels) > 0 && ev.SessionID != "" {
+			RecordSessionEditedPaths(repo.CacheDir(), ev.SessionID, rels)
+		}
 		// Shift-Left: parallel worktree dirty-file collision notice + explicit-only HEAD-trusted invariants
 		// + dedicated once-per-session Design Capsule slot (Seam S3 / Spec 12)!
-		if len(rels) > 0 && cfg.Hooks.JITContext {
+		if len(rels) > 0 && cfg.Hooks.JITContext && AgentSupportsAdditionalContext(ev.Agent) {
 			var jitParts []string
 			totalLen := 0
 			for _, rel := range rels {
@@ -144,6 +162,12 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 			if PreEditDesignCapsuleFunc != nil && (cfg.Hooks.JITDesignCapsule == nil || *cfg.Hooks.JITDesignCapsule) {
 				for _, rel := range rels {
 					if capText := PreEditDesignCapsuleFunc(ctx, repo, cfg, ev, rel); capText != "" {
+						// Collapse duplicate advisory banner when JIT invariants already emitted one.
+						if len(jitParts) > 0 {
+							if nl := strings.IndexByte(capText, '\n'); nl > 0 && strings.HasPrefix(capText, "[") {
+								capText = strings.TrimSpace(capText[nl+1:])
+							}
+						}
 						jitParts = append(jitParts, capText)
 						break
 					}
@@ -318,40 +342,66 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 				findings = append(findings, verify.CheckASTIntegrity([]verify.FilePair{pair})...)
 
 				// Lean PostToolUse: only load bounded facts cache + graph when an exported signature actually changed
-				// (keeps routine mid-edit hooks <50ms while preserving SIGNATURE_CHANGED_IMPACT JIT!).
-				if cfg.Hooks.JITContext {
+				// (deduplicated per session+file+changedSyms so subsequent edits never re-spam!).
+				if cfg.Hooks.JITContext && AgentSupportsAdditionalContext(ev.Agent) {
 					if changedSyms := detectExportedSignatureDelta(bf, hf); len(changedSyms) > 0 {
-						cachedFiles := loadBoundedPostFacts(repo, parser, rel)
-						if len(cachedFiles) > 0 {
-							graphFiles := cachedFiles
-							if hf != nil {
-								graphFiles = append(append([]*astcore.FileFacts(nil), cachedFiles...), hf)
-							}
-							g := graph.Build(repo.TopLevel, graphFiles)
-							deps := g.DirectDependents(rel)
-							paired := graph.FindPairedTests(g, graphFiles, nil, []string{rel})
-							if len(deps) > 0 || len(paired) > 0 {
-								var parts []string
-								if len(deps) > 0 {
-									if len(deps) > 5 {
-										deps = append(deps[:5:5], fmt.Sprintf("+%d", len(deps)-5))
-									}
-									parts = append(parts, "direct dependents: ["+strings.Join(deps, ", ")+"]")
+						sessKey := resolveHookSessionKey(repo, ev)
+						sigKey := shortSHA256(rel + "|" + strings.Join(changedSyms, ","))[:12]
+						sigMarker := filepath.Join(repo.CacheDir(), fmt.Sprintf("hook-sig-%s-%s.mark", shortSHA256(sessKey)[:12], sigKey))
+						alreadySent := false
+						if st, mErr := os.Stat(sigMarker); mErr == nil && time.Since(st.ModTime()) < 2*time.Hour {
+							alreadySent = true
+						}
+						if !alreadySent {
+							cachedFiles := loadBoundedPostFacts(repo, parser, rel)
+							if len(cachedFiles) > 0 {
+								graphFiles := cachedFiles
+								if hf != nil {
+									graphFiles = append(append([]*astcore.FileFacts(nil), cachedFiles...), hf)
 								}
-								if len(paired) > 0 {
-									if len(paired) > 4 {
-										paired = append(paired[:4:4], fmt.Sprintf("+%d", len(paired)-4))
+								g := graph.Build(repo.TopLevel, graphFiles)
+								var callSites []string
+								seenSite := make(map[string]bool)
+								for _, sym := range changedSyms {
+									for _, c := range g.CallersOfSymbol(rel, sym) {
+										loc := fmt.Sprintf("%s:%d", c.CallerFile, c.Line)
+										if !seenSite[loc] {
+											seenSite[loc] = true
+											callSites = append(callSites, loc)
+										}
 									}
-									parts = append(parts, "paired tests: ["+strings.Join(paired, ", ")+"]")
 								}
-								findings = append(findings, model.Finding{
-									RuleID:   "SIGNATURE_CHANGED_IMPACT",
-									Category: "code-health",
-									Severity: model.SevAdvisory,
-									File:     rel,
-									Line:     1,
-									Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
-								})
+								deps := g.DirectDependents(rel)
+								paired := graph.FindPairedTests(g, graphFiles, nil, []string{rel})
+								if len(callSites) > 0 || len(deps) > 0 || len(paired) > 0 {
+									var parts []string
+									if len(callSites) > 0 {
+										if len(callSites) > 6 {
+											callSites = append(callSites[:6:6], fmt.Sprintf("+%d", len(callSites)-6))
+										}
+										parts = append(parts, "call sites: ["+strings.Join(callSites, ", ")+"]")
+									} else if len(deps) > 0 {
+										if len(deps) > 5 {
+											deps = append(deps[:5:5], fmt.Sprintf("+%d", len(deps)-5))
+										}
+										parts = append(parts, "direct dependents: ["+strings.Join(deps, ", ")+"]")
+									}
+									if len(paired) > 0 {
+										if len(paired) > 4 {
+											paired = append(paired[:4:4], fmt.Sprintf("+%d", len(paired)-4))
+										}
+										parts = append(parts, "paired tests: ["+strings.Join(paired, ", ")+"]")
+									}
+									markHookSeenMarker(repo.CacheDir(), sigMarker, time.Now())
+									findings = append(findings, model.Finding{
+										RuleID:   "SIGNATURE_CHANGED_IMPACT",
+										Category: "code-health",
+										Severity: model.SevAdvisory,
+										File:     rel,
+										Line:     1,
+										Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
+									})
+								}
 							}
 						}
 					}
@@ -384,11 +434,17 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		if f.FixHint != "" {
 			line += " (fix: " + f.FixHint + ")"
 		}
+		if f.Fix != nil {
+			line += " [autofixable: loup check --fix]"
+		}
 		if f.Severity == model.SevBlocker {
+			if len(blockers) < 5 {
+				line += buildBlockerSnippet(repo, f.File, f.Line)
+			}
 			blockers = append(blockers, line)
 			blockerIDs = append(blockerIDs, f.RuleID)
-		} else if f.RuleID == "SIGNATURE_CHANGED_IMPACT" || f.RuleID == "DUPLICATE_HELPER_REUSE" {
-			// Quiet mid-edit PostToolUse: only surface actionable impact/clone notes!
+		} else if f.RuleID == "SIGNATURE_CHANGED_IMPACT" {
+			// Quiet mid-edit PostToolUse: only surface actionable impact notes!
 			advisories = append(advisories, line)
 		}
 	}
@@ -455,14 +511,16 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 		headSHA, _ = repo.HeadSHA(ctx)
 	}
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
-		BaseRef:     "HEAD",
-		CurrentSHA:  headSHA,
-		Stage:       string(verify.StageLocal),
-		Config:      cfg,
-		CustomRules: customRules,
-		Graph:       g,
-		RepoFiles:   repoFiles,
-		KBNotes:     kbNotes,
+		BaseRef:             "HEAD",
+		CurrentSHA:          headSHA,
+		Stage:               string(verify.StageLocal),
+		Config:              cfg,
+		CustomRules:         customRules,
+		Graph:               g,
+		RepoFiles:           repoFiles,
+		KBNotes:             kbNotes,
+		TrustedPolicyLoaded: true,
+		TrustedParserLoaded: true,
 	})
 	if err != nil || rep == nil {
 		return Decision{}
@@ -482,6 +540,10 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 			if f.FixHint != "" {
 				entry += " (fix: " + f.FixHint + ")"
 			}
+			if f.Fix != nil {
+				entry += " [autofixable: loup check --fix]"
+			}
+			entry += buildBlockerSnippet(repo, f.File, f.Line)
 			lines = append(lines, entry)
 		}
 	}

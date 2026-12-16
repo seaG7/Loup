@@ -316,6 +316,21 @@ func cmdCtx(ctx context.Context, args []string) int {
 			}
 			return model.ExitOK
 		}
+		if len(posArgs) == 1 {
+			if lr, ok := parseLineRangeTarget(repo.TopLevel, posArgs[0]); ok {
+				out, rawBytes, rawLines, outLines, rErr := renderLineRangeRead(repo.TopLevel, files, lr, *maxLinesFlag)
+				if rErr != nil {
+					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", rErr)
+					return model.ExitRuntimeError
+				}
+				fmt.Print(out)
+				if cfg.Analytics.Enabled {
+					headSHA, _ := repo.HeadSHA(ctx)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_range", rawBytes, rawLines, out, outLines, lr.StartLine)
+				}
+				return model.ExitOK
+			}
+		}
 	}
 
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
@@ -385,6 +400,9 @@ func cmdCtx(ctx context.Context, args []string) int {
 		TaskQuery:     *taskFlag,
 	})
 	fmt.Print(out)
+	if len(posArgs) > 0 {
+		hooks.MarkFilesHookSeen(repo.CacheDir(), repo.TopLevel, posArgs)
+	}
 	if cfg.Analytics.Enabled {
 		ctxClass := "ctx"
 		if *diffMode {

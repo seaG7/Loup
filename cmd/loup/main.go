@@ -22,6 +22,7 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/rules"
 )
 
 var version = "0.3.0-dev"
@@ -309,8 +310,23 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		oid string // non-empty when clean tracked file
 	}
 
+	arch := config.DetectArchetype(repo.TopLevel)
+	var excludeGlobs []string
+	excludeGlobs = append(excludeGlobs, arch.DefaultExcludeGlobs...)
+	var includeGlobs []string
+	if loadedCfg, cErr := config.Load(repo.TopLevel); cErr == nil {
+		excludeGlobs = append(excludeGlobs, loadedCfg.Git.ExcludePaths...)
+		includeGlobs = loadedCfg.Git.IncludePaths
+	}
+
 	supported := make([]string, 0, len(paths))
 	for _, rel := range paths {
+		if len(excludeGlobs) > 0 && rules.MatchAnyGlob(excludeGlobs, rel) {
+			continue
+		}
+		if len(includeGlobs) > 0 && !rules.MatchAnyGlob(includeGlobs, rel) {
+			continue
+		}
 		if _, ok := parser.Supports(rel); ok {
 			supported = append(supported, rel)
 		}

@@ -106,7 +106,30 @@ func coreBuiltinLang(ext string) (Language, bool) {
 	}
 }
 
+func isNonSourceAssetOrLockPath(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	switch base {
+	case "mix.lock", "rebar.lock", "packages-lock.json", "packages.lock.json",
+		"podfile.lock", "gemfile.lock", "poetry.lock", "uv.lock", "composer.lock",
+		"flake.lock", "gradlew", "mvnw", "gradlew.bat", "mvnw.cmd", "project.godot":
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	switch ext {
+	case ".meta", ".unity", ".prefab", ".asset", ".mat", ".anim", ".controller",
+		".overridecontroller", ".shadergraph", ".shadersubgraph", ".rendertexture",
+		".lighting", ".preset", ".shader", ".cginc", ".tscn", ".tres", ".import",
+		".uid", ".uasset", ".umap", ".uproject", ".uplugin", ".csproj", ".sln",
+		".conf", ".pem":
+		return true
+	}
+	return false
+}
+
 func (p *DefaultParser) Supports(path string) (Language, bool) {
+	if isNonSourceAssetOrLockPath(path) {
+		return "", false
+	}
 	ext := strings.ToLower(filepath.Ext(path))
 	// Core built-in deep parsers NEVER get shadowed by custom TOML!
 	if lang, ok := coreBuiltinLang(ext); ok {

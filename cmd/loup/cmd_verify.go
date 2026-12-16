@@ -16,6 +16,7 @@ import (
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/review"
 	"github.com/seaG7/Loup/internal/rules"
@@ -368,6 +369,11 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
+	if rep.BlockerCount == 0 && headRef == "" && diffBase == "HEAD" && !*ciFlag {
+		if fp := hooks.ComputeStopCleanFingerprint(repo, headSHA, trustedCheckCfg, changes); fp != "" {
+			hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, fp)
+		}
+	}
 	if !*noRecord && cfg.Analytics.Enabled {
 		src := "check"
 		if *ciFlag {

@@ -49,6 +49,18 @@ type Decision struct {
 	RuleIDs           []string // Triggered blocker rule IDs for telemetry
 }
 
+// AgentSupportsAdditionalContext reports whether the host agent's hook protocol consumes
+// non-blocking `AdditionalContext` on PreToolUse / PostToolUse (avoiding wasted disk/git I/O
+// on agents whose protocol drops it).
+func AgentSupportsAdditionalContext(agent string) bool {
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "antigravity", "windsurf", "grok":
+		return false
+	default:
+		return true
+	}
+}
+
 // FormatAgentOutput converts a Decision into the exact exit code, stdout, and stderr expected by each agent.
 //   - Cursor: exit 0 + `followup_message` (stop), `permission: deny|allow` + `additional_context` (pre/post).
 //   - Gemini CLI: strict JSON on exit 0 for every phase (`decision: deny|allow`, `hookSpecificOutput.additionalContext`).

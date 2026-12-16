@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/seaG7/Loup/internal/config"
 )
 
 const (
@@ -32,15 +34,16 @@ func InstallSkillAuto(repoRoot string, dryRun bool) ([]string, error) {
 
 func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]string, error) {
 	hasMCP := hasLoupMCPConfig(repoRoot)
+	hasCLITests := config.DetectArchetype(repoRoot).HasCLITestRunner
 	var files []string
 	targets := []struct {
 		rel     string
 		content string
 		when    bool
 	}{
-		{claudeSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
-		{agentsSkillRelPath, claudeSkillMD(hasMCP), forceClaude || dirExists(filepath.Join(repoRoot, ".agents")) || dirExists(filepath.Join(repoRoot, ".codex"))},
-		{cursorRuleRelPath, cursorRuleMDC(hasMCP), dirExists(filepath.Join(repoRoot, ".cursor"))},
+		{claudeSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
+		{agentsSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".agents")) || dirExists(filepath.Join(repoRoot, ".codex"))},
+		{cursorRuleRelPath, cursorRuleMDC(hasMCP, hasCLITests), dirExists(filepath.Join(repoRoot, ".cursor"))},
 	}
 	for _, t := range targets {
 		if !t.when {
@@ -322,50 +325,54 @@ func hasLoupMCPConfig(repoRoot string) bool {
 	return false
 }
 
-func claudeSkillMD(hasMCP bool) string {
+func claudeSkillMD(hasMCP, hasCLITests bool) string {
+	testLine := ""
+	if hasCLITests {
+		testLine = "- **Run impacted tests cleanly:** run `loup test` or wrap noisy commands with `loup wrap -- <cmd>` for a 1-line PASS or clustered Repair Brief.\n"
+	}
 	if hasMCP {
 		return `---
 name: loup
-description: On-demand architecture contracts, blast radius, structural AST search, paired test selection, and commit integrity checks.
+description: On-demand architecture contracts, blast radius, structural AST search, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
 - **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): call ` + "`loup_context`" + ` (or ` + "`loup ctx --task \"<goal>\"`" + `), ` + "`loup_search`" + `, and ` + "`loup_symbol`" + ` / ` + "`loup_impact`" + `.
-- **Run impacted tests cleanly:** run ` + "`loup test`" + ` or wrap commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
-- **Before finishing:** call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) to confirm 0 integrity blockers.
+` + testLine + `- **Integrity verification:** runs automatically on stop when hooks are active; call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) manually only for mid-task PR checks or ` + "`--fix`" + `.
 - **Session handoff & durable invariants:** use ` + "`loup_memory`" + ` (` + "`search`" + `/` + "`handoff`" + `), or persist invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant: <text>`" + `.
 `
 	}
 	return `---
 name: loup
-description: On-demand architecture contracts, surgical symbol reads, blast radius, paired test selection, and commit integrity checks.
+description: On-demand architecture contracts, surgical symbol reads, blast radius, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
 - **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): run ` + "`loup ctx --task \"<goal>\"`" + `, surgical ` + "`loup ctx <file#Symbol>`" + ` (` + "`--refs`" + `/` + "`--trace`" + `), or ` + "`loup search --ast \"<pattern>\"`" + `.
-- **Run impacted tests cleanly:** run ` + "`loup test`" + ` or wrap commands with ` + "`loup wrap -- <cmd>`" + ` for a 1-line PASS or clustered Repair Brief.
-- **Before finishing:** run ` + "`loup check --format agent`" + ` to confirm 0 integrity blockers.
+` + testLine + `- **Integrity verification:** runs automatically on stop when hooks are active; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `.
 - **Record durable invariants:** ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
 `
 }
 
-func cursorRuleMDC(hasMCP bool) string {
+func cursorRuleMDC(hasMCP, hasCLITests bool) string {
+	testLine := ""
+	if hasCLITests {
+		testLine = "- Run impacted tests cleanly: `loup test` or `loup wrap -- <cmd>`.\n"
+	}
 	if hasMCP {
 		return `---
-description: Use Loup MCP/CLI on demand for cross-file refactors, blast radius, paired test selection, and commit integrity checks.
+description: Use Loup MCP/CLI on demand for cross-file refactors, blast radius, and commit integrity checks.
 alwaysApply: false
 ---
 - When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): call ` + "`loup_context`" + `, ` + "`loup_search`" + `, or ` + "`loup_impact`" + `.
-- Run impacted tests cleanly: ` + "`loup test`" + ` or ` + "`loup wrap -- <cmd>`" + `.
-- Before finishing: call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `); record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant:`" + `.
+` + testLine + `- Integrity checks run automatically on stop; call ` + "`loup_verify`" + ` / ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record invariants via ` + "`loup remember`" + ` or ` + "`// loup:invariant:`" + `.
 `
 	}
 	return `---
-description: Use Loup CLI on demand for cross-file refactors, surgical symbol reads, paired test selection, and commit integrity checks.
+description: Use Loup CLI on demand for cross-file refactors, surgical symbol reads, and commit integrity checks.
 alwaysApply: false
 ---
 - When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <file#Symbol>`" + ` (` + "`--refs`" + `/` + "`--trace`" + `).
-- Run impacted tests cleanly: ` + "`loup test`" + ` or ` + "`loup wrap -- <cmd>`" + `.
-- Before finishing: ` + "`loup check --format agent`" + `; record durable invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + `.
+` + testLine + `- Integrity checks run automatically on stop; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record invariants via ` + "`loup remember`" + ` or ` + "`// loup:invariant:`" + `.
 `
 }

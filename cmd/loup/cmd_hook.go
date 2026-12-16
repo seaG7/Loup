@@ -143,20 +143,20 @@ func cmdHook(ctx context.Context, args []string) int {
 				dec = hooks.HandleSubagentStop(ctx, repo, cfg, parser, ev)
 			}
 		case "stop":
-			parser := loadTrustedHookParser(ctx, repo)
 			// Build/load warm CSR graph + RepoFiles + KBNotes under a hard fail-open timeout budget
 			// (default 150ms warm; up to 600ms once on cold cache) so Stop hooks NEVER stall the editor!
 			if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 {
 				if changes, cErr := repo.DiffWorkingTree(ctx, "HEAD"); cErr == nil && len(changes) > 0 {
+					stopFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, changes)
+					if hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
+						break
+					}
+					parser := loadTrustedHookParser(ctx, repo)
 					hasCodeChange := false
-					hasDocChange := false
 					for _, ch := range changes {
 						if _, ok := parser.Supports(ch.Path); ok {
 							hasCodeChange = true
-						}
-						low := strings.ToLower(ch.Path)
-						if strings.HasSuffix(low, ".md") || strings.HasSuffix(low, ".mdc") {
-							hasDocChange = true
+							break
 						}
 					}
 					budgetMs := cfg.Hooks.StopTimeoutMs
@@ -172,16 +172,10 @@ func cmdHook(ctx context.Context, args []string) int {
 					idxCtx, idxCancel := context.WithTimeout(ctx, budget)
 					var files []*astcore.FileFacts
 					var g *graph.Graph
-					var workingFiles []string
-					if hasCodeChange || hasDocChange {
+					if hasCodeChange {
 						// Persist cold facts.cbor.zst ONLY when absent so subsequent Stop calls run warm (<150ms)!
-						files, g, workingFiles = indexRepoWithOpts(idxCtx, repo, parser, indexOpts{SkipSave: !coldFactsMissing})
-					}
-					var kbNotes []model.KBNote
-					if hasDocChange && idxCtx.Err() == nil {
-						kbCfg := cfg
-						kbCfg.Docs.KBDirs = trustedKBDirsFromRef(idxCtx, repo, "HEAD", cfg.Docs.KBDirs)
-						kbNotes, _ = indexDocs(idxCtx, repo, kbCfg, workingFiles)
+						// Pure doc/mechanical-only diffs skip graph indexing at StageLocal (doc drift is Advisory).
+						files, g, _ = indexRepoWithOpts(idxCtx, repo, parser, indexOpts{SkipSave: !coldFactsMissing})
 					}
 					timedOut := idxCtx.Err() != nil
 					idxCancel()
@@ -192,11 +186,11 @@ func cmdHook(ctx context.Context, args []string) int {
 						fbCtx, fbCancel := context.WithTimeout(ctx, 150*time.Millisecond)
 						dec = hooks.HandleStopWithKB(fbCtx, repo, cfg, parser, nil, nil, nil, changes, ev)
 						fbCancel()
-						if !dec.Blocked && dec.Message == "" {
-							fmt.Fprintln(os.Stderr, "loup hook stop: warm index skipped (timeout); run 'loup check' for full graph")
-						}
 					} else {
-						dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, kbNotes, changes, ev)
+						dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, nil, changes, ev)
+						if !dec.Blocked {
+							hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
+						}
 					}
 				}
 			}
@@ -355,12 +349,24 @@ func collectPreCompactHints(ctx context.Context, repo *gitrepo.Repo) hooks.PreCo
 	hints.LastWrapFailure = digest.ReadLastWrapThrash(repo.CacheDir(), branch)
 	hints.SessionHandoff = readBoundedSessionHandoff(repo.CacheDir(), branch, 3)
 	if events, err := loadRepoRunEvents(repo); err == nil {
+		now := time.Now().UTC()
 		for i := len(events) - 1; i >= 0; i-- {
 			ev := events[i]
 			if branch != "" && ev.Branch != "" && ev.Branch != branch {
 				continue
 			}
-			if !ev.Passed && len(ev.FindingsByRule) > 0 {
+			if !ev.Timestamp.IsZero() && now.Sub(ev.Timestamp) > 2*time.Hour {
+				break
+			}
+			isVerifyEv := ev.Source == "" || ev.Source == "check" || ev.Source == "ci" || ev.Source == "mcp" ||
+				(ev.Source == "hook" && (ev.CmdClass == "hook:stop" || ev.CmdClass == "hook:post"))
+			if !isVerifyEv {
+				continue
+			}
+			if ev.Passed {
+				break // A newer passing check/stop cleared prior blockers — never resurrect ghost blockers!
+			}
+			if len(ev.FindingsByRule) > 0 {
 				for rid := range ev.FindingsByRule {
 					hints.LastCheckBlockers = append(hints.LastCheckBlockers, rid)
 					if len(hints.LastCheckBlockers) >= 5 {

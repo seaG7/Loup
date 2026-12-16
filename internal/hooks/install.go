@@ -503,9 +503,8 @@ func mergeCursorHooks(filePath, binCmd, profile string, dryRun bool) error {
 		hooksObj = make(map[string]any)
 	}
 	desired := map[string]map[string]any{
-		"beforeShellExecution": {"command": binCmd + " hook pre --agent cursor", "timeout": 15},
-		"preToolUse":           {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
-		"stop":                 {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
+		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
+		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
 	}
 	if profile == "standard" || profile == "full" {
 		desired["afterFileEdit"] = map[string]any{"command": binCmd + " hook post --agent cursor", "timeout": 15}

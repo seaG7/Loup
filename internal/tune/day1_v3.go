@@ -12,6 +12,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/seaG7/Loup/internal/analytics"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -216,7 +217,7 @@ func appendDay1AndTelemetryProposals(repoRoot string, rep *analytics.FullReport,
 			},
 			HumanAction: "Run `loup wrap discover` and add custom keep/strip patterns to `.loup/filters.toml` for noisy runners.",
 		})
-	} else if runs.TotalRuns >= 5 && runs.WrapRuns == 0 {
+	} else if runs.TotalRuns >= 5 && runs.WrapRuns == 0 && config.DetectArchetype(repoRoot).HasCLITestRunner {
 		add(model.TuningProposal{
 			ID:    "enable-auto-wrap",
 			Kind:  "enable_auto_wrap",

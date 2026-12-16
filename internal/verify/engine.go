@@ -595,7 +595,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 	}
 	var numStat map[string]int
-	if repo != nil {
+	if repo != nil && stage != StageLocal {
 		numStat = repo.DiffNumStatByFile(ctx, opts.BaseRef, opts.HeadRef)
 	}
 	rep.NumStatByFile = numStat

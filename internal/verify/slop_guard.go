@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -509,6 +510,9 @@ func isRustLifetimeAt(s string, idx int) bool {
 }
 
 func isDocOrConfigPath(path string) bool {
+	if config.IsEngineOrIDEAssetPath(path) {
+		return true
+	}
 	l := strings.ToLower(path)
 	for _, suf := range []string{".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".lock", ".sum", ".xml", ".html", ".css", ".svg"} {
 		if strings.HasSuffix(l, suf) {
