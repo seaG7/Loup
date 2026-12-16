@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -94,6 +95,7 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 		":(exclude)go.sum", ":(exclude)*.min.js", ":(exclude)*.min.css",
 	)
 	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("git log survival pipe: %w", err)
@@ -107,6 +109,10 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 	commits, parseErr := parseSinglePassLogReader(stdout)
 	waitErr := cmd.Wait()
 	if waitErr != nil {
+		lowErr := strings.ToLower(stderr.String())
+		if strings.Contains(lowErr, "does not have any commits yet") || strings.Contains(lowErr, "ambiguous argument") {
+			return EvaluateSurvivalFromCommits(nil, minCommits, lookbackDays), nil
+		}
 		return nil, fmt.Errorf("git log survival pass: %w (%s)", waitErr, strings.TrimSpace(stderr.String()))
 	}
 	if parseErr != nil {

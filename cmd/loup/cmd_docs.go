@@ -253,6 +253,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	explainFlag := fs.Bool("explain", false, "Print token budget allocation and ranking rationale")
 	refsFlag := fs.Bool("refs", false, "List 1-hop symbol-resolved callers/references for <file>#<Symbol> or <Symbol>")
 	traceFlag := fs.Bool("trace", false, "Trace outgoing symbol call chain for <file>#<Symbol>")
+	impactFlag := fs.Bool("impact", false, "1-shot refactor impact brief (callers, 2-hop blast radius, paired tests, rules, invariants, memory)")
 	depthFlag := fs.Int("depth", 4, "Max call-chain depth for --trace (1..6)")
 	offsetFlag := fs.Int("offset", 0, "Start line offset for surgical <file>#<Symbol> body pagination")
 	maxLinesFlag := fs.Int("max-lines", 250, "Max lines per symbol body for <file>#<Symbol> (cap 250)")
@@ -284,8 +285,36 @@ func cmdCtx(ctx context.Context, args []string) int {
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
 	//   - `loup ctx <file>#<Symbol> [<file2>#<Symbol2> ...]` -> batch AST body read + compact imports
+	//   - `loup ctx <file>:<line>`                           -> enclosing AST symbol (or ±25 lines) + imports
 	//   - `loup ctx --refs <file>#<Symbol>`                  -> 1-hop symbol callers
 	//   - `loup ctx --trace <file>#<Symbol> [--depth N]`     -> outgoing call chain
+	//   - `loup ctx --impact <file[#Symbol]> [...]`          -> 1-shot callers, blast radius, tests & invariants
+	if *impactFlag {
+		if len(posArgs) == 0 {
+			fmt.Fprintln(os.Stderr, "loup ctx: --impact requires at least one <file> or <file>#<Symbol> target")
+			return model.ExitRuntimeError
+		}
+		activeRules, _ := rules.LoadDir(repo.TopLevel)
+		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+		out, iErr := renderImpactReport(repo, repo.TopLevel, g, files, workingFiles, activeRules, memRecs, posArgs)
+		if iErr != nil {
+			fmt.Fprintf(os.Stderr, "loup ctx --impact: %v\n", iErr)
+			return model.ExitRuntimeError
+		}
+		fmt.Print(out)
+		var bareTargets []string
+		for _, p := range posArgs {
+			fPart, _, _ := strings.Cut(p, "#")
+			bareTargets = append(bareTargets, fPart)
+		}
+		hooks.MarkFilesCtxSeen(repo.CacheDir(), bareTargets)
+		if cfg.Analytics.Enabled {
+			headSHA, _ := repo.HeadSHA(ctx)
+			estRaw := max(len(out)*4, 4096)
+			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_impact", estRaw, max(1, estRaw/40), out, strings.Count(out, "\n"), 0)
+		}
+		return model.ExitOK
+	}
 	if *refsFlag || *traceFlag {
 		if len(posArgs) == 0 {
 			fmt.Fprintln(os.Stderr, "loup ctx: --refs/--trace requires a <file>#<Symbol> or <Symbol> target")
@@ -295,11 +324,20 @@ func cmdCtx(ctx context.Context, args []string) int {
 		if !ok {
 			st = symbolTarget{SymName: strings.TrimSpace(posArgs[0])}
 		}
+		var out string
+		cls := "ctx_trace"
 		if *refsFlag {
-			fmt.Print(renderSymbolRefs(g, files, buildFilesByPathMap(files), st.RelFile, st.SymName))
-			return model.ExitOK
+			cls = "ctx_refs"
+			out = renderSymbolRefs(g, files, buildFilesByPathMap(files), st.RelFile, st.SymName)
+		} else {
+			out = renderSymbolTrace(g, files, st.RelFile, st.SymName, *depthFlag)
 		}
-		fmt.Print(renderSymbolTrace(g, files, st.RelFile, st.SymName, *depthFlag))
+		fmt.Print(out)
+		if cfg.Analytics.Enabled {
+			headSHA, _ := repo.HeadSHA(ctx)
+			estRaw := max(len(out)*4, 2048)
+			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", cls, estRaw, max(1, estRaw/40), out, strings.Count(out, "\n"), 0)
+		}
 		return model.ExitOK
 	}
 	if !*diffMode && strings.TrimSpace(*taskFlag) == "" {
@@ -327,6 +365,19 @@ func cmdCtx(ctx context.Context, args []string) int {
 				if cfg.Analytics.Enabled {
 					headSHA, _ := repo.HeadSHA(ctx)
 					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_range", rawBytes, rawLines, out, outLines, lr.StartLine)
+				}
+				return model.ExitOK
+			}
+			if fl, ok := parseFileLineTarget(repo.TopLevel, posArgs[0]); ok {
+				out, rawBytes, rawLines, outLines, fErr := renderFileLineTarget(repo.TopLevel, files, fl, *maxLinesFlag)
+				if fErr != nil {
+					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", fErr)
+					return model.ExitRuntimeError
+				}
+				fmt.Print(out)
+				if cfg.Analytics.Enabled {
+					headSHA, _ := repo.HeadSHA(ctx)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_line", rawBytes, rawLines, out, outLines, fl.Line)
 				}
 				return model.ExitOK
 			}
@@ -401,7 +452,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	})
 	fmt.Print(out)
 	if len(posArgs) > 0 {
-		hooks.MarkFilesHookSeen(repo.CacheDir(), repo.TopLevel, posArgs)
+		hooks.MarkFilesCtxSeen(repo.CacheDir(), posArgs)
 	}
 	if cfg.Analytics.Enabled {
 		ctxClass := "ctx"

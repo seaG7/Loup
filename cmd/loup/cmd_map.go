@@ -366,7 +366,7 @@ func cmdMap(ctx context.Context, args []string) int {
 	var coArcs []mapgen.CoChangeArc
 	if ent != nil {
 		for _, cc := range ent.HiddenCoChanges[:min(len(ent.HiddenCoChanges), 16)] {
-			da, db := graph.InferDomain(cc.FileA), graph.InferDomain(cc.FileB)
+			da, db := g.FileDomain(cc.FileA), g.FileDomain(cc.FileB)
 			if da != db {
 				coArcs = append(coArcs, mapgen.CoChangeArc{
 					FromDomain: da,
@@ -577,7 +577,7 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 	var coArcs []mapgen.CoChangeArc
 	if fullRep != nil && fullRep.Entropy != nil {
 		for _, cc := range fullRep.Entropy.HiddenCoChanges[:min(len(fullRep.Entropy.HiddenCoChanges), 16)] {
-			da, db := graph.InferDomain(cc.FileA), graph.InferDomain(cc.FileB)
+			da, db := g.FileDomain(cc.FileA), g.FileDomain(cc.FileB)
 			if da != db {
 				coArcs = append(coArcs, mapgen.CoChangeArc{
 					FromDomain: da,

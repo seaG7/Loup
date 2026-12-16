@@ -29,6 +29,7 @@ func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][
 
 	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch", "-Z")
 	cmd.Dir = r.TopLevel
+	cmd.Env = gitNeutralLocaleEnv()
 
 	var stdinBuf bytes.Buffer
 	for _, s := range specs {

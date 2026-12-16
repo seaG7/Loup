@@ -202,8 +202,94 @@ func buildBlockerSnippet(repo *gitrepo.Repo, relPath string, lineNum int) string
 	return b.String()
 }
 
+// MarkFilesCtxSeen writes short-TTL (10m) repo-scoped markers when `loup ctx` delivers context
+// for files so the immediate next PreToolUse Edit skips duplicate JIT injection regardless of session ID.
+func MarkFilesCtxSeen(cacheDir string, relPaths []string) {
+	if cacheDir == "" || len(relPaths) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, rel := range relPaths {
+		rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
+		if rel == "" {
+			continue
+		}
+		fHash := shortSHA256(rel)[:12]
+		markerPath := filepath.Join(cacheDir, fmt.Sprintf("hook-ctx-seen-%s.mark", fHash))
+		markHookSeenMarker(cacheDir, markerPath, now)
+	}
+}
+
+// IsFileCtxRecentlySeen reports whether `loup ctx` already delivered invariants/context for relPath within 10m.
+func IsFileCtxRecentlySeen(cacheDir, relPath string) bool {
+	if cacheDir == "" || relPath == "" {
+		return false
+	}
+	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	markerPath := filepath.Join(cacheDir, fmt.Sprintf("hook-ctx-seen-%s.mark", shortSHA256(rel)[:12]))
+	st, err := os.Stat(markerPath)
+	return err == nil && time.Since(st.ModTime()) < 10*time.Minute
+}
+
+const (
+	readSymMapFileName  = "read-symmap.json"
+	maxReadSymMapBytes  = 128 * 1024
+)
+
+type readSymMapEntry struct {
+	Lines   int      `json:"l"`
+	Symbols []string `json:"s"`
+}
+
+// WriteReadSymMapIndex writes a tiny (<128 KiB) JSON map of large (>=400 LOC) source files and their
+// top-24 symbol coordinates so PreToolUse on unbounded `Read` runs in <1ms without decompressing CBOR.
+func WriteReadSymMapIndex(cacheDir string, files []*astcore.FileFacts) {
+	if cacheDir == "" {
+		return
+	}
+	entries := make(map[string]readSymMapEntry)
+	approx := 16
+	for _, f := range files {
+		if f == nil || f.LineCount < 400 || len(f.Symbols) < 4 {
+			continue
+		}
+		var syms []string
+		for _, s := range f.Symbols {
+			if s.Name == "" || s.StartLine <= 0 {
+				continue
+			}
+			var item string
+			if s.EndLine > s.StartLine {
+				item = fmt.Sprintf("%s %s (L%d-L%d)", s.Kind, s.Name, s.StartLine, s.EndLine)
+			} else {
+				item = fmt.Sprintf("%s %s (L%d)", s.Kind, s.Name, s.StartLine)
+			}
+			syms = append(syms, item)
+			approx += len(item) + 4
+			if len(syms) >= 24 {
+				break
+			}
+		}
+		if len(syms) == 0 {
+			continue
+		}
+		rel := filepath.ToSlash(f.Path)
+		approx += len(rel) + 24
+		if approx > maxReadSymMapBytes {
+			break
+		}
+		entries[rel] = readSymMapEntry{Lines: f.LineCount, Symbols: syms}
+	}
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(cacheDir, 0o700)
+	writeHookFilePrivateAtomic(filepath.Join(cacheDir, readSymMapFileName), raw)
+}
+
 // buildLargeFileReadSymbolMap emits a compact once-per-session AST symbol map when an agent issues
-// an unbounded full-file Read (no offset/limit) on a cached large source file (>=400 LOC).
+// an unbounded full-file Read (no offset/limit) on a large (>=400 LOC) source file via <1ms read-symmap.json.
 func buildLargeFileReadSymbolMap(repo *gitrepo.Repo, ev Event, relPath string) string {
 	if repo == nil || repo.CacheDir() == "" || relPath == "" {
 		return ""
@@ -234,38 +320,27 @@ func buildLargeFileReadSymbolMap(repo *gitrepo.Repo, ev Event, relPath string) s
 	if st, err := os.Stat(markerPath); err == nil && time.Since(st.ModTime()) < 2*time.Hour {
 		return ""
 	}
-	cachedFiles := loadBoundedPostFacts(repo, astcore.NewParser(), "")
-	var target *astcore.FileFacts
-	for _, f := range cachedFiles {
-		if f != nil && filepath.ToSlash(f.Path) == filepath.ToSlash(relPath) {
-			target = f
-			break
-		}
+	raw, err := os.ReadFile(filepath.Join(repo.CacheDir(), readSymMapFileName))
+	if err != nil || len(raw) == 0 || len(raw) > maxReadSymMapBytes+4096 {
+		return ""
 	}
+	var entries map[string]readSymMapEntry
+	if json.Unmarshal(raw, &entries) != nil {
+		return ""
+	}
+	ent, ok := entries[filepath.ToSlash(relPath)]
 	markHookSeenMarker(repo.CacheDir(), markerPath, time.Now())
-	if target == nil || target.LineCount < 400 || len(target.Symbols) < 4 {
+	if !ok || ent.Lines < 400 || len(ent.Symbols) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "loup symbol map for `%s` (%d LOC — use `loup ctx %s#<Symbol>` or `offset`/`limit` for surgical follow-ups):\n", relPath, target.LineCount, relPath)
-	count := 0
-	for _, s := range target.Symbols {
-		if s.Name == "" || s.StartLine <= 0 {
-			continue
-		}
-		if count >= 24 || b.Len() >= 520 {
-			fmt.Fprintf(&b, "  ...(+%d more symbols)", len(target.Symbols)-count)
+	fmt.Fprintf(&b, "loup symbol map for `%s` (%d LOC — use `loup ctx %s#<Symbol>` or `offset`/`limit` for surgical follow-ups):\n", relPath, ent.Lines, relPath)
+	for i, s := range ent.Symbols {
+		if b.Len() >= 520 {
+			fmt.Fprintf(&b, "  ...(+%d more symbols)", len(ent.Symbols)-i)
 			break
 		}
-		if s.EndLine > s.StartLine {
-			fmt.Fprintf(&b, "  %s %s (L%d-L%d)\n", s.Kind, s.Name, s.StartLine, s.EndLine)
-		} else {
-			fmt.Fprintf(&b, "  %s %s (L%d)\n", s.Kind, s.Name, s.StartLine)
-		}
-		count++
-	}
-	if count == 0 {
-		return ""
+		fmt.Fprintf(&b, "  %s\n", s)
 	}
 	return strings.TrimSpace(b.String())
 }

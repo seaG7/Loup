@@ -98,6 +98,15 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 			rel := ".claude/settings.json"
 			if sc == "local" {
 				rel = ".claude/settings.local.json"
+				if trackedLocal[rel] {
+					res.Skipped = append(res.Skipped, SkippedHook{
+						Agent:        "claude",
+						Path:         rel,
+						Reason:       "tracked team file (not overwritten in --local mode)",
+						SuggestedCmd: "loup hook install --agent claude --scope global",
+					})
+					continue
+				}
 			}
 			full := filepath.Join(baseDir, filepath.FromSlash(rel))
 			if err := mergeClaudeOrCodexHooks(full, "claude", binCmd, prof, dryRun); err != nil {
@@ -387,7 +396,8 @@ func InstallGitHook(commonGitDir string, dryRun bool) (string, error) {
 	hookPath := filepath.Join(commonGitDir, "hooks", "pre-commit")
 	const markerStart = "# --- LOUP-PRE-COMMIT-START ---"
 	const markerEnd = "# --- LOUP-PRE-COMMIT-END ---"
-	snippet := markerStart + "\nif command -v loup >/dev/null 2>&1; then\n  loup check --mode fast --uncommitted || exit $?\nfi\n" + markerEnd + "\n"
+	binCmd, _ := ResolveHookBinary("local")
+	snippet := markerStart + "\nif command -v loup >/dev/null 2>&1; then\n  loup check --mode fast --staged || exit $?\nelif [ -x " + binCmd + " ]; then\n  " + binCmd + " check --mode fast --staged || exit $?\nfi\n" + markerEnd + "\n"
 
 	existing := ""
 	if raw, err := os.ReadFile(hookPath); err == nil {
@@ -443,7 +453,7 @@ func mergeClaudeOrCodexHooks(filePath, agentName, binCmd, profile string, dryRun
 
 	desired := map[string]map[string]any{
 		"PreToolUse": {
-			"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
+			"matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
 			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent " + agentName, "timeout": 15}},
 		},
 		"Stop": {
@@ -503,7 +513,7 @@ func mergeCursorHooks(filePath, binCmd, profile string, dryRun bool) error {
 		hooksObj = make(map[string]any)
 	}
 	desired := map[string]map[string]any{
-		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
+		"preToolUse": {"matcher": "Shell|Bash|Terminal|Read|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
 		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
 	}
 	if profile == "standard" || profile == "full" {
@@ -550,61 +560,6 @@ const (
 	localExcludeStart = "# --- LOUP-LOCAL-HOOKS-START ---"
 	localExcludeEnd   = "# --- LOUP-LOCAL-HOOKS-END ---"
 )
-
-func addLocalHookExcludes(commonGitDir string, relPaths []string) error {
-	excludePath := filepath.Join(commonGitDir, "info", "exclude")
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
-		return err
-	}
-	raw, _ := os.ReadFile(excludePath)
-	base := stripLocalExcludeBlock(string(raw))
-	seen := make(map[string]bool, len(relPaths))
-	var block strings.Builder
-	block.WriteString(localExcludeStart + "\n")
-	for _, p := range relPaths {
-		np := filepath.ToSlash(strings.TrimSpace(p))
-		if np != "" && !seen[np] {
-			seen[np] = true
-			block.WriteString(np + "\n")
-		}
-	}
-	block.WriteString(localExcludeEnd + "\n")
-	if base != "" && !strings.HasSuffix(base, "\n") {
-		base += "\n"
-	}
-	return os.WriteFile(excludePath, []byte(base+block.String()), 0o644)
-}
-
-func clearLocalHookExcludes(commonGitDir string) error {
-	excludePath := filepath.Join(commonGitDir, "info", "exclude")
-	raw, err := os.ReadFile(excludePath)
-	if err != nil {
-		return nil
-	}
-	orig := string(raw)
-	next := stripLocalExcludeBlock(orig)
-	if next == orig {
-		return nil
-	}
-	return os.WriteFile(excludePath, []byte(next), 0o644)
-}
-
-func stripLocalExcludeBlock(src string) string {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
-	sIdx := strings.Index(norm, localExcludeStart)
-	if sIdx < 0 {
-		return norm
-	}
-	eIdx := strings.Index(norm[sIdx:], localExcludeEnd)
-	if eIdx < 0 {
-		return norm
-	}
-	end := sIdx + eIdx + len(localExcludeEnd)
-	if end < len(norm) && norm[end] == '\n' {
-		end++
-	}
-	return norm[:sIdx] + norm[end:]
-}
 
 func stripLoupHooksJSON(filePath string) (bool, error) {
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {

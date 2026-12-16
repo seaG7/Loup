@@ -29,13 +29,22 @@ func InitLocal(cacheDir string, dryRun bool) ([]string, error) {
 // InitLocalWithProfile sets up Loup with ZERO tracked repository files:
 //   - `<cacheDir>/local.toml` (strict UX-only settings allowlist: ephemeral docs & hook profile)
 //   - `<cacheDir>/manifest.json` (audit trail of installed local files)
-// Never touches `loup.toml`, `.github/`, `.gitattributes`, or `AGENTS.md`!
+// Never touches `loup.toml`, `.github/`, `.gitattributes`, or `AGENTS.md`, and preserves existing `local.toml` on re-runs!
 func InitLocalWithProfile(cacheDir, hookProfile string, dryRun bool) ([]string, error) {
+	return InitLocalWithOptions(cacheDir, hookProfile, false, dryRun)
+}
+
+// InitLocalWithOptions creates `<cacheDir>/local.toml` if absent (preserving existing user overrides on re-run).
+func InitLocalWithOptions(cacheDir, hookProfile string, autoWrapDefault, dryRun bool) ([]string, error) {
 	if cacheDir == "" {
 		return nil, nil
 	}
 	if hookProfile != "minimal" && hookProfile != "standard" && hookProfile != "full" {
 		hookProfile = "minimal"
+	}
+	autoWrapStr := "false"
+	if autoWrapDefault {
+		autoWrapStr = "true"
 	}
 	localToml := `# Loup local-only UX overrides (zero tracked repository footprint).
 # Security/policy gates ALWAYS remain governed by committed HEAD loup.toml.
@@ -44,16 +53,19 @@ output_mode = "ephemeral"
 
 [hooks]
 profile = "` + hookProfile + `"
-auto_wrap = false
+auto_wrap = ` + autoWrapStr + `
 jit_context = true
 `
-	relList := []string{filepath.Join(cacheDir, localConfigFileName)}
+	localPath := filepath.Join(cacheDir, localConfigFileName)
+	relList := []string{localPath}
 	if !dryRun {
 		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(filepath.Join(cacheDir, localConfigFileName), []byte(localToml), 0o644); err != nil {
-			return nil, err
+		if _, err := os.Stat(localPath); os.IsNotExist(err) {
+			if err := os.WriteFile(localPath, []byte(localToml), 0o644); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return relList, nil

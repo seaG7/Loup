@@ -246,14 +246,7 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 	_ = os.Remove(snapPath)
 	// Stamp hook-seen markers for dirty files whose memories were just restored so the next Edit stays 0-token silent.
 	if len(snap.Memories) > 0 && len(snap.DirtyFiles) > 0 {
-		barePaths := make([]string, 0, len(snap.DirtyFiles))
-		for _, df := range snap.DirtyFiles {
-			if sp := strings.IndexByte(df, ' '); sp > 0 {
-				df = df[:sp]
-			}
-			barePaths = append(barePaths, df)
-		}
-		MarkFilesHookSeen(repo.CacheDir(), sessKey, barePaths)
+		MarkFilesHookSeen(repo.CacheDir(), sessKey, snap.DirtyFiles)
 	}
 	return Decision{
 		Blocked:           false,
@@ -528,6 +521,7 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 	}
 	_ = os.MkdirAll(cacheDir, 0o755)
 	writeHookTempAtomic(filepath.Join(cacheDir, jitIndexFileName), raw)
+	WriteReadSymMapIndex(cacheDir, files)
 	return nil
 }
 

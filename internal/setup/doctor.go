@@ -112,7 +112,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 
 	// 6. Native AI agent hooks (repo + local + global) & PATH readiness
-	installedHooks, missingHooks, hasAbsoluteBin := inspectAgentHooks(repoRoot)
+	installedHooks, missingHooks, dupHooks, hasAbsoluteBin := inspectAgentHooks(repoRoot)
 	_, onPathErr := exec.LookPath("loup")
 	if len(installedHooks) > 0 {
 		if onPathErr != nil && !hasAbsoluteBin {
@@ -129,6 +129,13 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 			})
 		}
 	}
+	if len(dupHooks) > 0 {
+		items = append(items, DoctorItem{
+			Status:  "RISK",
+			Check:   "agent_hooks_dup",
+			Message: fmt.Sprintf("Duplicate global + repo hooks detected for [%s] (fires twice per tool call) — remove one scope with `loup hook uninstall --agent %s --scope local`", strings.Join(dupHooks, ", "), dupHooks[0]),
+		})
+	}
 	if len(missingHooks) > 0 {
 		items = append(items, DoctorItem{
 			Status:  "GAP",
@@ -143,15 +150,6 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 				Message: fmt.Sprintf("Global AI agent(s) detected [%s] without Loup hooks — run `loup init --local` or `loup hook install --agent %s`", strings.Join(globalAgents, ", "), globalAgents[0]),
 			})
 		}
-	}
-
-	// 7. Warn if hooks.auto_wrap is enabled without auto_wrap_allow (causes interactive "ask" modals in Claude Code!)
-	if cfg.Hooks.AutoWrap && !cfg.Hooks.AutoWrapAllow {
-		items = append(items, DoctorItem{
-			Status:  "RISK",
-			Check:   "auto_wrap_mode",
-			Message: "hooks.auto_wrap = true without hooks.auto_wrap_allow = true prompts on every wrapped runner in Claude Code — set auto_wrap_allow = true in committed loup.toml or disable auto_wrap",
-		})
 	}
 
 	return items
@@ -184,68 +182,79 @@ func DetectAgentDirs(repoRoot string) []string {
 	return found
 }
 
-func inspectAgentHooks(repoRoot string) (installed, missing []string, hasAbsBin bool) {
+func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string, hasAbsBin bool) {
 	home, _ := os.UserHomeDir()
 	checks := []struct {
-		agent string
-		dir   string
-		files []string
+		agent  string
+		dir    string
+		local  []string
+		global string
 	}{
 		{"claude", ".claude", []string{
 			filepath.Join(repoRoot, ".claude", "settings.json"),
 			filepath.Join(repoRoot, ".claude", "settings.local.json"),
-			filepath.Join(home, ".claude", "settings.json"),
-		}},
+		}, filepath.Join(home, ".claude", "settings.json")},
 		{"codex", ".codex", []string{
 			filepath.Join(repoRoot, ".codex", "hooks.json"),
-			filepath.Join(home, ".codex", "hooks.json"),
-		}},
+		}, filepath.Join(home, ".codex", "hooks.json")},
 		{"cursor", ".cursor", []string{
 			filepath.Join(repoRoot, ".cursor", "hooks.json"),
-			filepath.Join(home, ".cursor", "hooks.json"),
-		}},
+		}, filepath.Join(home, ".cursor", "hooks.json")},
 		{"opencode", ".opencode", []string{
 			filepath.Join(repoRoot, ".opencode", "plugins", "loup-hook.js"),
-			filepath.Join(home, ".config", "opencode", "plugins", "loup-hook.js"),
-		}},
+		}, filepath.Join(home, ".config", "opencode", "plugins", "loup-hook.js")},
 		{"gemini", ".gemini", []string{
 			filepath.Join(repoRoot, ".gemini", "settings.json"),
-			filepath.Join(home, ".gemini", "settings.json"),
-		}},
+		}, filepath.Join(home, ".gemini", "settings.json")},
 		{"antigravity", "", []string{
 			filepath.Join(repoRoot, ".agents", "hooks.json"),
-			filepath.Join(home, ".gemini", "config", "hooks.json"),
-		}},
+		}, filepath.Join(home, ".gemini", "config", "hooks.json")},
 		{"windsurf", ".windsurf", []string{
 			filepath.Join(repoRoot, ".windsurf", "hooks.json"),
-			filepath.Join(home, ".codeium", "windsurf", "hooks.json"),
-		}},
+		}, filepath.Join(home, ".codeium", "windsurf", "hooks.json")},
 		{"grok", ".grok", []string{
 			filepath.Join(repoRoot, ".grok", "hooks", "loup.json"),
-			filepath.Join(home, ".grok", "hooks", "loup.json"),
-		}},
+		}, filepath.Join(home, ".grok", "hooks", "loup.json")},
+	}
+	checkFile := func(agent, f string) (matched, absOK bool) {
+		if f == "" || (home == "" && strings.HasPrefix(f, string(filepath.Separator)+".")) {
+			return false, false
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return false, false
+		}
+		s := string(raw)
+		if !(hasLoupHookText(s) || (agent == "opencode" && strings.Contains(s, "LoupPlugin"))) {
+			return false, false
+		}
+		return true, hasValidAbsLoupBin(s)
 	}
 	for _, c := range checks {
-		found := false
-		for _, f := range c.files {
-			if f == "" || (home == "" && strings.HasPrefix(f, string(filepath.Separator)+".")) {
-				continue
-			}
-			raw, err := os.ReadFile(f)
-			if err != nil {
-				continue
-			}
-			s := string(raw)
-			if hasLoupHookText(s) || (c.agent == "opencode" && strings.Contains(s, "LoupPlugin")) {
-				found = true
-				if strings.Contains(s, string(filepath.Separator)+"loup") || strings.Contains(s, "/loup") || strings.Contains(s, "loup.exe") {
+		foundLocal := false
+		for _, f := range c.local {
+			if m, absOK := checkFile(c.agent, f); m {
+				foundLocal = true
+				if absOK {
 					hasAbsBin = true
 				}
 				break
 			}
 		}
-		if found {
+		foundGlobal := false
+		if home != "" {
+			if m, absOK := checkFile(c.agent, c.global); m {
+				foundGlobal = true
+				if absOK {
+					hasAbsBin = true
+				}
+			}
+		}
+		if foundLocal || foundGlobal {
 			installed = append(installed, c.agent)
+			if foundLocal && foundGlobal {
+				duplicates = append(duplicates, c.agent)
+			}
 			continue
 		}
 		if c.dir != "" {
@@ -254,7 +263,39 @@ func inspectAgentHooks(repoRoot string) (installed, missing []string, hasAbsBin 
 			}
 		}
 	}
-	return installed, missing, hasAbsBin
+	return installed, missing, duplicates, hasAbsBin
+}
+
+func hasValidAbsLoupBin(s string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		low := strings.ToLower(line)
+		idx := strings.Index(low, " hook ")
+		if idx <= 0 {
+			continue
+		}
+		prefix := strings.TrimSpace(line[:idx])
+		if q := strings.LastIndexAny(prefix, `"'`); q >= 0 {
+			start := strings.LastIndexAny(prefix[:q], `"'`)
+			if start >= 0 && start+1 < q {
+				cand := strings.TrimSpace(prefix[start+1 : q])
+				if filepath.IsAbs(cand) {
+					if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+						return true
+					}
+				}
+			}
+		}
+		fields := strings.Fields(strings.Trim(prefix, `"'`))
+		if len(fields) > 0 {
+			cand := strings.Trim(fields[len(fields)-1], `"'`)
+			if filepath.IsAbs(cand) {
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func hasLoupHookText(s string) bool {

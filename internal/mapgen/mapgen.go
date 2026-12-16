@@ -241,19 +241,19 @@ func BuildIR(in Input) MapIR {
 	for _, f := range in.ChangedFiles {
 		nf := strings.ReplaceAll(filepath.ToSlash(f), `\`, "/")
 		changedFileSet[nf] = true
-		changedDomSet[graph.InferDomain(nf)] = true
+		changedDomSet[in.Graph.FileDomain(nf)] = true
 	}
 	hop1DomSet := make(map[string]bool)
 	hop2DomSet := make(map[string]bool)
 	if len(in.ChangedFiles) > 0 {
 		for _, f := range in.Graph.BlastRadius(in.ChangedFiles, 1) {
-			d := graph.InferDomain(f)
+			d := in.Graph.FileDomain(f)
 			if !changedDomSet[d] {
 				hop1DomSet[d] = true
 			}
 		}
 		for _, f := range in.Graph.BlastRadius(in.ChangedFiles, 2) {
-			d := graph.InferDomain(f)
+			d := in.Graph.FileDomain(f)
 			if !changedDomSet[d] && !hop1DomSet[d] {
 				hop2DomSet[d] = true
 			}
@@ -288,7 +288,7 @@ func BuildIR(in Input) MapIR {
 		if f == nil {
 			continue
 		}
-		d := graph.InferDomain(f.Path)
+		d := in.Graph.FileDomain(f.Path)
 		if astcore.IsTestFile(f.Path) {
 			testCountByDom[d]++
 			continue

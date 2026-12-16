@@ -32,9 +32,34 @@ func InstallSkillAuto(repoRoot string, dryRun bool) ([]string, error) {
 	return installSkillWithMode(repoRoot, false, dryRun)
 }
 
+// InstallLocalAgentSkill writes ONLY the open-standard `.agents/skills/loup/SKILL.md`
+// (intended for zero-footprint local init alongside `.git/info/exclude`).
+func InstallLocalAgentSkill(repoRoot string, dryRun bool) ([]string, error) {
+	hasMCP := hasLoupMCPConfig(repoRoot)
+	hasCLITests := config.DetectArchetype(repoRoot).HasCLITestRunner
+	files := []string{agentsSkillRelPath}
+	if dryRun {
+		return files, nil
+	}
+	full := filepath.Join(repoRoot, filepath.FromSlash(agentsSkillRelPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(full, []byte(claudeSkillMD(hasMCP, hasCLITests)), 0o644); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
 func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]string, error) {
 	hasMCP := hasLoupMCPConfig(repoRoot)
 	hasCLITests := config.DetectArchetype(repoRoot).HasCLITestRunner
+	hasUniversalDir := dirExists(filepath.Join(repoRoot, ".agents")) ||
+		dirExists(filepath.Join(repoRoot, ".codex")) ||
+		dirExists(filepath.Join(repoRoot, ".opencode")) ||
+		dirExists(filepath.Join(repoRoot, ".gemini")) ||
+		dirExists(filepath.Join(repoRoot, ".windsurf")) ||
+		dirExists(filepath.Join(repoRoot, ".grok"))
 	var files []string
 	targets := []struct {
 		rel     string
@@ -42,7 +67,7 @@ func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]str
 		when    bool
 	}{
 		{claudeSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
-		{agentsSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".agents")) || dirExists(filepath.Join(repoRoot, ".codex"))},
+		{agentsSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || hasUniversalDir},
 		{cursorRuleRelPath, cursorRuleMDC(hasMCP, hasCLITests), dirExists(filepath.Join(repoRoot, ".cursor"))},
 	}
 	for _, t := range targets {
@@ -122,6 +147,17 @@ func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
 			return written, err
 		}
 		written = append(written, codexConfigRelPath)
+	}
+	// 5. Gemini CLI (.gemini/settings.json) when .gemini/ exists
+	if dirExists(filepath.Join(repoRoot, ".gemini")) {
+		geminiSettings := ".gemini/settings.json"
+		if err := mergeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(geminiSettings)), "mcpServers", map[string]any{
+			"command": "loup",
+			"args":    []string{"mcp"},
+		}, dryRun); err != nil {
+			return written, err
+		}
+		written = append(written, geminiSettings)
 	}
 	return written, nil
 }

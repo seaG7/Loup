@@ -178,10 +178,11 @@ func isSecretBearingShellArgs(fields []string) bool {
 
 func isAllowlistedNoisyRunnerWithRepo(ctx context.Context, repo *gitrepo.Repo, cdDir string, fields []string) bool {
 	raw0 := strings.Trim(fields[0], `"'`)
-	// Allow clean-vs-HEAD `./gradlew` / `./mvnw` strictly when resolved inside repo.TopLevel
+	norm0 := strings.ReplaceAll(raw0, `\`, "/")
+	// Allow clean-vs-HEAD `./gradlew` / `./mvnw` / `.\gradlew.bat` / `.\mvnw.cmd` strictly when resolved inside repo.TopLevel
 	// (respecting cdDir / cwd!) AND verified symlink-safe via repo.ReadWorkingFile vs HEAD!
-	if (raw0 == "./gradlew" || raw0 == "./mvnw") && repo != nil {
-		wrapperName := strings.TrimPrefix(raw0, "./")
+	if (norm0 == "./gradlew" || norm0 == "./mvnw" || strings.EqualFold(norm0, "./gradlew.bat") || strings.EqualFold(norm0, "./mvnw.cmd")) && repo != nil {
+		wrapperName := strings.TrimPrefix(norm0, "./")
 		execDir := repo.TopLevel
 		if cwd, err := os.Getwd(); err == nil && cwd != "" {
 			if gitrepo.ToRepoRel(repo.TopLevel, cwd) != "" {

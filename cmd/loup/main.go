@@ -111,9 +111,9 @@ func printUsage() {
 
 Core Workflow (8 Commands):
   loup init      [--team] [--auto-wrap] [--full-hooks] [--with-docs] [--write-agents] [--skill] [--mcp] [--dry-run] [--uninstall]
-  loup check     [range] [--ci] [--fast] [--uncommitted] [--explain] [--ingest <fmt>:<path>] [--adapters] [--fix] [--mutate] [--format text|agent|json|sarif|github-review]
+  loup check     [range] [--ci] [--fast] [--staged|--uncommitted] [--explain] [--ingest <fmt>:<path>] [--adapters] [--fix] [--mutate] [--format text|agent|json|sarif|github-review]
   loup ci        [range] [--stage ...] [--mode ...] [--sarif-out <p>] [--review-out <p>] [--fix-packet-out <p>] [--receipt-out <p>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ctx       [--task "<intent>"] [--diff] [--refs|--trace] [--budget N] [target | file#Symbol ...]
+  loup ctx       [--task "<intent>"] [--diff] [--refs|--trace|--impact] [--budget N] [target | file#Symbol | file:line ...]
   loup test      [--base <ref>] [--dry-run] [--budget N]          (graph-targeted compressed test run)
   loup wrap      [discover | recall <id>] [--budget N] [--sarif|--junit|--stdin] -- <cmd> [args...]
   loup map       [--diff <working|range>] [--scope <domain>] [--open]
@@ -134,9 +134,9 @@ func printUsageAll() {
 
 Core Workflow (8 Commands):
   loup init     [--team] [--local] [--auto-wrap] [--full-hooks] [--with-docs] [--write-agents] [--skill] [--mcp] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
-  loup check    [range] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
+  loup check    [range] [--staged] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ci       [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--docs-out <dir>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ctx      [--task "<intent>"] [--diff] [--refs|--trace] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol ...]
+  loup ctx      [--task "<intent>"] [--diff] [--refs|--trace|--impact] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
   loup test     [--base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]
   loup wrap     [discover | recall <id> | --budget N | --sarif|--junit|--go-test-json|--stdin|-] -- <cmd> [args...]
   loup map      [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
@@ -509,13 +509,12 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 			}
 			diffBase = "HEAD"
 		}
+		if headSHA == "" {
+			diffBase = gitrepo.EmptyTreeSHA
+		}
 		changes, err = repo.DiffWorkingTree(ctx, diffBase)
 	}
 	if err != nil {
-		if headSHA == "" {
-			fmt.Println("loup: repository has no commits yet (nothing to diff)")
-			return nil, "", "", "", model.ExitOK
-		}
 		fmt.Fprintf(os.Stderr, "loup: %v\n", err)
 		return nil, "", "", "", model.ExitRuntimeError
 	}

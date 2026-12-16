@@ -140,6 +140,78 @@ func renderLineRangeRead(repoRoot string, files []*astcore.FileFacts, target lin
 	return b.String(), len(raw), rawLines, outLines, nil
 }
 
+type fileLineTarget struct {
+	RelFile string
+	Line    int
+}
+
+// parseFileLineTarget parses compiler/test error locations (`path/file.go:142` or `src/app.ts:88:12`),
+// rejecting Windows drive letters without a trailing `:line` (e.g. `C:\foo.go`).
+func parseFileLineTarget(repoRoot, raw string) (fileLineTarget, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, '#') {
+		return fileLineTarget{}, false
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) < 2 {
+		return fileLineTarget{}, false
+	}
+	// Strip optional `:col` suffix when last two segments are both positive integers (`file.ts:88:12`).
+	lineIdx := len(parts) - 1
+	if len(parts) >= 3 {
+		if _, errCol := strconv.Atoi(parts[len(parts)-1]); errCol == nil {
+			if _, errLn := strconv.Atoi(parts[len(parts)-2]); errLn == nil {
+				lineIdx = len(parts) - 2
+			}
+		}
+	}
+	ln, err := strconv.Atoi(parts[lineIdx])
+	if err != nil || ln <= 0 {
+		return fileLineTarget{}, false
+	}
+	filePart := strings.Join(parts[:lineIdx], ":")
+	if filePart == "" || !strings.ContainsRune(filepath.Base(filePart), '.') {
+		return fileLineTarget{}, false
+	}
+	norm := strings.ReplaceAll(filePart, `\`, "/")
+	relFile := gitrepo.ToRepoRel(repoRoot, norm)
+	if relFile == "" {
+		relFile = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(norm)), "./")
+		if strings.HasPrefix(relFile, "/") || strings.HasPrefix(relFile, "../") || relFile == ".." {
+			return fileLineTarget{}, false
+		}
+	}
+	return fileLineTarget{RelFile: relFile, Line: ln}, true
+}
+
+// renderFileLineTarget resolves `file:line` to its enclosing AST symbol body (plus imports) when available,
+// or falls back cleanly to a ±25-line surgical window centered on `line`.
+func renderFileLineTarget(repoRoot string, files []*astcore.FileFacts, target fileLineTarget, maxLines int) (string, int, int, int, error) {
+	var bestSym *astcore.SymbolDecl
+	for _, f := range files {
+		if f == nil || filepath.ToSlash(f.Path) != target.RelFile {
+			continue
+		}
+		for i := range f.Symbols {
+			s := &f.Symbols[i]
+			if s.StartLine <= target.Line && s.EndLine >= target.Line {
+				if bestSym == nil || (s.EndLine-s.StartLine) < (bestSym.EndLine-bestSym.StartLine) {
+					bestSym = s
+				}
+			}
+		}
+		break
+	}
+	if bestSym != nil && bestSym.Name != "" {
+		return renderSymbolReadBatch(repoRoot, files, []symbolTarget{{RelFile: target.RelFile, SymName: bestSym.Name}}, 0, maxLines, true, false)
+	}
+	return renderLineRangeRead(repoRoot, files, lineRangeTarget{
+		RelFile:   target.RelFile,
+		StartLine: max(1, target.Line-25),
+		EndLine:   target.Line + 25,
+	}, maxLines)
+}
+
 func allTargetsAreSymbols(repoRoot string, args []string) ([]symbolTarget, bool) {
 	if len(args) == 0 {
 		return nil, false

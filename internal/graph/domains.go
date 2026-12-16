@@ -12,6 +12,18 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 )
 
+// FileDomain returns the graph's resolved (potentially adaptively split) domain for relPath,
+// falling back to InferDomain when the file is not present in the graph.
+func (g *Graph) FileDomain(relPath string) string {
+	norm := strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
+	if g != nil {
+		if fid, ok := g.FileNodeID(norm); ok && int(fid) < len(g.Nodes) && g.Nodes[fid].Domain != "" {
+			return g.Nodes[fid].Domain
+		}
+	}
+	return InferDomain(norm)
+}
+
 // DomainCentrality computes scale-fair centrality (max + 0.25*mean file centrality + 0.5*incoming cross-domain weight)
 // so a bloated 200-file leaf domain never outranks a compact core library!
 func (g *Graph) DomainCentrality() map[string]float64 {
@@ -24,7 +36,7 @@ func (g *Graph) DomainCentrality() map[string]float64 {
 	sumByDom := make(map[string]float64)
 	cntByDom := make(map[string]int)
 	for file, sc := range fileScores {
-		dom := InferDomain(file)
+		dom := g.FileDomain(file)
 		if sc > maxByDom[dom] {
 			maxByDom[dom] = sc
 		}

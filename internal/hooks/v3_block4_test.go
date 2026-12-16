@@ -114,14 +114,14 @@ func TestV3Block4RedTeamRegressions(t *testing.T) {
 		t.Fatalf("local.toml MUST NOT override security/policy fields: offline=%v mode=%q allow=%v", cfg.Offline, cfg.Verify.Mode, cfg.Hooks.AutoWrapAllow)
 	}
 
-	// 4. InstallGitHook uses valid `loup check --mode fast --uncommitted` command
+	// 4. InstallGitHook uses valid `loup check --mode fast --staged` command
 	gitHookPath, err := InstallGitHook(repo.CommonDir, false)
 	if err != nil {
 		t.Fatalf("InstallGitHook: %v", err)
 	}
 	hookBody, _ := os.ReadFile(gitHookPath)
-	if !strings.Contains(string(hookBody), "--mode fast --uncommitted") {
-		t.Fatalf("expected pre-commit hook to call `loup check --mode fast --uncommitted`, got:\n%s", string(hookBody))
+	if !strings.Contains(string(hookBody), "--mode fast --staged") {
+		t.Fatalf("expected pre-commit hook to call `loup check --mode fast --staged`, got:\n%s", string(hookBody))
 	}
 
 	// 5. Invalid scope must error cleanly

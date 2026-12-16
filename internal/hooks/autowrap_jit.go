@@ -91,6 +91,9 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 	if repo == nil || relPath == "" {
 		return ""
 	}
+	if IsFileCtxRecentlySeen(repo.CacheDir(), relPath) {
+		return ""
+	}
 	now := time.Now().UTC()
 	// Unified session key shared with HandlePreCompact/HandleSessionStart (ZERO git rev-parse fork!).
 	sessionKey := resolveHookSessionKey(repo, ev)

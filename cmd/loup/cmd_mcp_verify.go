@@ -31,14 +31,27 @@ func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	if err != nil {
 		return "", err
 	}
+	return renderImpactReport(snap.repo, snap.repoRoot, snap.g, snap.files, snap.workingFiles, snap.activeRules, snap.memRecords, args.Paths)
+}
+
+func renderImpactReport(
+	repo *gitrepo.Repo,
+	repoRoot string,
+	g *graph.Graph,
+	files []*astcore.FileFacts,
+	workingFiles []string,
+	activeRules []model.RuleSpec,
+	memRecords []model.MemoryRecord,
+	paths []string,
+) (string, error) {
 	var rels []string
 	var symTargets [][2]string
-	for _, p := range args.Paths {
+	for _, p := range paths {
 		if len(rels) >= 50 {
 			break
 		}
 		filePart, symPart, hasSym := strings.Cut(p, "#")
-		if rel := gitrepo.ToRepoRel(snap.repoRoot, filePart); rel != "" {
+		if rel := gitrepo.ToRepoRel(repoRoot, filePart); rel != "" {
 			rels = append(rels, rel)
 			if hasSym && strings.TrimSpace(symPart) != "" {
 				symTargets = append(symTargets, [2]string{rel, strings.TrimSpace(symPart)})
@@ -48,22 +61,22 @@ func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	if len(rels) == 0 {
 		return "", fmt.Errorf("no valid repository-local paths provided")
 	}
-	blast1 := snap.g.RankedBlastRadius(rels, 1)
-	blast2 := snap.g.RankedBlastRadius(rels, 2)
-	paired := graph.FindPairedTests(snap.g, snap.files, snap.workingFiles, rels)
-	cmds := graph.InferTestCommands(snap.repoRoot, paired)
+	blast1 := g.RankedBlastRadius(rels, 1)
+	blast2 := g.RankedBlastRadius(rels, 2)
+	paired := graph.FindPairedTests(g, files, workingFiles, rels)
+	cmds := graph.InferTestCommands(repoRoot, paired)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP IMPACT (%d target(s)) ===\n", len(rels))
 	fmt.Fprintf(&b, "Targets: %s\n", strings.Join(rels, ", "))
 	// Spec 14C §3.4: Surface overlapping sibling worktree leases BEFORE agent plans edits!
-	if leaseWarns := formatOverlappingWorktreeLeases(snap.repo, rels); len(leaseWarns) > 0 {
+	if leaseWarns := formatOverlappingWorktreeLeases(repo, rels); len(leaseWarns) > 0 {
 		for _, lw := range leaseWarns {
 			fmt.Fprintf(&b, "Worktree Lease Overlap: %s\n", lw)
 		}
 	}
 	for _, st := range symTargets {
-		callers := snap.g.CallersOfSymbol(st[0], st[1])
+		callers := g.CallersOfSymbol(st[0], st[1])
 		fmt.Fprintf(&b, "Symbol Callers (%s#%s, %d):", st[0], st[1], len(callers))
 		for i, c := range callers[:min(8, len(callers))] {
 			if i > 0 {
@@ -85,7 +98,7 @@ func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	if len(cmds) > 0 {
 		fmt.Fprintf(&b, "Run Commands: %s\n", strings.Join(cmds, " ; "))
 	}
-	for _, r := range snap.activeRules {
+	for _, r := range activeRules {
 		for _, sc := range r.Scope {
 			matched := false
 			for _, rp := range rels {
@@ -104,14 +117,14 @@ func runMCPImpact(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	for _, rp := range rels {
 		relSet[rp] = true
 	}
-	for _, f := range snap.files {
+	for _, f := range files {
 		if f != nil && relSet[f.Path] {
 			for _, inv := range f.Invariants {
 				fmt.Fprintf(&b, "Invariant (%s:%d): %s\n", f.Path, inv.Line, inv.Text)
 			}
 		}
 	}
-	for _, m := range docindex.SortMemoriesBySpecificity(snap.memRecords) {
+	for _, m := range docindex.SortMemoriesBySpecificity(memRecords) {
 		for _, rp := range rels {
 			if docindex.MemoryScopeMatchesPath(rp, m.Scope) {
 				fmt.Fprintf(&b, "Memory [%s:%s]: %s\n", m.Kind, m.Scope, m.Text)

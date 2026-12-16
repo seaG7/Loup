@@ -99,9 +99,24 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 
 	// 2. Run RULE_TAMPERING_IN_CODE_COMMIT on RAW UNFILTERED changes (including OldPath for git mv!) BEFORE ExcludePaths!
+	// Skip pure CRLF/LF line-ending-only diffs on modified policy files (0 semantic byte change on Windows).
 	rawPaths := make([]string, 0, len(changes)*2)
 	touchedLoupTOML := false
 	for _, ch := range changes {
+		if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && repo != nil && opts.BaseRef != "" && IsPolicyFile(ch.Path) {
+			if baseB, bErr := repo.ShowFile(ctx, opts.BaseRef, ch.Path); bErr == nil && len(baseB) > 0 {
+				var headB []byte
+				var hErr error
+				if opts.HeadRef == "" {
+					headB, hErr = repo.ReadWorkingFile(ch.Path)
+				} else {
+					headB, hErr = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
+				}
+				if hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
+					continue
+				}
+			}
+		}
 		rawPaths = append(rawPaths, ch.Path)
 		if strings.EqualFold(filepath.ToSlash(ch.Path), config.DefaultFileName) {
 			touchedLoupTOML = true

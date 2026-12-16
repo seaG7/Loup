@@ -57,12 +57,12 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 	})
 	// Reject contradictory --local + team-only flags instead of silently ignoring them!
-	if localExplicit && (*teamMode || ciExplicit || skillExplicit || *installMCP) {
-		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team, --ci, --skill, or --mcp (use --team for tracked repo setup)")
+	if localExplicit && (*teamMode || ciExplicit || *installMCP) {
+		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team, --ci, or --mcp (use --team for tracked repo setup)")
 		return model.ExitRuntimeError
 	}
-	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`, `--skill`, `--mcp`) are given!
-	if !localExplicit && !*teamMode && !ciExplicit && !skillExplicit && !*installMCP && !*uninstall {
+	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`, `--mcp`) are given!
+	if !localExplicit && !*teamMode && !ciExplicit && !*installMCP && !*uninstall {
 		*localOnly = true
 	}
 
@@ -83,10 +83,10 @@ func cmdInit(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup init --uninstall: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		if hRes, hErr := hooks.Uninstall(repo.TopLevel, "all"); hErr == nil && hRes != nil {
+		if hRes, hErr := hooks.Uninstall(repo.TopLevel, "every"); hErr == nil && hRes != nil {
 			removed = append(removed, hRes.Files...)
 		}
-		if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "all", "local"); hErr == nil && hRes != nil {
+		if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "every", "local"); hErr == nil && hRes != nil {
 			removed = append(removed, hRes.Files...)
 		}
 		removed = append(removed, setup.UninstallSkillAndMCP(repo.TopLevel)...)
@@ -120,7 +120,8 @@ func cmdInit(ctx context.Context, args []string) int {
 	}
 
 	if *localOnly {
-		localFiles, lErr := setup.InitLocalWithProfile(repo.CacheDir(), hookProf, *dryRun)
+		arch := config.DetectArchetype(repo.TopLevel)
+		localFiles, lErr := setup.InitLocalWithOptions(repo.CacheDir(), hookProf, arch.HasCLITestRunner, *dryRun)
 		if lErr != nil {
 			fmt.Fprintf(os.Stderr, "loup init --local: %v\n", lErr)
 			return model.ExitRuntimeError
@@ -134,20 +135,34 @@ func cmdInit(ctx context.Context, args []string) int {
 		if hMode != "none" {
 			var agents []string
 			if hMode == "all" {
-				agents = []string{"claude", "codex", "cursor", "opencode"}
+				agents = []string{"claude", "codex", "cursor", "opencode", "gemini", "antigravity", "windsurf", "grok"}
 			} else {
-				agents = setup.DetectAgentDirs(repo.TopLevel)
-				if len(agents) == 0 {
-					agents = setup.DetectGlobalAgents()
-				}
-				if len(agents) == 0 {
-					agents = []string{"claude"}
-				}
+				agents = unionDetectedAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
 			}
 			for _, ag := range agents {
+				if hooks.HasGlobalHookInstalled(ag) {
+					skipped = append(skipped, hooks.SkippedHook{
+						Agent:        ag,
+						Path:         "global",
+						Reason:       "already active via global hooks (skipped local duplicate)",
+						SuggestedCmd: "loup hook install --agent " + ag + " --scope local",
+					})
+					continue
+				}
 				if res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "local", hookProf, *dryRun); hErr == nil && res != nil {
 					installed = append(installed, res.Files...)
 					skipped = append(skipped, res.Skipped...)
+				}
+			}
+		}
+		// Install zero-footprint local Agent Skill (.agents/skills/loup/SKILL.md) excluded via .git/info/exclude
+		// when requested via --skill OR when no tracked skill exists yet (gives universal agent awareness with 0 git status diff!).
+		skillRel := ".agents/skills/loup/SKILL.md"
+		if (*installSkill || !skillExplicit) && !hooks.IsFileGitTracked(repo.TopLevel, skillRel) {
+			if written, sErr := setup.InstallLocalAgentSkill(repo.TopLevel, *dryRun); sErr == nil && len(written) > 0 {
+				installed = append(installed, written...)
+				if !*dryRun {
+					_ = hooks.AddLocalRepoExcludes(repo.TopLevel, written)
 				}
 			}
 		}
@@ -165,7 +180,7 @@ func cmdInit(ctx context.Context, args []string) int {
 		if *dryRun {
 			mode = "dry-run"
 		}
-		fmt.Printf("loup init --local (%s, hooks=%s) — zero tracked files touched (%d local item(s))\n", mode, hookProf, len(installed))
+		fmt.Printf("loup init --local (%s, archetype=%s, hooks=%s) — zero tracked files touched (%d local item(s))\n", mode, arch.Kind, hookProf, len(installed))
 		for _, f := range installed {
 			fmt.Printf("  - %s\n", f)
 		}
@@ -173,21 +188,19 @@ func cmdInit(ctx context.Context, args []string) int {
 			fmt.Printf("  ! skipped %s (%s): %s -> run `%s`\n", sk.Agent, sk.Path, sk.Reason, sk.SuggestedCmd)
 		}
 		printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles)
+		fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
+		if arch.HasCLITestRunner {
+			fmt.Println("       loup test                  (graph-targeted compressed test run)")
+		}
+		fmt.Println("       loup check                 (fast integrity gate)")
+		fmt.Println("       loup stats --gain          (honest Net-Token Balance Sheet)")
 		return model.ExitOK
 	}
 
-	detectedAgents := setup.DetectAgentDirs(repo.TopLevel)
-	if len(detectedAgents) == 0 {
-		detectedAgents = setup.DetectGlobalAgents()
-	}
+	detectedAgents := unionDetectedAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
 	wantSkill := *installSkill
-	if !skillExplicit {
-		for _, ag := range detectedAgents {
-			if ag == "claude" || ag == "cursor" {
-				wantSkill = true
-				break
-			}
-		}
+	if !skillExplicit && len(detectedAgents) > 0 {
+		wantSkill = true
 	}
 
 	// Skip .gitattributes churn whenever docs are ephemeral (default) or prototype!
@@ -517,4 +530,19 @@ func adapterHintSnippet(bin string) string {
 		return "    [[adapters]]\n    name = \"biome\"\n    format = \"biome\"\n    command = [\"biome\", \"check\", \"--reporter=json\"]\n    files_arg = \"append\"\n    domain = \"lint\""
 	}
 	return ""
+}
+
+func unionDetectedAgents(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, ag := range list {
+			if ag != "" && !seen[ag] {
+				seen[ag] = true
+				out = append(out, ag)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }

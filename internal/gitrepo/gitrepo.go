@@ -289,14 +289,23 @@ func (r *Repo) DiffRange(ctx context.Context, baseRef, headRef string) ([]FileCh
 	return parseRawDiffZ(raw), nil
 }
 
+// EmptyTreeSHA is Git's universal empty-tree hash for unborn-HEAD (0-commit) repository diffs.
+const EmptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 // DiffWorkingTree compares baseRef against the live working tree (staged + unstaged + untracked).
+// On unborn HEAD (0-commit repositories), falls back cleanly to Git's EmptyTreeSHA.
 func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChange, error) {
 	if strings.HasPrefix(baseRef, "-") {
 		return nil, fmt.Errorf("invalid git ref starting with '-'")
 	}
 	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef)
 	if err != nil {
-		return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, err)
+		if baseRef == "HEAD" && isUnbornHeadErr(err) {
+			raw, err = r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", EmptyTreeSHA)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, err)
+		}
 	}
 	changes := parseRawDiffZ(raw)
 
@@ -326,6 +335,38 @@ func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChang
 	return changes, nil
 }
 
+// DiffStaged compares baseRef (default HEAD, falling back to EmptyTreeSHA on 0-commit repos)
+// strictly against the Git index (staged files only — never scanning unrelated unstaged/untracked drafts).
+func (r *Repo) DiffStaged(ctx context.Context, baseRef string) ([]FileChange, error) {
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+	if strings.HasPrefix(baseRef, "-") {
+		return nil, fmt.Errorf("invalid git ref starting with '-'")
+	}
+	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--cached", "--raw", "-z", "-M40%", baseRef)
+	if err != nil {
+		if baseRef == "HEAD" && isUnbornHeadErr(err) {
+			raw, err = r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--cached", "--raw", "-z", "-M40%", EmptyTreeSHA)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("git diff staged against %s: %w", baseRef, err)
+		}
+	}
+	return parseRawDiffZ(raw), nil
+}
+
+func isUnbornHeadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "ambiguous argument 'head'") ||
+		strings.Contains(low, "unknown revision") ||
+		strings.Contains(low, "bad revision") ||
+		strings.Contains(low, "not a valid object name")
+}
+
 // DiffNumStat returns total added + deleted text lines across a commit range or working tree
 // (including newly created untracked text files when headRef == "").
 func (r *Repo) DiffNumStat(ctx context.Context, baseRef, headRef string) int {
@@ -343,7 +384,7 @@ func (r *Repo) DiffNumStatByFile(ctx context.Context, baseRef, headRef string) m
 	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
 		return out
 	}
-	args := []string{"-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--numstat", "-z", "-M40%"}
+	args := []string{"-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--numstat", "--ignore-cr-at-eol", "-z", "-M40%"}
 	if headRef != "" {
 		args = append(args, baseRef+".."+headRef)
 	} else if baseRef != "" {
@@ -686,9 +727,14 @@ func (r *Repo) git(ctx context.Context, args ...string) (string, error) {
 	return runGit(ctx, r.TopLevel, args...)
 }
 
+func gitNeutralLocaleEnv() []string {
+	return append(os.Environ(), "LC_ALL=C", "LANG=C")
+}
+
 func (r *Repo) gitBytes(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = r.TopLevel
+	cmd.Env = gitNeutralLocaleEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -701,6 +747,7 @@ func (r *Repo) gitBytes(ctx context.Context, args ...string) ([]byte, error) {
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = gitNeutralLocaleEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

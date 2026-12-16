@@ -49,6 +49,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	advisoriesFlag := fs.Bool("advisories", false, "Expand full advisory list instead of 1-line rollup")
 	explainFlag := fs.Bool("explain", false, "Print deterministic verification decision trace (stage, profile, risk, baseline, superseding)")
 	uncommittedFlag := fs.Bool("uncommitted", false, "Check only uncommitted working-tree changes vs HEAD (skip committed branch history)")
+	stagedFlag := fs.Bool("staged", false, "Check only staged Git index changes vs HEAD (ideal for pre-commit hooks)")
 	record := fs.Bool("record", false, "Explicitly record telemetry (enabled by default when analytics.enabled = true)")
 	noRecord := fs.Bool("no-record", false, "Disable local runs.jsonl telemetry for this invocation")
 	format := fs.String("format", "text", "Output format: text | agent | json | sarif | gitlab-codequality | github-review | markdown")
@@ -82,7 +83,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 			rangeArg = fs.Arg(0)
 		}
 		baseForFallback := *baseFlag
-		if *uncommittedFlag {
+		if *uncommittedFlag || *stagedFlag {
 			baseForFallback = "HEAD"
 		}
 		if code, handled := checkConfigParseTamperFallback(ctx, baseForFallback, *ciFlag, rangeArg, *format); handled {
@@ -107,6 +108,19 @@ func cmdCheck(ctx context.Context, args []string) int {
 	var code int
 	if fs.NArg() > 0 {
 		changes, diffBase, headRef, headSHA, code = resolveExplicitRange(ctx, repo, fs.Arg(0))
+	} else if *stagedFlag {
+		headSHA, _ = repo.HeadSHA(ctx)
+		diffBase = "HEAD"
+		if headSHA == "" {
+			diffBase = gitrepo.EmptyTreeSHA
+		}
+		var sErr error
+		changes, sErr = repo.DiffStaged(ctx, diffBase)
+		if sErr != nil {
+			fmt.Fprintf(os.Stderr, "loup check --staged: %v\n", sErr)
+			return model.ExitRuntimeError
+		}
+		code = -1
 	} else if *uncommittedFlag {
 		changes, diffBase, headRef, headSHA, code = resolveDiffChanges(ctx, repo, cfg, "HEAD", false)
 	} else {
@@ -122,6 +136,20 @@ func cmdCheck(ctx context.Context, args []string) int {
 		rawPaths := make([]string, 0, len(changes)*2)
 		var baseTOML, headTOML []byte
 		for _, ch := range changes {
+			if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && diffBase != "" && verify.IsPolicyFile(ch.Path) {
+				if baseB, bErr := repo.ShowFile(ctx, diffBase, ch.Path); bErr == nil && len(baseB) > 0 {
+					var headB []byte
+					var hErr error
+					if headRef == "" {
+						headB, hErr = repo.ReadWorkingFile(ch.Path)
+					} else {
+						headB, hErr = repo.ShowFile(ctx, headRef, ch.Path)
+					}
+					if hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
+						continue
+					}
+				}
+			}
 			rawPaths = append(rawPaths, ch.Path)
 			if ch.OldPath != "" {
 				rawPaths = append(rawPaths, ch.OldPath)

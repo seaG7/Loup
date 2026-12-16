@@ -91,8 +91,8 @@ func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[stri
 		if astcore.IsTestFile(u.File) || astcore.IsTestFile(v.File) {
 			continue
 		}
-		du := graph.InferDomain(u.File)
-		dv := graph.InferDomain(v.File)
+		du := g.FileDomain(u.File)
+		dv := g.FileDomain(v.File)
 		kind := "calls"
 		if e.Kind == model.EdgeExtends {
 			kind = "extends"

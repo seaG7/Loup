@@ -80,7 +80,19 @@ func tokenizePOSIXShell(input string) []shellSegment {
 		// Unquoted state
 		switch c {
 		case '\\':
-			escaped = true
+			// Preserve Windows path separators (`.\.claude\settings.json`, `..\foo`, `C:\dir`) when `\`
+			// precedes path characters instead of POSIX shell metacharacters/whitespace.
+			if i+1 < n {
+				nxt := input[i+1]
+				if nxt == ' ' || nxt == '\t' || nxt == '\'' || nxt == '"' || nxt == '\\' ||
+					nxt == '$' || nxt == '`' || nxt == ';' || nxt == '|' || nxt == '&' ||
+					nxt == '<' || nxt == '>' || nxt == '(' || nxt == ')' || nxt == '{' || nxt == '}' {
+					escaped = true
+					continue
+				}
+			}
+			tok.WriteByte('\\')
+			inTok = true
 			continue
 		case '\'':
 			inSingle = true
@@ -327,6 +339,37 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 			}
 		}
 
+		// 1b. Windows PowerShell destructive `Remove-Item` / `ri` / `del` / `rmdir` with `-Recurse` + `-Force`
+		if cmd0 == "remove-item" || cmd0 == "ri" || cmd0 == "del" || cmd0 == "erase" || cmd0 == "rd" || cmd0 == "rmdir" {
+			hasR, hasF := false, false
+			var operands []string
+			for _, a := range args {
+				la := strings.ToLower(a)
+				if la == "-recurse" || la == "-r" || la == "/s" {
+					hasR = true
+					continue
+				}
+				if la == "-force" || la == "-fo" || la == "/f" || la == "/q" {
+					hasF = true
+					continue
+				}
+				if strings.HasPrefix(la, "-") || strings.HasPrefix(la, "/") {
+					continue
+				}
+				operands = append(operands, a)
+			}
+			if hasR && hasF {
+				for _, op := range operands {
+					normOp := strings.ReplaceAll(op, `\`, "/")
+					if normOp == "/" || strings.HasPrefix(normOp, "/") || normOp == "~" || strings.HasPrefix(normOp, "~/") ||
+						normOp == ".." || strings.HasPrefix(normOp, "../") || normOp == "*" ||
+						(len(normOp) >= 2 && normOp[1] == ':' && (len(normOp) == 2 || normOp[2:] == "/")) {
+						return true, "Refusing destructive recursive delete targeting root/home/parent path"
+					}
+				}
+			}
+		}
+
 		// 2. Destructive `git` subcommands (skipping git global flags & parsing combined short flags!)
 		if cmd0 == "git" {
 			sub, subArgs := parseGitSubcommand(args)
@@ -502,7 +545,9 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, depth int) 
 		// Explicitly mutating commands targeting protected files (read-only rg/grep/cat/git commit -m never match!)
 		mutating := false
 		switch cmd0 {
-		case "rm", "mv", "cp", "tee", "truncate", "chmod", "ln", "install", "unlink":
+		case "rm", "mv", "cp", "tee", "truncate", "chmod", "ln", "install", "unlink",
+			"set-content", "sc", "out-file", "add-content", "ac", "clear-content", "clc",
+			"remove-item", "ri", "del", "erase", "move-item", "mi", "copy-item", "cpi", "rename-item", "rni":
 			mutating = true
 		case "sed", "perl":
 			for _, a := range args {
