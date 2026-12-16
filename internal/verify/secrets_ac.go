@@ -3,6 +3,7 @@ package verify
 import (
 	"encoding/base64"
 	"fmt"
+	"github.com/seaG7/Loup/internal/model"
 	"hash/crc32"
 	"regexp"
 	"strings"
@@ -114,9 +115,9 @@ var (
 	vendorSecretRules []vendorSecretRule
 
 	// Generic hardcoded secret assignment -> STRICTLY AdvisoryOnly: true (len >= 20, entropy >= 4.3, mixed classes, non-UUID/path)
-	genericSecretAssignRe = regexp.MustCompile(`(?i)\b[a-z0-9_]*(?:api_?key|secret_?key|auth_?token|access_?token|private_?key|client_?secret|signing_?key|webhook_?secret|db_?password)[a-z0-9_]*\s*(?::=|=|:)\s*["']([A-Za-z0-9_+=/.-]{20,})["']`)
-	uuidLiteralRe         = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	b64PEMProbeRe         = regexp.MustCompile(`\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]{24,}`)
+	genericSecretAssignRe = model.NewLazyRegexp(`(?i)\b[a-z0-9_]*(?:api_?key|secret_?key|auth_?token|access_?token|private_?key|client_?secret|signing_?key|webhook_?secret|db_?password)[a-z0-9_]*\s*(?::=|=|:)\s*["']([A-Za-z0-9_+=/.-]{20,})["']`)
+	uuidLiteralRe         = model.NewLazyRegexp(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	b64PEMProbeRe         = model.NewLazyRegexp(`\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]{24,}`)
 )
 
 func initSecretRulesAC() {

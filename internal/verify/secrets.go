@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -14,12 +14,12 @@ import (
 var (
 	// Dedicated DB + HTTP Basic Auth URL matcher capturing (user, password, host) so entropy/placeholders check STRICTLY the password
 	// (handling `@` inside real passwords and NEVER false-blocking `postgres://postgres:postgres@localhost:5432`!).
-	dbURLCredRe = regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?)://([^:\s/@"'${}]+):([^\s"'${}]{8,})@([A-Za-z0-9._:-]+)`)
-	pemHeaderRe = regexp.MustCompile(`-----BEGIN (?:ENCRYPTED |RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)
-	pemBodyRe   = regexp.MustCompile(`[A-Za-z0-9+/=]{32,}`)
+	dbURLCredRe = model.NewLazyRegexp(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?)://([^:\s/@"'${}]+):([^\s"'${}]{8,})@([A-Za-z0-9._:-]+)`)
+	pemHeaderRe = model.NewLazyRegexp(`-----BEGIN (?:ENCRYPTED |RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)
+	pemBodyRe   = model.NewLazyRegexp(`[A-Za-z0-9+/=]{32,}`)
 
 	// Dedicated suppression detector (deliberately EXCLUDES `loup:allow` and `@ts-expect-error`!)
-	rawSuppressionRe = regexp.MustCompile(`(?i)(//\s*nolint\b|//\s*@ts-ignore\b|//\s*eslint-disable(?:-next-line|-line)?\b|#\s*type:\s*ignore\b|#\s*noqa\b|#\[allow\([^\]]+\)\])`)
+	rawSuppressionRe = model.NewLazyRegexp(`(?i)(//\s*nolint\b|//\s*@ts-ignore\b|//\s*eslint-disable(?:-next-line|-line)?\b|#\s*type:\s*ignore\b|#\s*noqa\b|#\[allow\([^\]]+\)\])`)
 )
 
 // CheckSecretsOnly runs ONLY RAW_SECRET_IN_CODE (HardBlocker), usable even on exclude_paths files!

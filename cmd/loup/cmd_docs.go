@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 	"time"
@@ -569,7 +569,7 @@ func findDeletedFileDependents(files []*astcore.FileFacts, deletedPath string) [
 	return out
 }
 
-var uiTaskWordRe = regexp.MustCompile(`(?i)\b(?:ui|css|tailwind|component|button|modal|frontend|badge|card|theme|design|navbar|sidebar|dialog|drawer)\b|page\.tsx|layout\.tsx`)
+var uiTaskWordRe = model.NewLazyRegexp(`(?i)\b(?:ui|css|tailwind|component|button|modal|frontend|badge|card|theme|design|navbar|sidebar|dialog|drawer)\b|page\.tsx|layout\.tsx`)
 
 // maybeBuildDesignCapsuleForContext returns a <=220-tok Design System Capsule strictly when
 // targets contain a UI file or task mentions a whole-word UI term (never matching "build"/"suite"/"require"!).

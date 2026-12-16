@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/model"
 )
 
-var osvHighCritRe = regexp.MustCompile(`\b(CRITICAL|HIGH)\b`)
+var osvHighCritRe = model.NewLazyRegexp(`\b(CRITICAL|HIGH)\b`)
 
 // ParseSARIF normalizes SARIF 2.1.0 output from loup, ruff, golangci-lint, osv-scanner, semgrep, and zizmor.
 // Delegates to ParseSARIFWithFixes so originalUriBaseIds, repo-relative path normalization, and safe fixes stay unified.

@@ -3,7 +3,7 @@ package verify
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -16,15 +16,15 @@ import (
 )
 
 var (
-	staticCSSVarRe = regexp.MustCompile(`var\(\s*(--[a-zA-Z0-9_-]{2,64})\s*\)`)
-	localCSSDefRe  = regexp.MustCompile(`(--[a-zA-Z0-9_-]{2,64})\s*:`)
-	outlineNoneRe  = regexp.MustCompile(`(?i)(?:\boutline-none\b|\boutline\s*:\s*(?:none|0)\b)`)
-	focusVisibleRe = regexp.MustCompile(`(?i)(?:focus-visible:|focus:ring|focus:border|focus:outline|:focus-visible)`)
-	staticHoverRe  = regexp.MustCompile(`<(?:div|section|article|span|p|h[1-6])\b[^>]*class(?:Name)?=[^>]*\bhover:[a-zA-Z0-9_-]+`)
-	clickableDivRe = regexp.MustCompile(`<(?:div|span)\b[^>]*\b(?:onClick|@click|on:click)\s*=`)
-	iconBtnOpenRe  = regexp.MustCompile(`<button\b([^>]*)>([^<]*<(?:svg|[A-Z][A-Za-z0-9]*Icon|Lucide[A-Za-z0-9]*)\b[^>]*/?>\s*)</button>`)
-	motionAnimRe   = regexp.MustCompile(`\b(?:animate-bounce|animate-pulse|animate-ping)\b|@keyframes\b`)
-	reducedMotRe   = regexp.MustCompile(`(?i)motion-reduce:|motion-safe:|prefers-reduced-motion`)
+	staticCSSVarRe            = model.NewLazyRegexp(`var\(\s*(--[a-zA-Z0-9_-]{2,64})\s*\)`)
+	localCSSDefRe             = model.NewLazyRegexp(`(--[a-zA-Z0-9_-]{2,64})\s*:`)
+	outlineNoneRe             = model.NewLazyRegexp(`(?i)(?:\boutline-none\b|\boutline\s*:\s*(?:none|0)\b)`)
+	focusVisibleRe            = model.NewLazyRegexp(`(?i)(?:focus-visible:|focus:ring|focus:border|focus:outline|:focus-visible)`)
+	staticHoverRe             = model.NewLazyRegexp(`<(?:div|section|article|span|p|h[1-6])\b[^>]*class(?:Name)?=[^>]*\bhover:[a-zA-Z0-9_-]+`)
+	clickableDivRe            = model.NewLazyRegexp(`<(?:div|span)\b[^>]*\b(?:onClick|@click|on:click)\s*=`)
+	iconBtnOpenRe             = model.NewLazyRegexp(`<button\b([^>]*)>([^<]*<(?:svg|[A-Z][A-Za-z0-9]*Icon|Lucide[A-Za-z0-9]*)\b[^>]*/?>\s*)</button>`)
+	motionAnimRe              = model.NewLazyRegexp(`\b(?:animate-bounce|animate-pulse|animate-ping)\b|@keyframes\b`)
+	reducedMotRe              = model.NewLazyRegexp(`(?i)motion-reduce:|motion-safe:|prefers-reduced-motion`)
 	knownFrameworkVarPrefixes = []string{
 		"--tw-", "--radix-", "--shadcn-", "--next-", "--chakra-", "--mantine-",
 		"--mui-", "--bs-", "--antd-", "--recharts-", "--sonner-", "--cmdk-",
@@ -299,8 +299,8 @@ func levenshteinSmall(a, b string) int {
 }
 
 var (
-	jsxHoverClassRe = regexp.MustCompile(`\bhover:[a-zA-Z0-9_-]+`)
-	jsxIconChildRe  = regexp.MustCompile(`<(?:svg|[A-Z][A-Za-z0-9]*Icon|Lucide[A-Za-z0-9]*)\b`)
+	jsxHoverClassRe = model.NewLazyRegexp(`\bhover:[a-zA-Z0-9_-]+`)
+	jsxIconChildRe  = model.NewLazyRegexp(`<(?:svg|[A-Z][A-Za-z0-9]*Icon|Lucide[A-Za-z0-9]*)\b`)
 )
 
 // checkJSXElementMechanicsCST evaluates full multi-line JSX elements from the pooled CST

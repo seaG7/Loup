@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -18,17 +18,17 @@ import (
 const (
 	// HookTraceFileName stores ultra-lightweight 1-line TSV hook invocation traces
 	// (`<unix_ts>\t<phase>\t<agent>\t<outcome>\t<dur_us>\n`) with zero JSON encoding or lock contention.
-	HookTraceFileName    = "hook-trace.tsv"
-	maxHookTraceBytes    = 512 * 1024
-	keepHookTraceLines   = 4000
+	HookTraceFileName  = "hook-trace.tsv"
+	maxHookTraceBytes  = 512 * 1024
+	keepHookTraceLines = 4000
 )
 
 var (
-	piiPathExtendedRe = regexp.MustCompile(`(?i)(/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/mnt/[a-z]/Users/[^/\s]+/|[A-Z]:[/\\]Users[/\\][^/\\\s]+[/\\])`)
-	uriCredsRe        = regexp.MustCompile(`(://)[^:@\s/]+:[^@\s/]+(@)`)
-	cliSecretFlagRe   = regexp.MustCompile(`(?i)(--?(?:token|secret|password|passwd|pwd|api[-_]?key|auth(?:orization)?|client[-_]?secret|access[-_]?key)\s*[= ]\s*)(?:"[^"]*"|'[^']*'|\S+)`)
-	bearerSecretRe    = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	knownTokenRe      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b`)
+	piiPathExtendedRe = model.NewLazyRegexp(`(?i)(/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/mnt/[a-z]/Users/[^/\s]+/|[A-Z]:[/\\]Users[/\\][^/\\\s]+[/\\])`)
+	uriCredsRe        = model.NewLazyRegexp(`(://)[^:@\s/]+:[^@\s/]+(@)`)
+	cliSecretFlagRe   = model.NewLazyRegexp(`(?i)(--?(?:token|secret|password|passwd|pwd|api[-_]?key|auth(?:orization)?|client[-_]?secret|access[-_]?key)\s*[= ]\s*)(?:"[^"]*"|'[^']*'|\S+)`)
+	bearerSecretRe    = model.NewLazyRegexp(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	knownTokenRe      = model.NewLazyRegexp(`\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b`)
 )
 
 // ScrubPII redacts user home directories across POSIX, macOS, WSL, and Windows paths.
@@ -117,16 +117,16 @@ type HookPhaseStats struct {
 
 // HookTraceSummary aggregates all hook invocations from hook-trace.tsv (including silent no-op hooks!).
 type HookTraceSummary struct {
-	TotalCalls  int              `json:"total_calls"`
-	NoOpCalls   int              `json:"noop_calls,omitzero"`
-	AutoWraps   int              `json:"autowraps,omitzero"`
-	Restores    int              `json:"restores,omitzero"`
-	Timeouts    int              `json:"timeouts,omitzero"`
-	ByPhase     []HookPhaseStats `json:"by_phase,omitzero"`
-	ByAgent     map[string]int   `json:"by_agent,omitzero"`
-	OverallP50  int              `json:"overall_p50_ms"`
-	OverallP95  int              `json:"overall_p95_ms"`
-	PreP95Ms    int              `json:"pre_p95_ms,omitzero"`
+	TotalCalls int              `json:"total_calls"`
+	NoOpCalls  int              `json:"noop_calls,omitzero"`
+	AutoWraps  int              `json:"autowraps,omitzero"`
+	Restores   int              `json:"restores,omitzero"`
+	Timeouts   int              `json:"timeouts,omitzero"`
+	ByPhase    []HookPhaseStats `json:"by_phase,omitzero"`
+	ByAgent    map[string]int   `json:"by_agent,omitzero"`
+	OverallP50 int              `json:"overall_p50_ms"`
+	OverallP95 int              `json:"overall_p95_ms"`
+	PreP95Ms   int              `json:"pre_p95_ms,omitzero"`
 }
 
 // AppendHookTrace appends a ~35-byte TSV line via atomic O_APPEND (<0.15ms, zero JSON, zero lock, zero rotation on hot path!).

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	anchorBlockCommentRe = regexp.MustCompile(`/\*[\s\S]*?\*/`)
-	anchorLineCommentRe  = regexp.MustCompile(`(?m)(?://|#).*$`)
-	anchorSpaceRe        = regexp.MustCompile(`\s+`)
+	anchorBlockCommentRe = model.NewLazyRegexp(`/\*[\s\S]*?\*/`)
+	anchorLineCommentRe  = model.NewLazyRegexp(`(?m)(?://|#).*$`)
+	anchorSpaceRe        = model.NewLazyRegexp(`\s+`)
 )
 
 // ValidateMemoryAnchors validates user-provided `path#Symbol` AST anchors against unsafe prompt runes,

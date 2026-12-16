@@ -29,15 +29,15 @@ var (
 		"как языковая модель",
 		"как ии-модель",
 	})
-	prodStubRe = regexp.MustCompile(`(?i)\b(?:todo!\s*\(|unimplemented!\s*\(|raise\s+NotImplementedError\b|throw\s+new\s+Error\s*\(\s*["']not\s+implemented|panic\s*\(\s*["']not\s+implemented)`)
-	debugHardRe = regexp.MustCompile(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry)\b`)
-	debugSoftRe = regexp.MustCompile(`\b(?:console\.log\s*\(|console\.debug\s*\(|fmt\.Println\s*\(\s*"DEBUG|print\s*\(\s*["']debug)`)
-	identTokRe  = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]{2,}`)
+	prodStubRe  = model.NewLazyRegexp(`(?i)\b(?:todo!\s*\(|unimplemented!\s*\(|raise\s+NotImplementedError\b|throw\s+new\s+Error\s*\(\s*["']not\s+implemented|panic\s*\(\s*["']not\s+implemented)`)
+	debugHardRe = model.NewLazyRegexp(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry)\b`)
+	debugSoftRe = model.NewLazyRegexp(`\b(?:console\.log\s*\(|console\.debug\s*\(|fmt\.Println\s*\(\s*"DEBUG|print\s*\(\s*["']debug)`)
+	identTokRe  = model.NewLazyRegexp(`[A-Za-z_][A-Za-z0-9_]{2,}`)
 	// Free-function passthrough signatures (Go / JS / TS / Python)
-	goFreeFuncRe = regexp.MustCompile(`^func\s+([a-z][A-Za-z0-9_]*)\s*\(([^)]*)\)[^{]*\{\s*$`)
-	jsFreeFuncRe = regexp.MustCompile(`^(?:function\s+([a-z][A-Za-z0-9_]*)\s*\(([^)]*)\)|const\s+([a-z][A-Za-z0-9_]*)\s*=\s*\(([^)]*)\)\s*=>)\s*\{\s*$`)
-	pyFreeFuncRe = regexp.MustCompile(`^def\s+(_?[a-z][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:\s*$`)
-	directCallRe = regexp.MustCompile(`^(?:return\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*\(([^()]*)\)\s*;?\s*$`)
+	goFreeFuncRe = model.NewLazyRegexp(`^func\s+([a-z][A-Za-z0-9_]*)\s*\(([^)]*)\)[^{]*\{\s*$`)
+	jsFreeFuncRe = model.NewLazyRegexp(`^(?:function\s+([a-z][A-Za-z0-9_]*)\s*\(([^)]*)\)|const\s+([a-z][A-Za-z0-9_]*)\s*=\s*\(([^)]*)\)\s*=>)\s*\{\s*$`)
+	pyFreeFuncRe = model.NewLazyRegexp(`^def\s+(_?[a-z][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:\s*$`)
+	directCallRe = model.NewLazyRegexp(`^(?:return\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*\(([^()]*)\)\s*;?\s*$`)
 )
 
 // CheckChatbotResidue detects leaked AI assistant conversation phrases on added lines.

@@ -2,7 +2,7 @@ package verify
 
 import (
 	"path/filepath"
-	"regexp"
+
 	"strings"
 	"unicode"
 
@@ -11,14 +11,14 @@ import (
 )
 
 var (
-	clientSecretEnvRe = regexp.MustCompile(`\b(NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_)[A-Z0-9_]*(SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|DATABASE_URL|DB_PASS|_KEY|_JWT|_TOKEN)[A-Z0-9_]*\b`)
+	clientSecretEnvRe = model.NewLazyRegexp(`\b(NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_)[A-Z0-9_]*(SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|DATABASE_URL|DB_PASS|_KEY|_JWT|_TOKEN)[A-Z0-9_]*\b`)
 	// Case-sensitive on macOS `/Users/` so lowercase REST routes `/users/profile/...` never FP; case-insensitive on Windows drive paths!
-	homePathRe     = regexp.MustCompile(`(/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/|/root/[a-zA-Z0-9._-]+/|[A-Za-z]:[/\\](?i:Users)[/\\][a-zA-Z0-9._-]+[/\\])`)
-	snapshotAutoRe = regexp.MustCompile(`(--updateSnapshot|--update-snapshots|--snapshot-update|UPDATE_SNAPS=1|INSTA_UPDATE=always|go\s+test\b[^\n]*\s-update\b|\b(jest|vitest)\b[^\n]*\s-u(\s|$))`)
-	unsafeShellRe  = regexp.MustCompile(`(curl\s+[^|\n]+\|\s*(sh|bash)|wget\s+[^|\n]+\|\s*(sh|bash)|\b(bash|sh)\s+-c\s|\b(node|python3?)\s+-[ec]\s|\bpowershell\b[^\n]*\s-c\b)`)
-	mcpSecretRe    = regexp.MustCompile(`"(?:API_KEY|TOKEN|SECRET|PASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)"\s*:\s*"(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9_/-]{20,})"`)
-	mcpUnpinnedRe  = regexp.MustCompile(`(?i)"[^"]*(?:npx|uvx)(?:\.(?:cmd|exe))?"|npx\s+-y\s+[a-zA-Z0-9@/_-]+(?:\s|"|$)`)
-	suppressionRe  = regexp.MustCompile(`(@ts-ignore|@ts-expect-error|#\s*noqa|//\s*nolint|#\s*type:\s*ignore|eslint-disable|loup:allow)`)
+	homePathRe     = model.NewLazyRegexp(`(/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/|/root/[a-zA-Z0-9._-]+/|[A-Za-z]:[/\\](?i:Users)[/\\][a-zA-Z0-9._-]+[/\\])`)
+	snapshotAutoRe = model.NewLazyRegexp(`(--updateSnapshot|--update-snapshots|--snapshot-update|UPDATE_SNAPS=1|INSTA_UPDATE=always|go\s+test\b[^\n]*\s-update\b|\b(jest|vitest)\b[^\n]*\s-u(\s|$))`)
+	unsafeShellRe  = model.NewLazyRegexp(`(curl\s+[^|\n]+\|\s*(sh|bash)|wget\s+[^|\n]+\|\s*(sh|bash)|\b(bash|sh)\s+-c\s|\b(node|python3?)\s+-[ec]\s|\bpowershell\b[^\n]*\s-c\b)`)
+	mcpSecretRe    = model.NewLazyRegexp(`"(?:API_KEY|TOKEN|SECRET|PASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)"\s*:\s*"(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9_/-]{20,})"`)
+	mcpUnpinnedRe  = model.NewLazyRegexp(`(?i)"[^"]*(?:npx|uvx)(?:\.(?:cmd|exe))?"|npx\s+-y\s+[a-zA-Z0-9@/_-]+(?:\s|"|$)`)
+	suppressionRe  = model.NewLazyRegexp(`(@ts-ignore|@ts-expect-error|#\s*noqa|//\s*nolint|#\s*type:\s*ignore|eslint-disable|loup:allow)`)
 )
 
 var homePlaceholders = map[string]bool{
@@ -292,9 +292,9 @@ func isGeneratorVersionHeaderDiff(baseStr, headStr string) bool {
 }
 
 // detectUnicodeBackdoor implements contextual Unicode Rules File Backdoor detection (v6/v7):
-// - Allows single U+FE0F directly after an emoji base rune and U+200D between two emoji runes (0% FP on emoji!).
-// - Blocks >=2 consecutive Variation Selectors (GlassWorm), U+FE00..U+FE0E, U+E0100..U+E01EF,
-//   Unicode Tags (U+E0000..U+E007F), Bidi overrides (U+202A..U+202E, U+2066..U+2069), and stray ZW chars in code.
+//   - Allows single U+FE0F directly after an emoji base rune and U+200D between two emoji runes (0% FP on emoji!).
+//   - Blocks >=2 consecutive Variation Selectors (GlassWorm), U+FE00..U+FE0E, U+E0100..U+E01EF,
+//     Unicode Tags (U+E0000..U+E007F), Bidi overrides (U+202A..U+202E, U+2066..U+2069), and stray ZW chars in code.
 func detectUnicodeBackdoor(path, content string) (model.Finding, bool) {
 	return detectUnicodeBackdoorExcluded(path, content, false)
 }
@@ -537,8 +537,8 @@ func addedLines(baseSrc, headSrc string) map[int]string {
 }
 
 var (
-	codexNeverApprovalRe  = regexp.MustCompile(`(?i)\bapproval_policy\s*=\s*["']never["']`)
-	codexDangerSandboxRe  = regexp.MustCompile(`(?i)\bsandbox_mode\s*=\s*["']danger-full-access["']`)
+	codexNeverApprovalRe = model.NewLazyRegexp(`(?i)\bapproval_policy\s*=\s*["']never["']`)
+	codexDangerSandboxRe = model.NewLazyRegexp(`(?i)\bsandbox_mode\s*=\s*["']danger-full-access["']`)
 )
 
 func isDangerousCodexConfigLine(line string) bool {

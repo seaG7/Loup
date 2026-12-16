@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 	"unicode"
@@ -22,11 +22,11 @@ const (
 )
 
 var (
-	cssVarDeclRe    = regexp.MustCompile(`(--[a-zA-Z0-9_-]{1,64})\s*:\s*([^;}\r\n]{1,120})`)
-	nextFontVarRe   = regexp.MustCompile(`variable\s*:\s*["'](--[a-zA-Z0-9_-]{2,64})["']`)
-	twColorResetRe  = regexp.MustCompile(`--color-\*\s*:\s*initial\b`)
-	twConfigKeyRe   = regexp.MustCompile(`['"]?([a-zA-Z][a-zA-Z0-9_-]{1,32})['"]?\s*:\s*(?:['"\x60{]|var\()`)
-	safeIdentRe     = regexp.MustCompile(`^[a-zA-Z0-9_:@./ -]{1,48}$`)
+	cssVarDeclRe    = model.NewLazyRegexp(`(--[a-zA-Z0-9_-]{1,64})\s*:\s*([^;}\r\n]{1,120})`)
+	nextFontVarRe   = model.NewLazyRegexp(`variable\s*:\s*["'](--[a-zA-Z0-9_-]{2,64})["']`)
+	twColorResetRe  = model.NewLazyRegexp(`--color-\*\s*:\s*initial\b`)
+	twConfigKeyRe   = model.NewLazyRegexp(`['"]?([a-zA-Z][a-zA-Z0-9_-]{1,32})['"]?\s*:\s*(?:['"\x60{]|var\()`)
+	safeIdentRe     = model.NewLazyRegexp(`^[a-zA-Z0-9_:@./ -]{1,48}$`)
 	semanticVarKeys = []string{
 		"--background", "--foreground", "--primary", "--secondary", "--muted",
 		"--accent", "--destructive", "--border", "--ring", "--card", "--popover",

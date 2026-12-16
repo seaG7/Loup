@@ -1,19 +1,19 @@
 package astcore
 
 import (
-	"regexp"
+	"github.com/seaG7/Loup/internal/model"
 	"strings"
 )
 
 var (
-	callSiteLineRe = regexp.MustCompile(`(?:^|[^.:\w])(?:([A-Za-z_][A-Za-z0-9_]*)(?:\.|::))?([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	controlWordRe  = regexp.MustCompile(`\b(if|else\s+if|elif|elsif|for|while|switch|match|catch|except|rescue)\b`)
-	goControlRe    = regexp.MustCompile(`\b(if|else\s+if|for|switch|select)\b`)
-	jsControlRe    = regexp.MustCompile(`\b(if|else\s+if|for|while|switch|catch)\b`)
-	pyControlRe    = regexp.MustCompile(`\b(if|elif|for|while|match|except)\b`)
-	rsControlRe    = regexp.MustCompile(`\b(if|else\s+if|for|while|loop|match)\b`)
-	cStyleBoolOpRe = regexp.MustCompile(`(&&|\|\|)`)
-	pyBoolOpRe     = regexp.MustCompile(`\b(and|or)\b`)
+	callSiteLineRe = model.NewLazyRegexp(`(?:^|[^.:\w])(?:([A-Za-z_][A-Za-z0-9_]*)(?:\.|::))?([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	controlWordRe  = model.NewLazyRegexp(`\b(if|else\s+if|elif|elsif|for|while|switch|match|catch|except|rescue)\b`)
+	goControlRe    = model.NewLazyRegexp(`\b(if|else\s+if|for|switch|select)\b`)
+	jsControlRe    = model.NewLazyRegexp(`\b(if|else\s+if|for|while|switch|catch)\b`)
+	pyControlRe    = model.NewLazyRegexp(`\b(if|elif|for|while|match|except)\b`)
+	rsControlRe    = model.NewLazyRegexp(`\b(if|else\s+if|for|while|loop|match)\b`)
+	cStyleBoolOpRe = model.NewLazyRegexp(`(&&|\|\|)`)
+	pyBoolOpRe     = model.NewLazyRegexp(`\b(and|or)\b`)
 )
 
 // IsFuncKind reports whether a SymbolDecl.Kind denotes a top-level function across Go, TS/JS, Python, Rust, and 202 grammars.
@@ -526,9 +526,9 @@ type maskState struct {
 	tripleQuote byte // '"' or '\'' for Python `"""..."""` / `'''...'''`
 }
 
-// maskStringsAndCommentsState replaces string literal contents (including Go raw `` `...` ``, JS template `` `...` `` with `` \` `` escape,
+// maskStringsAndCommentsState replaces string literal contents (including Go raw “ `...` “, JS template “ `...` “ with “ \` “ escape,
 // Python triple-quoted strings, and language-gated comments!) with spaces while preserving byte indices.
-// Never truncates Python `a // 2` floor division as a comment, and never treats `` ` `` as a string in Rust/Python/Java/C!
+// Never truncates Python `a // 2` floor division as a comment, and never treats “ ` “ as a string in Rust/Python/Java/C!
 func maskStringsAndCommentsState(s string, isHashComment, isRust, isGo, isJS bool, st maskState) (string, maskState) {
 	buf := make([]byte, len(s))
 	inQuote := byte(0)

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 	"sync"
@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	legacyAddedDateRe = regexp.MustCompile(`\s*\*\(added \d{4}-\d{2}-\d{2}\)\*\s*$`)
+	legacyAddedDateRe = model.NewLazyRegexp(`\s*\*\(added \d{4}-\d{2}-\d{2}\)\*\s*$`)
 	memoryWriteMu     sync.Mutex
 )
 

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -26,12 +25,12 @@ var PreEditDesignCapsuleFunc func(ctx context.Context, repo *gitrepo.Repo, cfg c
 var (
 	pkgInstallPatterns = []struct {
 		ecosystem string
-		re        *regexp.Regexp
+		re        *model.LazyRegexp
 	}{
-		{"npm", regexp.MustCompile(`\b(?:npm\s+(?:install|i|add)|pnpm\s+add|yarn\s+add)\s+([^\n|;&]+)`)},
-		{"pypi", regexp.MustCompile(`\b(?:pip3?|uv\s+pip)\s+install\s+([^\n|;&]+)`)},
-		{"crates", regexp.MustCompile(`\bcargo\s+add\s+([^\n|;&]+)`)},
-		{"go", regexp.MustCompile(`\bgo\s+get\s+([^\n|;&]+)`)},
+		{"npm", model.NewLazyRegexp(`\b(?:npm\s+(?:install|i|add)|pnpm\s+add|yarn\s+add)\s+([^\n|;&]+)`)},
+		{"pypi", model.NewLazyRegexp(`\b(?:pip3?|uv\s+pip)\s+install\s+([^\n|;&]+)`)},
+		{"crates", model.NewLazyRegexp(`\bcargo\s+add\s+([^\n|;&]+)`)},
+		{"go", model.NewLazyRegexp(`\bgo\s+get\s+([^\n|;&]+)`)},
 	}
 )
 

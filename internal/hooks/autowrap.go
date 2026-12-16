@@ -6,15 +6,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 var (
-	kubectlSensitiveResourceRe = regexp.MustCompile(`(?i)(?:^|[,/])(?:secrets?|sec|configmaps?|cm)(?:$|[,/])`)
-	secretFileExtRe            = regexp.MustCompile(`(?i)(?:\.pem|\.key|\.p12|\.pfx|id_rsa|id_ed25519|\.env(?:\.|$))`)
+	kubectlSensitiveResourceRe = model.NewLazyRegexp(`(?i)(?:^|[,/])(?:secrets?|sec|configmaps?|cm)(?:$|[,/])`)
+	secretFileExtRe            = model.NewLazyRegexp(`(?i)(?:\.pem|\.key|\.p12|\.pfx|id_rsa|id_ed25519|\.env(?:\.|$))`)
 )
 
 // AutoWrapCommand determines whether a shell command should be transparently rewritten into
@@ -398,10 +399,10 @@ func hasVitestRunArg(args []string) bool {
 }
 
 // buildPreAutoWrapJSON formats PreToolUse updatedInput JSON cleanly per host agent dialect:
-// - Preserves original command key (`cmd` vs `command`) and all sibling tool_input fields.
-// - Claude & Codex: emit `permissionDecision` (`"allow"` ONLY when allowAuto == true, else `"ask"`).
-// - Cursor: ONLY called when HookEventName == "preToolUse" (NEVER beforeShellExecution!); emits native
-//   `updated_input` with `"permission": "allow"` iff allowAuto == true, else `"ask"`.
+//   - Preserves original command key (`cmd` vs `command`) and all sibling tool_input fields.
+//   - Claude & Codex: emit `permissionDecision` (`"allow"` ONLY when allowAuto == true, else `"ask"`).
+//   - Cursor: ONLY called when HookEventName == "preToolUse" (NEVER beforeShellExecution!); emits native
+//     `updated_input` with `"permission": "allow"` iff allowAuto == true, else `"ask"`.
 func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent string, hookEventName string, allowAuto bool) string {
 	ag := strings.ToLower(strings.TrimSpace(agent))
 	if ag == "antigravity" {

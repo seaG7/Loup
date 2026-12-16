@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 const (
@@ -21,7 +22,7 @@ const (
 	gitAttrContextLine = ".loup/context/REPO_MAP.md linguist-generated=true"
 )
 
-var tsStrictTrueRe = regexp.MustCompile(`"strict"\s*:\s*true\b`)
+var tsStrictTrueRe = model.NewLazyRegexp(`"strict"\s*:\s*true\b`)
 
 // InitOptions configures non-destructive `loup init`.
 type InitOptions struct {

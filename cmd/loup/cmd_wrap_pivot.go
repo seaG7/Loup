@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -18,7 +18,7 @@ const (
 	maxStrike1MiniChars = 480  // <=120 tokens hard ceiling!
 )
 
-var pivotFileLineRe = regexp.MustCompile(`(?:^|[\s("'])([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|cs|rb|php|vue|svelte)):\d+`)
+var pivotFileLineRe = model.NewLazyRegexp(`(?:^|[\s("'])([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|cs|rb|php|vue|svelte)):\d+`)
 
 // buildStrike1MiniBrief returns a compact (<=120 tok, <2ms) diagnostic hint on the FIRST failure
 // ONLY for non-trivial runtime/assertion/contract failures (skipping syntax/lint typos!) or when

@@ -3,11 +3,12 @@ package verify
 import (
 	"encoding/json"
 	"path/filepath"
-	"regexp"
+
+	"github.com/seaG7/Loup/internal/model"
 	"strings"
 )
 
-var mcpConcretePinRe = regexp.MustCompile(`(?:@\d|==\s*\d)`)
+var mcpConcretePinRe = model.NewLazyRegexp(`(?:@\d|==\s*\d)`)
 
 // hasUnpinnedMCPServerJSON parses MCP JSON server definitions (`mcpServers` and VS Code `servers`)
 // so pinned multi-line configs (`"command": "npx"`, `"args": ["-y", "@scope/pkg@1.2.3"]`) have 0% FP

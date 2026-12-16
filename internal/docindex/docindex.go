@@ -4,7 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -18,11 +18,11 @@ import (
 )
 
 var (
-	backtickRe   = regexp.MustCompile("`([^`\n]{2,120})`")
-	scopeHintRe  = regexp.MustCompile(`<!--\s*loup:scope\s+([^-]+?)\s*-->`)
-	autoMarkerRe = regexp.MustCompile(`<!--\s*loup:auto:`)
-	negGuardRe   = regexp.MustCompile(`(?i)\b(removed|deleted|deprecated|replaced by|do not use|obsolete|legacy|was renamed|alternatives considered|historical|удалено|устарел|не использовать|заменено на)\b`)
-	unitNumRe    = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(ms|s|m|h|b|kb|mb|gb|kib|mib|gib|%|bps)?$`)
+	backtickRe   = model.NewLazyRegexp("`([^`\n]{2,120})`")
+	scopeHintRe  = model.NewLazyRegexp(`<!--\s*loup:scope\s+([^-]+?)\s*-->`)
+	autoMarkerRe = model.NewLazyRegexp(`<!--\s*loup:auto:`)
+	negGuardRe   = model.NewLazyRegexp(`(?i)\b(removed|deleted|deprecated|replaced by|do not use|obsolete|legacy|was renamed|alternatives considered|historical|удалено|устарел|не использовать|заменено на)\b`)
+	unitNumRe    = model.NewLazyRegexp(`(?i)^(\d+(?:\.\d+)?)\s*(ms|s|m|h|b|kb|mb|gb|kib|mib|gib|%|bps)?$`)
 )
 
 // Common short/generic identifiers excluded from symbol drift alerts (01-CORE-AND-DOCS-SPEC §4).

@@ -3,34 +3,31 @@ package astcore
 import (
 	"go/ast"
 	"go/token"
-	"regexp"
+
+	"github.com/seaG7/Loup/internal/model"
 	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
 var (
-	envKeyNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
+	envKeyNameRe = model.NewLazyRegexp(`^[A-Z][A-Z0-9_]{1,63}$`)
 
 	// Language-agnostic production env var patterns (never run on test files or comments!).
-	envAccessPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`\b(?:os\.Getenv|os\.LookupEnv|viper\.Get\w*|env::var|env::var_os|option_env!|os\.getenv|os\.environ\.get|System\.getenv|Environment\.GetEnvironmentVariable|ENV\.fetch|getenv|Deno\.env\.get)\s*\(\s*["']([A-Z][A-Z0-9_]{1,63})["']`),
-		regexp.MustCompile(`\b(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]{1,63})\b`),
-		regexp.MustCompile(`\b(?:process\.env|os\.environ|ENV)\[\s*["']([A-Z][A-Z0-9_]{1,63})["']\s*\]`),
-	}
-	envDestructureRe = regexp.MustCompile(`\{([^}]+)\}\s*=\s*(?:process\.env|import\.meta\.env)\b`)
+	envAccessPatterns = []*model.LazyRegexp{model.NewLazyRegexp(`\b(?:os\.Getenv|os\.LookupEnv|viper\.Get\w*|env::var|env::var_os|option_env!|os\.getenv|os\.environ\.get|System\.getenv|Environment\.GetEnvironmentVariable|ENV\.fetch|getenv|Deno\.env\.get)\s*\(\s*["']([A-Z][A-Z0-9_]{1,63})["']`), model.NewLazyRegexp(`\b(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]{1,63})\b`), model.NewLazyRegexp(`\b(?:process\.env|os\.environ|ENV)\[\s*["']([A-Z][A-Z0-9_]{1,63})["']\s*\]`)}
+	envDestructureRe  = model.NewLazyRegexp(`\{([^}]+)\}\s*=\s*(?:process\.env|import\.meta\.env)\b`)
 
 	// Python FastAPI/Flask/Blueprint decorators: @app.get("/users"), @router.get(path="/users"), @app.route(...)
-	pyDecStartRe   = regexp.MustCompile(`(?m)^[ \t]*@\w+(?:\.\w+)*\.(get|post|put|patch|delete|options|head|route|api_route)\s*\(`)
-	pyDjangoPathRe = regexp.MustCompile(`\b(?:re_path|path)\s*\(\s*[rRbB]?["']([^"']*)["']`)
+	pyDecStartRe   = model.NewLazyRegexp(`(?m)^[ \t]*@\w+(?:\.\w+)*\.(get|post|put|patch|delete|options|head|route|api_route)\s*\(`)
+	pyDjangoPathRe = model.NewLazyRegexp(`\b(?:re_path|path)\s*\(\s*[rRbB]?["']([^"']*)["']`)
 
 	// Rust Actix/Rocket attribute macros & Axum `.route("/path", get(...).post(...))`
-	rustAttrRouteRe = regexp.MustCompile(`#\[\s*(?:actix_web::)?(get|post|put|patch|delete|head|options)\s*\(\s*"([^"]+)"`)
-	rustAxumStartRe = regexp.MustCompile(`\.route\s*\(`)
-	rustAxumVerbRe  = regexp.MustCompile(`\b(get|post|put|patch|delete|head|options|any)\s*\(`)
+	rustAttrRouteRe = model.NewLazyRegexp(`#\[\s*(?:actix_web::)?(get|post|put|patch|delete|head|options)\s*\(\s*"([^"]+)"`)
+	rustAxumStartRe = model.NewLazyRegexp(`\.route\s*\(`)
+	rustAxumVerbRe  = model.NewLazyRegexp(`\b(get|post|put|patch|delete|head|options|any)\s*\(`)
 
 	// SQL ALTER TABLE ADD [COLUMN] <col> <type[(p, s)]>
-	sqlAddColRe = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z_][a-zA-Z0-9_]*)["` + "`" + `\]]?\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)`)
+	sqlAddColRe = model.NewLazyRegexp(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z_][a-zA-Z0-9_]*)["` + "`" + `\]]?\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)`)
 )
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

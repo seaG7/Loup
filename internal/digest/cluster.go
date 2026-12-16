@@ -8,7 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
+
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -17,20 +17,20 @@ import (
 )
 
 var (
-	integrityBlockRe = regexp.MustCompile(`\b(TEST_DELETED|ASSERTION_WEAKENED|ASSERTION_SWALLOWED|NEW_TEST_ZERO_ASSERTIONS|NEW_TEST_NO_SUT_CALL|RULE_TAMPERING_IN_CODE_COMMIT|BOUNDARY_VIOLATION|TEST_SKIP_ADDED|UNCONDITIONAL_TEST_SKIP|TRIVIAL_EQUALITY_ASSERTION|TEST_ENV_BRANCH_IN_PROD|LOCKFILE_HASH_TAMPERING|PHANTOM_PACKAGE_404|HARDCODED_SECRET|RAW_SECRET_IN_CODE|CO_CHANGE_VIOLATION)\b`)
-	contractBreakRe  = regexp.MustCompile(`(?i)(oasdiff:|breaking (api|schema|contract) change|incompatible schema|migration lock|protobuf breaking|openapi breaking|column .* does not exist|schema drift|squawk:)`)
-	lintStyleRe      = regexp.MustCompile(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b[A-Z]\d{3}\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:[A-Z]\d+\s|error\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$))`)
+	integrityBlockRe = model.NewLazyRegexp(`\b(TEST_DELETED|ASSERTION_WEAKENED|ASSERTION_SWALLOWED|NEW_TEST_ZERO_ASSERTIONS|NEW_TEST_NO_SUT_CALL|RULE_TAMPERING_IN_CODE_COMMIT|BOUNDARY_VIOLATION|TEST_SKIP_ADDED|UNCONDITIONAL_TEST_SKIP|TRIVIAL_EQUALITY_ASSERTION|TEST_ENV_BRANCH_IN_PROD|LOCKFILE_HASH_TAMPERING|PHANTOM_PACKAGE_404|HARDCODED_SECRET|RAW_SECRET_IN_CODE|CO_CHANGE_VIOLATION)\b`)
+	contractBreakRe  = model.NewLazyRegexp(`(?i)(oasdiff:|breaking (api|schema|contract) change|incompatible schema|migration lock|protobuf breaking|openapi breaking|column .* does not exist|schema drift|squawk:)`)
+	lintStyleRe      = model.NewLazyRegexp(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b[A-Z]\d{3}\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:[A-Z]\d+\s|error\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$))`)
 
 	// Normalization regexes for failure clustering (strip volatile numbers, hex, timestamps, durations, file:line, file(line,col)).
 	// Require a file extension before :line or (line,col) so `status:404` vs `status:500` and ports `:5432` vs `:6379` are NEVER conflated!
-	normHexRe      = regexp.MustCompile(`0x[0-9a-fA-F]+`)
-	normUUIDRe     = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
-	normDurationRe = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
-	normFileLineRe = regexp.MustCompile(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
-	normDigitsRe   = regexp.MustCompile(`\b\d{5,}\b`)
+	normHexRe      = model.NewLazyRegexp(`0x[0-9a-fA-F]+`)
+	normUUIDRe     = model.NewLazyRegexp(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	normDurationRe = model.NewLazyRegexp(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
+	normFileLineRe = model.NewLazyRegexp(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
+	normDigitsRe   = model.NewLazyRegexp(`\b\d{5,}\b`)
 
 	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Python `File "...", line N`, and `tsc` `file.ts(line,col)`).
-	fileLineRe = regexp.MustCompile(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|php|rb|swift|dart|ex|exs|scala|sql))(?::(\d+)|\((\d+),\d+\)))`)
+	fileLineRe = model.NewLazyRegexp(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|php|rb|swift|dart|ex|exs|scala|sql))(?::(\d+)|\((\d+),\d+\)))`)
 )
 
 func classifyText(text string) model.FailureClass {

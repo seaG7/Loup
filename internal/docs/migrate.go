@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -35,15 +35,15 @@ type MigrateAction struct {
 
 // MigrateResult summarizes a dry-run or applied migration.
 type MigrateResult struct {
-	DryRun            bool            `json:"dry_run"`
-	Actions           []MigrateAction `json:"actions"`
-	RecoveredTokens   int             `json:"recovered_tokens"`
-	FilesWritten      []string        `json:"files_written,omitempty"`
+	DryRun          bool            `json:"dry_run"`
+	Actions         []MigrateAction `json:"actions"`
+	RecoveredTokens int             `json:"recovered_tokens"`
+	FilesWritten    []string        `json:"files_written,omitempty"`
 }
 
 var (
-	migrateBacktickPathRe = regexp.MustCompile("`([A-Za-z0-9_./-]+/[A-Za-z0-9_.-]+)`")
-	migrateSanitizeDomRe  = regexp.MustCompile(`[^a-z0-9_-]+`)
+	migrateBacktickPathRe = model.NewLazyRegexp("`([A-Za-z0-9_./-]+/[A-Za-z0-9_.-]+)`")
+	migrateSanitizeDomRe  = model.NewLazyRegexp(`[^a-z0-9_-]+`)
 )
 
 type rawH2Section struct {

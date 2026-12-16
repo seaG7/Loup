@@ -5,12 +5,13 @@ import (
 	"cmp"
 	"fmt"
 	"path/filepath"
-	"regexp"
+
+	"github.com/seaG7/Loup/internal/model"
 	"slices"
 	"strings"
 )
 
-var cleanSubcmdRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,20}$`)
+var cleanSubcmdRe = model.NewLazyRegexp(`^[a-z][a-z0-9_-]{0,20}$`)
 
 // ClassifyCommand partitions wrapped commands into dual modes:
 //   - "compact": exit-0 informational commands (`git status/diff/log/show`, `gh pr/issue/run`, `ls/tree/find`, `rg/grep`, `docker ps/logs`, `kubectl get/logs`)
@@ -353,7 +354,7 @@ func compactFileListing(lines []string) []string {
 	return out
 }
 
-var grepLineRe = regexp.MustCompile(`^([^:\s][^:]*):(\d+):(.*)$`)
+var grepLineRe = model.NewLazyRegexp(`^([^:\s][^:]*):(\d+):(.*)$`)
 
 func compactGrepOutput(lines []string) []string {
 	if len(lines) <= 40 {

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -14,9 +14,9 @@ import (
 )
 
 var (
-	riskAuthRe    = regexp.MustCompile(`(?i)(?:^|[/._-])(auth|authn|authz|jwt|oauth|oidc|rbac|crypto|crypt|perm|perms|permission|permissions|acl|session|sessions|token|tokens|security)(?:$|[/._-])`)
-	riskBillingRe = regexp.MustCompile(`(?i)(?:^|[/._-])(billing|payment|payments|stripe|ledger|checkout|invoice|invoices|payout|payouts|wallet|subscription|subscriptions)(?:$|[/._-])`)
-	riskInfraRe   = regexp.MustCompile(`(?i)(?:^|/)(?:\.github/workflows/|dockerfile|containerfile|terraform/|helm/|k8s/|loup\.toml$|\.loup/)`)
+	riskAuthRe    = model.NewLazyRegexp(`(?i)(?:^|[/._-])(auth|authn|authz|jwt|oauth|oidc|rbac|crypto|crypt|perm|perms|permission|permissions|acl|session|sessions|token|tokens|security)(?:$|[/._-])`)
+	riskBillingRe = model.NewLazyRegexp(`(?i)(?:^|[/._-])(billing|payment|payments|stripe|ledger|checkout|invoice|invoices|payout|payouts|wallet|subscription|subscriptions)(?:$|[/._-])`)
+	riskInfraRe   = model.NewLazyRegexp(`(?i)(?:^|/)(?:\.github/workflows/|dockerfile|containerfile|terraform/|helm/|k8s/|loup\.toml$|\.loup/)`)
 )
 
 // RiskInput holds deterministic graph, diff, and contract signals for zero-config 0..100 risk scoring.

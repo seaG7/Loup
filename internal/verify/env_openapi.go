@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -19,10 +19,10 @@ import (
 
 var (
 	envTemplateFiles = []string{".env.example", ".env.template", ".env.sample"}
-	colonParamRe     = regexp.MustCompile(`:[A-Za-z_][A-Za-z0-9_]*`)
-	angleParamRe     = regexp.MustCompile(`<[^>/]+>`)
-	braceParamRe     = regexp.MustCompile(`\{[^}/]+\}`)
-	oasPathKeyRe     = regexp.MustCompile(`(?m)^\s*["']?(/[^"'\s:]+)["']?\s*:`)
+	colonParamRe     = model.NewLazyRegexp(`:[A-Za-z_][A-Za-z0-9_]*`)
+	angleParamRe     = model.NewLazyRegexp(`<[^>/]+>`)
+	braceParamRe     = model.NewLazyRegexp(`\{[^}/]+\}`)
+	oasPathKeyRe     = model.NewLazyRegexp(`(?m)^\s*["']?(/[^"'\s:]+)["']?\s*:`)
 )
 
 // CheckEnvAndOpenAPIDrift runs strictly diff-delta contract advisories:

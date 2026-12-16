@@ -15,6 +15,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pelletier/go-toml/v2"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 const (
@@ -25,18 +26,9 @@ const (
 )
 
 var (
-	wrapLogIDRe         = regexp.MustCompile(`^[a-f0-9]{8,16}$`)
-	largeQuantifierRe   = regexp.MustCompile(`\{(\d+)(?:,(\d*))?\}`)
-	teeSecretPatterns   = []*regexp.Regexp{
-		regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----.*?-----END [A-Z0-9 ]+PRIVATE KEY-----`),
-		regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`),
-		regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{30,}\b`),
-		regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
-		regexp.MustCompile(`\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b`),
-		regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b`),
-		regexp.MustCompile(`(?i)\b(authorization:\s*bearer\s+)[^\s"']+`),
-		regexp.MustCompile(`(?i)\b((?:api_?key|secret|password|passwd|access_?token|private_?key)\s*[:=]\s*["']?)[^\s"',;]{8,}`),
-	}
+	wrapLogIDRe       = model.NewLazyRegexp(`^[a-f0-9]{8,16}$`)
+	largeQuantifierRe = model.NewLazyRegexp(`\{(\d+)(?:,(\d*))?\}`)
+	teeSecretPatterns = []*model.LazyRegexp{model.NewLazyRegexp(`(?s)-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----.*?-----END [A-Z0-9 ]+PRIVATE KEY-----`), model.NewLazyRegexp(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`), model.NewLazyRegexp(`\bgithub_pat_[A-Za-z0-9_]{30,}\b`), model.NewLazyRegexp(`\bAKIA[0-9A-Z]{16}\b`), model.NewLazyRegexp(`\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b`), model.NewLazyRegexp(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b`), model.NewLazyRegexp(`(?i)\b(authorization:\s*bearer\s+)[^\s"']+`), model.NewLazyRegexp(`(?i)\b((?:api_?key|secret|password|passwd|access_?token|private_?key)\s*[:=]\s*["']?)[^\s"',;]{8,}`)}
 )
 
 // WrapFilter defines a declarative user/repo command output compaction filter from `.loup/filters.toml`.

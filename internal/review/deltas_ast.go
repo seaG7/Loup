@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -13,6 +13,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 // SymbolWalkthroughEntry summarizes one added, modified, or removed symbol inside a reviewed file.
@@ -34,9 +35,9 @@ type PRSplitGroup struct {
 }
 
 var (
-	astConcurrencyRe = regexp.MustCompile(`\b(?:go\s+[A-Za-z_]\w*|sync\.(?:Mutex|RWMutex|WaitGroup|Once|Map)|make\s*\(\s*chan\b|Promise\.all|new\s+Worker\b|asyncio\.create_task|threading\.Thread|tokio::spawn|std::thread::spawn)\b`)
-	astSideEffectRe  = regexp.MustCompile(`\b(?:os\.(?:WriteFile|Remove|RemoveAll|Rename)|fs\.(?:writeFile|writeFileSync|unlink|rmSync)|http\.(?:Post|Do|Get)|fetch\s*\(|exec\.Command|subprocess\.|db\.(?:Exec|ExecContext)|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b`)
-	astGuardStmtRe   = regexp.MustCompile(`(?m)^\s*(?:if\s+[^\{\n]+(?:return|throw|raise|panic|continue|break)|guard\s+|assert\s+)`)
+	astConcurrencyRe = model.NewLazyRegexp(`\b(?:go\s+[A-Za-z_]\w*|sync\.(?:Mutex|RWMutex|WaitGroup|Once|Map)|make\s*\(\s*chan\b|Promise\.all|new\s+Worker\b|asyncio\.create_task|threading\.Thread|tokio::spawn|std::thread::spawn)\b`)
+	astSideEffectRe  = model.NewLazyRegexp(`\b(?:os\.(?:WriteFile|Remove|RemoveAll|Rename)|fs\.(?:writeFile|writeFileSync|unlink|rmSync)|http\.(?:Post|Do|Get)|fetch\s*\(|exec\.Command|subprocess\.|db\.(?:Exec|ExecContext)|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b`)
+	astGuardStmtRe   = model.NewLazyRegexp(`(?m)^\s*(?:if\s+[^\{\n]+(?:return|throw|raise|panic|continue|break)|guard\s+|assert\s+)`)
 )
 
 // buildSymbolWalkthrough computes per-symbol added/modified/removed walkthrough entries for a file item.

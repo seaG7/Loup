@@ -6,7 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -16,8 +16,8 @@ import (
 )
 
 var (
-	goPkgDeclRe = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	tsNamedImpRe = regexp.MustCompile(`import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]`)
+	goPkgDeclRe  = model.NewLazyRegexp(`(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	tsNamedImpRe = model.NewLazyRegexp(`import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]`)
 )
 
 // goFilePackageName returns the declared `package <name>` of a Go source file (snapshot-accurate!).

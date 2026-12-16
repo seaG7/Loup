@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -16,18 +16,18 @@ import (
 )
 
 var (
-	metaVarRe = regexp.MustCompile(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
+	metaVarRe = model.NewLazyRegexp(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
 )
 
 // CompiledPattern holds a pre-parsed, error-free gotreesitter CST pattern with meta-variable bindings.
 type CompiledPattern struct {
-	Raw          string
-	Lang         astcore.Language
-	TSLang       *gts.Language
-	PatternSrc   []byte
-	Tree         *gts.Tree
-	Root         *gts.Node
-	MetaBySent   map[string]metaVarSpec // sentinel ident -> meta-var spec
+	Raw        string
+	Lang       astcore.Language
+	TSLang     *gts.Language
+	PatternSrc []byte
+	Tree       *gts.Tree
+	Root       *gts.Node
+	MetaBySent map[string]metaVarSpec // sentinel ident -> meta-var spec
 }
 
 type metaVarSpec struct {

@@ -2,7 +2,7 @@ package verify
 
 import (
 	"fmt"
-	"regexp"
+
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -12,10 +12,10 @@ import (
 )
 
 var (
-	cstDirectHTTPSourceRe = regexp.MustCompile(`\b(?:req\.(?:query|body|params|headers)|request\.(?:args|form|values|json|get_json|GET|POST|data|getParameter|getHeader|Query|Form)|ctx\.query|c\.query|searchParams\.get|HttpContext\.Request)\b`)
-	cstCLISourceRe        = regexp.MustCompile(`\b(?:process\.argv|sys\.argv|os\.environ|os\.getenv|env::var|env::args|System\.getenv|Environment\.GetEnvironmentVariable)\b`)
+	cstDirectHTTPSourceRe = model.NewLazyRegexp(`\b(?:req\.(?:query|body|params|headers)|request\.(?:args|form|values|json|get_json|GET|POST|data|getParameter|getHeader|Query|Form)|ctx\.query|c\.query|searchParams\.get|HttpContext\.Request)\b`)
+	cstCLISourceRe        = model.NewLazyRegexp(`\b(?:process\.argv|sys\.argv|os\.environ|os\.getenv|env::var|env::args|System\.getenv|Environment\.GetEnvironmentVariable)\b`)
 	// Only TRUE type-conversion/escaping/sanitizing primitives clear taint (NO `"validate"` substring bypass!)
-	cstTrueSanitizerRe = regexp.MustCompile(`\b(?:parseInt|Number|Boolean|encodeURIComponent|escapeHtml|shlex\.quote|html\.escape|filepath\.Base|path\.basename|os\.path\.basename|Path\.GetFileName|UUID\.fromString|int|float)\s*\(`)
+	cstTrueSanitizerRe = model.NewLazyRegexp(`\b(?:parseInt|Number|Boolean|encodeURIComponent|escapeHtml|shlex\.quote|html\.escape|filepath\.Base|path\.basename|os\.path\.basename|Path\.GetFileName|UUID\.fromString|int|float)\s*\(`)
 )
 
 // checkCSTIntrafileTaint performs intraprocedural reaching-definitions taint analysis on the shared

@@ -13,20 +13,20 @@ import (
 )
 
 var (
-	uiGradTextRe       = regexp.MustCompile(`\bbg-clip-text\b[^"'\x60\n]*\btext-transparent\b|\btext-transparent\b[^"'\x60\n]*\bbg-clip-text\b`)
-	uiGradHeadingRe    = regexp.MustCompile(`<h[1-3]\b[^>]*\bbg-clip-text\b`)
-	uiGradChromeRe     = regexp.MustCompile(`\b(?:from|via|to|shadow)-(indigo|purple|violet|pink|fuchsia)-(?:400|500|600|700)\b`)
-	uiBlurOrbRe        = regexp.MustCompile(`\bblur-(?:3xl|2xl|\[\d+px\])\b`)
-	uiGlassRe          = regexp.MustCompile(`\bbackdrop-blur(?:-[a-z0-9]+)?\b`)
-	uiMicroPillRe      = regexp.MustCompile(`\brounded-full\b`)
-	uiMicroPillSizeRe  = regexp.MustCompile(`\b(?:text-xs|text-\[1[01]px\]|px-3|px-2\.5|py-1|py-0\.5)\b`)
-	uiMicroPillTellRe  = regexp.MustCompile(`(?i)(?:animate-pulse|animate-ping|✨|🚀|⚡|already in production|уже в проде|ai-powered|next-gen|now live|beta\s+v?\d|new:)`)
-	uiBorderL4Re       = regexp.MustCompile(`\bborder-l-4\b`)
-	uiWave2SerifRe     = regexp.MustCompile(`(?i)\b(?:Instrument\s+Serif|Playfair\s+Display)\b`)
-	uiTransitionAllRe  = regexp.MustCompile(`\btransition-all\b`)
-	uiDelayStaggerRe   = regexp.MustCompile(`\bdelay-\[\d+ms\]|\bdelay-(?:100|150|200|300|500)\b`)
-	uiHypeEmojiRe      = regexp.MustCompile(`[🚀✨⚡🔥🎯💡💎🌟]`)
-	uiFakeProofAC      = NewAhoCorasick([]string{
+	uiGradTextRe      = model.NewLazyRegexp(`\bbg-clip-text\b[^"'\x60\n]*\btext-transparent\b|\btext-transparent\b[^"'\x60\n]*\bbg-clip-text\b`)
+	uiGradHeadingRe   = model.NewLazyRegexp(`<h[1-3]\b[^>]*\bbg-clip-text\b`)
+	uiGradChromeRe    = model.NewLazyRegexp(`\b(?:from|via|to|shadow)-(indigo|purple|violet|pink|fuchsia)-(?:400|500|600|700)\b`)
+	uiBlurOrbRe       = model.NewLazyRegexp(`\bblur-(?:3xl|2xl|\[\d+px\])\b`)
+	uiGlassRe         = model.NewLazyRegexp(`\bbackdrop-blur(?:-[a-z0-9]+)?\b`)
+	uiMicroPillRe     = model.NewLazyRegexp(`\brounded-full\b`)
+	uiMicroPillSizeRe = model.NewLazyRegexp(`\b(?:text-xs|text-\[1[01]px\]|px-3|px-2\.5|py-1|py-0\.5)\b`)
+	uiMicroPillTellRe = model.NewLazyRegexp(`(?i)(?:animate-pulse|animate-ping|✨|🚀|⚡|already in production|уже в проде|ai-powered|next-gen|now live|beta\s+v?\d|new:)`)
+	uiBorderL4Re      = model.NewLazyRegexp(`\bborder-l-4\b`)
+	uiWave2SerifRe    = model.NewLazyRegexp(`(?i)\b(?:Instrument\s+Serif|Playfair\s+Display)\b`)
+	uiTransitionAllRe = model.NewLazyRegexp(`\btransition-all\b`)
+	uiDelayStaggerRe  = model.NewLazyRegexp(`\bdelay-\[\d+ms\]|\bdelay-(?:100|150|200|300|500)\b`)
+	uiHypeEmojiRe     = model.NewLazyRegexp(`[🚀✨⚡🔥🎯💡💎🌟]`)
+	uiFakeProofAC     = NewAhoCorasick([]string{
 		"99.9% uptime",
 		"99.99% uptime",
 		"10x faster",
@@ -372,7 +372,11 @@ func detectGradientChrome(items []uiLineItem, brandSet map[string]bool) (int, bo
 	return 0, false
 }
 
-func findFirstMatchLine(items []uiLineItem, re *regexp.Regexp) int {
+type stringMatcher interface {
+	MatchString(string) bool
+}
+
+func findFirstMatchLine(items []uiLineItem, re stringMatcher) int {
 	for _, it := range items {
 		if re.MatchString(it.text) {
 			return it.num
@@ -400,7 +404,7 @@ func findFirstSubstrLine(items []uiLineItem, needle string) int {
 	return 0
 }
 
-func countMatchesInItems(items []uiLineItem, re *regexp.Regexp) int {
+func countMatchesInItems(items []uiLineItem, re stringMatcher) int {
 	n := 0
 	for _, it := range items {
 		if re.MatchString(it.text) {

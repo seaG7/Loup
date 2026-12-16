@@ -3,7 +3,7 @@ package verify
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -12,28 +12,28 @@ import (
 
 var (
 	// High-precision silent error fallback patterns (0% FP on idiomatic error handling & string literals!).
-	emptyCatchSingleRe   = regexp.MustCompile(`\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}`)
-	emptyCatchOpenRe     = regexp.MustCompile(`\bcatch\s*(?:\([^)]*\))?\s*\{\s*$`)
-	emptyCatchHeaderRe   = regexp.MustCompile(`\bcatch\s*(?:\([^)]*\))?\s*$`)
-	jsDotCatchEmptyRe    = regexp.MustCompile(`\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{\s*\}\s*\)`)
-	goEmptyErrIfSingleRe = regexp.MustCompile(`\bif\b[^;{\n]*;?\s*err\s*!=\s*nil\s*\{\s*\}`)
-	goEmptyErrIfOpenRe   = regexp.MustCompile(`\bif\b[^;{\n]*;?\s*err\s*!=\s*nil\s*\{\s*$`)
-	pyExceptSingleRe     = regexp.MustCompile(`^\s*except(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$`)
-	pyExceptHeaderRe     = regexp.MustCompile(`^\s*except(?:\s+[^:]+)?\s*:\s*(?:#.*)?$`)
-	pyPassOnlyRe         = regexp.MustCompile(`^\s*(?:pass|\.\.\.)\s*(?:#.*)?$`)
-	rustEmptyErrArmRe    = regexp.MustCompile(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*(?:\{\s*\}|\(\s*\))`)
-	rustEmptyErrOpenRe   = regexp.MustCompile(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*\{\s*$`)
+	emptyCatchSingleRe   = model.NewLazyRegexp(`\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}`)
+	emptyCatchOpenRe     = model.NewLazyRegexp(`\bcatch\s*(?:\([^)]*\))?\s*\{\s*$`)
+	emptyCatchHeaderRe   = model.NewLazyRegexp(`\bcatch\s*(?:\([^)]*\))?\s*$`)
+	jsDotCatchEmptyRe    = model.NewLazyRegexp(`\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{\s*\}\s*\)`)
+	goEmptyErrIfSingleRe = model.NewLazyRegexp(`\bif\b[^;{\n]*;?\s*err\s*!=\s*nil\s*\{\s*\}`)
+	goEmptyErrIfOpenRe   = model.NewLazyRegexp(`\bif\b[^;{\n]*;?\s*err\s*!=\s*nil\s*\{\s*$`)
+	pyExceptSingleRe     = model.NewLazyRegexp(`^\s*except(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$`)
+	pyExceptHeaderRe     = model.NewLazyRegexp(`^\s*except(?:\s+[^:]+)?\s*:\s*(?:#.*)?$`)
+	pyPassOnlyRe         = model.NewLazyRegexp(`^\s*(?:pass|\.\.\.)\s*(?:#.*)?$`)
+	rustEmptyErrArmRe    = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*(?:\{\s*\}|\(\s*\))`)
+	rustEmptyErrOpenRe   = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*\{\s*$`)
 
 	// Wave 14 (B7) frontier AI-slop patterns — STRICTLY AdvisoryOnly: true (never auto-promoted to Blocker!).
-	tsCatchLineRe       = regexp.MustCompile(`\bcatch\s*(?:\([^)]*\))?\s*\{`)
-	tsConsoleLogRe      = regexp.MustCompile(`\bconsole\.(?:log|warn|error)\s*\(`)
-	tsFallbackRetRe     = regexp.MustCompile(`\breturn\s+(?:null|undefined|\[\s*\]|\{\s*\}|false)\s*;?`)
-	goHighRiskDiscardRe = regexp.MustCompile(`(?:^|[;{\s])_(?:\s*,\s*_)*\s*=\s*(?:[A-Za-z_]\w*\.(?:Exec|ExecContext|Commit)\s*\(|os\.WriteFile\s*\(|http\.ListenAndServe(?:TLS)?\s*\(|(?:bcrypt|jwt|tls)\.[A-Za-z_]\w*\s*\()`)
-	pyBroadExceptRe     = regexp.MustCompile(`^\s*except(?:\s+Exception(?:\s+as\s+[A-Za-z_]\w*)?)?\s*:\s*(?:#.*)?$`)
-	pyLogStmtRe         = regexp.MustCompile(`^(?:print|logging\.\w+|log(?:ger)?\.\w+)\s*\(`)
-	pyFallbackRetRe     = regexp.MustCompile(`^return\s+(?:None|\[\s*\]|\{\s*\}|False)\s*$`)
-	rustUnwrapRe        = regexp.MustCompile(`\.unwrap\s*\(\s*\)`)
-	rustSafeLockUnwrap  = regexp.MustCompile(`\.(?:lock|read|write|try_lock)\s*\(\s*\)\.unwrap\s*\(\s*\)`)
+	tsCatchLineRe       = model.NewLazyRegexp(`\bcatch\s*(?:\([^)]*\))?\s*\{`)
+	tsConsoleLogRe      = model.NewLazyRegexp(`\bconsole\.(?:log|warn|error)\s*\(`)
+	tsFallbackRetRe     = model.NewLazyRegexp(`\breturn\s+(?:null|undefined|\[\s*\]|\{\s*\}|false)\s*;?`)
+	goHighRiskDiscardRe = model.NewLazyRegexp(`(?:^|[;{\s])_(?:\s*,\s*_)*\s*=\s*(?:[A-Za-z_]\w*\.(?:Exec|ExecContext|Commit)\s*\(|os\.WriteFile\s*\(|http\.ListenAndServe(?:TLS)?\s*\(|(?:bcrypt|jwt|tls)\.[A-Za-z_]\w*\s*\()`)
+	pyBroadExceptRe     = model.NewLazyRegexp(`^\s*except(?:\s+Exception(?:\s+as\s+[A-Za-z_]\w*)?)?\s*:\s*(?:#.*)?$`)
+	pyLogStmtRe         = model.NewLazyRegexp(`^(?:print|logging\.\w+|log(?:ger)?\.\w+)\s*\(`)
+	pyFallbackRetRe     = model.NewLazyRegexp(`^return\s+(?:None|\[\s*\]|\{\s*\}|False)\s*$`)
+	rustUnwrapRe        = model.NewLazyRegexp(`\.unwrap\s*\(\s*\)`)
+	rustSafeLockUnwrap  = model.NewLazyRegexp(`\.(?:lock|read|write|try_lock)\s*\(\s*\)\.unwrap\s*\(\s*\)`)
 )
 
 // CheckCloneReuseHints compares newly added/rewritten production functions (>=12 LOC)

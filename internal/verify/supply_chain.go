@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -19,11 +19,11 @@ import (
 
 var (
 	// Matches raw HTTP or IP-literal registry URLs in lockfiles (supply-chain hijack / MITM signal).
-	insecureLockURLRe = regexp.MustCompile(`(?i)(http://[^\s"'<>]+|https?://\d{1,3}(?:\.\d{1,3}){3}[:/][^\s"'<>]*)`)
-	reqPkgRe          = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]{0,127})`)
-	npmPkgValidRe     = regexp.MustCompile(`^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
-	pypiPkgValidRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	cratePkgValidRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+	insecureLockURLRe = model.NewLazyRegexp(`(?i)(http://[^\s"'<>]+|https?://\d{1,3}(?:\.\d{1,3}){3}[:/][^\s"'<>]*)`)
+	reqPkgRe          = model.NewLazyRegexp(`^([A-Za-z0-9][A-Za-z0-9._-]{0,127})`)
+	npmPkgValidRe     = model.NewLazyRegexp(`^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
+	pypiPkgValidRe    = model.NewLazyRegexp(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	cratePkgValidRe   = model.NewLazyRegexp(`^[A-Za-z][A-Za-z0-9_-]*$`)
 )
 
 // RegistryEndpoints allows injecting local httptest servers for 100% deterministic offline tests.

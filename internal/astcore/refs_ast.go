@@ -4,20 +4,21 @@ import (
 	"go/ast"
 	"go/token"
 	"path"
-	"regexp"
+
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 const maxCachedRefsPerFile = 512
 
 var (
-	tsNamedImportRe = regexp.MustCompile(`(?s)\{([^}]*)\}`)
-	tsStarAsRe      = regexp.MustCompile(`\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
-	tsDefaultImpRe  = regexp.MustCompile(`^import\s+(?:type\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|from\b)`)
-	pyFromImportRe  = regexp.MustCompile(`^from\s+\S+\s+import\s+(.+)$`)
-	pyDirectImpRe   = regexp.MustCompile(`^import\s+(.+)$`)
+	tsNamedImportRe = model.NewLazyRegexp(`(?s)\{([^}]*)\}`)
+	tsStarAsRe      = model.NewLazyRegexp(`\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	tsDefaultImpRe  = model.NewLazyRegexp(`^import\s+(?:type\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|from\b)`)
+	pyFromImportRe  = model.NewLazyRegexp(`^from\s+\S+\s+import\s+(.+)$`)
+	pyDirectImpRe   = model.NewLazyRegexp(`^import\s+(.+)$`)
 )
 
 // extractGoASTRefsAndMeta performs a single-pass go/ast walk over an already-parsed Go file to populate:

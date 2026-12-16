@@ -7,14 +7,14 @@ import (
 	"go/scanner"
 	"go/token"
 	"path/filepath"
-	"regexp"
+
 	"strconv"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/model"
 )
 
-var allowDirectiveRe = regexp.MustCompile(`(?i)\bloup:allow\s+([A-Z0-9_:-]+)(?:\s+(.*))?$`)
+var allowDirectiveRe = model.NewLazyRegexp(`(?i)\bloup:allow\s+([A-Z0-9_:-]+)(?:\s+(.*))?$`)
 
 // parseGoFile parses Go source strictly with stdlib go/parser + go/ast.
 func parseGoFile(path string, src []byte) (*FileFacts, error) {

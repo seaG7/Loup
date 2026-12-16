@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 	"time"
@@ -17,7 +17,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-var lineRangeAnchorRe = regexp.MustCompile(`^(?:[Ll]\d+(?:-[Ll]?\d+)?|\d+(?:-\d+)?)$`)
+var lineRangeAnchorRe = model.NewLazyRegexp(`^(?:[Ll]\d+(?:-[Ll]?\d+)?|\d+(?:-\d+)?)$`)
 
 type symbolTarget struct {
 	RelFile string

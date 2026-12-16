@@ -6,7 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
+
+	"github.com/seaG7/Loup/internal/model"
 	"strings"
 	"time"
 )
@@ -14,10 +15,10 @@ import (
 const wrapThrashThreshold = 3
 
 var (
-	thrashHexAddrRe    = regexp.MustCompile(`0x[0-9a-fA-F]{4,}`)
-	thrashTimeRe       = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ms|s|ns|µs)\b`)
-	thrashDigitRe      = regexp.MustCompile(`\b\d{4,}\b`)
-	thrashGluedDigitRe = regexp.MustCompile(`([A-Za-z_/-])\d{5,}`)
+	thrashHexAddrRe    = model.NewLazyRegexp(`0x[0-9a-fA-F]{4,}`)
+	thrashTimeRe       = model.NewLazyRegexp(`\b\d+(?:\.\d+)?(?:ms|s|ns|µs)\b`)
+	thrashDigitRe      = model.NewLazyRegexp(`\b\d{4,}\b`)
+	thrashGluedDigitRe = model.NewLazyRegexp(`([A-Za-z_/-])\d{5,}`)
 )
 
 // WrapThrashState persists the last failing wrap failure signature per (branch, cmdClass) to detect

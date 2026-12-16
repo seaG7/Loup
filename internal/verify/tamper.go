@@ -2,7 +2,7 @@ package verify
 
 import (
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	toolchainWeakenAddRe   = regexp.MustCompile(`(?i)(\b(?:disable|disabled)\b\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*false\b|enabled\s*[:=]\s*false\b|severity\s*[:=]\s*["']?(?:off|none|ignore)["']?|"strict"\s*:\s*false\b)`)
-	toolchainBenignKeyRe   = regexp.MustCompile(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
-	toolchainRemovedStepRe = regexp.MustCompile(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
+	toolchainWeakenAddRe   = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*false\b|enabled\s*[:=]\s*false\b|severity\s*[:=]\s*["']?(?:off|none|ignore)["']?|"strict"\s*:\s*false\b)`)
+	toolchainBenignKeyRe   = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
+	toolchainRemovedStepRe = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
 )
 
 // CheckRuleTampering blocks weakening/editing .loup/rules/*, .loup/sg-rules/*, .loup/baseline.json, or loup.toml inside a code/test commit.

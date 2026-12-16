@@ -3,7 +3,7 @@ package verify
 import (
 	"context"
 	"fmt"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -17,11 +17,11 @@ import (
 
 var (
 	// Explicit `--flag-name` inside quotes (Python argparse, JS commander/yargs, CLI switch cases, etc.)
-	explicitDashFlagRe = regexp.MustCompile(`"(--[a-z][a-z0-9-]{2,32})"`)
+	explicitDashFlagRe = model.NewLazyRegexp(`"(--[a-z][a-z0-9-]{2,32})"`)
 	// Go stdlib flag registrations: flag.Bool("name", ...), fs.StringVar(&x, "name", ...)
-	goFlagRegRe = regexp.MustCompile(`\b(?:flag|fs)\.(?:Bool|String|Int|Int64|Uint|Uint64|Float64|Duration|Var)(?:Var)?\(\s*(?:[^,"]+,\s*)?"([a-z][a-z0-9-]{2,32})"`)
+	goFlagRegRe = model.NewLazyRegexp(`\b(?:flag|fs)\.(?:Bool|String|Int|Int64|Uint|Uint64|Float64|Duration|Var)(?:Var)?\(\s*(?:[^,"]+,\s*)?"([a-z][a-z0-9-]{2,32})"`)
 	// Rust clap attribute: #[arg(long = "name")]
-	rustClapLongRe = regexp.MustCompile(`\blong\s*=\s*"([a-z][a-z0-9-]{2,32})"`)
+	rustClapLongRe = model.NewLazyRegexp(`\blong\s*=\s*"([a-z][a-z0-9-]{2,32})"`)
 )
 
 // extractRemovedCLIFlags returns CLI flags (e.g. `--old-flag`) that appeared in baseBytes

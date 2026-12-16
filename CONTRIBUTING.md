@@ -20,7 +20,7 @@ go vet -tags gotreesitter_no_copyleft ./...
 go test -tags gotreesitter_no_copyleft -count=1 ./...
 
 # Build static binary
-CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -ldflags="-s -w" -o loup ./cmd/loup
+CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w -buildid=" -o loup ./cmd/loup
 
 # Verify Loup with its own self-checks
 ./loup doctor

@@ -3,7 +3,7 @@ package astcore
 import (
 	"bytes"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -13,8 +13,8 @@ import (
 )
 
 var (
-	sqlCreateTableRe = regexp.MustCompile(`(?i)\bCREATE\s+(?:(?:TEMP(?:ORARY)?|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
-	sqlAlterTableRe  = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
+	sqlCreateTableRe = model.NewLazyRegexp(`(?i)\bCREATE\s+(?:(?:TEMP(?:ORARY)?|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
+	sqlAlterTableRe  = model.NewLazyRegexp(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
 )
 
 // parseRustFile parses Rust source via gotreesitter with Node-level Error Containment.

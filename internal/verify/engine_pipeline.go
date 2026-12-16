@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"runtime"
 	"slices"
 	"strings"
@@ -17,7 +17,7 @@ import (
 	"github.com/seaG7/Loup/internal/rules"
 )
 
-var textLineAllowRe = regexp.MustCompile(`(?i)(?://|#|--)\s*loup:allow\s+([A-Za-z0-9_:-]+)\s*(?:reason\s*=\s*"([^"]+)"|reason\s*=\s*'([^']+)'|reason\s*=\s*(\S+)|:\s*(.+))`)
+var textLineAllowRe = model.NewLazyRegexp(`(?i)(?://|#|--)\s*loup:allow\s+([A-Za-z0-9_:-]+)\s*(?:reason\s*=\s*"([^"]+)"|reason\s*=\s*'([^']+)'|reason\s*=\s*(\S+)|:\s*(.+))`)
 
 // parseChangedCSTs parses each changed source file ONCE in parallel via Layer-2 astcore's pooled
 // gotreesitter parser (bounded min(4, NumCPU) worker pool writing to a pre-allocated slice).

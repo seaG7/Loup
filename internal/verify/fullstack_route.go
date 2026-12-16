@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
@@ -16,9 +16,9 @@ import (
 const maxFrontendRouteScanFiles = 400
 
 var (
-	clientAPICallRe = regexp.MustCompile(`\b(?:fetch|\$fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|api(?:\.(?:get|post|put|patch|delete|request))?|http(?:Client)?\.(?:get|post|put|patch|delete)|ky\.(?:get|post|put|patch|delete)|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*["'\x60]([^"'\x60]{2,200})["'\x60]`)
-	routeParamSegRe = regexp.MustCompile(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\]|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
-	leadingBaseVarRe = regexp.MustCompile(`^\$\{[^}]+\}(/.*)$`)
+	clientAPICallRe  = model.NewLazyRegexp(`\b(?:fetch|\$fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|api(?:\.(?:get|post|put|patch|delete|request))?|http(?:Client)?\.(?:get|post|put|patch|delete)|ky\.(?:get|post|put|patch|delete)|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*["'\x60]([^"'\x60]{2,200})["'\x60]`)
+	routeParamSegRe  = model.NewLazyRegexp(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\]|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
+	leadingBaseVarRe = model.NewLazyRegexp(`^\$\{[^}]+\}(/.*)$`)
 )
 
 // CheckFullStackRouteDrift detects frontend client API calls (`fetch`, `axios`, `api.*`, `useSWR`)

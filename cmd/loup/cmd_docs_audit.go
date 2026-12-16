@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -17,7 +17,7 @@ import (
 	"github.com/seaG7/Loup/internal/rules"
 )
 
-var qualifiedSymBacktickRe = regexp.MustCompile("`[A-Za-z_][A-Za-z0-9_]*\\.[A-Z][A-Za-z0-9_]{3,}(?:\\(\\))?`")
+var qualifiedSymBacktickRe = model.NewLazyRegexp("`[A-Za-z_][A-Za-z0-9_]*\\.[A-Z][A-Za-z0-9_]{3,}(?:\\(\\))?`")
 
 // cmdDocsAudit implements `loup docs audit [--strict] [--migrate [--apply] [--drop-redundant] [--force]] [--format text|json]`.
 // Strictly guarantees 0 bytes written in non-migrate audit mode (never creates or updates `.git/loup/`!),

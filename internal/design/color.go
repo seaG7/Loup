@@ -3,7 +3,7 @@ package design
 import (
 	"fmt"
 	"math"
-	"regexp"
+
 	"strconv"
 	"strings"
 
@@ -11,11 +11,11 @@ import (
 )
 
 var (
-	hexColorRe     = regexp.MustCompile(`^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
-	rgbColorRe     = regexp.MustCompile(`^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)`)
-	hslColorRe     = regexp.MustCompile(`^hsla?\(\s*([0-9.]+)(?:deg)?\s*[,\s]\s*([0-9.]+)%\s*[,\s]\s*([0-9.]+)%`)
-	bareHSLRe      = regexp.MustCompile(`^([0-9.]+)\s+([0-9.]+)%\s+([0-9.]+)%`)
-	oklchColorRe   = regexp.MustCompile(`^oklch\(\s*([0-9.]+)(%?)\s+([0-9.]+)\s+([0-9.]+)`)
+	hexColorRe   = model.NewLazyRegexp(`^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
+	rgbColorRe   = model.NewLazyRegexp(`^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)`)
+	hslColorRe   = model.NewLazyRegexp(`^hsla?\(\s*([0-9.]+)(?:deg)?\s*[,\s]\s*([0-9.]+)%\s*[,\s]\s*([0-9.]+)%`)
+	bareHSLRe    = model.NewLazyRegexp(`^([0-9.]+)\s+([0-9.]+)%\s+([0-9.]+)%`)
+	oklchColorRe = model.NewLazyRegexp(`^oklch\(\s*([0-9.]+)(%?)\s+([0-9.]+)\s+([0-9.]+)`)
 )
 
 // ParseColorToRGB parses CSS hex (#rgb/#rrggbb), rgb(), hsl(), shadcn bare HSL triplets (`222.2 84% 4.9%`),

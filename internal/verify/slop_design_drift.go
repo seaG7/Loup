@@ -3,7 +3,7 @@ package verify
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -16,11 +16,11 @@ import (
 )
 
 var (
-	rawColorInClassRe = regexp.MustCompile(`\b(bg|text|border|from|via|to|ring|fill|stroke)-\[(#[0-9a-fA-F]{3,8}|rgba?\([^]]+\)|hsla?\([^]]+\)|oklch\([^]]+\))\]`)
-	rawColorInCSSRe   = regexp.MustCompile(`(?i)\b(?:color|background|background-color|border-color)\s*:\s*(#[0-9a-fA-F]{3,8}|rgba?\([^;)]+\)|hsla?\([^;)]+\)|oklch\([^;)]+\))`)
-	spectralTWRe      = regexp.MustCompile(`\b(?:bg|text|border|from|via|to|ring|shadow)-(slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|100|200|300|400|500|600|700|800|900|950)(?:/\d+)?\b`)
-	arbDesignValRe    = regexp.MustCompile(`\b(p|px|py|pt|pb|pl|pr|gap|space-x|space-y|text|rounded|shadow)-\[([0-9.]+)(px|rem)\]`)
-	quotedClassStrRe  = regexp.MustCompile(`["'\x60]([^"'\x60]{1,400})["'\x60]`)
+	rawColorInClassRe = model.NewLazyRegexp(`\b(bg|text|border|from|via|to|ring|fill|stroke)-\[(#[0-9a-fA-F]{3,8}|rgba?\([^]]+\)|hsla?\([^]]+\)|oklch\([^]]+\))\]`)
+	rawColorInCSSRe   = model.NewLazyRegexp(`(?i)\b(?:color|background|background-color|border-color)\s*:\s*(#[0-9a-fA-F]{3,8}|rgba?\([^;)]+\)|hsla?\([^;)]+\)|oklch\([^;)]+\))`)
+	spectralTWRe      = model.NewLazyRegexp(`\b(?:bg|text|border|from|via|to|ring|shadow)-(slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|100|200|300|400|500|600|700|800|900|950)(?:/\d+)?\b`)
+	arbDesignValRe    = model.NewLazyRegexp(`\b(p|px|py|pt|pb|pl|pr|gap|space-x|space-y|text|rounded|shadow)-\[([0-9.]+)(px|rem)\]`)
+	quotedClassStrRe  = model.NewLazyRegexp(`["'\x60]([^"'\x60]{1,400})["'\x60]`)
 )
 
 // CheckDesignTokenDrift runs Spec 12 Layer 3 project-anchored design-token drift checks.

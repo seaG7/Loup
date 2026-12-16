@@ -2,11 +2,12 @@ package astcore
 
 import (
 	"path/filepath"
-	"regexp"
+
+	"github.com/seaG7/Loup/internal/model"
 	"strings"
 )
 
-var loupInvariantRe = regexp.MustCompile(`(?i)^(?://|#|--)\s*loup:invariant\s*:\s*(.+)`)
+var loupInvariantRe = model.NewLazyRegexp(`(?i)^(?://|#|--)\s*loup:invariant\s*:\s*(.+)`)
 
 // ExtractInvariantsRaw performs a zero-parser fast-path scan for `// loup:invariant:` comments
 // (ideal for sub-20ms PreToolUse hooks without instantiating astcore.NewParser!).

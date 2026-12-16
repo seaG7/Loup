@@ -14,14 +14,14 @@ import (
 
 var (
 	// Matches decorative `Word × Word` (U+00D7) across Latin & Cyrillic (including Ё/ё!) with >=2 letters on each side.
-	proseTimesSignRe    = regexp.MustCompile(`(\p{L}{2,})\s+×\s+(\p{L}{2,})`)
-	headingEmojiRe      = regexp.MustCompile(`^\s{0,3}#{1,6}\s+[🚀✨🔥💡🎯⚡✅📌🌟💎]`)
-	bulletEmojiRe       = regexp.MustCompile(`^\s*[-*]\s+[🚀✨🔥💡🎯⚡✅📌🌟💎]`)
-	boldLeadBulletRe    = regexp.MustCompile(`^\s*[-*]\s+\*\*[^*\n]{2,60}\*\*\s*[:—-]`)
-	negParallelismRe    = regexp.MustCompile(`(?i)(?:\bnot\s+(?:just|merely|only)\s+[^.!?\n]{2,60}(?:—|--|,)\s*(?:it'?s|but)\b|(?:\bэто\s+)?не\s+просто\s+[^.!?\n]{2,60}(?:—|--|,)\s*(?:а|но)\b)`)
-	inlineCodeSpanRe    = regexp.MustCompile("`[^`\\n]+`")
-	mathSpanRe          = regexp.MustCompile(`\$[^$\n]+\$`)
-	urlSpanRe           = regexp.MustCompile(`https?://\S+`)
+	proseTimesSignRe    = model.NewLazyRegexp(`(\p{L}{2,})\s+×\s+(\p{L}{2,})`)
+	headingEmojiRe      = model.NewLazyRegexp(`^\s{0,3}#{1,6}\s+[🚀✨🔥💡🎯⚡✅📌🌟💎]`)
+	bulletEmojiRe       = model.NewLazyRegexp(`^\s*[-*]\s+[🚀✨🔥💡🎯⚡✅📌🌟💎]`)
+	boldLeadBulletRe    = model.NewLazyRegexp(`^\s*[-*]\s+\*\*[^*\n]{2,60}\*\*\s*[:—-]`)
+	negParallelismRe    = model.NewLazyRegexp(`(?i)(?:\bnot\s+(?:just|merely|only)\s+[^.!?\n]{2,60}(?:—|--|,)\s*(?:it'?s|but)\b|(?:\bэто\s+)?не\s+просто\s+[^.!?\n]{2,60}(?:—|--|,)\s*(?:а|но)\b)`)
+	inlineCodeSpanRe    = model.NewLazyRegexp("`[^`\\n]+`")
+	mathSpanRe          = model.NewLazyRegexp(`\$[^$\n]+\$`)
+	urlSpanRe           = model.NewLazyRegexp(`https?://\S+`)
 	dimensionWordExempt = map[string]bool{
 		"width": true, "height": true, "rows": true, "cols": true, "columns": true,
 		"length": true, "depth": true, "batch": true, "seq": true, "channels": true,

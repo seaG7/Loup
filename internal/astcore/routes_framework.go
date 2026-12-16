@@ -2,21 +2,22 @@ package astcore
 
 import (
 	"path/filepath"
-	"regexp"
+
+	"github.com/seaG7/Loup/internal/model"
 	"strings"
 )
 
 var (
-	nestControllerRe   = regexp.MustCompile(`@Controller\s*\(\s*(?:(?:['"]([^'"]*)['"])|\{\s*[^}]*\bpath\s*:\s*['"]([^'"]*)['"][^}]*\})?\s*\)`)
-	nestVerbRe         = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
-	tsClassDeclRe      = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\b`)
-	honoRouteRe        = regexp.MustCompile(`\b(?:app|hono|api|router|route|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `]*)['"` + "`" + `]`)
-	springBaseRe       = regexp.MustCompile(`@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"`)
-	springVerbRe       = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:(?:(?:value|path)\s*=\s*)?"([^"]*)"[^)]*)?\)`)
-	aspnetRouteRe      = regexp.MustCompile(`\[Route\s*\(\s*"([^"]*)"`)
-	aspnetVerbRe       = regexp.MustCompile(`\[Http(Get|Post|Put|Patch|Delete|Head|Options)(?:\s*\(\s*"([^"]*)"[^)]*\))?\s*\]`)
-	aspnetMinimalRe    = regexp.MustCompile(`\.\s*Map(Get|Post|Put|Patch|Delete|Methods)\s*\(\s*"(/[^"]*)"`)
-	nextAppRoutePathRe = regexp.MustCompile(`(?:^|/)app/(.+)/route\.(?:[cm]?[jt]sx?)$`)
+	nestControllerRe   = model.NewLazyRegexp(`@Controller\s*\(\s*(?:(?:['"]([^'"]*)['"])|\{\s*[^}]*\bpath\s*:\s*['"]([^'"]*)['"][^}]*\})?\s*\)`)
+	nestVerbRe         = model.NewLazyRegexp(`@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
+	tsClassDeclRe      = model.NewLazyRegexp(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\b`)
+	honoRouteRe        = model.NewLazyRegexp(`\b(?:app|hono|api|router|route|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `]*)['"` + "`" + `]`)
+	springBaseRe       = model.NewLazyRegexp(`@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"`)
+	springVerbRe       = model.NewLazyRegexp(`@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:(?:(?:value|path)\s*=\s*)?"([^"]*)"[^)]*)?\)`)
+	aspnetRouteRe      = model.NewLazyRegexp(`\[Route\s*\(\s*"([^"]*)"`)
+	aspnetVerbRe       = model.NewLazyRegexp(`\[Http(Get|Post|Put|Patch|Delete|Head|Options)(?:\s*\(\s*"([^"]*)"[^)]*\))?\s*\]`)
+	aspnetMinimalRe    = model.NewLazyRegexp(`\.\s*Map(Get|Post|Put|Patch|Delete|Methods)\s*\(\s*"(/[^"]*)"`)
+	nextAppRoutePathRe = model.NewLazyRegexp(`(?:^|/)app/(.+)/route\.(?:[cm]?[jt]sx?)$`)
 )
 
 // extractFrameworkRoutes supplements built-in and universal AST parsers with modern web framework route

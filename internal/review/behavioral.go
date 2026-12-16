@@ -4,12 +4,13 @@ import (
 	"cmp"
 	"fmt"
 	"path/filepath"
-	"regexp"
+
 	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 // BehavioralDeltaItem highlights a high-signal runtime behavior shift (risk parameter tweak or dropped error checks).
@@ -21,11 +22,11 @@ type BehavioralDeltaItem struct {
 }
 
 var (
-	behavRiskTokenRe  = regexp.MustCompile(`(?i)(?:timeout|ttl|deadline|retry|retries|limit|max|min|budget|rate|quota|threshold|backoff|pool|strict|verify|auth|tls|ssl|secure|offline|block)`)
-	behavAssignRe     = regexp.MustCompile(`^\s*(?:(?:var|const|let|val|final|export|pub)\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*(?::=|=|:)\s*(.+?)\s*;?\s*$`)
-	behavValTokenRe   = regexp.MustCompile(`\b(?:\d+(?:\.\d+)?\s*\*\s*time\.(?:Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)|\d+(?:_\d+)*(?:\.\d+)?(?:ms|ns|us|s|m|h|d)?|true|false)\b`)
-	behavStructTagRe  = regexp.MustCompile("`[^`]*(?:json|toml|yaml|xml|db|env):[^`]*`")
-	behavErrCheckRe   = regexp.MustCompile(`\bif\b[^{\n]*\berr\s*!=\s*nil\b|\bcatch\s*(?:\([^)]*\))?\s*\{|\bexcept\b|\bErr\s*\(`)
+	behavRiskTokenRe = model.NewLazyRegexp(`(?i)(?:timeout|ttl|deadline|retry|retries|limit|max|min|budget|rate|quota|threshold|backoff|pool|strict|verify|auth|tls|ssl|secure|offline|block)`)
+	behavAssignRe    = model.NewLazyRegexp(`^\s*(?:(?:var|const|let|val|final|export|pub)\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*(?::=|=|:)\s*(.+?)\s*;?\s*$`)
+	behavValTokenRe  = model.NewLazyRegexp(`\b(?:\d+(?:\.\d+)?\s*\*\s*time\.(?:Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)|\d+(?:_\d+)*(?:\.\d+)?(?:ms|ns|us|s|m|h|d)?|true|false)\b`)
+	behavStructTagRe = model.NewLazyRegexp("`[^`]*(?:json|toml|yaml|xml|db|env):[^`]*`")
+	behavErrCheckRe  = model.NewLazyRegexp(`\bif\b[^{\n]*\berr\s*!=\s*nil\b|\bcatch\s*(?:\([^)]*\))?\s*\{|\bexcept\b|\bErr\s*\(`)
 )
 
 const maxBehavioralDeltas = 8
