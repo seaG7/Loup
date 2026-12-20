@@ -38,7 +38,7 @@ func mcpToolSchemas(allowMemoryWrite, allowAutofix bool) []map[string]any {
 		memProps["action"] = map[string]any{"type": "string", "enum": memActions}
 		memProps["id"] = map[string]any{"type": "string"}
 		memProps["scope"] = map[string]any{"type": "string"}
-		memProps["kind"] = map[string]any{"type": "string"}
+		memProps["kind"] = map[string]any{"type": "string", "enum": []string{"invariant", "pitfall", "term", "decision", "convention"}}
 		memProps["supersedes"] = map[string]any{"type": "string"}
 		memProps["anchors"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 	}

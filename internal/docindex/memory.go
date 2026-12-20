@@ -406,7 +406,7 @@ func MemoryRecordID(scope, text string) string {
 
 func NormalizeMemoryKind(k string) string {
 	switch strings.ToLower(strings.TrimSpace(k)) {
-	case "decision", "pitfall", "convention", "invariant":
+	case "decision", "pitfall", "convention", "invariant", "term":
 		return strings.ToLower(strings.TrimSpace(k))
 	default:
 		return "invariant"

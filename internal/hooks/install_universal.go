@@ -131,7 +131,7 @@ func mergeGeminiHooks(filePath, binCmd, profile string, dryRun bool) error {
 	}
 	desired := map[string]map[string]any{
 		"BeforeTool": {
-			"matcher": "read_file|write_file|replace|run_shell_command",
+			"matcher": "write_file|replace|run_shell_command",
 			"hooks":   []any{map[string]any{"name": "loup-pre", "type": "command", "command": binCmd + " hook pre --agent gemini"}},
 		},
 		"AfterAgent": {

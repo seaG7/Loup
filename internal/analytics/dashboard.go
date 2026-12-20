@@ -215,12 +215,14 @@ type GainSummary struct {
 	TokensSaved      int               `json:"tokens_saved"`
 	TokensInjected   int               `json:"tokens_injected"`
 	NetTokenDelta    int               `json:"net_token_delta"`
+	ROIVerdict       string            `json:"roi_verdict,omitzero"`
 	PreCICatches     int               `json:"pre_ci_catches"`
 	LoopBreaks       int               `json:"loop_breaks"`
 	AutofixesApplied int               `json:"autofixes_applied"`
 	HookSamples      int               `json:"hook_samples"`
 	HookP50Ms        int               `json:"hook_p50_ms"`
 	HookP95Ms        int               `json:"hook_p95_ms"`
+	HookTotalWallMs  int               `json:"hook_total_wall_ms,omitzero"`
 	HookByPhase      []HookPhaseStats  `json:"hook_by_phase,omitzero"`
 	HookTrace        *HookTraceSummary `json:"hook_trace,omitzero"`
 	TopRules         []RuleHealth      `json:"top_rules,omitzero"`
@@ -287,33 +289,8 @@ func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSum
 	}
 
 	sum.NetTokenDelta = sum.TokensSaved - sum.TokensInjected
-	if trace.TotalCalls > 0 {
-		tCopy := trace
-		sum.HookTrace = &tCopy
-		sum.HookSamples = trace.TotalCalls
-		sum.HookP50Ms = trace.OverallP50
-		sum.HookP95Ms = trace.OverallP95
-		sum.HookByPhase = trace.ByPhase
-	} else if len(hookLatUs) > 0 {
-		slices.Sort(hookLatUs)
-		sum.HookSamples = len(hookLatUs)
-		sum.HookP50Ms = hookLatUs[(len(hookLatUs)-1)*50/100] / 1000
-		sum.HookP95Ms = hookLatUs[(len(hookLatUs)-1)*95/100] / 1000
-		for ph, durs := range phaseDursUs {
-			slices.Sort(durs)
-			p50Us := durs[(len(durs)-1)*50/100]
-			p95Us := durs[(len(durs)-1)*95/100]
-			sum.HookByPhase = append(sum.HookByPhase, HookPhaseStats{
-				Phase: ph,
-				Calls: len(durs),
-				P50Ms: p50Us / 1000,
-				P95Ms: p95Us / 1000,
-				P50Us: p50Us,
-				P95Us: p95Us,
-			})
-		}
-		slices.SortFunc(sum.HookByPhase, func(a, b HookPhaseStats) int { return cmp.Compare(a.Phase, b.Phase) })
-	}
+	populateGainHookStats(&sum, trace, hookLatUs, phaseDursUs)
+	sum.ROIVerdict = computeGainROIVerdict(sum)
 
 	if len(events) > 0 {
 		agg := AggregateRuns(events, nil, time.Now().UTC())
@@ -366,9 +343,12 @@ func FormatGainSummaryCLI(s GainSummary) string {
 	}
 	hookLatStr := "p50=n/a p95=n/a"
 	if s.HookSamples > 0 {
-		hookLatStr = fmt.Sprintf("p50=%dms p95=%dms (n=%d)", s.HookP50Ms, s.HookP95Ms, s.HookSamples)
+		hookLatStr = fmt.Sprintf("p50=%dms p95=%dms wall=%s (n=%d)", s.HookP50Ms, s.HookP95Ms, formatWallMs(s.HookTotalWallMs), s.HookSamples)
 	}
 	fmt.Fprintf(&b, "  Net Token Balance: %s%d tok  (saved ~%d | injected ~%d)\n", sign, s.NetTokenDelta, s.TokensSaved, s.TokensInjected)
+	if s.ROIVerdict != "" {
+		fmt.Fprintf(&b, "  ROI Verdict:       %s\n", s.ROIVerdict)
+	}
 	fmt.Fprintf(&b, "  Pre-CI Catches:    %d  (loop breaks=%d | autofixes=%d) | Hook latency: %s\n",
 		s.PreCICatches, s.LoopBreaks, s.AutofixesApplied, hookLatStr)
 	if s.HookTrace != nil && s.HookTrace.TotalCalls > 0 {
@@ -422,14 +402,79 @@ func FormatGainSummaryMarkdown(s GainSummary) string {
 		sign = ""
 	}
 	fmt.Fprintf(&b, "| **Net Token Delta** | **%s%d** |\n", sign, s.NetTokenDelta)
+	if s.ROIVerdict != "" {
+		fmt.Fprintf(&b, "| **ROI Verdict** | %s |\n", s.ROIVerdict)
+	}
 	fmt.Fprintf(&b, "| Pre-CI Catches | %d |\n", s.PreCICatches)
 	fmt.Fprintf(&b, "| Loop Breaks / Autofixes | %d / %d |\n", s.LoopBreaks, s.AutofixesApplied)
 	if s.HookSamples > 0 {
-		fmt.Fprintf(&b, "| Hook Latency (p50 / p95) | %dms / %dms (n=%d) |\n", s.HookP50Ms, s.HookP95Ms, s.HookSamples)
+		fmt.Fprintf(&b, "| Hook Latency (p50 / p95 / wall) | %dms / %dms / %s (n=%d) |\n", s.HookP50Ms, s.HookP95Ms, formatWallMs(s.HookTotalWallMs), s.HookSamples)
 	} else {
-		b.WriteString("| Hook Latency (p50 / p95) | n/a |\n")
+		b.WriteString("| Hook Latency (p50 / p95 / wall) | n/a |\n")
 	}
 	return b.String()
+}
+
+func computeGainROIVerdict(s GainSummary) string {
+	if s.NetTokenDelta < 0 && s.HookSamples >= 5 {
+		return "OVERHEAD WARNING (net negative tokens — trim JIT notes or enable auto_wrap)"
+	}
+	if s.HookTrace != nil && s.HookTrace.PreP95Ms > 25 && s.HookSamples >= 10 {
+		return "LATENCY WARNING (PreToolUse p95 > 25ms — check hook trace)"
+	}
+	if s.NetTokenDelta > 0 {
+		return "NET POSITIVE"
+	}
+	if s.PreCICatches > 0 {
+		return "NET POSITIVE (guardrail catches active)"
+	}
+	return "NEUTRAL (no compressed runs or catches recorded yet)"
+}
+
+func populateGainHookStats(sum *GainSummary, trace HookTraceSummary, hookLatUs []int, phaseDursUs map[string][]int) {
+	if trace.TotalCalls > 0 {
+		tCopy := trace
+		sum.HookTrace = &tCopy
+		sum.HookSamples = trace.TotalCalls
+		sum.HookP50Ms = trace.OverallP50
+		sum.HookP95Ms = trace.OverallP95
+		sum.HookTotalWallMs = int((trace.TotalWallUs + 500) / 1000)
+		sum.HookByPhase = trace.ByPhase
+		return
+	}
+	if len(hookLatUs) == 0 {
+		return
+	}
+	var totalUs int64
+	for _, d := range hookLatUs {
+		totalUs += int64(d)
+	}
+	sum.HookTotalWallMs = int((totalUs + 500) / 1000)
+	slices.Sort(hookLatUs)
+	sum.HookSamples = len(hookLatUs)
+	sum.HookP50Ms = hookLatUs[(len(hookLatUs)-1)*50/100] / 1000
+	sum.HookP95Ms = hookLatUs[(len(hookLatUs)-1)*95/100] / 1000
+	for ph, durs := range phaseDursUs {
+		slices.Sort(durs)
+		p50Us := durs[(len(durs)-1)*50/100]
+		p95Us := durs[(len(durs)-1)*95/100]
+		sum.HookByPhase = append(sum.HookByPhase, HookPhaseStats{
+			Phase: ph,
+			Calls: len(durs),
+			P50Ms: p50Us / 1000,
+			P95Ms: p95Us / 1000,
+			P50Us: p50Us,
+			P95Us: p95Us,
+		})
+	}
+	slices.SortFunc(sum.HookByPhase, func(a, b HookPhaseStats) int { return cmp.Compare(a.Phase, b.Phase) })
+}
+
+func formatWallMs(ms int) string {
+	if ms >= 1000 {
+		return fmt.Sprintf("%.2fs", float64(ms)/1000.0)
+	}
+	return fmt.Sprintf("%dms", ms)
 }
 
 // RenderMarkdown produces docs/loup/METRICS.md (reliable Markdown tables + Unicode sparklines).

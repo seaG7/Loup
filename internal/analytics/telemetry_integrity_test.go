@@ -220,3 +220,39 @@ func TestP2_CoChangeSkipsTypeImportsAndDeletedFiles(t *testing.T) {
 		t.Fatalf("expected 0 hidden co-change pairs (EdgeTypeImports + deleted file must be filtered), got %+v", pairs)
 	}
 }
+
+func TestHookWallTimeAndHonestROIVerdict(t *testing.T) {
+	dir := t.TempDir()
+	for range 6 {
+		AppendHookTrace(dir, "pre", "claude", "noop", 12000) // 12ms each -> 72ms total
+	}
+	trace := LoadHookTrace(dir, time.Time{})
+	if trace.TotalCalls != 6 || trace.TotalWallUs != 72000 {
+		t.Fatalf("expected 6 calls & 72000us total wall time, got calls=%d wallUs=%d", trace.TotalCalls, trace.TotalWallUs)
+	}
+
+	// 1. Net negative tokens with >=5 hooks -> OVERHEAD WARNING
+	neg := BuildGainSummaryWithTrace([]model.CommitRunEvent{
+		{Source: "hook", TokensInjectedEst: 900},
+	}, trace, 7)
+	if neg.HookTotalWallMs != 72 || !strings.Contains(neg.ROIVerdict, "OVERHEAD WARNING") {
+		t.Fatalf("expected wall=72ms & OVERHEAD WARNING, got wall=%dms verdict=%q", neg.HookTotalWallMs, neg.ROIVerdict)
+	}
+	cli := FormatGainSummaryCLI(neg)
+	if !strings.Contains(cli, "ROI Verdict:") || !strings.Contains(cli, "wall=72ms") {
+		t.Fatalf("expected ROI Verdict & wall time in CLI output:\n%s", cli)
+	}
+	md := FormatGainSummaryMarkdown(neg)
+	if !strings.Contains(md, "**ROI Verdict**") || !strings.Contains(md, "72ms") {
+		t.Fatalf("expected ROI Verdict & wall time in Markdown output:\n%s", md)
+	}
+
+	// 2. Net positive tokens -> NET POSITIVE
+	pos := BuildGainSummaryWithTrace([]model.CommitRunEvent{
+		{Source: "wrap", CmdClass: "test:go", TokensSavedEst: 2500, DigestRawLines: 200, DigestOutLines: 10},
+		{Source: "hook", TokensInjectedEst: 300},
+	}, trace, 7)
+	if pos.ROIVerdict != "NET POSITIVE" {
+		t.Fatalf("expected NET POSITIVE verdict, got %q", pos.ROIVerdict)
+	}
+}

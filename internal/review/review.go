@@ -72,6 +72,8 @@ type BuildOptions struct {
 type Packet struct {
 	Risk               model.RiskSummary  `json:"risk,omitzero"`
 	DeliveryRisk       int                `json:"delivery_risk,omitzero"` // 1 (safe) .. 10 (high delivery risk)
+	HumanReviewTier    string             `json:"human_review_tier,omitzero"`    // routine | quick-scan | recommended (informational only; never blocks CI)
+	HumanReviewReasons []string           `json:"human_review_reasons,omitzero"`
 	BehavioralLOC      int                `json:"behavioral_loc,omitzero"`
 	MechanicalLOC      int                `json:"mechanical_loc,omitzero"`
 	BatchWarning       string             `json:"batch_warning,omitzero"`
@@ -254,8 +256,63 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 		pkt.BehavioralDeltas = append(pkt.BehavioralDeltas, astDeltas...)
 	}
 	pkt.DeliveryRisk = computeDeliveryRiskScore(pkt, changes, opts.HotspotScoreByFile)
+	pkt.HumanReviewTier, pkt.HumanReviewReasons = computeHumanReviewTriage(pkt)
 	pkt.SplitSuggestions = buildPRSplitSuggestions(pkt.Items, opts.NumStatByFile, pkt.BehavioralLOC)
 	return pkt
+}
+
+// computeHumanReviewTriage returns a calibrated, strictly informational review tier
+// ("routine" | "quick-scan" | "recommended"). It NEVER alters CI exit codes or gates,
+// and only surfaces "recommended" on genuinely high-stakes diffs to avoid cry-wolf fatigue.
+func computeHumanReviewTriage(pkt *Packet) (string, []string) {
+	breakingSurface := 0
+	for _, d := range pkt.SurfaceDelta {
+		if d.Kind == "schema" || d.Action == "removed" {
+			breakingSurface++
+			continue
+		}
+		// Struct field additions are usually backwards-compatible; only count changed signatures
+		// that are not pure struct type definitions as breaking contract deltas.
+		if d.Action == "changed" && !strings.HasPrefix(strings.TrimSpace(d.BeforeSig), "type ") {
+			breakingSurface++
+		}
+	}
+
+	var recReasons []string
+	if len(pkt.Blockers) > 0 {
+		recReasons = append(recReasons, fmt.Sprintf("%d verification blocker(s)", len(pkt.Blockers)))
+	}
+	if pkt.Risk.Tier == "critical" {
+		recReasons = append(recReasons, fmt.Sprintf("critical risk (%d/100)", pkt.Risk.Score))
+	}
+	if pkt.DeliveryRisk >= 8 {
+		recReasons = append(recReasons, fmt.Sprintf("high delivery risk (%d/10)", pkt.DeliveryRisk))
+	}
+	if breakingSurface > 0 && len(pkt.UntouchedCallers) >= 3 && pkt.Risk.Score >= 60 {
+		recReasons = append(recReasons, fmt.Sprintf("breaking contract delta with %d untouched caller(s)", len(pkt.UntouchedCallers)))
+	}
+	if len(recReasons) > 0 {
+		return "recommended", recReasons
+	}
+
+	var scanReasons []string
+	if pkt.Risk.Tier == "high" {
+		scanReasons = append(scanReasons, fmt.Sprintf("high risk (%d/100)", pkt.Risk.Score))
+	}
+	if breakingSurface > 0 {
+		scanReasons = append(scanReasons, fmt.Sprintf("%d contract/schema change(s)", breakingSurface))
+	}
+	if pkt.BehavioralLOC >= 300 {
+		scanReasons = append(scanReasons, fmt.Sprintf("large diff (%d behavioral LOC)", pkt.BehavioralLOC))
+	}
+	if len(pkt.BlastRadius) >= 15 {
+		scanReasons = append(scanReasons, fmt.Sprintf("wide blast radius (%d files)", len(pkt.BlastRadius)))
+	}
+	if len(scanReasons) > 0 {
+		return "quick-scan", scanReasons
+	}
+
+	return "routine", nil
 }
 
 func matchReviewKBNotes(notes []model.KBNote, changedPaths []string) []KBNoteRef {

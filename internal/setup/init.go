@@ -361,7 +361,7 @@ func dirExists(p string) bool {
 func ensurePointerInFile(repoRoot, fileName string) (bool, error) {
 	p := filepath.Join(repoRoot, fileName)
 	block := agentsMarkStart + "\n" +
-		"For multi-file refactors or unfamiliar modules (skip on trivial edits): `loup ctx --task \"<goal>\"` or `loup ctx <file#Symbol>`.\n" +
+		"Keep native read/grep for routine lookups. Use `loup ctx --impact <file#Symbol>` before breaking APIs and `loup ctx --diff` when resuming a branch.\n" +
 		agentsMarkEnd + "\n"
 
 	raw, err := os.ReadFile(p)

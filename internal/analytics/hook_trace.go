@@ -117,16 +117,17 @@ type HookPhaseStats struct {
 
 // HookTraceSummary aggregates all hook invocations from hook-trace.tsv (including silent no-op hooks!).
 type HookTraceSummary struct {
-	TotalCalls int              `json:"total_calls"`
-	NoOpCalls  int              `json:"noop_calls,omitzero"`
-	AutoWraps  int              `json:"autowraps,omitzero"`
-	Restores   int              `json:"restores,omitzero"`
-	Timeouts   int              `json:"timeouts,omitzero"`
-	ByPhase    []HookPhaseStats `json:"by_phase,omitzero"`
-	ByAgent    map[string]int   `json:"by_agent,omitzero"`
-	OverallP50 int              `json:"overall_p50_ms"`
-	OverallP95 int              `json:"overall_p95_ms"`
-	PreP95Ms   int              `json:"pre_p95_ms,omitzero"`
+	TotalCalls  int              `json:"total_calls"`
+	NoOpCalls   int              `json:"noop_calls,omitzero"`
+	AutoWraps   int              `json:"autowraps,omitzero"`
+	Restores    int              `json:"restores,omitzero"`
+	Timeouts    int              `json:"timeouts,omitzero"`
+	ByPhase     []HookPhaseStats `json:"by_phase,omitzero"`
+	ByAgent     map[string]int   `json:"by_agent,omitzero"`
+	OverallP50  int              `json:"overall_p50_ms"`
+	OverallP95  int              `json:"overall_p95_ms"`
+	PreP95Ms    int              `json:"pre_p95_ms,omitzero"`
+	TotalWallUs int64            `json:"total_wall_us,omitzero"`
 }
 
 // AppendHookTrace appends a ~35-byte TSV line via atomic O_APPEND (<0.15ms, zero JSON, zero lock, zero rotation on hot path!).
@@ -223,6 +224,7 @@ func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 		pa.durs = append(pa.durs, durUs)
 		allDurs = append(allDurs, durUs)
 		sum.TotalCalls++
+		sum.TotalWallUs += int64(durUs)
 		if agent != "" && agent != "-" {
 			byAgent[agent]++
 		}

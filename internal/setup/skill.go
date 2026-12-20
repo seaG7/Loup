@@ -364,51 +364,55 @@ func hasLoupMCPConfig(repoRoot string) bool {
 func claudeSkillMD(hasMCP, hasCLITests bool) string {
 	testLine := ""
 	if hasCLITests {
-		testLine = "- **Run impacted tests cleanly:** run `loup test` or wrap noisy commands with `loup wrap -- <cmd>` for a 1-line PASS or clustered Repair Brief.\n"
+		testLine = "- **Noisy tests/builds:** run `loup test` or `loup wrap -- <cmd>` for a 1-line PASS or clustered Repair Brief.\n"
 	}
 	if hasMCP {
 		return `---
 name: loup
-description: On-demand architecture contracts, blast radius, structural AST search, and commit integrity checks.
+description: On-demand blast radius, session diff context, domain glossary/invariants, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
-- **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): call ` + "`loup_context`" + ` (or ` + "`loup ctx --task \"<goal>\"`" + `), ` + "`loup_search`" + `, and ` + "`loup_symbol`" + ` / ` + "`loup_impact`" + `.
-` + testLine + `- **Integrity verification:** runs automatically on stop when hooks are active; call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) manually only for mid-task PR checks or ` + "`--fix`" + `.
-- **Session handoff & durable invariants:** use ` + "`loup_memory`" + ` (` + "`search`" + `/` + "`handoff`" + `), or persist invariants via ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant: <text>`" + `.
+Keep using native file read and grep for routine lookups. Reach for Loup when you need deterministic graph/verification facts:
+
+- **Before breaking or refactoring exported APIs:** call ` + "`loup_impact`" + ` (or ` + "`loup ctx --impact <file[#Symbol]>`" + `) to list all callers; use ` + "`loup_context`" + ` (` + "`diff: true`" + `) when resuming a branch.
+` + testLine + `- **Commit integrity:** runs automatically on stop when hooks are active; call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) manually only for mid-task PR checks or ` + "`--fix`" + `.
+- **Domain terms & invariants:** search via ` + "`loup_memory`" + ` or record scoped terms/invariants with ` + "`loup remember \"<rule>\" --kind term|invariant --for <path> --anchor <path#Symbol>`" + `.
 `
 	}
 	return `---
 name: loup
-description: On-demand architecture contracts, surgical symbol reads, blast radius, and commit integrity checks.
+description: On-demand blast radius, session diff context, domain glossary/invariants, and commit integrity checks.
 ---
 # Loup Engineering Workflow
 
-- **When refactoring exported APIs or exploring unfamiliar modules** (skip on trivial single-file edits): run ` + "`loup ctx --task \"<goal>\"`" + `, surgical ` + "`loup ctx <file#Symbol>`" + ` (` + "`--refs`" + `/` + "`--trace`" + `), or ` + "`loup search --ast \"<pattern>\"`" + `.
-` + testLine + `- **Integrity verification:** runs automatically on stop when hooks are active; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `.
-- **Record durable invariants:** ` + "`loup remember \"<rule>\" --for <path> --anchor <path#Symbol>`" + ` or inline ` + "`// loup:invariant: <text>`" + `.
+Keep using native file read and grep for routine lookups. Reach for Loup when you need deterministic graph/verification facts:
+
+- **Before breaking or refactoring exported APIs:** run ` + "`loup ctx --impact <file[#Symbol]>`" + ` to inspect callers, or ` + "`loup ctx --diff`" + ` when resuming a branch.
+` + testLine + `- **Commit integrity:** runs automatically on stop when hooks are active; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `.
+- **Domain terms & invariants:** record scoped definitions/rules via ` + "`loup remember \"<rule>\" --kind term|invariant --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant: <text>`" + `.
 `
 }
 
 func cursorRuleMDC(hasMCP, hasCLITests bool) string {
 	testLine := ""
 	if hasCLITests {
-		testLine = "- Run impacted tests cleanly: `loup test` or `loup wrap -- <cmd>`.\n"
+		testLine = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`.\n"
 	}
 	if hasMCP {
 		return `---
-description: Use Loup MCP/CLI on demand for cross-file refactors, blast radius, and commit integrity checks.
+description: Use Loup MCP/CLI on demand for blast radius before refactors, branch diff context, domain terms, and commit integrity.
 alwaysApply: false
 ---
-- When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): call ` + "`loup_context`" + `, ` + "`loup_search`" + `, or ` + "`loup_impact`" + `.
-` + testLine + `- Integrity checks run automatically on stop; call ` + "`loup_verify`" + ` / ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record invariants via ` + "`loup remember`" + ` or ` + "`// loup:invariant:`" + `.
+- Keep native file read/grep for routine lookups. Before breaking exported APIs call ` + "`loup_impact`" + ` (or ` + "`loup ctx --impact <file[#Symbol]>`" + `); use ` + "`loup_context`" + ` (` + "`diff: true`" + `) to resume a branch.
+` + testLine + `- Integrity checks run automatically on stop; call ` + "`loup_verify`" + ` / ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record terms/invariants via ` + "`loup remember --kind term|invariant`" + `.
 `
 	}
 	return `---
-description: Use Loup CLI on demand for cross-file refactors, surgical symbol reads, and commit integrity checks.
+description: Use Loup CLI on demand for blast radius before refactors, branch diff context, domain terms, and commit integrity.
 alwaysApply: false
 ---
-- When refactoring exported APIs or navigating unfamiliar modules (skip on trivial edits): ` + "`loup ctx --task \"<goal>\"`" + ` or ` + "`loup ctx <file#Symbol>`" + ` (` + "`--refs`" + `/` + "`--trace`" + `).
-` + testLine + `- Integrity checks run automatically on stop; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record invariants via ` + "`loup remember`" + ` or ` + "`// loup:invariant:`" + `.
+- Keep native file read/grep for routine lookups. Before breaking exported APIs run ` + "`loup ctx --impact <file[#Symbol]>`" + `; use ` + "`loup ctx --diff`" + ` to resume a branch.
+` + testLine + `- Integrity checks run automatically on stop; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record terms/invariants via ` + "`loup remember --kind term|invariant`" + `.
 `
 }

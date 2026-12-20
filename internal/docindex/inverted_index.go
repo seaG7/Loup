@@ -598,6 +598,8 @@ func memoryKindBoost(kind string) float64 {
 		return 1.25
 	case "pitfall":
 		return 1.15
+	case "term":
+		return 1.12
 	case "decision":
 		return 1.05
 	default:

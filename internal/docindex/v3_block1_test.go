@@ -76,4 +76,13 @@ func TestV3Block1MemoryJSONLAndBM25FTrigramSearch(t *testing.T) {
 	if recs := LoadMemoryRecords(dir); len(recs) != 3 {
 		t.Fatalf("expected 3 intact memory records after no-newline append, got %d: %+v", len(recs), recs)
 	}
+
+	// Domain glossary kind="term" persists cleanly and receives higher BM25 kind boost than convention.
+	termRec, dup, err := AppendMemoryRecord(dir, model.MemoryRecord{Kind: "term", Scope: "internal/order/**", Text: "Settlement = post-clearing ledger entry, not initial authorization"})
+	if err != nil || dup || termRec.Kind != "term" {
+		t.Fatalf("expected kind=term memory record, got rec=%+v dup=%v err=%v", termRec, dup, err)
+	}
+	if memoryKindBoost("term") <= memoryKindBoost("convention") {
+		t.Fatalf("expected term kind boost > convention boost")
+	}
 }

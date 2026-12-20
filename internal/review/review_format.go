@@ -16,18 +16,8 @@ func (p *Packet) FormatTextWithBudget(budgetTokens int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP COMMIT REVIEW (%d file(s), %d blocker(s), %d advisory) ===\n",
 		len(p.Items), len(p.Blockers), p.AdvisoryCount)
-	if p.Risk.Tier != "" || p.DeliveryRisk > 0 || p.BehavioralLOC > 0 || p.MechanicalLOC > 0 {
-		var meta []string
-		if p.Risk.Tier != "" {
-			meta = append(meta, fmt.Sprintf("Risk: %s (%d/100)", strings.ToUpper(p.Risk.Tier), p.Risk.Score))
-		}
-		if p.DeliveryRisk > 0 {
-			meta = append(meta, fmt.Sprintf("Delivery Risk: %d/10", p.DeliveryRisk))
-		}
-		if p.BehavioralLOC > 0 || p.MechanicalLOC > 0 {
-			meta = append(meta, fmt.Sprintf("Behavioral LOC: %d | Mechanical LOC: %d", p.BehavioralLOC, p.MechanicalLOC))
-		}
-		fmt.Fprintf(&b, "%s\n", strings.Join(meta, " | "))
+	if meta := p.formatHeaderMeta(false); meta != "" {
+		fmt.Fprintf(&b, "%s\n", meta)
 	}
 	if p.BatchWarning != "" {
 		fmt.Fprintf(&b, "  [BATCH] %s\n", p.BatchWarning)
@@ -190,18 +180,8 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Loup Commit Review (%d file(s), %d blocker(s), %d advisory)\n\n",
 		len(p.Items), len(p.Blockers), p.AdvisoryCount)
-	if p.Risk.Tier != "" || p.DeliveryRisk > 0 || p.BehavioralLOC > 0 || p.MechanicalLOC > 0 {
-		var meta []string
-		if p.Risk.Tier != "" {
-			meta = append(meta, fmt.Sprintf("**Risk:** `%s` (%d/100)", strings.ToUpper(p.Risk.Tier), p.Risk.Score))
-		}
-		if p.DeliveryRisk > 0 {
-			meta = append(meta, fmt.Sprintf("**Delivery Risk:** `%d/10`", p.DeliveryRisk))
-		}
-		if p.BehavioralLOC > 0 || p.MechanicalLOC > 0 {
-			meta = append(meta, fmt.Sprintf("**Behavioral LOC:** %d | **Mechanical LOC:** %d", p.BehavioralLOC, p.MechanicalLOC))
-		}
-		b.WriteString(strings.Join(meta, " · ") + "\n\n")
+	if meta := p.formatHeaderMeta(true); meta != "" {
+		b.WriteString(meta + "\n\n")
 	}
 	if p.BatchWarning != "" {
 		fmt.Fprintf(&b, "> **Batch Size Advisory:** %s\n\n", mdEscapeInline(p.BatchWarning))
@@ -399,4 +379,47 @@ func mdFenceFor(body string) string {
 	}
 	n := max(3, maxRun+1)
 	return strings.Repeat("`", n)
+}
+
+func (p *Packet) formatHeaderMeta(markdown bool) string {
+	var meta []string
+	if p.Risk.Tier != "" {
+		if markdown {
+			meta = append(meta, fmt.Sprintf("**Risk:** `%s` (%d/100)", strings.ToUpper(p.Risk.Tier), p.Risk.Score))
+		} else {
+			meta = append(meta, fmt.Sprintf("Risk: %s (%d/100)", strings.ToUpper(p.Risk.Tier), p.Risk.Score))
+		}
+	}
+	if p.DeliveryRisk > 0 {
+		if markdown {
+			meta = append(meta, fmt.Sprintf("**Delivery Risk:** `%d/10`", p.DeliveryRisk))
+		} else {
+			meta = append(meta, fmt.Sprintf("Delivery Risk: %d/10", p.DeliveryRisk))
+		}
+	}
+	if p.HumanReviewTier != "" {
+		triage := "Triage: " + p.HumanReviewTier
+		if markdown {
+			triage = fmt.Sprintf("**Triage:** `%s`", p.HumanReviewTier)
+		}
+		if len(p.HumanReviewReasons) > 0 {
+			joined := strings.Join(p.HumanReviewReasons, ", ")
+			if markdown {
+				joined = mdEscapeInline(joined)
+			}
+			triage += " (" + joined + ")"
+		}
+		meta = append(meta, triage)
+	}
+	if p.BehavioralLOC > 0 || p.MechanicalLOC > 0 {
+		if markdown {
+			meta = append(meta, fmt.Sprintf("**Behavioral LOC:** %d | **Mechanical LOC:** %d", p.BehavioralLOC, p.MechanicalLOC))
+		} else {
+			meta = append(meta, fmt.Sprintf("Behavioral LOC: %d | Mechanical LOC: %d", p.BehavioralLOC, p.MechanicalLOC))
+		}
+	}
+	if markdown {
+		return strings.Join(meta, " · ")
+	}
+	return strings.Join(meta, " | ")
 }

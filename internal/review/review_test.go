@@ -79,3 +79,41 @@ func TestBuildCommitReviewPacketAndSurfaceDelta(t *testing.T) {
 		t.Errorf("FormatMarkdown missing advisories/KB/mermaid:\n%s", md)
 	}
 }
+
+func TestCalibratedHumanReviewTriage(t *testing.T) {
+	// 1. Routine additive change -> "routine" (never cry-wolf on normal commits)
+	routine := BuildWithOptions(
+		[]gitrepo.FileChange{{Path: "internal/order/helper.go", Kind: gitrepo.ChangeModified}},
+		map[string]*astcore.FileFacts{"internal/order/helper.go": {Path: "internal/order/helper.go"}},
+		map[string]*astcore.FileFacts{"internal/order/helper.go": {Path: "internal/order/helper.go", Symbols: []astcore.SymbolDecl{{Name: "Helper", Kind: "func", Exported: true}}}},
+		nil, nil, BuildOptions{Risk: model.RiskSummary{Tier: "low", Score: 15}},
+	)
+	if routine.HumanReviewTier != "routine" || len(routine.HumanReviewReasons) != 0 {
+		t.Fatalf("expected routine triage for low-risk additive change, got tier=%q reasons=%v", routine.HumanReviewTier, routine.HumanReviewReasons)
+	}
+	if !strings.Contains(routine.FormatText(), "Triage: routine") {
+		t.Fatalf("expected calm Triage: routine in FormatText:\n%s", routine.FormatText())
+	}
+
+	// 2. Breaking signature change without blockers -> "quick-scan"
+	quick := BuildWithOptions(
+		[]gitrepo.FileChange{{Path: "internal/order/api.go", Kind: gitrepo.ChangeModified}},
+		map[string]*astcore.FileFacts{"internal/order/api.go": {Path: "internal/order/api.go", Symbols: []astcore.SymbolDecl{{Name: "Place", Kind: "func", Exported: true, Signature: "func Place(id string)"}}}},
+		map[string]*astcore.FileFacts{"internal/order/api.go": {Path: "internal/order/api.go", Symbols: []astcore.SymbolDecl{{Name: "Place", Kind: "func", Exported: true, Signature: "func Place(id string, dry bool)"}}}},
+		nil, nil, BuildOptions{Risk: model.RiskSummary{Tier: "medium", Score: 35}},
+	)
+	if quick.HumanReviewTier != "quick-scan" || len(quick.HumanReviewReasons) == 0 {
+		t.Fatalf("expected quick-scan triage for breaking signature change, got tier=%q reasons=%v", quick.HumanReviewTier, quick.HumanReviewReasons)
+	}
+
+	// 3. Blocker present -> "recommended" (strictly informational)
+	rec := BuildWithOptions(
+		[]gitrepo.FileChange{{Path: "internal/order/api.go", Kind: gitrepo.ChangeModified}},
+		nil, nil,
+		[]model.Finding{{RuleID: "SECURITY_SECRET", Severity: model.SevBlocker, File: "internal/order/api.go", Line: 5, Message: "hardcoded key"}},
+		nil, BuildOptions{Risk: model.RiskSummary{Tier: "low", Score: 20}},
+	)
+	if rec.HumanReviewTier != "recommended" || !strings.Contains(rec.FormatMarkdown(), "**Triage:** `recommended`") {
+		t.Fatalf("expected recommended triage for blocker diff, got tier=%q md:\n%s", rec.HumanReviewTier, rec.FormatMarkdown())
+	}
+}

@@ -90,3 +90,34 @@ func TestStageA_MultiAgentExcludeMergeAndWindowsPowerShellGuards(t *testing.T) {
 		t.Fatalf("expected IsFileCtxRecentlySeen=true immediately after MarkFilesCtxSeen")
 	}
 }
+
+func TestPreToolUseMatchersExcludeReadTools(t *testing.T) {
+	dir := t.TempDir()
+	for _, agent := range []string{"claude", "cursor", "gemini"} {
+		if _, err := InstallWithProfile(dir, agent, "repo", "minimal", false); err != nil {
+			t.Fatalf("InstallWithProfile(%s) failed: %v", agent, err)
+		}
+	}
+	checks := []struct {
+		rel      string
+		forbid   string
+		mustHave string
+	}{
+		{".claude/settings.json", "Read|", "Bash|Edit|Write"},
+		{".cursor/hooks.json", "Read|", "Shell|Bash|Terminal|Write|Edit"},
+		{".gemini/settings.json", "read_file|", "write_file|replace|run_shell_command"},
+	}
+	for _, tc := range checks {
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.rel, err)
+		}
+		s := string(raw)
+		if strings.Contains(s, tc.forbid) {
+			t.Errorf("%s must NOT include read-only tool matcher %q:\n%s", tc.rel, tc.forbid, s)
+		}
+		if !strings.Contains(s, tc.mustHave) {
+			t.Errorf("%s missing expected mutating matcher %q:\n%s", tc.rel, tc.mustHave, s)
+		}
+	}
+}

@@ -453,7 +453,7 @@ func mergeClaudeOrCodexHooks(filePath, agentName, binCmd, profile string, dryRun
 
 	desired := map[string]map[string]any{
 		"PreToolUse": {
-			"matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
+			"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
 			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent " + agentName, "timeout": 15}},
 		},
 		"Stop": {
@@ -513,7 +513,7 @@ func mergeCursorHooks(filePath, binCmd, profile string, dryRun bool) error {
 		hooksObj = make(map[string]any)
 	}
 	desired := map[string]map[string]any{
-		"preToolUse": {"matcher": "Shell|Bash|Terminal|Read|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
+		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
 		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
 	}
 	if profile == "standard" || profile == "full" {

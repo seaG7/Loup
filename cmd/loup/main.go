@@ -145,7 +145,7 @@ Core Workflow (8 Commands):
 Advanced & Plumbing Commands:
   loup search   [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"
   loup rule     <test | backtest [--last N] | pack list | pack install <name>>
-  loup remember "<decision>" --for <path|glob|domain> [--kind invariant|decision|pitfall|convention] [--anchor <path#Sym>] | --reverify <id> | --list [--for <scope>] | --supersede <id> "<text>" | --forget <id> | --prune
+  loup remember "<decision>" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | --reverify <id> | --list [--for <scope>] | --supersede <id> "<text>" | --forget <id> | --prune
   loup doctor   [--format text|json]
   loup mcp      [--allow-memory-write] [--allow-autofix] (6-tool NDJSON stdio MCP: loup_context, loup_symbol, loup_search, loup_impact, loup_verify, loup_memory)
   loup hook     <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|opencode|gemini|antigravity|windsurf|grok|all] [--scope local|repo|global] [--profile minimal|standard|full]

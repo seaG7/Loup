@@ -17,13 +17,14 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// cmdRemember provides merge-safe typed institutional decision capture (`loup remember "<text>" --for <scope> [--kind invariant|decision|pitfall|convention]`),
+// cmdRemember provides merge-safe typed institutional decision & domain-glossary capture
+// (`loup remember "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention]`),
 // plus `--list [--for <scope>]` and `--prune` lifecycle hygiene.
 // Persists into `.loup/memory.jsonl` (merge-conflict free across parallel branches) while transparently reading legacy `.loup/memory.md`.
 func cmdRemember(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("remember", flag.ContinueOnError)
 	forScope := fs.String("for", "", "Path, glob, or domain this decision applies to (e.g. internal/verify/**)")
-	kindFlag := fs.String("kind", "invariant", "Record kind: invariant | decision | pitfall | convention")
+	kindFlag := fs.String("kind", "invariant", "Record kind: invariant | pitfall | term | decision | convention")
 	listFlag := fs.Bool("list", false, "List saved records from .loup/memory.jsonl + .loup/memory.md")
 	pruneFlag := fs.Bool("prune", false, "Remove stale entries whose scope matches 0 repo files/domains")
 	supersedeID := fs.String("supersede", "", "Supersede an existing memory record ID with a new decision")
@@ -214,7 +215,7 @@ func cmdRemember(ctx context.Context, args []string) int {
 		}
 	}
 	if strings.TrimSpace(decision) == "" || scope == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup remember \"<decision or invariant>\" --for <path|glob|domain> [--kind invariant|decision|pitfall|convention] [--supersede <id>] | --forget <id> | --list | --prune")
+		fmt.Fprintln(os.Stderr, "usage: loup remember \"<decision or term>\" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--supersede <id>] | --forget <id> | --list | --prune")
 		return model.ExitRuntimeError
 	}
 
