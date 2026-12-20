@@ -629,8 +629,9 @@ jobs:
           key: loup-cache-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/package-lock.json', '**/pnpm-lock.yaml', '**/Cargo.lock', '**/uv.lock', 'loup.toml') }}
           restore-keys: |
             loup-cache-${{ runner.os }}-
-      - uses: seaG7/Loup/action@v0.3
+      - uses: seaG7/Loup/action@main
         with:
+          version: "source"
           args: "ci"
           sarif-out: "loup.sarif"
           fix-packet-out: "loup-fix-packet.json"

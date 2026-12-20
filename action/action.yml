@@ -2,9 +2,9 @@ name: "Loup Commit Integrity Action"
 description: "Zero-Node.js Composite Action running Loup integrity checks, PR diff annotations, Mermaid blast-radius summaries, and diff-scoped test selection"
 inputs:
   version:
-    description: "Loup release version tag (e.g. v0.3.0)"
+    description: "Loup release version tag (e.g. v0.3.0) or 'source' to build from the checked-out action repository"
     required: false
-    default: "v0.3.0"
+    default: "source"
   args:
     description: "Arguments passed to loup (default: single-pass `ci`; supports quoted values like --mutate-cmd \"go test ./...\")"
     required: false
@@ -93,17 +93,21 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Setup Go for Loup source build
+      if: inputs.version == 'source'
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/../go.mod
+        cache: false
+
     - name: Install verified Loup binary (Zero Node.js, Zero Template Injection)
       shell: bash
       env:
         LOUP_VERSION: ${{ inputs.version }}
         LOUP_SHA256: ${{ inputs.sha256 }}
+        LOUP_ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if [[ ! "$LOUP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-          echo "Invalid version tag: $LOUP_VERSION" >&2
-          exit 3
-        fi
         OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
         EXT="tar.gz"
         BIN="loup"
@@ -119,6 +123,26 @@ runs:
           aarch64|arm64) ARCH="arm64" ;;
           *) echo "Unsupported arch: $ARCH" >&2; exit 3 ;;
         esac
+
+        if [ "$LOUP_VERSION" = "source" ]; then
+          SRC_DIR="$(cd "${LOUP_ACTION_PATH}/.." && pwd)"
+          BIN_DIR="${RUNNER_TOOL_CACHE}/loup/source/${ARCH}"
+          mkdir -p "$BIN_DIR"
+          if [ ! -x "${BIN_DIR}/${BIN}" ]; then
+            (
+              cd "$SRC_DIR"
+              CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w -buildid= -X main.version=source" -o "${BIN_DIR}/${BIN}" ./cmd/loup
+            )
+            chmod +x "${BIN_DIR}/${BIN}"
+          fi
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          exit 0
+        fi
+
+        if [[ ! "$LOUP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          echo "Invalid version tag: $LOUP_VERSION (expected vX.Y.Z or 'source')" >&2
+          exit 3
+        fi
 
         BIN_DIR="${RUNNER_TOOL_CACHE}/loup/${LOUP_VERSION}/${ARCH}"
         mkdir -p "$BIN_DIR"

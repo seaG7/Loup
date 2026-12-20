@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -35,8 +36,14 @@ func cmdChanged(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	useCI := *ciFlag || !*testsFlag
-	changes, _, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, useCI)
+	var changes []gitrepo.FileChange
+	var code int
+	if fs.NArg() > 0 {
+		changes, _, _, _, code = resolveExplicitRange(ctx, repo, fs.Arg(0))
+	} else {
+		useCI := *ciFlag || !*testsFlag
+		changes, _, _, _, code = resolveDiffChanges(ctx, repo, cfg, *baseFlag, useCI)
+	}
 	if code != -1 {
 		if *format == "github-outputs" && !*testsFlag {
 			fmt.Println("workflows=true\nsql=true\nopenapi=true\ncode=true")
