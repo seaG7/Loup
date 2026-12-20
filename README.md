@@ -13,6 +13,10 @@
 Single pure-Go static binary (`CGO_ENABLED=0`). **0 MB idle RAM. 0 background daemons. $0 LLM tokens. 100% offline CI.**  
 Works with **any AI coding agent** — Claude Code, Codex CLI, Cursor, OpenCode, Gemini CLI, Google Antigravity, Windsurf, Grok Build, Kimi, DeepSeek, Aider — or plain `git`.
 
+<p align="center">
+  <strong>English</strong> · <a href="README.ru.md">Русский</a>
+</p>
+
 </div>
 
 ---
