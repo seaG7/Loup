@@ -44,7 +44,7 @@ summary = "Zero-token living docs (REPO_MAP, OVERVIEW, ARCHITECTURE, DATA) and 1
 summary = "Clustered LogDx-CI repair brief, source snippets, and SARIF/JUnit/Biome/Squawk/OASDiff/Trufflehog adapters"
 
 [domains."internal/hooks"]
-summary = "Universal sub-20ms agent native hook bridge (Claude Code, Codex CLI, Cursor, OpenCode)"
+summary = "Universal sub-20ms agent native hook bridge across 8 harnesses (Claude, Codex, Cursor, OpenCode, Gemini, Antigravity, Windsurf, Grok)"
 
 [domains."internal/analytics"]
 summary = "Local brutal analytics (14-day code survival, hidden co-change, runs.jsonl, HTML dashboard, METRICS.md)"
