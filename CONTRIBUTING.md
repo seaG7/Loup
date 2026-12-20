@@ -25,6 +25,7 @@ CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w 
 # Verify Loup with its own self-checks
 ./loup doctor
 ./loup rule test
+./loup kb check
 ./loup docs audit
 ./loup check --explain --no-record
 ```
@@ -35,5 +36,5 @@ CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w 
 - [ ] `go test -tags gotreesitter_no_copyleft -count=1 ./...` passes (all unit, E2E, and `eval/` suites).
 - [ ] `loup doctor` reports `[PASS] oversized_files`.
 - [ ] `loup rule test` passes all embedded DAG rule fixtures.
-- [ ] `loup docs audit` reports Grade A and `loup check --explain --no-record` passes with 0 blockers.
+- [ ] `loup kb check` and `loup docs audit` pass (`Grade A`, 0 broken links) and `loup check --explain --no-record` passes with 0 blockers.
 - [ ] Every security or anti-cheat fix includes a regression test.
