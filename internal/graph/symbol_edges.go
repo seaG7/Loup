@@ -51,6 +51,7 @@ func buildSymbolEdges(
 	g.symCallers = make(map[string][]SymbolCaller)
 	g.symFileOut = make(map[uint32]map[uint32]float64)
 	g.symFileIn = make(map[uint32][]uint32)
+	g.symTestFileIn = make(map[uint32][]uint32)
 
 	// 1. Index exported symbols & emit EdgeDefines (File -> ExportedSymbol)
 	byFileSym := make(map[string]map[string]symDefTarget, len(sorted))
@@ -205,6 +206,7 @@ func buildSymbolEdges(
 
 	// 3. Resolve every AST SymbolRef across all files
 	filePairCounts := make(map[[2]uint32]map[string]int) // (fromFileID, toFileID) -> symName -> count
+	testInSeen := make(map[uint32]map[uint32]bool)
 	symCallerSeen := make(map[string]map[string]bool)
 
 	for _, f := range sorted {
@@ -252,10 +254,11 @@ func buildSymbolEdges(
 			}
 		}
 
-		goDir := ""
-		if f.Lang == astcore.LangGo {
-			goDir = path.Dir(f.Path)
+		sameDirPath := ""
+		if isSameDirNamespaceLang(f.Lang) {
+			sameDirPath = path.Dir(f.Path)
 		}
+		isNSImp := isNamespaceImportLang(f.Lang)
 
 		for _, ref := range f.Refs {
 			var target symDefTarget
@@ -340,9 +343,47 @@ func buildSymbolEdges(
 				}
 			}
 
+			// Priority 2b: Namespace-imported files (C# `using SampleGame.Core;`, Java/Kotlin `import pkg.*`)
+			// Resolves static-qualified calls (`ActorBounds.FromRadius`), type qualifiers (`ActorBounds`),
+			// and unqualified type/component refs (`Squad`, `MoveOrderRpc`) directly against importedFiles!
+			if !found && isNSImp && len(importedFiles) > 0 {
+				var cands []symDefTarget
+				if ref.Qualifier != "" {
+					qualFull := ref.Qualifier + "." + ref.Name
+					for _, tf := range importedFiles {
+						if tf == f.Path {
+							continue
+						}
+						if m := byFileSym[tf]; m != nil {
+							if tgt, ok := m[qualFull]; ok {
+								cands = append(cands, tgt)
+							} else if tgt, ok := m[ref.Qualifier]; ok {
+								cands = append(cands, tgt)
+							}
+						}
+					}
+				} else if ref.Name != "" && !isGenericSymName(ref.Name) {
+					for _, tf := range importedFiles {
+						if tf == f.Path {
+							continue
+						}
+						if m := byFileSym[tf]; m != nil {
+							if tgt, ok := m[ref.Name]; ok {
+								cands = append(cands, tgt)
+							}
+						}
+					}
+				}
+				if len(cands) == 1 {
+					target = cands[0]
+					conf = model.ConfManifest
+					found = true
+				}
+			}
+
 			// Priority 3: Same-package/same-directory unqualified call/type ref (Go, C#, Java, Kotlin, Swift)
 			if !found && isSameDirNamespaceLang(f.Lang) {
-				nsDir := string(f.Lang) + "\x00" + goDir
+				nsDir := string(f.Lang) + "\x00" + sameDirPath
 				if ref.Qualifier == "" {
 					if pkgMap := byGoPkgSym[nsDir]; pkgMap != nil {
 						if cands := pkgMap[ref.Name]; len(cands) > 0 {
@@ -469,12 +510,24 @@ func buildSymbolEdges(
 				}
 
 				// Accumulate cross-file symbol-reference counts per (fromFile, toFile) for Aider Weighted PPR & SymbolBlastRadius!
-				if tgt.file != f.Path && !astcore.IsTestFile(f.Path) {
-					pair := [2]uint32{fromFileID, tgt.fileID}
-					if filePairCounts[pair] == nil {
-						filePairCounts[pair] = make(map[string]int)
+				// Test-file references are stored separately in symTestFileIn so FindPairedTests discovers cross-dir tests
+				// without inflating prod centrality or blast-radius fan-in!
+				if tgt.file != f.Path {
+					if astcore.IsTestFile(f.Path) {
+						if testInSeen[tgt.fileID] == nil {
+							testInSeen[tgt.fileID] = make(map[uint32]bool)
+						}
+						if !testInSeen[tgt.fileID][fromFileID] {
+							testInSeen[tgt.fileID][fromFileID] = true
+							g.symTestFileIn[tgt.fileID] = append(g.symTestFileIn[tgt.fileID], fromFileID)
+						}
+					} else {
+						pair := [2]uint32{fromFileID, tgt.fileID}
+						if filePairCounts[pair] == nil {
+							filePairCounts[pair] = make(map[string]int)
+						}
+						filePairCounts[pair][tgt.name]++
 					}
-					filePairCounts[pair][tgt.name]++
 				}
 			}
 		}
@@ -512,6 +565,9 @@ func buildSymbolEdges(
 	for v := range g.symFileIn {
 		slices.Sort(g.symFileIn[v])
 	}
+	for v := range g.symTestFileIn {
+		slices.Sort(g.symTestFileIn[v])
+	}
 	for k := range g.symCallers {
 		slices.SortFunc(g.symCallers[k], func(a, b SymbolCaller) int {
 			if c := cmp.Compare(b.Confidence, a.Confidence); c != 0 {
@@ -523,189 +579,4 @@ func buildSymbolEdges(
 			return cmp.Compare(a.Line, b.Line)
 		})
 	}
-}
-
-// CallersOfSymbol returns exact resolved callers/references to `file#symName`, sorted by confidence desc.
-// If `symName` is an unqualified method leaf (e.g. "Charge") and `file#Type.Charge` exists, resolves it too.
-func (g *Graph) CallersOfSymbol(file, symName string) []SymbolCaller {
-	if g == nil || g.symCallers == nil {
-		return nil
-	}
-	if exact := g.symCallers[file+"#"+symName]; len(exact) > 0 {
-		return exact
-	}
-	if !strings.Contains(symName, ".") {
-		prefix := file + "#"
-		suffix := "." + symName
-		var keys []string
-		for k := range g.symCallers {
-			if strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) {
-				keys = append(keys, k)
-			}
-		}
-		slices.Sort(keys)
-		var matched []SymbolCaller
-		for _, k := range keys {
-			matched = append(matched, g.symCallers[k]...)
-		}
-		return matched
-	}
-	return nil
-}
-
-// SymbolBlastRadius runs Reverse-BFS using symbol-resolved file callers (eliminating Go package fan-out
-// noise while catching intra-package Go callers!), falling back to EdgeImports for files with 0 symbol refs.
-func (g *Graph) SymbolBlastRadius(changedFiles []string, maxHops int) []string {
-	if g == nil {
-		return nil
-	}
-	if maxHops <= 0 {
-		maxHops = 1
-	}
-	type item struct {
-		id   uint32
-		hops int
-	}
-	visited := make(map[uint32]bool)
-	var q []item
-	for _, f := range changedFiles {
-		if id, ok := g.FileNodeID(f); ok {
-			visited[id] = true
-			q = append(q, item{id: id, hops: 0})
-		}
-	}
-	var impacted []string
-	for len(q) > 0 {
-		cur := q[0]
-		q = q[1:]
-		if cur.hops >= maxHops {
-			continue
-		}
-		var callers []uint32
-		symIn := g.symFileIn[cur.id]
-		isGoFile := int(cur.id) < len(g.Nodes) && strings.HasSuffix(strings.ToLower(g.Nodes[cur.id].File), ".go")
-		if isGoFile && len(symIn) > 0 {
-			// On Go files with verified symbol callers, use symFileIn to eliminate package fan-out noise.
-			callers = symIn
-		} else {
-			// Never hide EdgeImports/EdgeTypeImports dependents just because 1 SymbolRef resolved on TS/Py/Rust/Java!
-			seenC := make(map[uint32]bool, len(symIn)+4)
-			for _, id := range symIn {
-				seenC[id] = true
-				callers = append(callers, id)
-			}
-			for _, e := range g.InEdges(cur.id, 0) {
-				if isImportEdgeKind(e.Kind) && !seenC[e.From] {
-					seenC[e.From] = true
-					callers = append(callers, e.From)
-				}
-			}
-		}
-		for _, prev := range callers {
-			if visited[prev] {
-				continue
-			}
-			visited[prev] = true
-			if g.Nodes[prev].Kind == model.NodeFile {
-				impacted = append(impacted, g.Nodes[prev].File)
-			}
-			q = append(q, item{id: prev, hops: cur.hops + 1})
-		}
-	}
-	slices.Sort(impacted)
-	return impacted
-}
-
-// TraceSymbolFlow walks forward along real EdgeCalls from a starting file or `file#Symbol` up to maxDepth hops.
-func (g *Graph) TraceSymbolFlow(startFile, startSym string, maxDepth int) []SymbolFlowEdge {
-	if g == nil {
-		return nil
-	}
-	if maxDepth <= 0 {
-		maxDepth = 4
-	}
-	type qItem struct {
-		nodeID uint32
-		depth  int
-	}
-	var q []qItem
-	visited := make(map[uint32]bool)
-	if startSym != "" {
-		if sid, ok := g.byCanonical["sym:"+startFile+"#"+startSym]; ok {
-			visited[sid] = true
-			q = append(q, qItem{nodeID: sid, depth: 0})
-		} else {
-			// Also support internal symbols (`int:file#name@line`) for private helpers & cmd/*!
-			intPrefix := "int:" + startFile + "#" + startSym + "@"
-			intMethodSuffix := "." + startSym + "@"
-			for cid, sid := range g.byCanonical {
-				if strings.HasPrefix(cid, intPrefix) || (strings.HasPrefix(cid, "int:"+startFile+"#") && strings.Contains(cid, intMethodSuffix)) {
-					if !visited[sid] {
-						visited[sid] = true
-						q = append(q, qItem{nodeID: sid, depth: 0})
-					}
-				}
-			}
-		}
-	}
-	if len(q) == 0 {
-		if fid, ok := g.FileNodeID(startFile); ok {
-			visited[fid] = true
-			q = append(q, qItem{nodeID: fid, depth: 0})
-			for _, e := range g.OutEdges(fid, model.EdgeDefines) {
-				if !visited[e.To] {
-					visited[e.To] = true
-					q = append(q, qItem{nodeID: e.To, depth: 0})
-				}
-			}
-		}
-	}
-
-	var out []SymbolFlowEdge
-	for len(q) > 0 && len(out) < 40 {
-		cur := q[0]
-		q = q[1:]
-		if cur.depth >= maxDepth {
-			continue
-		}
-		fromNode := g.Nodes[cur.nodeID]
-		for _, e := range g.OutEdges(cur.nodeID, model.EdgeCalls) {
-			toNode := g.Nodes[e.To]
-			if toNode.Kind != model.NodeExportedSymbol && toNode.Kind != model.NodeInternalSymbol {
-				continue
-			}
-			out = append(out, SymbolFlowEdge{
-				Depth:      cur.depth + 1,
-				FromFile:   fromNode.File,
-				FromSym:    fromNode.Name,
-				ToFile:     toNode.File,
-				ToSym:      toNode.Name,
-				Kind:       "call",
-				Confidence: e.Confidence,
-			})
-			if !visited[e.To] {
-				visited[e.To] = true
-				q = append(q, qItem{nodeID: e.To, depth: cur.depth + 1})
-			}
-		}
-	}
-	return out
-}
-
-func isGenericSymName(name string) bool {
-	switch strings.ToLower(name) {
-	case "init", "main", "new", "get", "set", "run", "start", "stop", "close", "open",
-		"read", "write", "string", "error", "len", "size", "count", "reset", "clear",
-		"parse", "format", "build", "load", "save", "check", "test", "id", "name", "type", "value":
-		return true
-	}
-	return false
-}
-
-func isSameDirNamespaceLang(lang astcore.Language) bool {
-	switch lang {
-	case astcore.LangGo, "c_sharp", "java", "kotlin", "swift":
-		return true
-	}
-	return false
 }

@@ -68,6 +68,7 @@ type depResolver struct {
 	pkgByLang       map[langDirKey][]uint32
 	bySuffix        map[langSuffixKey][]uint32
 	byDirSuf        map[langSuffixKey][]uint32
+	byNamespace     map[langSuffixKey][]uint32 // Declared package/namespace (e.g. C# `namespace SampleGame.Core`)
 	byPkgSym        map[langPkgSymKey][]uint32
 	goModules       []goModuleEntry
 	tsBaseURL       string
@@ -86,13 +87,30 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		pkgByLang:    make(map[langDirKey][]uint32, len(files)),
 		bySuffix:     make(map[langSuffixKey][]uint32, len(files)*4),
 		byDirSuf:     make(map[langSuffixKey][]uint32, len(files)*2),
+		byNamespace:  make(map[langSuffixKey][]uint32, len(files)),
 		byPkgSym:     make(map[langPkgSymKey][]uint32, len(files)*2),
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
 		rustCrates:   make(map[string]string),
 	}
 
+	var hasGo, hasJS, hasPy, hasRust, hasPHP bool
 	for _, f := range files {
-		if f == nil || astcore.IsTestFile(f.Path) {
+		if f == nil {
+			continue
+		}
+		switch f.Lang {
+		case astcore.LangGo:
+			hasGo = true
+		case astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript:
+			hasJS = true
+		case astcore.LangPython:
+			hasPy = true
+		case astcore.LangRust:
+			hasRust = true
+		case "php":
+			hasPHP = true
+		}
+		if astcore.IsTestFile(f.Path) {
 			continue
 		}
 		id, ok := byFile[f.Path]
@@ -102,23 +120,34 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		r.indexFile(f, id)
 	}
 
+	// Zero-Waste Manifest Discovery: ONLY scan manifests for ecosystems actually present in the repository!
 	if repoRoot != "" {
-		r.goModules = discoverGoModules(repoRoot)
-		r.tsWorkspaces = discoverJSWorkspaces(repoRoot)
-		for k := range r.tsWorkspaces {
-			r.tsWorkspaceKeys = append(r.tsWorkspaceKeys, k)
+		if hasGo {
+			r.goModules = discoverGoModules(repoRoot)
 		}
-		slices.SortFunc(r.tsWorkspaceKeys, func(a, b string) int {
-			if c := cmp.Compare(len(b), len(a)); c != 0 {
-				return c
+		if hasJS {
+			r.tsWorkspaces = discoverJSWorkspaces(repoRoot)
+			for k := range r.tsWorkspaces {
+				r.tsWorkspaceKeys = append(r.tsWorkspaceKeys, k)
 			}
-			return cmp.Compare(a, b)
-		})
-		r.tsBaseURL, r.tsSubBaseURLs, r.tsPaths = readTSConfigPaths(repoRoot, r.tsWorkspaces)
-		r.rustCrates = discoverRustCrates(repoRoot)
-		r.phpPSR4 = discoverPHPPSR4(repoRoot)
+			slices.SortFunc(r.tsWorkspaceKeys, func(a, b string) int {
+				if c := cmp.Compare(len(b), len(a)); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			r.tsBaseURL, r.tsSubBaseURLs, r.tsPaths = readTSConfigPaths(repoRoot, r.tsWorkspaces)
+		}
+		if hasRust {
+			r.rustCrates = discoverRustCrates(repoRoot)
+		}
+		if hasPHP {
+			r.phpPSR4 = discoverPHPPSR4(repoRoot)
+		}
 	}
-	r.pySourceRoots = discoverPythonSourceRoots(repoRoot, byFile)
+	if hasPy {
+		r.pySourceRoots = discoverPythonSourceRoots(repoRoot, byFile)
+	}
 	return r
 }
 
@@ -136,6 +165,12 @@ func (r *depResolver) indexFile(f *astcore.FileFacts, id uint32) {
 	noExt := strings.TrimSuffix(f.Path, path.Ext(f.Path))
 	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id, 8)
 	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id, 8)
+	if ns := strings.ToLower(strings.TrimSpace(f.Package)); ns != "" {
+		k := langSuffixKey{family: fam, suffix: ns}
+		if len(r.byNamespace[k]) < 256 {
+			r.byNamespace[k] = append(r.byNamespace[k], id)
+		}
+	}
 	if dir != "" {
 		indexPathSuffixes(r.byDirSuf, fam, strings.ToLower(dir), id, 64)
 		dirParts := strings.Split(strings.ToLower(dir), "/")
@@ -180,6 +215,7 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 		pkgByLang:       make(map[langDirKey][]uint32, len(r.pkgByLang)+len(overrides)),
 		bySuffix:        make(map[langSuffixKey][]uint32, len(r.bySuffix)+len(overrides)*4),
 		byDirSuf:        make(map[langSuffixKey][]uint32, len(r.byDirSuf)+len(overrides)*2),
+		byNamespace:     make(map[langSuffixKey][]uint32, len(r.byNamespace)+len(overrides)),
 		byPkgSym:        make(map[langPkgSymKey][]uint32, len(r.byPkgSym)+len(overrides)*2),
 		goModules:       r.goModules,
 		tsBaseURL:       r.tsBaseURL,
@@ -204,6 +240,11 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 	for k, v := range r.byDirSuf {
 		if fv := filterIDs(v); len(fv) > 0 {
 			cp.byDirSuf[k] = fv
+		}
+	}
+	for k, v := range r.byNamespace {
+		if fv := filterIDs(v); len(fv) > 0 {
+			cp.byNamespace[k] = fv
 		}
 	}
 	for k, v := range r.byPkgSym {

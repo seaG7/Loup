@@ -72,7 +72,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	// 1. Symbol & Reference extraction via gotreesitter's built-in ResolveTagsQuery (84+ languages out of the box!).
 	seenSym := make(map[string]bool)
 	var tagRefs []SymbolRef
-	tagsQ := grammars.ResolveTagsQuery(*entry)
+	tagsQ := resolveUniversalTagsQuery(*entry)
 	for _, tag := range tagTreePooled(entry.Name, tsLang, tagsQ, tree) {
 		if tag.Name == "" {
 			continue
@@ -137,6 +137,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	//    - Universal Test Anti-Cheat (tests, skips, focus, tautologies, empty catch, early returns)
 	//    - Universal Production Security Signals (TLS/cert bypass)
 	seenTests := make(map[string]bool)
+	isCSharp := strings.EqualFold(entry.Name, "c_sharp")
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		if node.IsError() || node.IsMissing() {
 			facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
@@ -150,6 +151,14 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		endLine := int(node.EndPoint().Row) + 1
 
 		// 3a. Universal Imports (Java, C#, C/C++, PHP, Ruby, Kotlin, Swift, Dart, Elixir, Scala, Zig, Lua, Proto, etc.)
+		if isCSharp && (kind == "namespace_declaration" || kind == "file_scoped_namespace_declaration") {
+			if ns := extractCSharpNamespace(node, tsLang, src); ns != "" && facts.Package == "" {
+				facts.Package = ns
+			}
+		}
+		if isCSharp {
+			collectCSharpRefs(node, kind, line, tsLang, src, &tagRefs)
+		}
 		if isUniversalImportNode(kind) {
 			for _, target := range extractUniversalImportTargets(kind, node, tsLang, src) {
 				facts.Imports = append(facts.Imports, ImportSpec{
@@ -173,6 +182,9 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 			}
 			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
 				tagRefs = append(tagRefs, ref)
+				if isCSharp && isCSharpCustomTypeIdent(ref.Qualifier) {
+					tagRefs = append(tagRefs, SymbolRef{Name: ref.Qualifier, Kind: "type", Line: line, EnclosingSymIdx: -1})
+				}
 			}
 			if !isTest {
 				checkUniversalProdSignal(node, line, src, facts)
@@ -498,6 +510,11 @@ func normalizeUniversalSymKind(kind string) string {
 func extractUniversalNodeName(node *gts.Node, lang *gts.Language, src []byte) string {
 	if n := node.ChildByFieldName("name", lang); n != nil {
 		return strings.TrimSpace(n.Text(src))
+	}
+	if k := node.Type(lang); k == "method_declaration" || k == "property_declaration" || k == "constructor_declaration" {
+		if nm := extractCSharpMethodOrMemberName(node, lang, src); nm != "" {
+			return nm
+		}
 	}
 	if d := node.ChildByFieldName("declarator", lang); d != nil {
 		// Unwrap nested C/C++ pointer/reference/function declarators (`char *foo()`, `void Foo::bar()`)!

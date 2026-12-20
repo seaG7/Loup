@@ -540,6 +540,25 @@ func MatchAnyGlob(globs []string, relPath string) bool {
 	return hasPos && matchedPos
 }
 
+// HasNegationMatch reports whether any `!pattern` negation entry in globs explicitly un-excludes relPath.
+func HasNegationMatch(globs []string, relPath string) bool {
+	if len(globs) == 0 {
+		return false
+	}
+	p := filepath.ToSlash(relPath)
+	for _, raw := range globs {
+		g := strings.TrimSpace(raw)
+		if after, neg := strings.CutPrefix(g, "!"); neg && after != "" {
+			for _, exp := range expandBraceGlob(filepath.ToSlash(after)) {
+				if matchGlob(exp, p) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // expandBraceGlob expands single-level `{a,b,c}` brace groups in globs (e.g. `src/**/*.{ts,tsx}`).
 func expandBraceGlob(pat string) []string {
 	open := strings.IndexByte(pat, '{')

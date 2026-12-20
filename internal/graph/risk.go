@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	riskAuthRe    = model.NewLazyRegexp(`(?i)(?:^|[/._-])(auth|authn|authz|jwt|oauth|oidc|rbac|crypto|crypt|perm|perms|permission|permissions|acl|session|sessions|token|tokens|security)(?:$|[/._-])`)
-	riskBillingRe = model.NewLazyRegexp(`(?i)(?:^|[/._-])(billing|payment|payments|stripe|ledger|checkout|invoice|invoices|payout|payouts|wallet|subscription|subscriptions)(?:$|[/._-])`)
-	riskInfraRe   = model.NewLazyRegexp(`(?i)(?:^|/)(?:\.github/workflows/|dockerfile|containerfile|terraform/|helm/|k8s/|loup\.toml$|\.loup/)`)
+	riskAuthRe     = model.NewLazyRegexp(`(?i)(?:^|[/._-])(auth|authn|authz|jwt|oauth|oidc|rbac|crypto|crypt|perm|perms|permission|permissions|acl|session|sessions|token|tokens|security)(?:$|[/._-])`)
+	riskGameAuthRe = model.NewLazyRegexp(`(?i)(?:^|[/._-])(auth|authn|authz|jwt|oauth|oidc|rbac|crypto|crypt|acl|security|anticheat|anti-cheat|authority|entitlement|iap)(?:$|[/._-])`)
+	riskBillingRe  = model.NewLazyRegexp(`(?i)(?:^|[/._-])(billing|payment|payments|stripe|ledger|checkout|invoice|invoices|payout|payouts|wallet|subscription|subscriptions)(?:$|[/._-])`)
+	riskInfraRe    = model.NewLazyRegexp(`(?i)(?:^|/)(?:\.github/workflows/|dockerfile|containerfile|terraform/|helm/|k8s/|loup\.toml$|\.loup/)`)
 )
 
 // RiskInput holds deterministic graph, diff, and contract signals for zero-config 0..100 risk scoring.
@@ -28,6 +29,7 @@ type RiskInput struct {
 	ContractChangedFiles    map[string]bool
 	NumStatByFile           map[string]int
 	HasTestIntegrityFinding bool
+	Archetype               config.Archetype // Optional: calibrates domain risk signals (e.g. Unity `Match/Session` != web auth)
 }
 
 // IsMechanicalPath reports whether relPath is a lockfile, generated artifact, snapshot, or build output
@@ -42,7 +44,7 @@ func IsMechanicalPath(relPath string) bool {
 		"gradle.lockfile", "mix.lock", "rebar.lock", "podfile.lock", "flake.lock":
 		return true
 	}
-	if config.IsEngineOrIDEAssetPath(p) {
+	if config.IsEngineOrIDEAssetPath(p) || config.IsGeneratedPath(p) {
 		return true
 	}
 	for _, suf := range []string{
@@ -143,8 +145,13 @@ func AssessDiffRisk(in RiskInput) model.RiskSummary {
 			behavioralLOC += loc
 		}
 
+		isGameArch := in.Archetype == config.ArchetypeUnity || in.Archetype == config.ArchetypeGodot || in.Archetype == config.ArchetypeUnreal
 		if !isTest && !isDoc {
-			if riskAuthRe.MatchString(f) {
+			if isGameArch {
+				if riskGameAuthRe.MatchString(f) {
+					authHit = true
+				}
+			} else if riskAuthRe.MatchString(f) {
 				authHit = true
 			}
 			if riskBillingRe.MatchString(f) {
@@ -188,10 +195,10 @@ func AssessDiffRisk(in RiskInput) model.RiskSummary {
 	// 2. Graph Blast Radius & Centrality (capped at +35)
 	graphScore := 0
 	if in.Graph != nil && len(prodCodeFiles) > 0 {
-		blast2 := in.Graph.BlastRadius(prodCodeFiles, 2)
+		blast2 := in.Graph.SymbolBlastRadius(prodCodeFiles, 2)
 		maxFanIn := 0
 		for _, f := range prodCodeFiles {
-			if d := len(in.Graph.DirectDependents(f)); d > maxFanIn {
+			if d := len(in.Graph.SymbolBlastRadius([]string{f}, 1)); d > maxFanIn {
 				maxFanIn = d
 			}
 		}
@@ -220,7 +227,7 @@ func AssessDiffRisk(in RiskInput) model.RiskSummary {
 	contractBreakWithCallers := false
 	for f := range in.ContractChangedFiles {
 		nf := strings.ReplaceAll(filepath.ToSlash(f), `\`, "/")
-		if in.Graph != nil && len(in.Graph.DirectDependents(nf)) > 0 {
+		if in.Graph != nil && len(in.Graph.SymbolBlastRadius([]string{nf}, 1)) > 0 {
 			contractBreakWithCallers = true
 			break
 		}
@@ -237,7 +244,8 @@ func AssessDiffRisk(in RiskInput) model.RiskSummary {
 			break
 		}
 	}
-	if len(prodCodeFiles) > 0 && repoHasTests && len(touchedTestFiles) == 0 {
+	isGameNoCLI := in.Archetype == config.ArchetypeUnity || in.Archetype == config.ArchetypeGodot || in.Archetype == config.ArchetypeUnreal
+	if len(prodCodeFiles) > 0 && repoHasTests && len(touchedTestFiles) == 0 && !isGameNoCLI {
 		compScore += 10
 		reasons = append(reasons, "no paired tests updated (+10)")
 	}

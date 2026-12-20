@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -66,6 +67,35 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 				liveQualifiers[n.Name] = true
 			}
 		}
+	}
+
+	topo := config.DiscoverWorkspace(repoRoot)
+	var extraRoots []string
+	if topo.PrimaryRoot != "" {
+		extraRoots = append(extraRoots, topo.PrimaryRoot)
+	}
+	for _, u := range topo.Units {
+		if u.Root != "" && !slices.Contains(extraRoots, u.Root) {
+			extraRoots = append(extraRoots, u.Root)
+		}
+	}
+	pathExistsInWorkspace := func(clean string) bool {
+		if liveFiles[clean] {
+			return true
+		}
+		if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(clean))); err == nil {
+			return true
+		}
+		for _, r := range extraRoots {
+			pref := r + "/" + clean
+			if liveFiles[pref] {
+				return true
+			}
+			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(pref))); err == nil {
+				return true
+			}
+		}
+		return false
 	}
 
 	agentFiles := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".github/copilot-instructions.md"}
@@ -154,7 +184,7 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 				if clean == "" || strings.ContainsAny(clean, "*?<>") || strings.HasPrefix(clean, ".git/") || strings.HasPrefix(clean, ".loup/context/") {
 					continue
 				}
-				if _, sErr := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(clean))); sErr != nil && !liveFiles[clean] {
+				if !pathExistsInWorkspace(clean) {
 					stale++
 					rep.Issues = append(rep.Issues, AuditIssue{
 						Kind:    "stale_path",

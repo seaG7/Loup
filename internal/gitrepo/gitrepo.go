@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -180,84 +179,14 @@ func (r *Repo) ResolveDefaultBranch(ctx context.Context, explicitBase, configDef
 }
 
 // ListWorkingFiles returns all existing tracked + non-ignored untracked POSIX relative paths
-// (respects .gitignore, excludes unstaged deleted tracked files, gitlinks/submodules 160000, and symlinks 120000!).
-// Runs `--stage -z` and `-d -o --exclude-standard -t -z` in parallel (1 git round-trip instead of 3 sequential forks).
+// (respects .gitignore, excludes deleted tracked files, gitlinks/submodules 160000, and symlinks 120000!).
+// Delegates to ListWorkingSnapshot (2 parallel git calls: `ls-files --stage` + `status --porcelain=v1`).
 func (r *Repo) ListWorkingFiles(ctx context.Context) ([]string, error) {
-	var (
-		rawStage []byte
-		stageErr error
-		rawDO    []byte
-		doErr    error
-		wg       sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		rawStage, stageErr = r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--stage", "-z")
-	}()
-	go func() {
-		defer wg.Done()
-		rawDO, doErr = r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-d", "-o", "--exclude-standard", "-t", "-z")
-	}()
-	wg.Wait()
-	if stageErr != nil {
-		return nil, fmt.Errorf("git ls-files --stage: %w", stageErr)
+	snap, err := r.ListWorkingSnapshot(ctx)
+	if err != nil {
+		return nil, err
 	}
-	deleted := make(map[string]bool)
-	var others []string
-	if doErr == nil && len(rawDO) > 0 {
-		for entry := range bytes.SplitSeq(rawDO, []byte{0}) {
-			if len(entry) < 3 || entry[1] != ' ' {
-				continue
-			}
-			tag := entry[0]
-			p := strings.ReplaceAll(filepath.ToSlash(string(entry[2:])), `\`, "/")
-			if p == "" {
-				continue
-			}
-			switch tag {
-			case 'R':
-				deleted[p] = true
-			case '?':
-				others = append(others, p)
-			}
-		}
-	}
-	seen := make(map[string]struct{})
-	var out []string
-	for entry := range bytes.SplitSeq(rawStage, []byte{0}) {
-		if len(entry) == 0 {
-			continue
-		}
-		meta, pathBytes, ok := bytes.Cut(entry, []byte{'\t'})
-		if !ok || len(pathBytes) == 0 {
-			continue
-		}
-		// Skip gitlinks/submodules (160000) and symlinks (120000) cleanly!
-		if bytes.HasPrefix(meta, []byte("160000 ")) || bytes.HasPrefix(meta, []byte("120000 ")) {
-			continue
-		}
-		p := strings.ReplaceAll(filepath.ToSlash(string(pathBytes)), `\`, "/")
-		if deleted[p] {
-			continue
-		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	for _, p := range others {
-		if _, ok := seen[p]; ok {
-			continue
-		}
-		if info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(p))); lErr == nil && (info.Mode()&os.ModeSymlink != 0 || info.IsDir()) {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, p)
-	}
-	slices.Sort(out)
-	return out, nil
+	return snap.Files, nil
 }
 
 // MergeBase finds the common ancestor between baseRef and headRef.

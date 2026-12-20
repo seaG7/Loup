@@ -614,6 +614,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		numStat = repo.DiffNumStatByFile(ctx, opts.BaseRef, opts.HeadRef)
 	}
 	rep.NumStatByFile = numStat
+	arch := config.DetectArchetype(repoRoot)
 	risk := graph.AssessDiffRisk(graph.RiskInput{
 		Graph:                   evalGraph,
 		RepoFiles:               opts.RepoFiles,
@@ -621,6 +622,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		ContractChangedFiles:    changedExports,
 		NumStatByFile:           numStat,
 		HasTestIntegrityFinding: hasTestIntegrity,
+		Archetype:               arch.Kind,
 	})
 	rep.Stage = stage
 	rep.Profile = profile

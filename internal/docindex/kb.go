@@ -21,18 +21,61 @@ const (
 	maxKBFileBytes        = 2 * 1024 * 1024
 )
 
+// flexibleYAMLStrings accepts either a YAML list of strings (`[a, b]`) or a single scalar string
+// (as used in native `.claude/rules/*.md` `scope:` / `paths:` frontmatter) without failing YAML parsing.
+type flexibleYAMLStrings []string
+
+func (f *flexibleYAMLStrings) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.SequenceNode:
+		var out []string
+		for _, item := range value.Content {
+			if item.Kind == yaml.ScalarNode {
+				if s := strings.TrimSpace(item.Value); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		*f = out
+		return nil
+	case yaml.ScalarNode:
+		s := strings.TrimSpace(value.Value)
+		if s == "" {
+			*f = nil
+			return nil
+		}
+		// Split comma-separated glob lists, ignoring natural-language prose descriptions
+		// (e.g. `scope: all TypeScript, React, NestJS, and tooling code`).
+		var out []string
+		for part := range strings.SplitSeq(s, ",") {
+			pt := strings.TrimSpace(part)
+			if pt == "" || strings.ContainsRune(pt, ' ') {
+				continue
+			}
+			if strings.ContainsAny(pt, "/*?.") {
+				out = append(out, pt)
+			}
+		}
+		*f = out
+		return nil
+	default:
+		*f = nil
+		return nil
+	}
+}
+
 type kbFrontmatter struct {
-	ID          string      `yaml:"id"`
-	Title       string      `yaml:"title"`
-	Summary     string      `yaml:"summary"`
-	Description string      `yaml:"description"` // Cursor .mdc / Claude rule description
-	Status      string      `yaml:"status"`
-	KB          bool        `yaml:"kb"`
-	AppliesTo   kbAppliesTo `yaml:"applies_to"`
-	Paths       []string    `yaml:"paths"` // Claude Code `.claude/rules/*.md` paths frontmatter
-	Scope       []string    `yaml:"scope"` // Backwards-compatible alias for `applies_to.paths`
-	Globs       any         `yaml:"globs"` // Cursor `.cursor/rules/*.mdc` globs (string or []string)
-	Tags        []string    `yaml:"tags"`
+	ID          string              `yaml:"id"`
+	Title       string              `yaml:"title"`
+	Summary     string              `yaml:"summary"`
+	Description string              `yaml:"description"` // Cursor .mdc / Claude rule description
+	Status      string              `yaml:"status"`
+	KB          bool                `yaml:"kb"`
+	AppliesTo   kbAppliesTo         `yaml:"applies_to"`
+	Paths       flexibleYAMLStrings `yaml:"paths"` // Claude Code `.claude/rules/*.md` paths frontmatter
+	Scope       flexibleYAMLStrings `yaml:"scope"` // Backwards-compatible alias for `applies_to.paths`
+	Globs       any                 `yaml:"globs"` // Cursor `.cursor/rules/*.mdc` / OpenCode globs (string or []string)
+	Tags        flexibleYAMLStrings `yaml:"tags"`
 }
 
 type kbAppliesTo struct {
@@ -46,12 +89,14 @@ type kbAppliesTo struct {
 // DefaultKBDirs are the zero-config Obsidian-style knowledge directories.
 var DefaultKBDirs = []string{"docs/kb", "docs/adr"}
 
-// IsNativeAgentRulePath reports whether relPath is a native Claude Code (`.claude/rules/*.md`)
-// or Cursor (`.cursor/rules/*.mdc`) scoped rule file.
+// IsNativeAgentRulePath reports whether relPath is a native Claude Code (`.claude/rules/*.md`),
+// Cursor (`.cursor/rules/*.mdc`), OpenCode (`.opencode/rules/*.md`), or open `.agents/rules/*.md` rule file.
 func IsNativeAgentRulePath(relPath string) bool {
 	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
 	return (strings.HasPrefix(p, ".claude/rules/") && strings.HasSuffix(p, ".md")) ||
-		(strings.HasPrefix(p, ".cursor/rules/") && strings.HasSuffix(p, ".mdc"))
+		(strings.HasPrefix(p, ".cursor/rules/") && strings.HasSuffix(p, ".mdc")) ||
+		(strings.HasPrefix(p, ".opencode/rules/") && strings.HasSuffix(p, ".md")) ||
+		(strings.HasPrefix(p, ".agents/rules/") && strings.HasSuffix(p, ".md"))
 }
 
 // IsKBPath reports whether relPath lives inside one of the configured kbDirs or native agent rule dirs.

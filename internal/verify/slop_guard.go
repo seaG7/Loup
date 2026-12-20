@@ -70,6 +70,9 @@ func CheckCloneReuseHints(pairs []FilePair, repoFiles []*astcore.FileFacts) []mo
 		if rf == nil || astcore.IsTestFile(rf.Path) || astcore.IsTestHelperFile(rf.Path) {
 			continue
 		}
+		if role := config.ClassifyFileRole(rf.Path); role == config.RoleVendored || role == config.RoleGenerated {
+			continue
+		}
 		for i := range rf.Symbols {
 			s := &rf.Symbols[i]
 			if isCloneCandidateSym(s) {

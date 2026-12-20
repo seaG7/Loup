@@ -111,7 +111,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	if loaded, cErr := config.Load(repo.TopLevel); cErr == nil {
 		cfg = loaded
 	}
-	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: *dryRun})
 	profile := verify.DetectProfile(repo.TopLevel, files, cfg)
 	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
 	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile)), "minimal")
@@ -137,7 +137,9 @@ func cmdInit(ctx context.Context, args []string) int {
 			if hMode == "all" {
 				agents = []string{"claude", "codex", "cursor", "opencode", "gemini", "antigravity", "windsurf", "grok"}
 			} else {
-				agents = unionDetectedAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
+				// Repo-first selection: if the repo already configures specific agent dirs (e.g. .codex),
+				// avoid polluting it with unrelated globally installed CLIs!
+				agents = selectAutoHookAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
 			}
 			for _, ag := range agents {
 				if hooks.HasGlobalHookInstalled(ag) {
@@ -187,7 +189,7 @@ func cmdInit(ctx context.Context, args []string) int {
 		for _, sk := range skipped {
 			fmt.Printf("  ! skipped %s (%s): %s -> run `%s`\n", sk.Agent, sk.Path, sk.Reason, sk.SuggestedCmd)
 		}
-		printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles)
+		printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles, *dryRun)
 		fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
 		if arch.HasCLITestRunner {
 			fmt.Println("       loup test                  (graph-targeted compressed test run)")
@@ -197,7 +199,7 @@ func cmdInit(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	detectedAgents := unionDetectedAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
+	detectedAgents := selectAutoHookAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
 	wantSkill := *installSkill
 	if !skillExplicit && len(detectedAgents) > 0 {
 		wantSkill = true
@@ -206,6 +208,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	// Skip .gitattributes churn whenever docs are ephemeral (default) or prototype!
 	initOpts := setup.InitOptions{
 		CI:                *ciType,
+		DefaultBranch:     repo.ResolveDefaultBranch(ctx, "", cfg.Git.DefaultBranch),
 		DryRun:            *dryRun,
 		SkipGitattributes: outMode != "committed" || profile == verify.ProfilePrototype,
 		HookProfile:       hookProf,
@@ -364,7 +367,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	arch := config.DetectArchetype(repo.TopLevel)
 	fmt.Printf("\nReady: profile=%s | archetype=%s | %d files, %d exports | docs=%s | hooks=%s\n",
 		profile, arch.Kind, len(files), totalExports, outMode, hooksLabel)
-	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles)
+	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles, *dryRun)
 	fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
 	if arch.HasCLITestRunner {
 		fmt.Println("       loup test                  (graph-targeted compressed test run)")
@@ -418,12 +421,12 @@ func enableLocalAutoWrap(cacheDir string) {
 }
 
 // printDay1Diagnostic prints an immediate, factual structural + frontend Design System snapshot on Day 1
-// without spawning git log.
-func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, files []*astcore.FileFacts, g *graph.Graph, workingFiles []string) {
+// without spawning git log. When dryRun is true, guarantees 0 disk writes (no design-profile cache write).
+func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, files []*astcore.FileFacts, g *graph.Graph, workingFiles []string, dryRun bool) {
 	repoRoot := repo.TopLevel
 	oversized := 0
 	for _, f := range files {
-		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) {
+		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) && config.ClassifyFileRole(f.Path) == config.RoleFirstParty {
 			oversized++
 		}
 	}
@@ -482,7 +485,12 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 		}
 	}
 	if hasUI {
-		dp := hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
+		var dp model.DesignProfile
+		if dryRun {
+			dp = hooks.LoadHeadDesignProfileReadOnly(ctx, repo, cfg, workingFiles)
+		} else {
+			dp = hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
+		}
 		if dp.HasSemanticTokens || dp.HasDESIGNMD {
 			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — PreToolUse Design Capsule active!\n",
 				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD)
@@ -530,6 +538,13 @@ func adapterHintSnippet(bin string) string {
 		return "    [[adapters]]\n    name = \"biome\"\n    format = \"biome\"\n    command = [\"biome\", \"check\", \"--reporter=json\"]\n    files_arg = \"append\"\n    domain = \"lint\""
 	}
 	return ""
+}
+
+func selectAutoHookAgents(repoAgents, globalAgents []string) []string {
+	if len(repoAgents) > 0 {
+		return unionDetectedAgents(repoAgents, nil)
+	}
+	return unionDetectedAgents(nil, globalAgents)
 }
 
 func unionDetectedAgents(a, b []string) []string {

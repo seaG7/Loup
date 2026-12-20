@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -321,27 +322,31 @@ func checkKBIntegritySnapshot(
 		}
 		rawNote := noteSource(n)
 
-		// Duplicate ID check across active KB notes
+		// Duplicate ID check across active KB notes (exempt intentional cross-agent rule mirroring
+		// such as `.claude/rules/*.md` synced to `.agents/rules/*.md` / `.opencode/rules/*.md`).
 		idKey := strings.ToLower(n.ID)
 		if idKey != "" {
 			if firstFile, dup := seenActiveIDs[idKey]; dup && firstFile != n.File {
-				findings = append(findings, model.Finding{
-					RuleID:       "KB_DUPLICATE_ID",
-					Category:     "doc-integrity",
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					File:         n.File,
-					Line:         findKBFrontmatterLine(rawNote, n.ID),
-					Message:      fmt.Sprintf("Duplicate KB note id %q (also defined in %s)", n.ID, firstFile),
-					FixHint:      "Assign a unique `id:` in YAML frontmatter or rename the note file.",
-				})
+				if !(docindex.IsNativeAgentRulePath(n.File) && docindex.IsNativeAgentRulePath(firstFile)) {
+					findings = append(findings, model.Finding{
+						RuleID:       "KB_DUPLICATE_ID",
+						Category:     "doc-integrity",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         n.File,
+						Line:         findKBFrontmatterLine(rawNote, n.ID),
+						Message:      fmt.Sprintf("Duplicate KB note id %q (also defined in %s)", n.ID, firstFile),
+						FixHint:      "Assign a unique `id:` in YAML frontmatter or rename the note file.",
+					})
+				}
 			} else {
 				seenActiveIDs[idKey] = n.File
 			}
 		}
 
-		// 1. Check explicit applies_to.paths ONLY (zero-config backtick inference like `application/json` is NEVER a blocker!)
-		if n.ExplicitApplies {
+		// 1. Check explicit applies_to.paths ONLY (zero-config backtick inference like `application/json` is NEVER a blocker!).
+		// Skip defensive trigger globs inside native agent rule files (`.claude/rules/`, `.cursor/rules/`, `.opencode/rules/`, `.agents/rules/`).
+		if n.ExplicitApplies && !docindex.IsNativeAgentRulePath(n.File) {
 			for _, pat := range n.AppliesPaths {
 				clean := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(pat)), `\`, "/"), "./")
 				if clean == "" {

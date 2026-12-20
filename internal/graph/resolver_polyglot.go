@@ -233,6 +233,15 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		norm = strings.TrimSuffix(strings.TrimSuffix(norm, ".*"), "/*")
 	}
 
+	// Declared namespace match FIRST (e.g. C# `using SampleGame.Core;` -> `namespace SampleGame.Core`)
+	// Works even when C# folder paths don't match namespaces OR when a namespace has >64 files!
+	if len(r.byNamespace) > 0 && !hasFileExtension(norm) {
+		nsKey := strings.ToLower(strings.TrimSpace(norm))
+		if ids := r.byNamespace[langSuffixKey{family: fam, suffix: nsKey}]; len(ids) > 0 {
+			return ids, model.ConfManifest
+		}
+	}
+
 	slash := strings.ReplaceAll(norm, "::", "/")
 	if !hasFileExtension(slash) {
 		slash = strings.ReplaceAll(slash, ".", "/")

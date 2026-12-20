@@ -279,25 +279,17 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 }
 
 func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string) {
-	// Run ListWorkingFiles, ListBlobOIDs, and DirtyPaths in PARALLEL (3x faster on Windows!)
-	// and cache snapshot so subsequent `indexDocs` skips 2 redundant git subprocesses!
-	var (
-		paths    []string
-		err      error
-		blobOIDs map[string]string
-		dirtyMap map[string]bool
-		dirtyErr error
-		gitWG    sync.WaitGroup
-	)
-	gitWG.Add(3)
-	go func() { defer gitWG.Done(); paths, err = repo.ListWorkingFiles(ctx) }()
-	go func() { defer gitWG.Done(); blobOIDs, _ = repo.ListBlobOIDs(ctx) }()
-	go func() { defer gitWG.Done(); dirtyMap, dirtyErr = repo.DirtyPaths(ctx) }()
-	gitWG.Wait()
+	// Single 2-command parallel round-trip (`ls-files --stage -z` + `status --porcelain=v1 -z`)
+	// returns working files, blob OIDs, and dirty map together (eliminates 5.5s `ls-files -d -o`!).
+	snap, err := repo.ListWorkingSnapshot(ctx)
 	if err != nil {
 		invalidateRepoSnapshot()
 		return nil, graph.Build(repo.TopLevel, nil), nil
 	}
+	paths := snap.Files
+	blobOIDs := snap.BlobOIDs
+	dirtyMap := snap.DirtyMap
+	dirtyErr := snap.DirtyErr
 	lastSnapMu.Lock()
 	lastSnap = &repoGitSnapshot{repoRoot: repo.TopLevel, takenAt: time.Now(), blobOIDs: blobOIDs, dirtyMap: dirtyMap, dirtyErr: dirtyErr}
 	lastSnapMu.Unlock()
@@ -313,15 +305,21 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	arch := config.DetectArchetype(repo.TopLevel)
 	var excludeGlobs []string
 	excludeGlobs = append(excludeGlobs, arch.DefaultExcludeGlobs...)
+	excludeGlobs = append(excludeGlobs, arch.DefaultVendoredGlobs...)
 	var includeGlobs []string
+	var userExcludeGlobs []string
 	if loadedCfg, cErr := config.Load(repo.TopLevel); cErr == nil {
-		excludeGlobs = append(excludeGlobs, loadedCfg.Git.ExcludePaths...)
+		userExcludeGlobs = loadedCfg.Git.ExcludePaths
+		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
 		includeGlobs = loadedCfg.Git.IncludePaths
 	}
 
 	supported := make([]string, 0, len(paths))
 	for _, rel := range paths {
 		if len(excludeGlobs) > 0 && rules.MatchAnyGlob(excludeGlobs, rel) {
+			continue
+		}
+		if config.IsVendoredPath(rel) && !rules.HasNegationMatch(userExcludeGlobs, rel) {
 			continue
 		}
 		if len(includeGlobs) > 0 && !rules.MatchAnyGlob(includeGlobs, rel) {

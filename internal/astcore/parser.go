@@ -107,6 +107,10 @@ func coreBuiltinLang(ext string) (Language, bool) {
 }
 
 func isNonSourceAssetOrLockPath(path string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(path), `\`, "/"))
+	if norm == ".opencode/plugins/loup-hook.js" || strings.HasSuffix(norm, "/.opencode/plugins/loup-hook.js") {
+		return true
+	}
 	base := strings.ToLower(filepath.Base(path))
 	switch base {
 	case "mix.lock", "rebar.lock", "packages-lock.json", "packages.lock.json",

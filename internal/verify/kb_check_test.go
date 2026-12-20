@@ -5,6 +5,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -140,5 +141,29 @@ func TestWave6RedTeamKBSymbolStrictnessAndYAMLParseError(t *testing.T) {
 	}, nil, []string{"docs/kb/hdr.md", "docs/kb/bad.md"}, nil)
 	if len(fs) != 1 || fs[0].RuleID != "KB_YAML_PARSE_ERROR" {
 		t.Fatalf("expected ONLY KB_YAML_PARSE_ERROR (0 FP on application/json), got %+v", fs)
+	}
+}
+
+func TestSpec16_NativeAgentRulesScalarScopeAndDefensiveGlobs(t *testing.T) {
+	// 1. `.claude/rules/*.md` with plain-string `scope: all TypeScript...` MUST parse without KB_YAML_PARSE_ERROR!
+	claudeRaw := []byte("---\ndescription: Coding standards\nscope: all TypeScript, React, NestJS, and tooling code\n---\n# Standards\n")
+	n1, ok := docindex.ParseKBNote(".claude/rules/25-coding-standards.md", claudeRaw, nil)
+	if !ok || n1.ParseError != "" {
+		t.Fatalf("expected .claude/rules scalar scope to parse cleanly, got ok=%v err=%q", ok, n1.ParseError)
+	}
+	// 2. `.opencode/rules/*.md` with defensive globs (`**/__tests__/**/*.ts`, `vitest.setup.ts`) MUST NOT emit KB_BROKEN_PATH_LINK!
+	ocRaw := []byte("---\ndescription: Test discipline\nglobs:\n  - '**/*.test.ts'\n  - '**/__tests__/**/*.ts'\n  - 'vitest.setup.ts'\n---\n# Tests\n")
+	n2, ok := docindex.ParseKBNote(".opencode/rules/31-test-discipline.md", ocRaw, nil)
+	if !ok || n2.ParseError != "" {
+		t.Fatalf("expected .opencode/rules globs to parse cleanly, got ok=%v err=%q", ok, n2.ParseError)
+	}
+	// 3. Mirrored native agent rules (`.claude/rules/` synced to `.agents/rules/`) MUST NOT emit KB_DUPLICATE_ID!
+	n3, ok := docindex.ParseKBNote(".agents/rules/25-coding-standards.md", claudeRaw, nil)
+	if !ok || n3.ParseError != "" {
+		t.Fatalf("expected .agents/rules mirror to parse cleanly, got ok=%v err=%q", ok, n3.ParseError)
+	}
+	findings := CheckKBIntegrity([]model.KBNote{n1, n2, n3}, nil, []string{"src/app.ts"}, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 KB findings on native agent rules with scalar scope / defensive globs / mirrored rules, got %+v", findings)
 	}
 }

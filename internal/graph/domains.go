@@ -12,13 +12,17 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 )
 
-// FileDomain returns the graph's resolved (potentially adaptively split) domain for relPath,
-// falling back to InferDomain when the file is not present in the graph.
+// FileDomain returns the graph's resolved (asmdef / PrimaryRoot / adaptively split) domain for relPath,
+// falling back to the graph's domainResolver or InferDomain when the file is not present in the graph.
 func (g *Graph) FileDomain(relPath string) string {
 	norm := strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
 	if g != nil {
 		if fid, ok := g.FileNodeID(norm); ok && int(fid) < len(g.Nodes) && g.Nodes[fid].Domain != "" {
 			return g.Nodes[fid].Domain
+		}
+		if g.domRes != nil {
+			d, _ := g.domRes.resolve(norm)
+			return d
 		}
 	}
 	return InferDomain(norm)
@@ -105,10 +109,14 @@ func InferDomain(relPath string) string {
 		}
 		return parts[srcIdx+2] + "/" + parts[srcIdx+3]
 	}
-	// Unity layout: Assets/(Scripts|_Project|Code|Game)/<domain>/... -> Assets/<domain>
+	// Unity layout:
+	//   - Assets/(Scripts|_Project|Code|Game|Runtime|Editor|Features)/<domain>/... -> Assets/<domain>
 	if parts[0] == "Assets" && len(parts) >= 3 {
 		sub := strings.ToLower(parts[1])
-		if (sub == "scripts" || sub == "_project" || sub == "code" || sub == "game" || sub == "runtime" || sub == "editor") && len(parts) >= 4 {
+		if sub == "assets" && len(parts) >= 5 && strings.ToLower(parts[2]) == "features" {
+			return "Assets/" + parts[3]
+		}
+		if (sub == "scripts" || sub == "_project" || sub == "code" || sub == "game" || sub == "runtime" || sub == "editor" || sub == "features") && len(parts) >= 4 {
 			return "Assets/" + parts[2]
 		}
 		return "Assets/" + parts[1]
@@ -139,22 +147,27 @@ func readGoModulePath(repoRoot string) string {
 
 // computeAdaptiveDomains refines domains that exceed >35 production files by descending one
 // meaningful directory segment (stripping noise segments src/lib/app/features/modules) when >=3 files share it.
-func computeAdaptiveDomains(files []*astcore.FileFacts) map[string]string {
+// Explicit manifest domains (such as Unity `.asmdef` assemblies) are preserved intact!
+func computeAdaptiveDomains(files []*astcore.FileFacts, dr *domainResolver) map[string]string {
 	out := make(map[string]string, len(files))
+	explicitDom := make(map[string]bool)
 	domProdCount := make(map[string]int)
 	for _, f := range files {
 		if f == nil {
 			continue
 		}
-		d := InferDomain(f.Path)
+		d, isExplicit := dr.resolve(f.Path)
 		out[f.Path] = d
+		if isExplicit {
+			explicitDom[d] = true
+		}
 		if !astcore.IsTestFile(f.Path) {
 			domProdCount[d]++
 		}
 	}
 	oversized := make(map[string]bool)
 	for d, cnt := range domProdCount {
-		if cnt > 35 {
+		if cnt > 35 && !explicitDom[d] {
 			oversized[d] = true
 		}
 	}

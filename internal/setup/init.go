@@ -26,7 +26,8 @@ var tsStrictTrueRe = model.NewLazyRegexp(`"strict"\s*:\s*true\b`)
 
 // InitOptions configures non-destructive `loup init`.
 type InitOptions struct {
-	CI                 string // github | gitlab | none
+	CI                 string // auto | github | gitlab | none
+	DefaultBranch      string // optional resolved integration branch for generated CI triggers
 	DryRun             bool
 	StartupTokenBudget int    // optional adaptive startup budget (e.g. 400 for prototype, default 600)
 	SkipGitattributes  bool   // true in prototype/ephemeral mode to avoid unnecessary .gitattributes churn
@@ -80,7 +81,7 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	writes := []plannedWrite{{rel: config.DefaultFileName, content: defaultLoupTOML(opts.StartupTokenBudget, opts.HookProfile)}}
 	switch ciMode {
 	case "github":
-		writes = append(writes, plannedWrite{rel: ".github/workflows/loup-check.yml", content: githubWorkflowYAML()})
+		writes = append(writes, plannedWrite{rel: ".github/workflows/loup-check.yml", content: githubWorkflowYAML(opts.DefaultBranch)})
 	case "gitlab":
 		writes = append(writes, plannedWrite{rel: ".gitlab-ci.loup.yml", content: gitlabCIYAML()})
 	}
@@ -277,23 +278,27 @@ func detectWorkspaceStack(repoRoot string) []string {
 		{"zig", []string{"build.zig"}},
 	}
 
-	arch := config.DetectArchetype(repoRoot)
+	topo := config.DiscoverWorkspace(repoRoot)
 	var stack []string
-	switch arch.Kind {
-	case config.ArchetypeUnity:
-		stack = append(stack, "unity/csharp")
-	case config.ArchetypeGodot:
-		stack = append(stack, "godot/gdscript")
-	case config.ArchetypeUnreal:
-		stack = append(stack, "unreal/cpp")
+	seenStack := make(map[string]bool)
+	addStack := func(s string) {
+		if s != "" && !seenStack[s] {
+			seenStack[s] = true
+			stack = append(stack, s)
+		}
+	}
+	for _, u := range topo.Units {
+		for _, s := range u.Stacks {
+			addStack(s)
+		}
 	}
 	for _, c := range checks {
-		if arch.Kind == config.ArchetypeUnity && c.label == "dotnet/csharp" {
+		if topo.Kind == config.ArchetypeUnity && c.label == "dotnet/csharp" {
 			continue
 		}
 		for _, d := range dirs {
 			if anyFileExists(d, c.files...) {
-				stack = append(stack, c.label)
+				addStack(c.label)
 				break
 			}
 		}
@@ -302,11 +307,16 @@ func detectWorkspaceStack(repoRoot string) []string {
 }
 
 func detectCIMode(repoRoot string) string {
-	if dirExists(filepath.Join(repoRoot, ".github")) {
+	if dirHasFiles(filepath.Join(repoRoot, ".github", "workflows")) {
 		return "github"
 	}
 	if fileExists(filepath.Join(repoRoot, ".gitlab-ci.yml")) {
 		return "gitlab"
+	}
+	// Zero-waste CI: do not auto-generate a Linux CI pipeline on Unity/Godot/Unreal/Embedded/Prototype repos
+	// that do not already have CI configured (explicit `--ci github|gitlab` still works!).
+	if !config.DiscoverWorkspace(repoRoot).NeedsCI {
+		return "none"
 	}
 	gitCfgPath := resolveGitConfigPath(repoRoot)
 	if raw, err := os.ReadFile(gitCfgPath); err == nil {
@@ -585,11 +595,16 @@ storage = "local"
 `, budget, hookProf)
 }
 
-func githubWorkflowYAML() string {
-	return `name: Loup Commit Integrity
+func githubWorkflowYAML(defaultBranch string) string {
+	branches := "main, master"
+	db := strings.TrimPrefix(strings.TrimSpace(defaultBranch), "origin/")
+	if db != "" && db != "auto" && db != "HEAD" && db != "main" && db != "master" && !strings.ContainsAny(db, "[]\n\r,:\"") {
+		branches = db
+	}
+	return fmt.Sprintf(`name: Loup Commit Integrity
 on:
   push:
-    branches: [main, master]
+    branches: [%s]`, branches) + `
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:

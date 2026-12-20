@@ -11,7 +11,64 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/model"
 )
+
+var tsExtendsRe = model.NewLazyRegexp(`"extends"\s*:\s*"([^"]+)"`)
+
+// checkTSStrictMode inspects tsconfig.json (following relative `"extends"` chains such as
+// `./tsconfig.base.json` up to 3 hops, stripping JSONC comments) and returns (strictEnabled, foundTSConfig).
+func checkTSStrictMode(repoRoot string) (bool, bool) {
+	cur := filepath.Join(repoRoot, "tsconfig.json")
+	if !fileExists(cur) {
+		return false, false
+	}
+	seen := make(map[string]bool)
+	for range 4 {
+		abs, _ := filepath.Abs(cur)
+		if seen[abs] {
+			break
+		}
+		seen[abs] = true
+		raw, err := os.ReadFile(cur)
+		if err != nil {
+			break
+		}
+		stripped := stripJSONCComments(string(raw))
+		if tsStrictTrueRe.MatchString(stripped) {
+			return true, true
+		}
+		// Explicitly `"strict": false` in child overrides parent
+		if strings.Contains(stripped, `"strict"`) && strings.Contains(stripped, "false") && !tsStrictTrueRe.MatchString(stripped) {
+			return false, true
+		}
+		m := tsExtendsRe.FindStringSubmatch(stripped)
+		if len(m) < 2 {
+			// Solution-style monorepo root tsconfig.json (`"files": []`) with sibling `tsconfig.base.json`
+			if cur == filepath.Join(repoRoot, "tsconfig.json") {
+				baseCfg := filepath.Join(repoRoot, "tsconfig.base.json")
+				if fileExists(baseCfg) {
+					cur = baseCfg
+					continue
+				}
+			}
+			break
+		}
+		ext := strings.TrimSpace(m[1])
+		if !strings.HasPrefix(ext, ".") {
+			break
+		}
+		if !strings.HasSuffix(strings.ToLower(ext), ".json") {
+			ext += ".json"
+		}
+		next := filepath.Clean(filepath.Join(filepath.Dir(cur), filepath.FromSlash(ext)))
+		if rel, rErr := filepath.Rel(repoRoot, next); rErr != nil || !filepath.IsLocal(rel) {
+			break
+		}
+		cur = next
+	}
+	return false, true
+}
 
 // DoctorItem is one factual Day-0 harness readiness observation (PASS | GAP | RISK).
 type DoctorItem struct {
@@ -24,9 +81,9 @@ type DoctorItem struct {
 func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) []DoctorItem {
 	var items []DoctorItem
 
-	arch := config.DetectArchetype(repoRoot)
+	topo := config.DiscoverWorkspace(repoRoot)
 
-	// 1. Lockfile presence (root OR monorepo workspace sub-packages across all ecosystems!)
+	// 1. Lockfile presence (root, nested workspace units, OR monorepo sub-packages across all ecosystems!)
 	lockNames := []string{
 		"go.sum", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb",
 		"uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock",
@@ -34,9 +91,21 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 		"Package.resolved", "pubspec.lock", "mix.lock", "flake.lock",
 	}
 	hasLockfile := anyFileExists(repoRoot, lockNames...) || anyWorkspaceFileExists(repoRoot, lockNames...)
+	if !hasLockfile {
+		for _, u := range topo.Units {
+			unitDir := repoRoot
+			if u.Root != "" {
+				unitDir = filepath.Join(repoRoot, filepath.FromSlash(u.Root))
+			}
+			if anyFileExists(unitDir, lockNames...) {
+				hasLockfile = true
+				break
+			}
+		}
+	}
 	if hasLockfile {
 		items = append(items, DoctorItem{Status: "PASS", Check: "lockfile", Message: "Deterministic dependency lockfile detected"})
-	} else if arch.NeedsLockfile {
+	} else if topo.NeedsLockfile {
 		items = append(items, DoctorItem{Status: "GAP", Check: "lockfile", Message: "No dependency lockfile found (go.sum/pnpm-lock.yaml/uv.lock/Cargo.lock/Packages/packages-lock.json/etc.)"})
 	}
 
@@ -44,14 +113,13 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	hasCI := dirHasFiles(filepath.Join(repoRoot, ".github", "workflows")) || fileExists(filepath.Join(repoRoot, ".gitlab-ci.yml"))
 	if hasCI {
 		items = append(items, DoctorItem{Status: "PASS", Check: "ci_config", Message: "CI pipeline configuration detected"})
-	} else if arch.NeedsCI {
+	} else if topo.NeedsCI {
 		items = append(items, DoctorItem{Status: "GAP", Check: "ci_config", Message: "No GitHub Actions or GitLab CI pipeline found"})
 	}
 
-	// 3. TypeScript strict mode check (string-aware JSONC comment stripping so "@/*" never eats "strict": true!)
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, "tsconfig.json")); err == nil {
-		stripped := stripJSONCComments(string(raw))
-		if tsStrictTrueRe.MatchString(stripped) {
+	// 3. TypeScript strict mode check (string-aware JSONC comment stripping + follows `"extends"` e.g. tsconfig.base.json!)
+	if tsStrictOK, hasTSConfig := checkTSStrictMode(repoRoot); hasTSConfig {
+		if tsStrictOK {
 			items = append(items, DoctorItem{Status: "PASS", Check: "ts_strict", Message: "TypeScript strict mode enabled"})
 		} else {
 			items = append(items, DoctorItem{Status: "GAP", Check: "ts_strict", Message: "tsconfig.json does not enable strict mode (weak static backpressure for AI)"})
@@ -86,7 +154,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 	var oversized []bigFile
 	for _, f := range files {
-		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) && !config.IsEngineOrIDEAssetPath(f.Path) {
+		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) && config.ClassifyFileRole(f.Path) == config.RoleFirstParty {
 			oversized = append(oversized, bigFile{path: f.Path, loc: f.LineCount})
 		}
 	}

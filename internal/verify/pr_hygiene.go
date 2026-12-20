@@ -74,7 +74,7 @@ func CheckPRHygiene(
 				continue
 			}
 			prodFiles = append(prodFiles, p.Path)
-			domSet[graph.InferDomain(p.Path)] = true
+			domSet[evalGraph.FileDomain(p.Path)] = true
 		}
 		if len(domSet) >= domLimit && len(prodFiles) >= 3 {
 			comps := countUndirectedComponents(evalGraph, prodFiles)

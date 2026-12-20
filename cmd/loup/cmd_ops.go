@@ -337,7 +337,8 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	files, g, _ := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	// Strictly zero-write Day-0 read-only audit (never creates or mutates .git/loup/)
+	files, g, _ := indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: true})
 	items := setup.RunDoctor(repo.TopLevel, cfg, files)
 	// Warn when working-tree loup.toml diverges from committed HEAD:loup.toml (hooks & CI trust HEAD/BaseRef!).
 	if headRaw, hErr := repo.ShowFile(ctx, "HEAD", config.DefaultFileName); hErr == nil && len(headRaw) > 0 {

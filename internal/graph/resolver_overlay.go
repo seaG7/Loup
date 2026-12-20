@@ -65,11 +65,16 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 		return nil
 	}
 	g := &Graph{
-		SchemaVersion: hb.base.SchemaVersion,
-		ModulePath:    hb.base.ModulePath,
-		Nodes:         slices.Clone(hb.base.Nodes),
-		byCanonical:   make(map[string]uint32, len(hb.base.byCanonical)+len(overrides)*2),
-		byFile:        make(map[string]uint32, len(hb.base.byFile)+len(overrides)*2),
+		SchemaVersion:     hb.base.SchemaVersion,
+		ModulePath:        hb.base.ModulePath,
+		Nodes:             slices.Clone(hb.base.Nodes),
+		byCanonical:       make(map[string]uint32, len(hb.base.byCanonical)+len(overrides)*2),
+		byFile:            make(map[string]uint32, len(hb.base.byFile)+len(overrides)*2),
+		domRes:            hb.base.domRes,
+		isNamespaceFanout: make(map[uint32]bool, len(hb.base.isNamespaceFanout)),
+	}
+	for k, v := range hb.base.isNamespaceFanout {
+		g.isNamespaceFanout[k] = v
 	}
 	for k, v := range hb.base.byCanonical {
 		g.byCanonical[k] = v
@@ -81,12 +86,16 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 		if id, ok := g.byFile[fp]; ok {
 			return id
 		}
+		dom := InferDomain(fp)
+		if g.domRes != nil {
+			dom, _ = g.domRes.resolve(fp)
+		}
 		id := g.addNode(model.Node{
 			CanonicalID: "file:" + fp,
 			Kind:        model.NodeFile,
 			Name:        path.Base(fp),
 			File:        fp,
-			Domain:      InferDomain(fp),
+			Domain:      dom,
 		})
 		g.byFile[fp] = id
 		return id

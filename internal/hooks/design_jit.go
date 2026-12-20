@@ -103,6 +103,15 @@ func designCapsuleMarkerPath(cacheDir, sessionKey, headSHA string) string {
 
 // LoadHeadDesignProfile loads or discovers the HEAD-trusted DesignProfile (reusable by cmd/loup & hooks).
 func LoadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, treePaths []string) model.DesignProfile {
+	return loadHeadDesignProfile(ctx, repo, cfg, treePaths, false)
+}
+
+// LoadHeadDesignProfileReadOnly loads or discovers the HEAD-trusted DesignProfile with ZERO disk writes.
+func LoadHeadDesignProfileReadOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, treePaths []string) model.DesignProfile {
+	return loadHeadDesignProfile(ctx, repo, cfg, treePaths, true)
+}
+
+func loadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, treePaths []string, readOnly bool) model.DesignProfile {
 	if repo == nil {
 		return model.DesignProfile{}
 	}
@@ -138,7 +147,9 @@ func LoadHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		}
 	}
 	prof := design.Discover(blobs, treePaths, cfg.Verify.DesignSystemPath)
-	design.SaveCachedProfile(repo.CacheDir(), headSHA, prof)
+	if !readOnly {
+		design.SaveCachedProfile(repo.CacheDir(), headSHA, prof)
+	}
 	return prof
 }
 

@@ -54,6 +54,9 @@ func DetectProfile(repoRoot string, files []*astcore.FileFacts, cfg config.Confi
 		if f == nil || astcore.IsTestFile(f.Path) || astcore.IsTestHelperFile(f.Path) {
 			continue
 		}
+		if role := config.ClassifyFileRole(f.Path); role == config.RoleVendored || role == config.RoleGenerated || role == config.RoleAsset {
+			continue
+		}
 		srcCount++
 		domains[graph.InferDomain(f.Path)] = true
 	}
@@ -121,6 +124,9 @@ func DetectProfileAtRef(ctx context.Context, repo *gitrepo.Repo, baseRef, repoRo
 	domains := make(map[string]bool)
 	for _, f := range files {
 		if f == nil || astcore.IsTestFile(f.Path) || astcore.IsTestHelperFile(f.Path) {
+			continue
+		}
+		if role := config.ClassifyFileRole(f.Path); role == config.RoleVendored || role == config.RoleGenerated || role == config.RoleAsset {
 			continue
 		}
 		srcCount++

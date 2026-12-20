@@ -35,11 +35,14 @@ type Graph struct {
 	byFile      map[string]uint32
 
 	// Two-tier symbol resolution metadata (populated by buildSymbolEdges in Layer 3)
-	symCallers map[string][]SymbolCaller
-	symFileOut map[uint32]map[uint32]float64
-	symFileIn  map[uint32][]uint32
+	symCallers        map[string][]SymbolCaller
+	symFileOut        map[uint32]map[uint32]float64
+	symFileIn         map[uint32][]uint32
+	symTestFileIn     map[uint32][]uint32 // test-file symbol callers (for FindPairedTests, isolated from prod centrality!)
+	isNamespaceFanout map[uint32]bool     // true when file received multi-file namespace directory EdgeImports
 
 	resolver       *depResolver
+	domRes         *domainResolver
 	centOnce       sync.Once
 	cachedCent     map[string]float64
 	clustersOnce   sync.Once
@@ -71,10 +74,10 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 		return cmp.Compare(a.Path, b.Path)
 	})
 
-	// Adaptive monorepo domain descent: if a single domain exceeds >35 prod files and has
-	// meaningful subdirectories (>=3 prod files after stripping noise segments src/lib/app/features/modules),
-	// descend one level so huge monorepo apps split cleanly (e.g. apps/web/src/features/billing -> apps/web/billing).
-	domByPath := computeAdaptiveDomains(sorted)
+	// Adaptive monorepo + Unity .asmdef + PrimaryRoot domain resolution
+	domRes := newDomainResolver(repoRoot)
+	g.domRes = domRes
+	domByPath := computeAdaptiveDomains(sorted, domRes)
 
 	for _, f := range sorted {
 		if f == nil {
@@ -175,6 +178,7 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 
 	resolver := newDepResolver(repoRoot, sorted, g.byFile)
 	g.resolver = resolver
+	g.isNamespaceFanout = make(map[uint32]bool)
 	for _, f := range sorted {
 		if f == nil {
 			continue
@@ -189,8 +193,12 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 				edgeKind = model.EdgeTypeImports // Included in blast radius/impact/domain edges, excluded from runtime cycles!
 			}
 			targets, conf := resolver.resolve(f.Path, f.Lang, imp.Target)
+			isMultiTarget := len(targets) > 1
 			for _, toID := range targets {
 				addUniqueEdge(fromID, toID, edgeKind, conf)
+				if isMultiTarget {
+					g.isNamespaceFanout[toID] = true
+				}
 			}
 		}
 	}
@@ -434,29 +442,47 @@ func (g *Graph) DomainEdges() (domains []string, edges map[[2]string]int) {
 		}
 	}
 	// Count unique (fromFile, toDomain) pairs so importing a 50-file Go package counts as 1 edge per importer!
+	// For non-Go namespace-import languages (C#/Java/Kotlin/Scala) with resolved symbol refs, prefer
+	// symbol-backed edges (`symFileOut`) so a broad namespace import does not connect unrelated domains.
 	type fileToDom struct {
 		fromFile uint32
 		toDom    string
 	}
 	seenFileToDom := make(map[fileToDom]struct{})
-	for _, e := range g.Edges {
-		if !isImportEdgeKind(e.Kind) {
-			continue
+	addDomEdge := func(fromID, toID uint32) {
+		if astcore.IsTestFile(g.Nodes[fromID].File) || astcore.IsTestFile(g.Nodes[toID].File) {
+			return
 		}
-		if astcore.IsTestFile(g.Nodes[e.From].File) || astcore.IsTestFile(g.Nodes[e.To].File) {
-			continue
-		}
-		fromD := g.Nodes[e.From].Domain
-		toD := g.Nodes[e.To].Domain
+		fromD := g.Nodes[fromID].Domain
+		toD := g.Nodes[toID].Domain
 		if fromD == "" || toD == "" || fromD == toD {
-			continue
+			return
 		}
-		fk := fileToDom{fromFile: e.From, toDom: toD}
+		fk := fileToDom{fromFile: fromID, toDom: toD}
 		if _, dup := seenFileToDom[fk]; dup {
-			continue
+			return
 		}
 		seenFileToDom[fk] = struct{}{}
 		edges[[2]string{fromD, toD}]++
+	}
+	useSymOut := make(map[uint32]bool)
+	for fromID, targets := range g.symFileOut {
+		if len(targets) == 0 || int(fromID) >= len(g.Nodes) {
+			continue
+		}
+		fp := g.Nodes[fromID].File
+		if isNamespaceDirImportFile(fp) && !strings.HasSuffix(strings.ToLower(fp), ".go") {
+			useSymOut[fromID] = true
+			for toID := range targets {
+				addDomEdge(fromID, toID)
+			}
+		}
+	}
+	for _, e := range g.Edges {
+		if !isImportEdgeKind(e.Kind) || useSymOut[e.From] {
+			continue
+		}
+		addDomEdge(e.From, e.To)
 	}
 	for d := range domSet {
 		domains = append(domains, d)

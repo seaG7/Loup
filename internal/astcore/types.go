@@ -233,6 +233,16 @@ func IsTestFile(path string) bool {
 	if idx := strings.LastIndexByte(slash, '/'); idx >= 0 {
 		baseOrig = slash[idx+1:]
 	}
+	// Reject non-source engine/IDE/doc/binary files even when placed inside a `/Tests/` directory
+	// (e.g. Unity `*.cs.meta`, `*.asmdef`, `*.prefab`, `*.unity`, `*.asset`, `README.md`),
+	// while preserving JSON/YAML/XML test fixtures for downstream mechanical-LOC & secret exemptions.
+	switch strings.ToLower(filepath.Ext(baseOrig)) {
+	case ".meta", ".asmdef", ".asmref", ".asset", ".prefab", ".unity", ".mat", ".anim",
+		".controller", ".overridecontroller", ".shadergraph", ".rendertexture", ".preset",
+		".csproj", ".sln", ".md", ".mdx", ".txt", ".rst",
+		".png", ".jpg", ".jpeg", ".gif", ".webp", ".vox", ".fbx", ".ogg", ".wav", ".mp3":
+		return false
+	}
 	// Case-sensitive CamelCase test file suffixes (Java, Kotlin, C#, C++, PHP, Swift, Scala)
 	for _, suf := range []string{
 		"Test.java", "Tests.java", "IT.java",

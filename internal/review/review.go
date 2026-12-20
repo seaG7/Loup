@@ -185,7 +185,7 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 			Kind:        string(ch.Kind),
 			Bucket:      bucket,
 			Reason:      reason,
-			Domain:      graph.InferDomain(ch.Path),
+			Domain:      g.FileDomain(ch.Path),
 			Owners:      owners,
 			Walkthrough: buildSymbolWalkthrough(ch.Path, bf, hf, g),
 		})
@@ -240,7 +240,7 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 	}
 	if len(changedPaths) > 0 {
 		if len(opts.KBNotes) > 0 {
-			pkt.ApplicableKBNotes = matchReviewKBNotes(opts.KBNotes, changedPaths)
+			pkt.ApplicableKBNotes = matchReviewKBNotes(opts.KBNotes, changedPaths, g)
 		}
 		if g != nil || len(opts.WorkingFiles) > 0 {
 			pkt.AffectedTests = graph.FindPairedTests(g, opts.RepoFiles, opts.WorkingFiles, changedPaths)
@@ -315,7 +315,7 @@ func computeHumanReviewTriage(pkt *Packet) (string, []string) {
 	return "routine", nil
 }
 
-func matchReviewKBNotes(notes []model.KBNote, changedPaths []string) []KBNoteRef {
+func matchReviewKBNotes(notes []model.KBNote, changedPaths []string, g *graph.Graph) []KBNoteRef {
 	var out []KBNoteRef
 	for _, n := range notes {
 		if n.Status != "active" || n.ParseError != "" {
@@ -323,7 +323,7 @@ func matchReviewKBNotes(notes []model.KBNote, changedPaths []string) []KBNoteRef
 		}
 		matched := false
 		for _, ch := range changedPaths {
-			dom := graph.InferDomain(ch)
+			dom := g.FileDomain(ch)
 			for _, pat := range n.AppliesPaths {
 				p := strings.Trim(pat, "/")
 				if p != "" && (graph.MatchGlobPath(p, ch) || ch == p || strings.HasPrefix(ch, p+"/") || dom == p) {
@@ -394,7 +394,7 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 
 	callers := 0
 	if g != nil {
-		callers = len(g.BlastRadius([]string{ch.Path}, 1))
+		callers = len(g.SymbolBlastRadius([]string{ch.Path}, 1))
 	}
 
 	// Key by Kind:Name to prevent method-name collisions within a file.

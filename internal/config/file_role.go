@@ -1,0 +1,94 @@
+package config
+
+import (
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+// FileRole classifies a repository-relative path into one of 4 orthogonal lifecycle roles
+// so Loup never wastes indexing/verification/profiling effort on third-party code or engine assets.
+type FileRole uint8
+
+const (
+	RoleFirstParty FileRole = iota // Human/AI-authored repository source, scripts, tests, docs
+	RoleVendored                   // Checked-in third-party dependencies (vendor/, third_party/, Pods/, etc.)
+	RoleGenerated                  // Compiler/codegen output (*.pb.go, *.generated.cs, *.g.dart, *.min.js)
+	RoleAsset                      // Binary/serialized engine assets, IDE project files, lockfiles
+)
+
+// ClassifyFileRole returns the universal lifecycle role of relPath independent of repo archetype.
+// Note: Unity's `Packages/**` and `Assets/Plugins/**` are handled via unit-scoped `DefaultVendoredGlobs`
+// (never case-insensitively matching lowercase JS/TS monorepo `packages/`!).
+func ClassifyFileRole(relPath string) FileRole {
+	p := strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(relPath)), `\`, "/")
+	p = strings.TrimPrefix(p, "./")
+	if p == "" {
+		return RoleFirstParty
+	}
+	if IsEngineOrIDEAssetPath(p) {
+		return RoleAsset
+	}
+	low := strings.ToLower(p)
+	base := path.Base(low)
+
+	// 1. Universal lockfiles & binary media assets
+	switch base {
+	case "go.sum", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+		"bun.lock", "bun.lockb", "cargo.lock", "uv.lock", "poetry.lock",
+		"gemfile.lock", "composer.lock", "packages.lock.json", "packages-lock.json",
+		"gradle.lockfile", "mix.lock", "rebar.lock", "podfile.lock", "flake.lock":
+		return RoleAsset
+	}
+	switch strings.ToLower(path.Ext(base)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tga", ".psd", ".exr", ".hdr",
+		".fbx", ".obj", ".blend", ".blend1", ".dae", ".glb", ".gltf", ".vox",
+		".wav", ".ogg", ".mp3", ".flac", ".aiff", ".mp4", ".webm", ".mov",
+		".ttf", ".otf", ".woff", ".woff2", ".pdf", ".zip", ".tar", ".gz", ".7z",
+		".dll", ".so", ".dylib", ".exe", ".a", ".lib", ".pdb", ".bytes":
+		return RoleAsset
+	}
+
+	// Loup's own auto-generated OpenCode hook bridge & third-party browser SDK bundles
+	if low == ".opencode/plugins/loup-hook.js" || strings.HasSuffix(low, "/.opencode/plugins/loup-hook.js") {
+		return RoleGenerated
+	}
+	if base == "telegram-web-app.js" {
+		return RoleVendored
+	}
+
+	// 2. Universal third-party/vendored directory segments (strictly safe across Go, C/C++, iOS, JS, Python, Rust)
+	padded := "/" + low
+	for _, seg := range []string{
+		"/vendor/", "/third_party/", "/third-party/", "/3rdparty/", "/3rd_party/",
+		"/external/", "/extern/", "/pods/", "/carthage/", "/node_modules/", "/bower_components/",
+		"/assets/plugins/", "/assets/textmesh pro/",
+	} {
+		if strings.Contains(padded, seg) {
+			return RoleVendored
+		}
+	}
+
+	// 3. Universal generated code suffixes
+	for _, suf := range []string{
+		".pb.go", "_grpc.pb.go", ".sql.go", "_gen.go", ".gen.go",
+		".generated.ts", ".generated.js", ".generated.go", ".generated.cs",
+		".g.cs", ".designer.cs", ".g.dart", ".freezed.dart",
+		".snap", ".min.js", ".min.mjs", ".min.css", ".bundle.js", ".map",
+	} {
+		if strings.HasSuffix(base, suf) {
+			return RoleGenerated
+		}
+	}
+	return RoleFirstParty
+}
+
+// IsVendoredPath reports whether relPath is third-party/vendored code.
+func IsVendoredPath(relPath string) bool {
+	return ClassifyFileRole(relPath) == RoleVendored
+}
+
+// IsGeneratedPath reports whether relPath is auto-generated source code.
+func IsGeneratedPath(relPath string) bool {
+	return ClassifyFileRole(relPath) == RoleGenerated
+}

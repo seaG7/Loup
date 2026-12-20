@@ -45,7 +45,7 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 	}
 	for _, wf := range workingFiles {
 		w := strings.ReplaceAll(filepath.ToSlash(wf), `\`, "/")
-		if astcore.IsTestFile(w) {
+		if astcore.IsTestFile(w) && isRunnableTestCodeFile(w) {
 			allTestFiles[w] = struct{}{}
 		}
 	}
@@ -67,17 +67,19 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		if stem != "" {
 			targetStems[strings.ToLower(stem)] = true
 		}
-		// 1. Direct test importers in CSR graph: for Go files, prefer symbol-resolved callers over raw
-		// package-wide EdgeImports so importing a package does not drag every unrelated consumer test into `go test ./...`!
+		// 1. Direct test importers in CSR graph: for namespace-import languages (Go, C#, Java, Kotlin, Scala),
+		// use exact SymbolTestDependents + SymbolBlastRadius so importing a shared namespace does not drag
+		// unrelated consumer tests into `loup test` / `loup review`!
 		if g != nil {
 			var deps []string
-			if strings.HasSuffix(strings.ToLower(tp), ".go") {
-				deps = g.SymbolBlastRadius([]string{tp}, 1)
+			if isNamespaceDirImportFile(tp) {
+				deps = append(deps, g.SymbolTestDependents(tp)...)
+				deps = append(deps, g.SymbolBlastRadius([]string{tp}, 1)...)
 			} else {
 				deps = g.DirectDependents(tp)
 			}
 			for _, dep := range deps {
-				if astcore.IsTestFile(dep) {
+				if astcore.IsTestFile(dep) && isRunnableTestCodeFile(dep) {
 					testScore[dep] += 5
 				}
 			}
@@ -204,6 +206,8 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 	var rubySpecTests, rubyMinitests, phpTests, cppTests, swiftTestClasses, dartTests, elixirTests, zigTests []string
 	hasRust := false
 
+	topo := config.DiscoverWorkspace(repoRoot)
+	var dotnetTestFiles []string
 	for _, tf := range testFiles {
 		tf = strings.ReplaceAll(filepath.ToSlash(tf), `\`, "/")
 		if strings.ContainsAny(tf, "\x00\r\n") || astcore.IsTestHelperFile(tf) {
@@ -245,9 +249,14 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 				jvmTestClasses = append(jvmTestClasses, cls)
 			}
 		case strings.HasSuffix(l, ".cs"):
+			// Skip dotnet test ONLY for C# tests belonging to a Unity unit (supports mixed .NET + Unity monorepos!)
+			if u, ok := topo.UnitForPath(tf); ok && u.Kind == config.ArchetypeUnity {
+				continue
+			}
 			cls := strings.TrimSuffix(path.Base(tf), path.Ext(tf))
 			if cls != "" && !slices.Contains(dotnetTestClasses, cls) {
 				dotnetTestClasses = append(dotnetTestClasses, cls)
+				dotnetTestFiles = append(dotnetTestFiles, tf)
 			}
 		case strings.HasSuffix(l, "_spec.rb"):
 			rubySpecTests = append(rubySpecTests, tf)
@@ -414,7 +423,8 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		slices.Sort(jvmTestClasses)
 		cmds = append(cmds, inferJVMTestCommandSpec(repoRoot, jvmTestClasses))
 	}
-	if len(dotnetTestClasses) > 0 && config.DetectArchetype(repoRoot).Kind != config.ArchetypeUnity {
+	if len(dotnetTestClasses) > 0 && topo.Kind != config.ArchetypeUnity {
+		_ = dotnetTestFiles
 		slices.Sort(dotnetTestClasses)
 		args := []string{"test"}
 		if len(dotnetTestClasses) <= 6 {
@@ -711,4 +721,12 @@ func readCargoPackageName(cargoPath string) string {
 func fileExistsSimple(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir()
+}
+
+func isRunnableTestCodeFile(relPath string) bool {
+	switch strings.ToLower(path.Ext(relPath)) {
+	case ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".txt", ".md", ".snap":
+		return false
+	}
+	return true
 }

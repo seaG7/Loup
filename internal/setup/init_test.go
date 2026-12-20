@@ -114,6 +114,17 @@ func TestDoctorTSConfigStrictNoFPOnCommentOrFalse(t *testing.T) {
 			t.Fatalf("expected ts_strict PASS on tsconfig with @/* and src/**/*, got %+v", it)
 		}
 	}
+
+	// Turborepo/Nx monorepo pattern: root tsconfig.json extends ./tsconfig.base.json where strict: true lives!
+	monoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(monoDir, "tsconfig.json"), []byte(`{"extends": "./tsconfig.base.json", "files": []}`), 0o644)
+	_ = os.WriteFile(filepath.Join(monoDir, "tsconfig.base.json"), []byte(`{"compilerOptions": {"strict": true}}`), 0o644)
+	items3 := RunDoctor(monoDir, defaultCfgForTest(), nil)
+	for _, it := range items3 {
+		if it.Check == "ts_strict" && it.Status != "PASS" {
+			t.Fatalf("expected ts_strict PASS via extends ./tsconfig.base.json, got %+v", it)
+		}
+	}
 }
 
 func defaultCfgForTest() config.Config {
