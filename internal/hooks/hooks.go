@@ -205,7 +205,7 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 			if policyRel == "" {
 				policyRel = rel
 			}
-		} else if batchCodeRel == "" {
+		} else if !verify.IsPolicyDocCompanion(rel) && batchCodeRel == "" {
 			batchCodeRel = rel
 		}
 	}
@@ -241,7 +241,7 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 	// Use DiffWorkingTree (includes untracked code files too, preventing untracked-file bypass!).
 	if changes, err := repo.DiffWorkingTree(ctx, "HEAD"); err == nil {
 		for _, ch := range changes {
-			if !verify.IsPolicyFile(ch.Path) {
+			if !verify.IsPolicyFile(ch.Path) && !verify.IsPolicyDocCompanion(ch.Path) {
 				return ch.Path, true
 			}
 		}
@@ -249,7 +249,7 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 	}
 	if dirty, err := repo.DirtyPaths(ctx); err == nil {
 		for p := range dirty {
-			if !verify.IsPolicyFile(p) {
+			if !verify.IsPolicyFile(p) && !verify.IsPolicyDocCompanion(p) {
 				return p, true
 			}
 		}

@@ -452,6 +452,19 @@ func IsPolicyFile(p string) bool {
 	return isPolicyFile(p)
 }
 
+// IsPolicyDocCompanion reports whether path is a non-AI-instruction documentation file
+// (e.g. README.md, CONTRIBUTING.md, docs/kb/*.md) allowed alongside a dedicated policy commit.
+// AI instruction/prompt files (CLAUDE.md, AGENTS.md, .cursor/rules/*, etc.) return false.
+func IsPolicyDocCompanion(p string) bool {
+	l := strings.ToLower(filepath.ToSlash(p))
+	if isAIInstructionFile(l) {
+		return false
+	}
+	return strings.HasSuffix(l, ".md") ||
+		strings.HasPrefix(l, ".loup/context/") ||
+		strings.HasPrefix(l, "docs/loup/")
+}
+
 func isPolicyFile(p string) bool {
 	l := strings.ToLower(filepath.ToSlash(p))
 	return l == "loup.toml" ||

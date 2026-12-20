@@ -1,12 +1,15 @@
 package hooks
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 )
 
@@ -127,5 +130,53 @@ func TestParseEventStripsUTF8BOM(t *testing.T) {
 	ev := ParseEvent(bomPayload)
 	if ev.ToolName != "Bash" || ev.ExtractCommand() != "rm -rf /" {
 		t.Fatalf("ParseEvent failed on UTF-8 BOM payload: %+v", ev)
+	}
+}
+
+func TestPreToolUsePolicyEditAllowsPlainMarkdownNotAIInstructions(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, "loup.toml"), []byte("version = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	ctx := context.Background()
+	repo, err := gitrepo.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+
+	// 1. Plain README.md dirty alongside loup.toml edit MUST be allowed (aligned with verify/tamper.go).
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	decDoc := HandlePre(ctx, repo, cfg, Event{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(dir, "loup.toml")}}, nil)
+	if decDoc.Blocked {
+		t.Fatalf("expected plain README.md + loup.toml edit to be allowed, got blocked: %+v", decDoc)
+	}
+
+	// 2. AI instruction file (CLAUDE.md) dirty alongside loup.toml edit MUST STILL block!
+	if err := os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte("# sneaky prompt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	decAI := HandlePre(ctx, repo, cfg, Event{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(dir, "loup.toml")}}, nil)
+	if !decAI.Blocked || !strings.Contains(decAI.Message, "RULE_TAMPERING_IN_CODE_COMMIT") {
+		t.Fatalf("expected CLAUDE.md + loup.toml edit to block, got: %+v", decAI)
 	}
 }
