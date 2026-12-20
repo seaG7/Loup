@@ -194,45 +194,7 @@ func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.
 	var members []string
 
 	if lang == astcore.LangPython {
-		// Indentation-based Python extraction: emit only class-body attribute annotations/assignments,
-		// skipping docstrings and `def ...:` bodies (methods are already rendered via methodsByParent!).
-		bodyIndent := -1
-		inDoc := false
-		docDelim := ""
-		for ln := int(s.StartLine); ln < end; ln++ {
-			raw := lines[ln]
-			t := strings.TrimSpace(raw)
-			if t == "" || strings.HasPrefix(t, "#") {
-				continue
-			}
-			indent := countLeadingIndent(raw)
-			if bodyIndent < 0 {
-				bodyIndent = indent
-			}
-			if inDoc {
-				if strings.Contains(t, docDelim) {
-					inDoc = false
-				}
-				continue
-			}
-			if indent == bodyIndent {
-				if strings.HasPrefix(t, `"""`) || strings.HasPrefix(t, `'''`) {
-					d := t[:3]
-					if strings.Count(t, d) < 2 {
-						inDoc = true
-						docDelim = d
-					}
-					continue
-				}
-				if strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "async def ") || strings.HasPrefix(t, "@") || strings.HasPrefix(t, "class ") {
-					continue
-				}
-				if len(t) > 96 {
-					t = truncateUTF8Doc(t, 93) + "..."
-				}
-				members = append(members, t)
-			}
-		}
+		members = extractPythonClassMembers(lines, s, end)
 	} else {
 		// Brace-based languages (Go/TS/Rust/Java/C#): advance to the opening `{` (handles multi-line headers/where clauses!)
 		// and strip inline strings/comments before counting brace depth so struct tags never corrupt depth.
@@ -301,6 +263,67 @@ func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.
 			*memberBudget -= len(tail)
 		}
 	}
+}
+
+func pyBracketDelta(s string) int {
+	return strings.Count(s, "(") + strings.Count(s, "[") + strings.Count(s, "{") -
+		(strings.Count(s, ")") + strings.Count(s, "]") + strings.Count(s, "}"))
+}
+
+// extractPythonClassMembers emits real Python class attributes while skipping multi-line
+// class inheritance lists, docstrings, decorators, and multi-line `def`/`Field(...)` continuations.
+func extractPythonClassMembers(lines []string, s astcore.SymbolDecl, end int) []string {
+	startLn := int(s.StartLine)
+	hdrParen := pyBracketDelta(lines[s.StartLine-1])
+	for startLn < end && hdrParen > 0 {
+		hdrParen += pyBracketDelta(lines[startLn])
+		startLn++
+	}
+	var members []string
+	bodyIndent := -1
+	inDoc, docDelim := false, ""
+	parenDepth := 0
+	for ln := startLn; ln < end; ln++ {
+		raw := lines[ln]
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if inDoc {
+			if strings.Contains(t, docDelim) {
+				inDoc = false
+			}
+			continue
+		}
+		if parenDepth > 0 {
+			parenDepth = max(0, parenDepth+pyBracketDelta(t))
+			continue
+		}
+		indent := countLeadingIndent(raw)
+		if bodyIndent < 0 {
+			bodyIndent = indent
+		}
+		if indent != bodyIndent {
+			continue
+		}
+		if strings.HasPrefix(t, `"""`) || strings.HasPrefix(t, `'''`) {
+			if d := t[:3]; strings.Count(t, d) < 2 {
+				inDoc, docDelim = true, d
+			}
+			continue
+		}
+		parenDepth = max(0, pyBracketDelta(t))
+		if strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "async def ") ||
+			strings.HasPrefix(t, "@") || strings.HasPrefix(t, "class ") ||
+			strings.HasPrefix(t, ")") || strings.HasPrefix(t, "]") || strings.HasPrefix(t, "}") {
+			continue
+		}
+		if len(t) > 96 {
+			t = truncateUTF8Doc(t, 93) + "..."
+		}
+		members = append(members, t)
+	}
+	return members
 }
 
 func countLeadingIndent(s string) int {
