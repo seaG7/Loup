@@ -94,8 +94,11 @@ func TestV2MCPServerNDJSONProtocol(t *testing.T) {
 	if err := json.Unmarshal([]byte(byID[3]), &listResp); err != nil {
 		t.Fatalf("parse tools/list resp: %v", err)
 	}
-	if listResp.ID != 3 || len(listResp.Result.Tools) != 6 {
-		t.Fatalf("expected 6 tools in tools/list, got: %s", byID[3])
+	if listResp.ID != 3 || len(listResp.Result.Tools) != 3 {
+		t.Fatalf("expected 3 compact tools in tools/list, got: %s", byID[3])
+	}
+	if len(byID[3]) > 1200 {
+		t.Fatalf("MCP tools/list schema exceeded 1200 bytes (~300 tok): %d bytes", len(byID[3]))
 	}
 
 	if !strings.Contains(byID[4], "VerifyToken") {

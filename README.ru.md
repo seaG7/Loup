@@ -83,7 +83,7 @@ loup init
 # Опциональный локальный git pre-commit гейт (`loup check --mode fast --staged`)
 loup hook git-install
 
-# Либо командная настройка в репозитории (loup.toml + CI workflow + условный скилл + опциональный 6-tool Micro-MCP)
+# Либо командная настройка в репозитории (loup.toml + CI workflow + условный скилл + опциональный 3-tool Micro-MCP)
 loup init --team --skill --mcp
 ```
 
@@ -201,7 +201,7 @@ flowchart TD
 | `loup check [range] [--staged\|--uncommitted] [--ingest <fmt>:<path>] [--adapters] [--fix] [--review] [--ci] [--mutate] [--worktrees] [--format text\|agent\|json\|sarif\|gitlab-codequality\|github-review]` | Детерминированная верификация (анти-чит тестов, защита политик и конфигов по `BaseRef`, Anti-AI-Slop и дрейф дизайн-токенов, импорт и baseline внешних сканеров, `$0` inline-ревью в GitHub, мутации диффа в изолированном worktree). |
 | `loup wrap [discover \| recall <id>] [--budget N] [--sarif\|--junit\|--go-test-json\|--stdin\|-] -- <cmd> [args...]` | Запуск тестов/сборок или read-only потоков `git`/`gh`/`docker`/`kubectl` со сжатием на 60–90%, локальным zstd-архивом (`recall`), Strike-3 Pivot Brief и точным кодом возврата. |
 | `loup remember "<text>" --for <path\|glob\|domain> [--kind invariant\|pitfall\|term\|decision\|convention] [--anchor <path#Sym>] \| --reverify <id> \| --supersede <id> \| --forget <id> \| --list \| --prune` | Безопасная при слиянии проектная память и глоссарий с AST-якорями в `.loup/memory.jsonl` и автоматическим детектом `[STALE]` при изменении сигнатур в `ctx`, `mcp` и `check`. |
-| `loup mcp [--allow-memory-write] [--allow-autofix]` | Опциональный 6-tool NDJSON stdio Micro-MCP сервер (`loup_context`, `loup_symbol`, `loup_search`, `loup_impact`, `loup_verify`, `loup_memory`) без фонового демона и с предупреждениями о конфликтах worktree. |
+| `loup mcp [--allow-autofix]` | Опциональный 3-tool NDJSON stdio Micro-MCP сервер (`loup_impact`, `loup_context`, `loup_verify`, < 300 токенов схемы) без фонового демона и с предупреждениями о конфликтах worktree. |
 | `loup ci [range] [--base ref] [--stage ...] [--mode ...] [--annotations] [--summary-out path] [--sarif-out path] [--fix-packet-out path] [--receipt-out path] [--docs-out dir]` | Однопроходный CI-гейт: аннотации, пакет ревью PR, SARIF, Agent Fix Packet, криптографическая квитанция верификации и опциональные артефакты документации. |
 | `loup baseline <capture [--base ref] [--repo] [--repo-kb] \| tighten>` | Фиксация существующих замечаний (или legacy KB/boundary правил через `--repo`) в `.loup/baseline.json` (только в сторону ужесточения) и очистка решенных записей. |
 | `loup changed [--tests] [--base ref] [--format text\|json\|github-outputs\|github-matrix]` | Выбор затронутых тестовых файлов и команд по текущему диффу для ускорения CI и локальных проверок. |

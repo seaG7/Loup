@@ -101,7 +101,7 @@ func InstallMCPConfig(repoRoot string, dryRun bool) (string, error) {
 	return mcpConfigRelPath, nil
 }
 
-// InstallMCPConfigs merges Loup's read-only 6-tool MCP server across ALL detected agent configs:
+// InstallMCPConfigs merges Loup's read-only 3-tool MCP server across ALL detected agent configs:
 // Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), OpenCode (`opencode.json`),
 // and Codex CLI (`.codex/config.toml`, edited surgically without touching user comments!).
 // Never pollutes Cursor/OpenCode/Codex-only repos with an unneeded `.mcp.json`!
@@ -377,7 +377,7 @@ Keep using native file read and grep for routine lookups. Reach for Loup when yo
 
 - **Before breaking or refactoring exported APIs:** call ` + "`loup_impact`" + ` (or ` + "`loup ctx --impact <file[#Symbol]>`" + `) to list all callers; use ` + "`loup_context`" + ` (` + "`diff: true`" + `) when resuming a branch.
 ` + testLine + `- **Commit integrity:** runs automatically on stop when hooks are active; call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) manually only for mid-task PR checks or ` + "`--fix`" + `.
-- **Domain terms & invariants:** search via ` + "`loup_memory`" + ` or record scoped terms/invariants with ` + "`loup remember \"<rule>\" --kind term|invariant --for <path> --anchor <path#Symbol>`" + `.
+- **Domain terms & invariants:** record scoped terms/invariants with ` + "`loup remember \"<rule>\" --kind term|invariant --for <path> --anchor <path#Symbol>`" + `.
 `
 	}
 	return `---

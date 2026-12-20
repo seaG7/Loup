@@ -10,6 +10,39 @@ builds:
       - CGO_ENABLED=0
     tags:
       - gotreesitter_no_copyleft
+      - grammar_subset
+      - grammar_subset_go
+      - grammar_subset_python
+      - grammar_subset_typescript
+      - grammar_subset_tsx
+      - grammar_subset_javascript
+      - grammar_subset_c_sharp
+      - grammar_subset_rust
+      - grammar_subset_java
+      - grammar_subset_kotlin
+      - grammar_subset_c
+      - grammar_subset_cpp
+      - grammar_subset_sql
+      - grammar_subset_bash
+      - grammar_subset_json
+      - grammar_subset_yaml
+      - grammar_subset_toml
+      - grammar_subset_css
+      - grammar_subset_scss
+      - grammar_subset_html
+      - grammar_subset_dockerfile
+      - grammar_subset_powershell
+      - grammar_subset_lua
+      - grammar_subset_php
+      - grammar_subset_ruby
+      - grammar_subset_swift
+      - grammar_subset_dart
+      - grammar_subset_hlsl
+      - grammar_subset_glsl
+      - grammar_subset_zig
+      - grammar_subset_elixir
+      - grammar_subset_vue
+      - grammar_subset_svelte
     flags:
       - -trimpath
     ldflags:

@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -13,41 +11,11 @@ import (
 	"unicode"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 )
-
-func runMCPSearch(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
-	var args struct {
-		Query        string `json:"query"`
-		ASTPattern   string `json:"ast_pattern"`
-		Lang         string `json:"lang"`
-		IncludeTests bool   `json:"include_tests"`
-		Limit        int    `json:"limit"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return "", fmt.Errorf("invalid loup_search arguments")
-	}
-	if strings.TrimSpace(args.Query) == "" && strings.TrimSpace(args.ASTPattern) == "" {
-		return "", fmt.Errorf("query or ast_pattern is required")
-	}
-	snap, err := cache.getSnapshot(ctx)
-	if err != nil {
-		return "", err
-	}
-	limit := min(max(cmp.Or(args.Limit, 10), 1), 25)
-	if strings.TrimSpace(args.ASTPattern) != "" {
-		return runStructuralASTSearch(snap.repoRoot, args.ASTPattern, args.Lang, limit, snap.files), nil
-	}
-	var extraRankings [][]string
-	if emb := docindex.RankByLocalEmbeddings(ctx, snap.cfg, snap.repo.CacheDir(), snap.searchIdx, snap.files, args.Query, limit); len(emb) > 0 {
-		extraRankings = append(extraRankings, emb)
-	}
-	return formatUnifiedSearchOutput(snap.repoRoot, args.Query, limit, args.IncludeTests, extraRankings, snap.searchIdx, snap.docSearchIdx, snap.filesByPath, snap.notes, snap.sections), nil
-}
 
 func formatUnifiedSearchOutput(
 	repoRoot, query string,
@@ -80,7 +48,7 @@ func formatUnifiedSearchOutput(
 				if line > 0 && snippet != "" {
 					fmt.Fprintf(&b, "- %s:%d (%d LOC, score=%.4f) | %s\n", h.Path, line, loc, h.Score, snippet)
 				} else {
-					fmt.Fprintf(&b, "- %s (%d LOC, score=%.4f) -> use loup_context or loup_symbol(read)\n", h.Path, loc, h.Score)
+					fmt.Fprintf(&b, "- %s (%d LOC, score=%.4f) -> run `loup ctx %s`\n", h.Path, loc, h.Score, h.Path)
 				}
 			}
 		}
@@ -266,153 +234,4 @@ func rawMatchesAllLiterals(raw []byte, literals [][]byte) bool {
 		}
 	}
 	return true
-}
-
-var _ config.Config
-
-func runMCPMemory(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessionCache) (string, error) {
-	var args struct {
-		Action     string   `json:"action"`
-		Query      string   `json:"query"`
-		ID         string   `json:"id"`
-		Scope      string   `json:"scope"`
-		Kind       string   `json:"kind"`
-		Text       string   `json:"text"`
-		Supersedes string   `json:"supersedes"`
-		Anchors    []string `json:"anchors"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return "", fmt.Errorf("invalid loup_memory arguments")
-	}
-	snap, err := cache.getSnapshot(ctx)
-	if err != nil {
-		return "", err
-	}
-	switch strings.ToLower(strings.TrimSpace(args.Action)) {
-	case "search":
-		q := strings.TrimSpace(args.Query)
-		var hits []model.MemoryRecord
-		if q != "" && snap.searchIdx != nil {
-			hits = snap.searchIdx.SearchMemories(q, 10)
-		} else {
-			hits = docindex.SortMemoriesBySpecificity(snap.memRecords)
-		}
-		if len(hits) == 0 {
-			savedNotes := readBoundedSessionHandoff(snap.repo.CacheDir(), snap.repo.CurrentBranch(ctx), 5)
-			if len(savedNotes) == 0 {
-				return "(no matching memory records)", nil
-			}
-			var sb strings.Builder
-			sb.WriteString("[Session Handoff Notes]\n")
-			for _, sn := range savedNotes {
-				fmt.Fprintf(&sb, "- [handoff] %s\n", sn)
-			}
-			return sb.String(), nil
-		}
-		filesByPath := make(map[string]*astcore.FileFacts, len(snap.files))
-		for _, ff := range snap.files {
-			if ff != nil {
-				filesByPath[filepath.ToSlash(ff.Path)] = ff
-			}
-		}
-		var b strings.Builder
-		for _, m := range hits[:min(12, len(hits))] {
-			staleTag := ""
-			if stale, _ := docindex.MemoryAnchorDriftStatus(m, filesByPath); stale {
-				staleTag = " [STALE: anchored symbol changed]"
-			}
-			fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)
-		}
-		if savedNotes := readBoundedSessionHandoff(snap.repo.CacheDir(), snap.repo.CurrentBranch(ctx), 3); len(savedNotes) > 0 {
-			b.WriteString("[Session Handoff Notes]\n")
-			for _, sn := range savedNotes {
-				fmt.Fprintf(&b, "- [handoff] %s\n", sn)
-			}
-		}
-		return b.String(), nil
-
-	case "handoff":
-		note := docindex.SanitizeMemoryText(args.Text)
-		if note == "" || docindex.HasUnsafePromptRunes([]byte(args.Text)) {
-			return "", fmt.Errorf("safe non-empty text is required for handoff")
-		}
-		if runes := []rune(note); len(runes) > 240 {
-			note = string(runes[:237]) + "..."
-		}
-		if err := appendBoundedSessionHandoff(snap.repo.CacheDir(), snap.repo.CurrentBranch(ctx), note); err != nil {
-			return "", err
-		}
-		return "Saved ephemeral session handoff note.", nil
-
-	case "save":
-		// SECURITY: repo writes via MCP are strictly opt-in (--allow-memory-write)!
-		if !cache.allowMemoryWrite {
-			return "", fmt.Errorf("loup_memory(action:\"save\") is disabled in default read-only MCP mode; restart with `loup mcp --allow-memory-write` or run `loup remember`")
-		}
-		var cleanAnchors []string
-		var anchorHashes map[string]string
-		if len(args.Anchors) > 0 {
-			var aErr error
-			cleanAnchors, aErr = docindex.ValidateMemoryAnchors(args.Anchors)
-			if aErr != nil {
-				return "", aErr
-			}
-			anchorHashes, _ = docindex.ComputeAnchorHashes(cleanAnchors, snap.files)
-		}
-		saved, dup, aErr := docindex.AppendMemoryRecord(snap.repoRoot, model.MemoryRecord{
-			Kind:         args.Kind,
-			Scope:        args.Scope,
-			Text:         args.Text,
-			Supersedes:   strings.TrimSpace(args.Supersedes),
-			Anchors:      cleanAnchors,
-			AnchorHashes: anchorHashes,
-		})
-		if aErr != nil {
-			return "", aErr
-		}
-		if dup {
-			return fmt.Sprintf("Memory already recorded (%s for `%s`).", saved.ID, saved.Scope), nil
-		}
-		return fmt.Sprintf("Saved %s %s for `%s` in %s.", saved.Kind, saved.ID, saved.Scope, docindex.MemoryJSONLRelPath), nil
-
-	case "reverify":
-		if !cache.allowMemoryWrite {
-			return "", fmt.Errorf("loup_memory(action:\"reverify\") is disabled in default read-only MCP mode; restart with `loup mcp --allow-memory-write` or run `loup remember --reverify`")
-		}
-		targetID := strings.TrimSpace(args.ID)
-		if targetID == "" {
-			return "", fmt.Errorf("id is required for action=reverify")
-		}
-		raw, _ := os.ReadFile(filepath.Join(snap.repoRoot, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
-		recs := docindex.ParseMemoryJSONL(raw)
-		idx := -1
-		for i, r := range recs {
-			if r.ID == targetID {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			return "", fmt.Errorf("memory record %q not found in %s", targetID, docindex.MemoryJSONLRelPath)
-		}
-		if len(args.Anchors) > 0 {
-			clean, aErr := docindex.ValidateMemoryAnchors(args.Anchors)
-			if aErr != nil {
-				return "", aErr
-			}
-			recs[idx].Anchors = clean
-		}
-		hashes, missing := docindex.ComputeAnchorHashes(recs[idx].Anchors, snap.files)
-		if len(missing) > 0 {
-			return "", fmt.Errorf("anchor(s) not found in live AST: %s", strings.Join(missing, ", "))
-		}
-		recs[idx].AnchorHashes = hashes
-		if wErr := docindex.WriteMemoryJSONL(snap.repoRoot, recs); wErr != nil {
-			return "", wErr
-		}
-		return fmt.Sprintf("Reverified %d AST anchor(s) for record %s.", len(hashes), targetID), nil
-
-	default:
-		return "", fmt.Errorf("unknown action %q (expected search | handoff | save | reverify)", args.Action)
-	}
 }

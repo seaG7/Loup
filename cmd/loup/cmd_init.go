@@ -34,7 +34,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	fullHooks := fs.Bool("full-hooks", false, "Install full 6-event hook profile instead of minimal fast profile (PreToolUse+Stop)")
 	autoWrapFlag := fs.Bool("auto-wrap", false, "Opt-in: enable hooks.auto_wrap for transparent test/build/compact-stream compression")
 	installSkill := fs.Bool("skill", false, "Install concise (<220 tok) conditional Agent Skill (auto-enabled when .claude/.cursor detected)")
-	installMCP := fs.Bool("mcp", false, "Merge read-only 6-tool `loup mcp` server into detected agent MCP configs")
+	installMCP := fs.Bool("mcp", false, "Merge read-only 3-tool `loup mcp` server into detected agent MCP configs")
 	withDocs := fs.Bool("with-docs", false, "Opt-in: generate human-facing living docs (`loup docs update`)")
 	writeAgents := fs.Bool("write-agents", false, "Opt-in: create AGENTS.md pointer file if absent (default: only patch existing AGENTS.md/CLAUDE.md)")
 	noDocs := fs.Bool("no-docs", false, "Deprecated no-op alias (init skips auto-generated docs by default)")

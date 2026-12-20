@@ -122,7 +122,7 @@ Core Workflow (8 Commands):
 Day-0 Zero-Setup Audit & Integrations:
   loup docs audit [--strict] [--migrate [--apply]] [--format text|json]
   loup rule       <test | backtest [--last N] | pack list|install <name>>
-  loup mcp        [--allow-memory-write] [--allow-autofix]         (6-tool NDJSON stdio MCP server)
+  loup mcp        [--allow-autofix]                                (3-tool NDJSON stdio MCP server)
   loup hook       <install|uninstall|git-install|pre|post|stop> [--profile minimal|standard|full]
 
 Run 'loup help --all' for all commands (search, remember, review, changed, docs, kb, baseline, doctor, tune, wt).
@@ -147,7 +147,7 @@ Advanced & Plumbing Commands:
   loup rule     <test | backtest [--last N] | pack list | pack install <name>>
   loup remember "<decision>" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | --reverify <id> | --list [--for <scope>] | --supersede <id> "<text>" | --forget <id> | --prune
   loup doctor   [--format text|json]
-  loup mcp      [--allow-memory-write] [--allow-autofix] (6-tool NDJSON stdio MCP: loup_context, loup_symbol, loup_search, loup_impact, loup_verify, loup_memory)
+  loup mcp      [--allow-autofix] (3-tool NDJSON stdio MCP: loup_impact, loup_context, loup_verify)
   loup hook     <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|opencode|gemini|antigravity|windsurf|grok|all] [--scope local|repo|global] [--profile minimal|standard|full]
   loup kb       <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
   loup review   [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]

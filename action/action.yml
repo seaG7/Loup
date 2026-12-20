@@ -93,8 +93,46 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Setup Go for Loup source build
+    - name: Compute Loup source cache key
+      id: loup-src-key
       if: inputs.version == 'source'
+      shell: bash
+      env:
+        LOUP_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        SRC_DIR="$(cd "${LOUP_ACTION_PATH}/.." && pwd)"
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+          *) echo "Unsupported arch: $ARCH" >&2; exit 3 ;;
+        esac
+        HASH_CMD="sha256sum"
+        if ! command -v sha256sum >/dev/null 2>&1; then
+          HASH_CMD="shasum -a 256"
+        fi
+        SRC_HASH=$(
+          cd "$SRC_DIR"
+          {
+            printf '%s\n' go.mod go.sum
+            [ -f scripts/build-tags.txt ] && printf '%s\n' scripts/build-tags.txt
+            find cmd internal -type f -name '*.go'
+          } | LC_ALL=C sort | xargs $HASH_CMD | $HASH_CMD | awk '{print substr($1,1,16)}'
+        )
+        echo "arch=${ARCH}" >> "$GITHUB_OUTPUT"
+        echo "hash=${SRC_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Loup source binary
+      id: loup-src-cache
+      if: inputs.version == 'source'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.tool_cache }}/loup/source/${{ steps.loup-src-key.outputs.hash }}
+        key: loup-src-bin-${{ runner.os }}-${{ steps.loup-src-key.outputs.arch }}-${{ steps.loup-src-key.outputs.hash }}
+
+    - name: Setup Go for Loup source build
+      if: inputs.version == 'source' && steps.loup-src-cache.outputs.cache-hit != 'true'
       uses: actions/setup-go@v5
       with:
         go-version-file: ${{ github.action_path }}/../go.mod
@@ -106,6 +144,7 @@ runs:
         LOUP_VERSION: ${{ inputs.version }}
         LOUP_SHA256: ${{ inputs.sha256 }}
         LOUP_ACTION_PATH: ${{ github.action_path }}
+        LOUP_SRC_HASH: ${{ steps.loup-src-key.outputs.hash }}
       run: |
         set -euo pipefail
         OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -126,12 +165,16 @@ runs:
 
         if [ "$LOUP_VERSION" = "source" ]; then
           SRC_DIR="$(cd "${LOUP_ACTION_PATH}/.." && pwd)"
-          BIN_DIR="${RUNNER_TOOL_CACHE}/loup/source/${ARCH}"
+          BIN_DIR="${RUNNER_TOOL_CACHE}/loup/source/${LOUP_SRC_HASH}/${ARCH}"
           mkdir -p "$BIN_DIR"
           if [ ! -x "${BIN_DIR}/${BIN}" ]; then
+            BUILD_TAGS="gotreesitter_no_copyleft"
+            if [ -f "${SRC_DIR}/scripts/build-tags.txt" ]; then
+              BUILD_TAGS=$(tr -d '\r\n' < "${SRC_DIR}/scripts/build-tags.txt")
+            fi
             (
               cd "$SRC_DIR"
-              CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w -buildid= -X main.version=source" -o "${BIN_DIR}/${BIN}" ./cmd/loup
+              CGO_ENABLED=0 go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=source-${LOUP_SRC_HASH}" -o "${BIN_DIR}/${BIN}" ./cmd/loup
             )
             chmod +x "${BIN_DIR}/${BIN}"
           fi

@@ -33,11 +33,12 @@ jobs:
       - name: Test (with race detector)
         run: go test -race -tags gotreesitter_no_copyleft -count=1 ./...
 
-      - name: Build static 202-language binary
+      - name: Build static slim binary
         env:
           CGO_ENABLED: "0"
         run: |
-          go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o loup ./cmd/loup
+          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+          go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o loup ./cmd/loup
           ls -lh loup
 
       - name: Dogfood Loup (doctor, DAG rules, living docs, commit integrity)
@@ -82,7 +83,8 @@ jobs:
           if [ "${RUNNER_OS:-}" = "Windows" ]; then
             BIN="loup-bin.exe"
           fi
-          go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o "$BIN" ./cmd/loup
+          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+          go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o "$BIN" ./cmd/loup
           "./$BIN" version
           "./$BIN" doctor
           "./$BIN" docs audit

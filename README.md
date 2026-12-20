@@ -83,7 +83,7 @@ loup init
 # Optional local git pre-commit gate (`loup check --mode fast --staged`)
 loup hook git-install
 
-# Or committed team setup (loup.toml + CI workflow + conditional skill + optional 6-tool Micro-MCP)
+# Or committed team setup (loup.toml + CI workflow + conditional skill + optional 3-tool Micro-MCP)
 loup init --team --skill --mcp
 ```
 
@@ -201,7 +201,7 @@ flowchart TD
 | `loup check [range] [--staged\|--uncommitted] [--ingest <fmt>:<path>] [--adapters] [--fix] [--review] [--ci] [--mutate] [--worktrees] [--format text\|agent\|json\|sarif\|gitlab-codequality\|github-review]` | Deterministic verification control plane (anti-cheat, BaseRef policy & toolchain anti-tampering, Anti-AI-Slop & UI design-token drift, external scanner ingestion/baseline, `$0` GitHub inline PR reviews, isolated worktree diff mutation). |
 | `loup wrap [discover \| recall <id>] [--budget N] [--sarif\|--junit\|--go-test-json\|--stdin\|-] -- <cmd> [args...]` | Runs test/build commands or read-only `git`/`gh`/`docker`/`kubectl` streams with 60–90% token compression, local zstd recall, Strike-3 Pivot Brief, and exact exit codes. |
 | `loup remember "<text>" --for <path\|glob\|domain> [--kind invariant\|pitfall\|term\|decision\|convention] [--anchor <path#Sym>] \| --reverify <id> \| --supersede <id> \| --forget <id> \| --list \| --prune` | Merge-safe, AST-anchored institutional memory & domain glossary in `.loup/memory.jsonl` with automatic `[STALE]` signature-drift detection in `ctx`, `mcp`, and `check`. |
-| `loup mcp [--allow-memory-write] [--allow-autofix]` | Optional 6-tool NDJSON stdio Micro-MCP server (`loup_context`, paginated `loup_symbol`, `loup_search`, `loup_impact`, `loup_verify`, `loup_memory`) with worktree collision warnings and zero background daemon. |
+| `loup mcp [--allow-autofix]` | Optional 3-tool NDJSON stdio Micro-MCP server (`loup_impact`, `loup_context`, `loup_verify`, < 300 tokens schema) with worktree collision warnings and zero background daemon. |
 | `loup ci [range] [--base ref] [--stage ...] [--mode ...] [--annotations] [--summary-out path] [--sarif-out path] [--fix-packet-out path] [--receipt-out path] [--docs-out dir]` | Single-pass CI gate emitting annotations, PR review packet, SARIF, Agent Fix Packet, cryptographic Verification Receipt, and optional artifact docs. |
 | `loup baseline <capture [--base ref] [--repo] [--repo-kb] \| tighten>` | Snapshots existing advisories (or legacy repo-wide KB/boundary rules via `--repo`) into `.loup/baseline.json` (ratchet-only) and safely prunes resolved stateless entries. |
 | `loup changed [--tests] [--base ref] [--format text\|json\|github-outputs\|github-matrix]` | Diff-scoped paired test file and test-command selection for fast CI and local verification. |

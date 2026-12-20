@@ -365,13 +365,9 @@ func renderSymbolReadBatch(
 		}
 		totalOutLines += el - sl + 1
 		if el < symEnd {
-			if isMCP {
-				fmt.Fprintf(&b, "... (%d more lines; call loup_symbol(mode=\"read\", file=%q, name=%q, offset_line=%d) to continue)\n",
-					symEnd-el, targetFile.Path, targetSym.Name, el+1)
-			} else {
-				fmt.Fprintf(&b, "... (%d more lines; run `loup ctx %s#%s --offset %d` to continue)\n",
-					symEnd-el, targetFile.Path, targetSym.Name, el+1)
-			}
+			_ = isMCP
+			fmt.Fprintf(&b, "... (%d more lines; run `loup ctx %s#%s --offset %d` to continue)\n",
+				symEnd-el, targetFile.Path, targetSym.Name, el+1)
 		}
 	}
 	return b.String(), rawBytes, rawLines, totalOutLines, nil
