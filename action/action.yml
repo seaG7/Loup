@@ -230,19 +230,19 @@ runs:
         ARGS=()
         if command -v python3 >/dev/null 2>&1 && python3 -c 'import shlex' >/dev/null 2>&1; then
           if ! python3 -c '
-import os, shlex, sys
-raw = os.environ.get("LOUP_ARGS", "")
-if os.name == "nt":
-    toks = []
-    for t in shlex.split(raw, posix=False):
-        if len(t) >= 2 and t[0] == t[-1] and t[0] in ("\"", "\x27"):
-            t = t[1:-1]
-        toks.append(t)
-else:
-    toks = shlex.split(raw, posix=True)
-for t in toks:
-    sys.stdout.buffer.write(t.encode("utf-8") + b"\0")
-' > "$ARGS_FILE"; then
+        import os, shlex, sys
+        raw = os.environ.get("LOUP_ARGS", "")
+        if os.name == "nt":
+            toks = []
+            for t in shlex.split(raw, posix=False):
+                if len(t) >= 2 and t[0] == t[-1] and t[0] in ("\"", "\x27"):
+                    t = t[1:-1]
+                toks.append(t)
+        else:
+            toks = shlex.split(raw, posix=True)
+        for t in toks:
+            sys.stdout.buffer.write(t.encode("utf-8") + b"\0")
+        ' > "$ARGS_FILE"; then
             echo "loup action: invalid quoting in inputs.args" >&2
             exit 3
           fi
