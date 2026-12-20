@@ -121,3 +121,11 @@ func TestPreToolUseMatchersExcludeReadTools(t *testing.T) {
 		}
 	}
 }
+
+func TestParseEventStripsUTF8BOM(t *testing.T) {
+	bomPayload := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}`)...)
+	ev := ParseEvent(bomPayload)
+	if ev.ToolName != "Bash" || ev.ExtractCommand() != "rm -rf /" {
+		t.Fatalf("ParseEvent failed on UTF-8 BOM payload: %+v", ev)
+	}
+}

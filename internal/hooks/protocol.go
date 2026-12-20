@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"strings"
@@ -200,6 +201,7 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 // and normalizes Antigravity camelCase fields (`toolCall`, `conversationId`, `continuationActive`) cleanly.
 func ParseEvent(raw []byte) Event {
 	var ev Event
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if len(raw) == 0 {
 		return ev
 	}
