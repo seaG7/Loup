@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/gitrepo"
 )
 
 func TestControlPlaneIngestAndAdapterSecurity(t *testing.T) {
@@ -78,30 +80,14 @@ func TestMCPMarkdownEditDoesNotRebuildAST(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-	cache := &mcpSessionCache{}
-	snap1, err := cache.getSnapshot(context.Background())
+	repo, err := gitrepo.Open(context.Background(), dir)
 	if err != nil {
-		t.Fatalf("getSnapshot 1: %v", err)
+		t.Fatal(err)
 	}
-	if cache.astRebuildCount != 1 {
-		t.Fatalf("expected 1 initial AST build, got %d", cache.astRebuildCount)
-	}
-
-	// Edit ONLY README.md -> getSnapshot MUST refresh docs WITHOUT incrementing astRebuildCount!
-	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Hello\n\nUpdated docs section.\n"), 0o644)
-	snap2, err := cache.getSnapshot(context.Background())
-	if err != nil {
-		t.Fatalf("getSnapshot 2: %v", err)
-	}
-	if cache.astRebuildCount != 1 {
-		t.Fatalf("expected .md edit to skip AST rebuild (count=1), got %d", cache.astRebuildCount)
-	}
-	if snap2.g != snap1.g {
-		t.Fatalf("expected CSR graph pointer reused unchanged across .md-only edit")
-	}
+	files, _, _ := indexRepo(context.Background(), repo, astcore.NewParserWithRepo(repo.TopLevel))
 
 	// Verify structural AST search finds `SymbolBlastRadius`
-	astOut := runStructuralASTSearch(dir, "func SymbolBlastRadius() {}", "go", 5, snap2.files)
+	astOut := runStructuralASTSearch(dir, "func SymbolBlastRadius() {}", "go", 5, files)
 	if !strings.Contains(astOut, "main.go") {
 		t.Fatalf("expected runStructuralASTSearch to match main.go, got:\n%s", astOut)
 	}
@@ -132,18 +118,6 @@ func TestSpec13A_AdapterHardeningTrivyAndUIWordBoundary(t *testing.T) {
 	for _, tc := range blocked {
 		if _, err := validateAdapterSpec(config.AdapterSpec{Name: tc.name, Command: tc.cmd}, repoDir); err == nil {
 			t.Fatalf("SECURITY FAILURE: dangerous adapter %s (%v) was allowed!", tc.name, tc.cmd)
-		}
-	}
-
-	// 3. Whole-word UI task matcher MUST NOT trigger on "build", "suite", "require"!
-	for _, nonUI := range []string{"fix build pipeline", "add test suite for auth", "require valid jwt"} {
-		if uiTaskWordRe.MatchString(nonUI) {
-			t.Fatalf("false positive UI task match on %q", nonUI)
-		}
-	}
-	for _, isUI := range []string{"update UI button styling", "fix modal layout", "refactor navbar component"} {
-		if !uiTaskWordRe.MatchString(isUI) {
-			t.Fatalf("expected UI task match on %q", isUI)
 		}
 	}
 }

@@ -14,7 +14,6 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
-	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
@@ -23,23 +22,19 @@ import (
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/setup"
 	"github.com/seaG7/Loup/internal/verify"
-	"github.com/seaG7/Loup/internal/view"
 )
 
 func cmdInit(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	dryRun := fs.Bool("dry-run", false, "Preview changes without writing")
 	localOnly := fs.Bool("local", false, "Zero-footprint local init (default when no team flags passed; 0 tracked files)")
-	teamMode := fs.Bool("team", false, "Team repo setup (writes tracked loup.toml, CI workflow, optional Skill & MCP)")
+	teamMode := fs.Bool("team", false, "Team repo setup (writes tracked loup.toml, CI workflow, optional Skill)")
 	ciType := fs.String("ci", "auto", "CI template: auto | github | gitlab | none")
 	hooksMode := fs.String("hooks", "auto", "Install native AI hooks: auto | all | none")
 	fullHooks := fs.Bool("full-hooks", false, "Install full 6-event hook profile instead of minimal fast profile (PreToolUse+Stop)")
 	autoWrapFlag := fs.Bool("auto-wrap", false, "Opt-in: enable hooks.auto_wrap for transparent test/build/compact-stream compression")
-	installSkill := fs.Bool("skill", false, "Install concise (<220 tok) conditional Agent Skill (auto-enabled when .claude/.cursor detected)")
-	installMCP := fs.Bool("mcp", false, "Merge read-only 3-tool `loup mcp` server into detected agent MCP configs")
-	withDocs := fs.Bool("with-docs", false, "Opt-in: generate human-facing living docs (`loup docs update`)")
+	installSkill := fs.Bool("skill", false, "Install concise (<=120 tok) conditional Agent Skill (auto-enabled when .claude/.cursor detected)")
 	writeAgents := fs.Bool("write-agents", false, "Opt-in: create AGENTS.md pointer file if absent (default: only patch existing AGENTS.md/CLAUDE.md)")
-	noDocs := fs.Bool("no-docs", false, "Deprecated no-op alias (init skips auto-generated docs by default)")
 	uninstall := fs.Bool("uninstall", false, "Remove Loup CI/setup artifacts")
 	purge := fs.Bool("purge", false, "With --uninstall, also remove loup.toml, .loup/, docs/loup/, and local runs")
 	if err := fs.Parse(args); err != nil {
@@ -59,12 +54,12 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 	})
 	// Reject contradictory --local + team-only flags instead of silently ignoring them!
-	if localExplicit && (*teamMode || ciExplicit || *installMCP) {
-		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team, --ci, or --mcp (use --team for tracked repo setup)")
+	if localExplicit && (*teamMode || ciExplicit) {
+		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team or --ci (use --team for tracked repo setup)")
 		return model.ExitRuntimeError
 	}
-	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`, `--mcp`) are given!
-	if !localExplicit && !*teamMode && !ciExplicit && !*installMCP && !*uninstall {
+	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`) are given!
+	if !localExplicit && !*teamMode && !ciExplicit && !*uninstall {
 		*localOnly = true
 	}
 
@@ -119,7 +114,6 @@ func cmdInit(ctx context.Context, args []string) int {
 	files, g, workingFiles := indexRepoWithOpts(warmCtx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: *dryRun})
 	warmCancel()
 	profile := verify.DetectProfile(repo.TopLevel, files, cfg)
-	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
 	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile)), "minimal")
 	if *fullHooks {
 		hookProf = "full"
@@ -174,13 +168,6 @@ func cmdInit(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		if !*dryRun && *withDocs && !*noDocs {
-			co := gitrepo.LoadCodeowners(repo.TopLevel)
-			mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
-			enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
-			_, _ = docs.UpdateToDir(filepath.Join(repo.CacheDir(), "docs"), repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
-			installed = append(installed, filepath.Join(repo.CacheDir(), "docs"))
-		}
 		if !*dryRun {
 			_ = setup.WriteCacheManifest(repo.CacheDir(), "local", installed)
 		}
@@ -211,13 +198,13 @@ func cmdInit(ctx context.Context, args []string) int {
 		wantSkill = true
 	}
 
-	// Skip .gitattributes churn whenever docs are ephemeral (default) or prototype!
+	// Skip .gitattributes churn (zero auto-generated repo docs by default)!
 	initOpts := setup.InitOptions{
 		CI:                 *ciType,
 		DefaultBranch:      repo.ResolveDefaultBranch(ctx, "", cfg.Git.DefaultBranch),
 		DryRun:             *dryRun,
 		StartupTokenBudget: 150,
-		SkipGitattributes:  outMode != "committed" || profile == verify.ProfilePrototype,
+		SkipGitattributes:  true,
 		HookProfile:        hookProf,
 		WriteAgents:        *writeAgents,
 	}
@@ -256,13 +243,6 @@ func cmdInit(ctx context.Context, args []string) int {
 					for _, f := range res.Files {
 						fmt.Printf("  - %s (hook:%s)\n", f, hookProf)
 					}
-				}
-			}
-		}
-		if *installMCP {
-			if mcpFiles, mErr := setup.InstallMCPConfigs(repo.TopLevel, true); mErr == nil {
-				for _, mf := range mcpFiles {
-					fmt.Printf("  - %s (loup mcp server)\n", mf)
 				}
 			}
 		}
@@ -310,14 +290,6 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 	}
 
-	// Wire MCP BEFORE skill so claudeSkillMD() adapts automatically to CLI-first vs MCP-first!
-	if *installMCP {
-		if mcpFiles, mErr := setup.InstallMCPConfigs(repo.TopLevel, false); mErr != nil {
-			fmt.Fprintf(os.Stderr, "loup init: warning: install mcp config: %v\n", mErr)
-		} else if len(mcpFiles) > 0 {
-			fmt.Printf("loup init: wired read-only MCP server in %s\n", strings.Join(mcpFiles, ", "))
-		}
-	}
 	if wantSkill {
 		var sFiles []string
 		var sErr error
@@ -330,25 +302,6 @@ func cmdInit(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup init: warning: install skill: %v\n", sErr)
 		} else if len(sFiles) > 0 {
 			fmt.Printf("loup init: installed agent skill (%s)\n", strings.Join(sFiles, ", "))
-		}
-	}
-
-	// Human-facing docs are strictly opt-in (--with-docs) so init never adds AI doc bloat!
-	if *withDocs && !*noDocs {
-		if reloaded, cErr := config.Load(repo.TopLevel); cErr == nil {
-			cfg = reloaded
-		}
-		co := gitrepo.LoadCodeowners(repo.TopLevel)
-		mermaidDiagram := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
-		enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
-		var wErr error
-		if outMode != "committed" {
-			_, wErr = docs.UpdateToDir(filepath.Join(repo.CacheDir(), "docs"), repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
-		} else {
-			_, wErr = docs.UpdateAllWithEnrichment(repo.TopLevel, cfg, g, files, co, mermaidDiagram, enrich)
-		}
-		if wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup init: warning: initial docs update failed: %v\n", wErr)
 		}
 	}
 
@@ -369,8 +322,8 @@ func cmdInit(ctx context.Context, args []string) int {
 		hooksLabel = fmt.Sprintf("%d file(s)", len(installedHooks))
 	}
 	arch := config.DetectArchetype(repo.TopLevel)
-	fmt.Printf("\nReady: profile=%s | archetype=%s | %d files, %d exports | docs=%s | hooks=%s\n",
-		profile, arch.Kind, len(files), totalExports, outMode, hooksLabel)
+	fmt.Printf("\nReady: profile=%s | archetype=%s | %d files, %d exports | hooks=%s\n",
+		profile, arch.Kind, len(files), totalExports, hooksLabel)
 	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles, *dryRun)
 	fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
 	if arch.HasCLITestRunner {
@@ -482,30 +435,6 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 			strings.Join(linters, ", "))
 		if snippet := adapterHintSnippet(linters[0]); snippet != "" {
 			fmt.Printf("  Example (loup.toml):\n%s\n", snippet)
-		}
-	}
-	// Spec 14C §3.4: Surface discovered Design System & Anti-AI-Slop packs on web UI repos!
-	hasUI := false
-	for _, p := range workingFiles {
-		if design.IsDesignCapsuleTarget(p) {
-			hasUI = true
-			break
-		}
-	}
-	if hasUI {
-		var dp model.DesignProfile
-		if dryRun {
-			dp = hooks.LoadHeadDesignProfileReadOnly(ctx, repo, cfg, workingFiles)
-		} else {
-			dp = hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
-		}
-		if dp.HasSemanticTokens || dp.HasDESIGNMD {
-			capStatus := "opt-in (enable `jit_design_capsule = true` under `[hooks]` in loup.toml)"
-			if cfg.Hooks.JITDesignCapsule != nil && *cfg.Hooks.JITDesignCapsule {
-				capStatus = "PreToolUse Design Capsule active"
-			}
-			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — %s\n",
-				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD, capStatus)
 		}
 	}
 }

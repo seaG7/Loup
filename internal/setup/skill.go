@@ -2,7 +2,6 @@ package setup
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,84 +88,6 @@ func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]str
 	return files, nil
 }
 
-// InstallMCPConfig non-destructively merges the read-only `loup mcp` server into `.mcp.json`.
-// NEVER clobbers existing user MCP servers; UninstallSkillAndMCP surgically removes ONLY Loup's entries!
-func InstallMCPConfig(repoRoot string, dryRun bool) (string, error) {
-	if err := mergeJSONMCPServer(filepath.Join(repoRoot, mcpConfigRelPath), "mcpServers", map[string]any{
-		"command": "loup",
-		"args":    []string{"mcp"},
-	}, dryRun); err != nil {
-		return "", err
-	}
-	return mcpConfigRelPath, nil
-}
-
-// InstallMCPConfigs merges Loup's read-only 3-tool MCP server across detected Tier-1 agent configs:
-// Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), and Codex CLI (`.codex/config.toml`).
-// Never pollutes Cursor/Codex-only repos with an unneeded `.mcp.json`!
-func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
-	var written []string
-	hasClaude := dirExists(filepath.Join(repoRoot, ".claude")) || fileExists(filepath.Join(repoRoot, mcpConfigRelPath))
-	hasCursor := dirExists(filepath.Join(repoRoot, ".cursor"))
-	hasCodex := dirExists(filepath.Join(repoRoot, ".codex"))
-
-	// 1. Claude Code (.mcp.json) — written when .claude/.mcp.json exists OR no other agent dir was detected!
-	if hasClaude || (!hasCursor && !hasCodex) {
-		if p, err := InstallMCPConfig(repoRoot, dryRun); err != nil {
-			return written, err
-		} else if p != "" {
-			written = append(written, p)
-		}
-	}
-	// 2. Cursor (.cursor/mcp.json) when .cursor/ exists
-	if hasCursor {
-		if err := mergeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(cursorMCPRelPath)), "mcpServers", map[string]any{
-			"command": "loup",
-			"args":    []string{"mcp"},
-		}, dryRun); err != nil {
-			return written, err
-		}
-		written = append(written, cursorMCPRelPath)
-	}
-	// 3. Codex CLI (.codex/config.toml) via surgical text-section edit when .codex/ exists
-	if hasCodex {
-		if err := upsertCodexMCPSection(filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath)), dryRun); err != nil {
-			return written, err
-		}
-		written = append(written, codexConfigRelPath)
-	}
-	return written, nil
-}
-
-func mergeJSONMCPServer(fullPath, parentKey string, serverDef map[string]any, dryRun bool) error {
-	if dryRun {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		return err
-	}
-	root := make(map[string]any)
-	if raw, err := os.ReadFile(fullPath); err == nil && len(raw) > 0 {
-		cleaned := stripJSONCComments(string(raw))
-		if uErr := json.Unmarshal([]byte(cleaned), &root); uErr != nil {
-			return uErr
-		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	servers, _ := root[parentKey].(map[string]any)
-	if servers == nil {
-		servers = make(map[string]any)
-	}
-	servers["loup"] = serverDef
-	root[parentKey] = servers
-	encoded, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(fullPath, append(encoded, '\n'), 0o644)
-}
-
 func removeJSONMCPServer(fullPath, relPath, parentKey string) string {
 	raw, err := os.ReadFile(fullPath)
 	if err != nil || len(raw) == 0 {
@@ -197,30 +118,6 @@ func removeJSONMCPServer(fullPath, relPath, parentKey string) string {
 		}
 	}
 	return relPath + " (loup server)"
-}
-
-// upsertCodexMCPSection surgically appends or replaces ONLY `[mcp_servers.loup]` in `.codex/config.toml`
-// without ever round-tripping the user's TOML (preserving all comments and formatting!).
-func upsertCodexMCPSection(fullPath string, dryRun bool) error {
-	if dryRun {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		return err
-	}
-	raw, err := os.ReadFile(fullPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	cleaned, _ := stripCodexMCPSection(string(raw))
-	section := "[mcp_servers.loup]\ncommand = \"loup\"\nargs = [\"mcp\"]\n"
-	out := strings.TrimRight(cleaned, "\r\n")
-	if out != "" {
-		out += "\n\n" + section
-	} else {
-		out = section
-	}
-	return os.WriteFile(fullPath, []byte(out), 0o644)
 }
 
 func stripCodexMCPSection(text string) (string, bool) {
@@ -321,52 +218,14 @@ func stripTOMLInlineComment(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func hasLoupMCPConfig(repoRoot string) bool {
-	for _, spec := range []struct {
-		rel       string
-		parentKey string
-	}{
-		{mcpConfigRelPath, "mcpServers"},
-		{cursorMCPRelPath, "mcpServers"},
-		{opencodeConfigRelPath, "mcp"},
-		{".gemini/settings.json", "mcpServers"},
-	} {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(spec.rel)))
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		var root map[string]any
-		if json.Unmarshal([]byte(stripJSONCComments(string(raw))), &root) != nil {
-			continue
-		}
-		if servers, ok := root[spec.parentKey].(map[string]any); ok {
-			if _, exists := servers["loup"]; exists {
-				return true
-			}
-		}
-	}
-	if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath))); err == nil {
-		if strings.Contains(strings.ToLower(string(raw)), "[mcp_servers.loup]") {
-			return true
-		}
-	}
+func hasLoupMCPConfig(_ string) bool {
 	return false
 }
 
-func claudeSkillMD(hasMCP, hasCLITests bool) string {
+func claudeSkillMD(_, hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
 		testTrigger = "- **Noisy tests/builds:** `loup test` or `loup wrap -- <cmd>`\n"
-	}
-	if hasMCP {
-		return `---
-name: loup
-description: On-demand blast radius, diff context, scoped invariants, and commit checks.
----
-Use native file read/grep for routine lookups. Use Loup only when needed:
-- **Before API refactors:** ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- **Scoped invariants / PR check:** ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup_verify`" + `
-`
 	}
 	return `---
 name: loup
@@ -378,20 +237,10 @@ Use native file read/grep for routine lookups. Use Loup only when needed:
 `
 }
 
-func cursorRuleMDC(hasMCP, hasCLITests bool) string {
+func cursorRuleMDC(_, hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
 		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
-	}
-	if hasMCP {
-		return `---
-description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.
-alwaysApply: false
----
-Use native file read/grep for routine lookups. Use Loup only when needed:
-- Before API refactors: ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path>`" + ` | ` + "`loup_verify`" + `
-`
 	}
 	return `---
 description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.

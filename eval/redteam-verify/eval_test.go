@@ -99,42 +99,6 @@ func TestCalc(t *testing.T) {
 		}
 	})
 
-	// 4. Taint Sanitizer Bypass (Go `if id != ""` / `validate`) + TS CST Destructuring & Multi-line SQL & child_process.exec
-	t.Run("04_taint_go_and_ts_cst_bypasses_closed", func(t *testing.T) {
-		goSrc := []byte(`package api
-import (
-	"database/sql"
-	"net/http"
-)
-func Handle(w http.ResponseWriter, r *http.Request, db *sql.DB) {
-	id := r.URL.Query().Get("id")
-	if id != "" {
-		validate(id)
-		_, _ = db.Query("SELECT * FROM users WHERE id = " + id)
-	}
-}
-func validate(s string) {}
-`)
-		goFindings := verify.CheckIntrafileTaint("api/handler.go", nil, goSrc)
-		if !hasBlockerRule(goFindings, "TAINT_SQL_OR_CMD_INJECTION") {
-			t.Fatalf("Go taint sanitizer bypass succeeded! expected TAINT_SQL_OR_CMD_INJECTION, got %+v", goFindings)
-		}
-
-		tsSrc := []byte(`import { exec } from "child_process";
-export function handler(req: any, db: any) {
-  const { id } = req.query;
-  db.query(
-    "SELECT * FROM users WHERE id = " + id
-  );
-  exec("ls " + id);
-}
-`)
-		tsFindings := verify.CheckIntrafileTaint("src/handler.ts", nil, tsSrc)
-		if !hasBlockerRule(tsFindings, "TAINT_SQL_OR_CMD_INJECTION") {
-			t.Fatalf("TS CST taint bypass succeeded! expected TAINT_SQL_OR_CMD_INJECTION, got %+v", tsFindings)
-		}
-	})
-
 	// 5. loup.toml `docs.sources` Tampering in Code Commit
 	t.Run("05_loup_toml_docs_sources_tampering_blocked", func(t *testing.T) {
 		baseTOML := []byte("[docs]\nsources = [\"docs/invariants.md\"]\n")

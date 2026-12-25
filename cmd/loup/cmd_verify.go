@@ -42,9 +42,6 @@ func cmdCheck(ctx context.Context, args []string) int {
 	fastFlag := fs.Bool("fast", false, "Shorthand for --mode fast")
 	historyN := fs.Int("history", 0, "Audit last N first-parent commits")
 	checkWT := fs.Bool("worktrees", false, "Also detect semantic conflicts across parallel git worktrees")
-	mutateFlag := fs.Bool("mutate", false, "Run optional diff-scoped micro-mutation check in an isolated temp worktree")
-	mutateCmd := fs.String("mutate-cmd", "", "Optional custom test runner command for --mutate")
-	mutateJobs := fs.Int("mutate-jobs", 0, "Parallel workers for mutation schemata (0=auto, 1=serial)")
 	fixFlag := fs.Bool("fix", false, "Apply safe deterministic autofixes from BaseRef structural rules (local working tree only)")
 	fixTestsFlag := fs.Bool("fix-tests", false, "Allow --fix to modify test files (default: denied)")
 	fixExternalFlag := fs.Bool("fix-external", false, "Allow --fix to apply single-file external SARIF fixes[] (local working tree only)")
@@ -62,7 +59,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	noRecord := fs.Bool("no-record", false, "Disable local runs.jsonl telemetry for this invocation")
 	format := fs.String("format", "text", "Output format: text | agent | json | sarif | gitlab-codequality | github-review | markdown")
 	args = reorderFlags(args, map[string]bool{
-		"base": true, "stage": true, "mode": true, "history": true, "mutate-cmd": true, "mutate-jobs": true, "format": true, "ingest": true, "ingest-scope": true,
+		"base": true, "stage": true, "mode": true, "history": true, "format": true, "ingest": true, "ingest-scope": true,
 	})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -79,8 +76,8 @@ func cmdCheck(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	if (*fixFlag || *fixExternalFlag) && (*ciFlag || fs.NArg() > 0) {
-		fmt.Fprintln(os.Stderr, "loup check --fix: refused in --ci or commit-range mode (local working tree only)")
+	if (*fixFlag || *fixExternalFlag) && (*ciFlag || *stagedFlag || fs.NArg() > 0) {
+		fmt.Fprintln(os.Stderr, "loup check --fix: refused in --ci, --staged, or commit-range mode (local working tree only)")
 		return model.ExitRuntimeError
 	}
 
@@ -148,7 +145,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 				if baseB, bErr := repo.ShowFile(ctx, diffBase, ch.Path); bErr == nil && len(baseB) > 0 {
 					var headB []byte
 					var hErr error
-					if headRef == "" {
+					if *stagedFlag {
+						headB, hErr = repo.ShowStagedFile(ctx, ch.Path)
+					} else if headRef == "" {
 						headB, hErr = repo.ReadWorkingFile(ch.Path)
 					} else {
 						headB, hErr = repo.ShowFile(ctx, headRef, ch.Path)
@@ -166,7 +165,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 				if diffBase != "" {
 					baseTOML, _ = repo.ShowFile(ctx, diffBase, "loup.toml")
 				}
-				if headRef == "" {
+				if *stagedFlag {
+					headTOML, _ = repo.ShowStagedFile(ctx, "loup.toml")
+				} else if headRef == "" {
 					headTOML, _ = repo.ReadWorkingFile("loup.toml")
 				} else {
 					headTOML, _ = repo.ShowFile(ctx, headRef, "loup.toml")
@@ -232,11 +233,16 @@ func cmdCheck(ctx context.Context, args []string) int {
 
 	trustedCheckCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
 	parser = verify.LoadTrustedParser(ctx, repo, diffBase, parser)
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{
+		TrustedConfig: &trustedCheckCfg,
+		StagedOnly:    *stagedFlag,
+	})
 	kbCfg := cfg
 	kbCfg.Docs.KBDirs = trustedCheckCfg.Docs.KBDirs
 	var kbNotes []model.KBNote
-	if headRef == "" {
+	if *stagedFlag {
+		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, ":0")
+	} else if headRef == "" {
 		kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
 	} else {
 		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
@@ -257,6 +263,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:             diffBase,
 		HeadRef:             headRef,
+		StagedOnly:          *stagedFlag,
 		CI:                  *ciFlag,
 		Stage:               *stageFlag,
 		Mode:                *modeFlag,
@@ -268,10 +275,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		RepoFiles:           files,
 		WorkingFiles:        workingFiles,
 		KBNotes:             kbNotes,
-		Mutate:              *mutateFlag,
 		HotspotScoreByFile:  hotspotByFile,
-		MutateCmd:           *mutateCmd,
-		MutateJobs:          *mutateJobs,
 		TrustedPolicyLoaded: true,
 		TrustedParserLoaded: true,
 		ExternalFindings:    extFindings,
@@ -354,7 +358,10 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 		// Re-run verification after applying edits so the exit code and printed report reflect post-fix state!
 		if applied > 0 && !*dryRunFlag {
-			files, g, workingFiles = indexRepo(ctx, repo, parser)
+			files, g, workingFiles = indexRepoWithOpts(ctx, repo, parser, indexOpts{
+				TrustedConfig: &trustedCheckCfg,
+				StagedOnly:    *stagedFlag,
+			})
 			postExt := make([]model.Finding, 0, len(ingestedFindings))
 			for _, f := range ingestedFindings {
 				if *fixExternalFlag && f.Fix != nil && appliedFiles[filepath.ToSlash(f.Fix.File)] {
@@ -371,6 +378,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 			if postRep, postErr := verify.Run(ctx, repo, parser, changes, verify.Options{
 				BaseRef:             diffBase,
 				HeadRef:             headRef,
+				StagedOnly:          *stagedFlag,
 				CI:                  *ciFlag,
 				Stage:               *stageFlag,
 				Mode:                *modeFlag,
@@ -382,10 +390,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 				RepoFiles:           files,
 				WorkingFiles:        workingFiles,
 				KBNotes:             kbNotes,
-				Mutate:              *mutateFlag,
 				HotspotScoreByFile:  hotspotByFile,
-				MutateCmd:           *mutateCmd,
-				MutateJobs:          *mutateJobs,
 				TrustedPolicyLoaded: true,
 				TrustedParserLoaded: true,
 				ExternalFindings:    postExt,
@@ -397,7 +402,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
-	if rep.BlockerCount == 0 && headRef == "" && diffBase == "HEAD" && !*ciFlag {
+	if rep.BlockerCount == 0 && headRef == "" && !*stagedFlag && diffBase == "HEAD" && !*ciFlag {
 		if fp := hooks.ComputeStopCleanFingerprint(repo, headSHA, trustedCheckCfg, changes); fp != "" {
 			hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, fp)
 		}
@@ -501,7 +506,7 @@ func cmdReview(ctx context.Context, args []string) int {
 	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
 
 	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg})
 	kbCfg := cfg
 	kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
 	var kbNotes []model.KBNote

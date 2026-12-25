@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestSpec13A_FocusedTestAutofixWordBoundaryAndMultiInvisibleRunes(t *testing.T) {
@@ -52,71 +51,6 @@ func TestSpec13A_ChatbotResidueExemptsPromptGuardrailCode(t *testing.T) {
 	if len(findingsDoc) == 0 {
 		t.Fatalf("expected chatbot residue in README.md to still be detected")
 	}
-}
-
-func TestSpec13A_UIMechanicsMultilinePrettierJSX(t *testing.T) {
-	goodJSX := `export function GoodBtn() {
-  return (
-    <button
-      onClick={save}
-      aria-label="Save item"
-    >
-      <SaveIcon />
-    </button>
-  );
-}
-`
-	badJSX := `export function BadBtn() {
-  return (
-    <button
-      onClick={save}
-    >
-      <SaveIcon />
-    </button>
-  );
-}
-`
-	csts := map[string]*astcore.ParsedCST{}
-	for path, body := range map[string]string{"src/GoodBtn.tsx": goodJSX, "src/BadBtn.tsx": badJSX} {
-		cst := astcore.ParseCST(path, []byte(body))
-		if cst == nil {
-			t.Fatalf("ParseCST(%s) returned nil", path)
-		}
-		csts[path] = cst
-	}
-	rawByPath := map[string][]byte{
-		"src/GoodBtn.tsx": []byte(goodJSX),
-		"src/BadBtn.tsx":  []byte(badJSX),
-	}
-	addedByPath := map[string]map[int]string{
-		"src/GoodBtn.tsx": makeAddedLineMap(goodJSX),
-		"src/BadBtn.tsx":  makeAddedLineMap(badJSX),
-	}
-	findings := CheckUIMechanics(rawByPath, addedByPath, csts, model.DesignProfile{})
-	var goodHits, badHits int
-	for _, f := range findings {
-		if f.File == "src/GoodBtn.tsx" {
-			goodHits++
-		}
-		if f.File == "src/BadBtn.tsx" && f.RuleID == "UNLABELED_ICON_BUTTON" {
-			badHits++
-		}
-	}
-	if goodHits != 0 {
-		t.Fatalf("expected 0 findings on multi-line GoodBtn with aria-label, got %+v", findings)
-	}
-	if badHits != 1 {
-		t.Fatalf("expected 1 UNLABELED_ICON_BUTTON on BadBtn, got %+v", findings)
-	}
-}
-
-func makeAddedLineMap(s string) map[int]string {
-	lines := strings.Split(s, "\n")
-	out := make(map[int]string, len(lines))
-	for i, l := range lines {
-		out[i+1] = l
-	}
-	return out
 }
 
 func TestSpec13D_RouteMissingAuthzMiddleware(t *testing.T) {
@@ -224,25 +158,5 @@ func TestSpec13D_SafeAutofixesTransitionOutlineAndRawColor(t *testing.T) {
 	}
 	if ed := buildFocusOutlineEdit("styles.css", `.btn { outline-none; }`, 1); ed != nil {
 		t.Fatalf("must NEVER autofix FOCUS_OUTLINE_REMOVED in .css, got %+v", ed)
-	}
-
-	// 3. RAW_COLOR_BYPASS preserves source prefix `bg-` (NEVER `text-foreground`) when sqrt(d) <= 25!
-	prof := model.DesignProfile{
-		HasSemanticTokens: true,
-		Colors: []model.DesignColorToken{
-			{Name: "--foreground", Class: "text-foreground", HasRGB: true, R: 15, G: 23, B: 42},
-		},
-	}
-	src := `<div className="bg-[#0f172a] p-4" />` + "\n"
-	findings := CheckDesignTokenDrift(
-		map[string][]byte{"src/Card.tsx": []byte(src)},
-		map[string]map[int]string{"src/Card.tsx": {1: strings.TrimSpace(src)}},
-		nil, prof,
-	)
-	if len(findings) != 1 || findings[0].Fix == nil {
-		t.Fatalf("expected 1 RAW_COLOR_BYPASS with safe TextEdit, got %+v", findings)
-	}
-	if findings[0].Fix.Replacement != "bg-foreground" {
-		t.Fatalf("expected preserved source prefix bg-foreground, got %q", findings[0].Fix.Replacement)
 	}
 }

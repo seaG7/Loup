@@ -313,9 +313,13 @@ func HandleSubagentStopLazy(ctx context.Context, repo *gitrepo.Repo, cfg config.
 			return Decision{}
 		}
 		var scoped []gitrepo.FileChange
-		for _, ch := range changes {
-			if edited[strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")] {
-				scoped = append(scoped, ch)
+		if edited["*bash*"] {
+			scoped = changes
+		} else {
+			for _, ch := range changes {
+				if edited[strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")] {
+					scoped = append(scoped, ch)
+				}
 			}
 		}
 		if len(scoped) == 0 {

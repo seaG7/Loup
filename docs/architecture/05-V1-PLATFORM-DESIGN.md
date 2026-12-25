@@ -180,20 +180,5 @@
 | **`OPENAPI_ROUTE_DRIFT`** / **`ROUTE_HANDLER_MISSING`** | **Advisory** | Строго diff-delta + нормализация суффиксов; для breaking-контрактов делегируем `loup digest --oasdiff`. |
 | **`COGNITIVE_COMPLEXITY_SPIKE`** / **`DEEP_NESTING_ADDED`** / **`GOD_FUNCTION_GROWTH`** | **строго Advisory** | `switch`/`match` = `+1` суммарно (стандарт Sonar); пропуск тестов; никогда не повышается до Blocker в `strict`. |
 
-### 4.3 Полиглот `loup check --mutate` в изолированном `git worktree`
-- В `RunDiffMutations` пробрасываем зависимости рабочего репо без записи в него:
-  - Go: поиск ближайшего `go.mod` вверх по дереву (поддержка вложенных Go-модулей с установкой `cmd.Dir`);
-  - TS/JS: `NODE_PATH=<repoRoot>/node_modules` (или read-only symlink/junction на `node_modules`) + `vitest run` / `jest`;
-  - Python: обнаружение `<repoRoot>/.venv/{bin,Scripts}/pytest`;
-  - Rust: `CARGO_TARGET_DIR=<repoRoot>/target` в `cmd.Env` (нулевая холодная перекомпиляция зависимостей!);
-  - Плюс `--mutate-cmd` / `[verify] mutate_cmd`; ошибки мутатора выводятся явно.
-
-### 4.4 Доказательство ROI и безопасный `loup tune` v2
-- **ROI-метрики (`internal/analytics`):** агрегация `TotalTokensSaved`, `PreCICatches`, настоящие **8-недельные временные ряды (`WeeklyBuckets`)** в `loup stats`, `METRICS.md` и HTML-дашборде, плюс `loup stats merge <runs.jsonl...>` для склейки CI-артефактов.
-- **Безопасный `loup tune --apply`:**
-  1. `add_co_change` → пишет в `.loup/rules/tuned.toml` с авто-бэктестом.
-  2. `add_boundary` → выводит **только** защиту `Shared Foundations` (`fan-in >= 3`, 0 исходящих наверх), макс. 2 `advisory`-предложения.
-  3. `prune_dead_rule` → **только** для авто-правил `origin = "analytics:*"` или правил с `scope`, матчущим 0 файлов (никогда не трогает здоровые `boundary_deny` инварианты!).
-  4. `downgrade_noisy_rule` → никогда не понижает `HardBlocker` и не перезаписывает ручные `.toml` с комментариями (авто-мутирует только `tuned.toml`, для ручных печатает точный diff-патч).
-  5. `prune_redundant_prose` → матчит только однозначные tool-qualified rule IDs (никаких общих слов `unused`/`UP`/`SIM`), по умолчанию выдаёт **unified diff patch** и никогда молча не удаляет человеческий текст из `AGENTS.md`.
-  - В HTML-дашборде кнопка `Copy: loup tune --apply <id>` рендерится **только** для реально применяемых предложений.
+### 4.3 Архив: удалённые Kill-Switch подсистемы
+- Встроенный микро-мутатор, встроенный интрафайловый taint, `loup tune`, `loup mcp`, `internal/design` и автогенератор 5 Markdown-документов были выведены из ядра по критериям North Star (для SAST и мутационного тестирования используются внешние инструменты через `--ingest` / `[[adapters]]`).

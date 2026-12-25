@@ -82,13 +82,7 @@ func WriteAtomicCache(key string, val []byte) error {
 		t.Fatalf("expected BM25 --task query to locate internal/cache/store.go without any KB files, got:\n%s", taskOut)
 	}
 
-	// Test 3: Adaptive default budget (A6): prototype (<30 files) defaults to <=400 tokens when budgetTokens == 0!
-	_, toks := GenerateAIContextWithEnrichment(g, []*astcore.FileFacts{ff}, 0, DocsEnrichment{Profile: "prototype"})
-	if toks > 400 {
-		t.Fatalf("expected prototype adaptive budget <=400 tokens, got %d", toks)
-	}
-
-	// Test 4: LoadMemoryNotes reads `.loup/memory.md`
+	// Test 3: LoadMemoryNotes reads `.loup/memory.md`
 	memPath := filepath.Join(dir, ".loup", "memory.md")
 	_ = os.MkdirAll(filepath.Dir(memPath), 0o755)
 	_ = os.WriteFile(memPath, []byte("# Loup Project Memory\n\n- [internal/cache/**] Never bypass BaseRef *(2026-12-14)*\n"), 0o644)

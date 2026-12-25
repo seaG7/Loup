@@ -48,8 +48,6 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 		case model.RuleASTPattern:
 			needRaw = true
 			needCST = true
-		case model.RuleUISlop:
-			needRaw = true
 		}
 	}
 

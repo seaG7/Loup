@@ -264,7 +264,7 @@ jobs:
 - **BaseRef Policy & Wrapper Trust:** `loup.toml`, `.loup/rules/*.toml`, `.loup/sg-rules/*.yml`, and `.loup/languages/*.{toml,scm}` are loaded from `BaseRef` / `HEAD` so a commit cannot weaken or disable its own verification gate; `loup test` verifies local wrappers (`./gradlew`, `./mvnw`) against `BaseRef` before execution.
 - **Unbypassable `HardBlocker`s:** Test deletion, assertion weakening, unconditional skips, `RULE_TAMPERING_IN_CODE_COMMIT`, `RULES_FILE_BACKDOOR`, and `LOCKFILE_HASH_TAMPERING` reject inline `// loup:allow`, `disabled_rules`, and `exclude_paths`.
 - **Fail-Closed Offline Mode & Scrubbed Local Telemetry:** `LOUP_OFFLINE=1` or `offline = true` blocks all optional network calls (`--from-gh`, `phantom_package_check`). Local telemetry (`runs.jsonl`, `hook-trace.tsv`, and `loup stats --export`) automatically scrubs home paths, Bearer tokens, URI credentials, CLI secret flags, and API key prefixes.
-- **Kernel-Confined File Reads & Ephemeral Worktrees:** Source snippets, `--fix` edits, and `.loup/` writes use Go's `os.OpenRoot` (immune to symlink escape), and `--mutate` runs in a temporary detached `git worktree` (never modifying your working tree).
+- **Kernel-Confined File Reads & Staged Index Fidelity:** Source snippets, `--fix` edits, and `.loup/` writes use Go's `os.OpenRoot` (immune to symlink escape), and `loup check --staged` reads exact `:0:<path>` Git index blobs rather than the disk working tree.
 
 See [SECURITY.md](SECURITY.md), [BENCHMARKS.md](BENCHMARKS.md), and [CONTRIBUTING.md](CONTRIBUTING.md) for full details.
 

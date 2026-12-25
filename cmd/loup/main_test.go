@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/seaG7/Loup/internal/model"
@@ -82,11 +81,11 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if code := run(ctx, []string{"doctor", "--format", "json"}); code != model.ExitOK {
 		t.Fatalf("doctor exit=%d, want 0", code)
 	}
-	if code := run(ctx, []string{"docs", "sync"}); code != model.ExitOK {
-		t.Fatalf("docs sync exit=%d, want 0", code)
+	if code := run(ctx, []string{"doctor", "--context"}); code != model.ExitOK {
+		t.Fatalf("doctor --context exit=%d, want 0", code)
 	}
 	if code := run(ctx, []string{"docs", "audit"}); code != model.ExitOK {
-		t.Fatalf("docs audit after sync exit=%d, want 0", code)
+		t.Fatalf("docs audit alias exit=%d, want 0", code)
 	}
 
 	// Verify LOUP_OFFLINE=1 blocks --from-gh fail-closed!
@@ -96,19 +95,9 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 	t.Setenv("LOUP_OFFLINE", "")
 
-	// Wave 12: Verify ephemeral docs were generated inside .git/loup/docs/ with ZERO tracked docs/loup/ bloat!
-	dataMD, err := os.ReadFile(filepath.Join(dir, ".git", "loup", "docs", "DATA.md"))
-	if err != nil {
-		t.Fatalf("expected ephemeral .git/loup/docs/DATA.md: %v", err)
-	}
-	if len(dataMD) == 0 {
-		t.Fatalf("ephemeral DATA.md is empty")
-	}
+	// Zero auto-generated docs/loup/ bloat in tracked repo!
 	if _, statErr := os.Stat(filepath.Join(dir, "docs", "loup", "DATA.md")); !os.IsNotExist(statErr) {
-		t.Fatalf("Wave 12 default ephemeral mode must NOT write tracked docs/loup/DATA.md")
-	}
-	if code := run(ctx, []string{"docs", "show", "data"}); code != model.ExitOK {
-		t.Fatalf("docs show data exit=%d, want 0", code)
+		t.Fatalf("zero-bloat North Star must NOT write tracked docs/loup/DATA.md")
 	}
 
 	// Commit the initial Loup setup so subsequent `loup check` runs evaluate code changes cleanly.
@@ -161,19 +150,12 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Errorf("expected t.Skip cheat to exit %d, got %d", model.ExitBlocker, code)
 	}
 
-	// 5. Wave 12: In ephemeral mode, `loup docs check` exits 0 cleanly (zero git churn!);
-	//    when explicitly switched to `output_mode = "committed"`, stale docs check MUST exit 1!
+	// 5. Add extra file and verify `loup doctor --context` stays clean (zero auto-generated doc bloat!)
 	if err := os.WriteFile(filepath.Join(dir, "internal", "core", "extra.go"), []byte("package core\n\nfunc Sub(a, b int) int { return a - b }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if code := run(ctx, []string{"docs", "check"}); code != model.ExitOK {
-		t.Errorf("expected ephemeral docs check to exit 0, got %d", code)
-	}
-	// Switch to committed mode explicitly and confirm stale check detects missing/stale committed docs!
-	tomlRaw, _ := os.ReadFile(filepath.Join(dir, "loup.toml"))
-	_ = os.WriteFile(filepath.Join(dir, "loup.toml"), []byte(strings.ReplaceAll(string(tomlRaw), `output_mode = "ephemeral"`, `output_mode = "committed"`)), 0o644)
-	if code := run(ctx, []string{"docs", "check"}); code != model.ExitBlocker {
-		t.Errorf("expected committed-mode stale docs check to exit %d, got %d", model.ExitBlocker, code)
+	if code := run(ctx, []string{"doctor", "--context"}); code != model.ExitOK {
+		t.Errorf("expected doctor --context to exit 0, got %d", code)
 	}
 	// 6. loup wrap MUST preserve non-zero child exit code cleanly
 	if code := run(ctx, []string{"wrap", "--budget", "600", "--", "go", "test", "./does-not-exist-pkg"}); code == model.ExitOK {

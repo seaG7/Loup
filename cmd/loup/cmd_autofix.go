@@ -146,7 +146,7 @@ func cmdRulePack(ctx context.Context, args []string) int {
 
 	case "show":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: loup rule pack show <ui-slop|code-slop-strict>")
+			fmt.Fprintln(os.Stderr, "usage: loup rule pack show <code-slop-strict>")
 			return model.ExitRuntimeError
 		}
 		pk, ok := rules.GetPack(args[1])
@@ -166,7 +166,7 @@ func cmdRulePack(ctx context.Context, args []string) int {
 
 	case "eject":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: loup rule pack eject <ui-slop> [--out .loup/rules/<pack>.toml]")
+			fmt.Fprintln(os.Stderr, "usage: loup rule pack eject <pack> [--out .loup/rules/<pack>.toml]")
 			return model.ExitRuntimeError
 		}
 		packName := strings.ToLower(strings.TrimSpace(args[1]))
@@ -211,7 +211,7 @@ func cmdRulePack(ctx context.Context, args []string) int {
 func cmdRuleBacktest(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("backtest", flag.ContinueOnError)
 	lastN := fs.Int("last", 50, "Number of first-parent commits to replay")
-	packFlag := fs.String("pack", "", "Backtest a built-in declarative pack (ui-slop)")
+	packFlag := fs.String("pack", "", "Backtest a built-in declarative pack")
 	ruleFlag := fs.String("rule", "", "Filter backtest to a specific rule ID")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -225,11 +225,11 @@ func cmdRuleBacktest(ctx context.Context, args []string) int {
 	if strings.TrimSpace(*packFlag) != "" {
 		pk, ok := rules.GetPack(*packFlag)
 		if !ok {
-			fmt.Fprintf(os.Stderr, "loup rule backtest: unknown pack %q (expected ui-slop)\n", *packFlag)
+			fmt.Fprintf(os.Stderr, "loup rule backtest: unknown pack %q\n", *packFlag)
 			return model.ExitRuntimeError
 		}
 		if pk.Kind != "declarative" {
-			fmt.Fprintf(os.Stderr, "loup rule backtest: pack %q is a built-in Go threshold preset (backtest supports declarative packs: ui-slop)\n", pk.Name)
+			fmt.Fprintf(os.Stderr, "loup rule backtest: pack %q is a built-in Go threshold preset (no declarative rules to backtest)\n", pk.Name)
 			return model.ExitRuntimeError
 		}
 		specs = pk.Rules

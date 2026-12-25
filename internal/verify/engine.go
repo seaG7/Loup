@@ -11,7 +11,6 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
-	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -21,7 +20,8 @@ import (
 // Options controls a single commit or working-tree verification run.
 type Options struct {
 	BaseRef     string
-	HeadRef     string // empty => Working Tree (local mode)
+	HeadRef     string // empty => Working Tree (or Staged Index when StagedOnly is true)
+	StagedOnly  bool   // true => read exact stage-0 Git index blobs (`:0:<path>`), never disk working tree!
 	CI          bool
 	Stage       string // "" (auto) | local | pr | merge_queue | release
 	Mode        string // "" (auto/config) | fast | balanced | strict
@@ -35,9 +35,6 @@ type Options struct {
 	RepoFiles           []*astcore.FileFacts // enables cross-file TEST_LITERAL_LEAKED_TO_PROD & helper lookup!
 	WorkingFiles        []string             // optional pre-listed working files (avoids redundant git ls-files!)
 	KBNotes             []model.KBNote       // active/archival KB notes for KB_BROKEN_* & KB_SIGNATURE_CHANGED checks
-	Mutate              bool                 // optional diff-scoped micro-mutation check (routed through finalizeFindings!)
-	MutateCmd           string               // optional CLI override for --mutate test command
-	MutateJobs          int                  // parallel mutation schemata workers (0 = auto, 1 = serial)
 	HotspotScoreByFile  map[string]float64   // Optional analytics HotspotScore per file (passed by Layer 8)
 	TrustedPolicyLoaded bool                 // true when caller already loaded Config from BaseRef (skips duplicate git show!)
 	TrustedParserLoaded bool                 // true when caller already loaded parser from BaseRef (skips duplicate git ls-tree!)
@@ -55,7 +52,6 @@ type Report struct {
 	Stage               ExecutionStage    `json:"stage,omitzero"`
 	Profile             RepoProfile       `json:"profile,omitzero"`
 	Risk                model.RiskSummary `json:"risk,omitzero"`
-	Mutation            *MutationSummary  `json:"mutation,omitzero"`
 	BaselineMatched     int               `json:"baseline_matched,omitzero"`
 	FilesChecked        int               `json:"files_checked"`
 	Findings            []model.Finding   `json:"findings"`
@@ -86,11 +82,37 @@ func CheckPostTextSinglePass(relPath string, baseBytes, headBytes []byte, sqlDia
 	return findings, supp
 }
 
+// targetBlobSpec returns the git object spec (`:0:<path>` for --staged, `<HeadRef>:<path>` for commits)
+// and true when target bytes MUST be fetched from Git rather than the disk working tree.
+func targetBlobSpec(opts Options, relPath string) (string, bool) {
+	if opts.StagedOnly {
+		return ":0:" + filepath.ToSlash(relPath), true
+	}
+	if opts.HeadRef != "" {
+		return opts.HeadRef + ":" + filepath.ToSlash(relPath), true
+	}
+	return "", false
+}
+
+func readTargetFileBytes(ctx context.Context, repo *gitrepo.Repo, opts Options, relPath string) ([]byte, error) {
+	if opts.StagedOnly {
+		return repo.ShowStagedFile(ctx, relPath)
+	}
+	if opts.HeadRef != "" {
+		return repo.ShowFile(ctx, opts.HeadRef, relPath)
+	}
+	return repo.ReadWorkingFile(relPath)
+}
+
 // Run executes the Commit Integrity Gate on a repository diff.
 func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes []gitrepo.FileChange, opts Options) (*Report, error) {
+	headLabel := cmp.Or(opts.HeadRef, "WORKING_TREE")
+	if opts.StagedOnly && opts.HeadRef == "" {
+		headLabel = "STAGED_INDEX"
+	}
 	rep := &Report{
 		BaseRef:             opts.BaseRef,
-		HeadRef:             cmp.Or(opts.HeadRef, "WORKING_TREE"),
+		HeadRef:             headLabel,
 		SuppressionPressure: make(map[string]int),
 	}
 
@@ -109,13 +131,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	for _, ch := range changes {
 		if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && repo != nil && opts.BaseRef != "" && IsPolicyFile(ch.Path) {
 			if baseB, bErr := repo.ShowFile(ctx, opts.BaseRef, ch.Path); bErr == nil && len(baseB) > 0 {
-				var headB []byte
-				var hErr error
-				if opts.HeadRef == "" {
-					headB, hErr = repo.ReadWorkingFile(ch.Path)
-				} else {
-					headB, hErr = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
-				}
+				headB, hErr := readTargetFileBytes(ctx, repo, opts, ch.Path)
 				if hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
 					continue
 				}
@@ -137,11 +153,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		if opts.BaseRef != "" {
 			baseTOML, _ = repo.ShowFile(ctx, opts.BaseRef, config.DefaultFileName)
 		}
-		if opts.HeadRef == "" {
-			headTOML, _ = repo.ReadWorkingFile(config.DefaultFileName)
-		} else {
-			headTOML, _ = repo.ShowFile(ctx, opts.HeadRef, config.DefaultFileName)
-		}
+		headTOML, _ = readTargetFileBytes(ctx, repo, opts, config.DefaultFileName)
 	}
 	rep.Findings = append(rep.Findings, CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, policyCfg.Verify.BaselinePath)...)
 
@@ -182,8 +194,8 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	if len(excludedTextChanges) > 0 && repo != nil {
 		var exSpecs []string
 		for _, ch := range excludedTextChanges {
-			if opts.HeadRef != "" {
-				exSpecs = append(exSpecs, opts.HeadRef+":"+filepath.ToSlash(ch.Path))
+			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
+				exSpecs = append(exSpecs, spec)
 			}
 			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
 				exSpecs = append(exSpecs, opts.BaseRef+":"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
@@ -195,12 +207,16 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 		for _, ch := range excludedTextChanges {
 			var hb, bb []byte
-			if opts.HeadRef == "" {
-				hb, _ = repo.ReadWorkingFile(ch.Path)
-			} else if exBlobs != nil {
-				hb = exBlobs[opts.HeadRef+":"+filepath.ToSlash(ch.Path)]
+			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
+				if exBlobs != nil {
+					hb = exBlobs[spec]
+				} else if opts.StagedOnly {
+					hb, _ = repo.ShowStagedFile(ctx, ch.Path)
+				} else {
+					hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
+				}
 			} else {
-				hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
+				hb, _ = repo.ReadWorkingFile(ch.Path)
 			}
 			if len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
 				continue
@@ -229,15 +245,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		parser = loadTrustedParser(ctx, repo, opts.BaseRef, parser)
 	}
 
-	// Batch-load all BaseRef (and HeadRef when committed) blobs in a SINGLE `git cat-file --batch -Z` call!
+	// Batch-load all BaseRef (and HeadRef / staged index `:0` when committed/staged) blobs in a SINGLE `git cat-file --batch -Z` call!
 	var batchSpecs []string
 	for _, ch := range filtered {
 		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
 			refPath := cmp.Or(ch.OldPath, ch.Path)
 			batchSpecs = append(batchSpecs, opts.BaseRef+":"+filepath.ToSlash(refPath))
 		}
-		if ch.Kind != gitrepo.ChangeDeleted && opts.HeadRef != "" {
-			batchSpecs = append(batchSpecs, opts.HeadRef+":"+filepath.ToSlash(ch.Path))
+		if ch.Kind != gitrepo.ChangeDeleted {
+			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
+				batchSpecs = append(batchSpecs, spec)
+			}
 		}
 	}
 	var batchBlobs map[string][]byte
@@ -255,7 +273,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	addedLinesByPath := make(map[string]map[int]string, len(filtered))
 	removedLinesByPath := make(map[string]map[int]bool, len(filtered))
 	var headFileBytes map[string][]byte
-	if opts.HeadRef != "" {
+	if opts.HeadRef != "" || opts.StagedOnly {
 		headFileBytes = make(map[string][]byte, len(filtered))
 	}
 	deletedFiles := make(map[string]bool)
@@ -299,20 +317,26 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 		if ch.Kind != gitrepo.ChangeDeleted {
 			liveFiles[ch.Path] = true
-			if opts.HeadRef == "" {
-				if b, err := repo.ReadWorkingFile(ch.Path); err == nil {
-					headBytes = b
-				}
-			} else {
-				spec := opts.HeadRef + ":" + filepath.ToSlash(ch.Path)
-				if b, ok := batchBlobs[spec]; ok {
+			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
+				if b, hit := batchBlobs[spec]; hit {
 					headBytes = b
 					headFileBytes[ch.Path] = b
 				} else if batchBlobs == nil && repo != nil {
-					if b, err := repo.ShowFile(ctx, opts.HeadRef, ch.Path); err == nil {
+					var b []byte
+					var err error
+					if opts.StagedOnly {
+						b, err = repo.ShowStagedFile(ctx, ch.Path)
+					} else {
+						b, err = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
+					}
+					if err == nil {
 						headBytes = b
 						headFileBytes[ch.Path] = b
 					}
+				}
+			} else {
+				if b, err := repo.ReadWorkingFile(ch.Path); err == nil {
+					headBytes = b
 				}
 			}
 		} else {
@@ -364,10 +388,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 			// Wave 4/14: diff-scoped silent error fallback & frontier slop detector (production code only)
 			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, headNorm, added, removed, sharedCST)...)
-			// Opt-in intraprocedural taint (default false, 60d Kill Switch; auto-suppressed ONLY when active SAST adapter ran or ingested SAST covers file!)
-			if policyCfg.Verify.BuiltinTaint && !hasActiveSASTCoverageForPath(ch.Path, opts.SupersededRules, opts.ExternalFindings) {
-				rep.Findings = append(rep.Findings, checkIntrafileTaintWithAdded(ch.Path, headNorm, added, sharedCST)...)
-			}
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
@@ -507,20 +527,24 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			rep.AddedLinesByPath[filepath.ToSlash(rel)] = ls
 		}
 	}
-	// In --ci / A..B commit-range mode, overlay HeadRef changed files onto Graph so working-tree edits never leak!
-	evalGraph := buildHeadRefOverlayGraph(repoRoot, opts.HeadRef, opts.Graph, astPairs)
+	// In --ci / A..B commit-range / --staged mode, overlay target-ref changed files onto Graph so disk edits never leak!
+	targetRef := opts.HeadRef
+	if opts.StagedOnly && targetRef == "" {
+		targetRef = ":0"
+	}
+	evalGraph := buildHeadRefOverlayGraph(repoRoot, targetRef, opts.Graph, astPairs)
 	// Assign trusted BaseRef policyCfg and compute ExecutionStage BEFORE full-stack/PR checks so
 	// StageLocal cleanly skips frontend scans (<150ms budget) and StageDraftPR downgrades accurately!
 	opts.Config = policyCfg
 	stage := DetectStage(opts)
 	rep.Stage = stage
-	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, opts.HeadRef, astPairs, opts.RepoFiles, evalGraph)...)
-	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, opts.HeadRef, astPairs, opts.RepoFiles)...)
+	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, targetRef, astPairs, opts.RepoFiles, evalGraph)...)
+	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, targetRef, astPairs, opts.RepoFiles)...)
 	rep.Findings = append(rep.Findings, CheckLockfileManifestDesync(ctx, repo, opts.BaseRef, changes, filtered, baseRawByPath, headRawByPath, opts.WorkingFiles)...)
 	// Spec 13D: Cross-route authz middleware consistency & full-stack frontend/backend route contract drift
 	rep.Findings = append(rep.Findings, CheckRouteMissingAuthz(astPairs, headRawByPath)...)
 	if len(deletedRoutes) > 0 {
-		rep.Findings = append(rep.Findings, CheckFullStackRouteDrift(ctx, repo, opts.HeadRef, stage, deletedRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
+		rep.Findings = append(rep.Findings, CheckFullStackRouteDriftWithStaged(ctx, repo, opts.HeadRef, opts.StagedOnly, stage, deletedRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
 	}
 	// Wave 6/12: Active KB note link/symbol/wikilink integrity (diff-scoped on PRs unless opts.AllKB!)
 	kbToCheck := opts.KBNotes
@@ -529,19 +553,25 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	if len(kbToCheck) > 0 {
 		var snapshotFiles []string
-		if opts.HeadRef == "" && len(opts.WorkingFiles) > 0 {
+		if opts.StagedOnly && repo != nil {
+			snapshotFiles, _ = repo.ListIndexFiles(ctx)
+		} else if opts.HeadRef == "" && len(opts.WorkingFiles) > 0 {
 			snapshotFiles = opts.WorkingFiles
 		} else if repo != nil && opts.HeadRef == "" {
 			snapshotFiles, _ = repo.ListWorkingFiles(ctx)
 		} else if repo != nil && opts.HeadRef != "" {
 			snapshotFiles, _ = repo.ListTreeFiles(ctx, opts.HeadRef, "")
 		}
-		rep.Findings = append(rep.Findings, checkKBIntegritySnapshot(ctx, repo, opts.HeadRef, parser, kbToCheck, opts.KBNotes, opts.RepoFiles, snapshotFiles, astPairs)...)
+		kbRef := opts.HeadRef
+		if opts.StagedOnly {
+			kbRef = ":0"
+		}
+		rep.Findings = append(rep.Findings, checkKBIntegritySnapshot(ctx, repo, kbRef, parser, kbToCheck, opts.KBNotes, opts.RepoFiles, snapshotFiles, astPairs)...)
 	}
 
 	// Docs Integrity: DOC_SYMBOL_OR_PATH_DRIFT (files, exported symbols, diff-delta CLI flags, routes, SQL tables)
 	if len(deletedFiles) > 0 || len(deletedExportedSyms) > 0 || len(deletedCLIFlags) > 0 || len(deletedRoutes) > 0 || len(deletedTables) > 0 {
-		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, opts.HeadRef, policyCfg.Docs.Sources, evalGraph, astPairs, opts.RepoFiles, docDriftDelta{
+		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, targetRef, policyCfg.Docs.Sources, evalGraph, astPairs, opts.RepoFiles, docDriftDelta{
 			deletedFiles:  deletedFiles,
 			deletedSyms:   deletedExportedSyms,
 			deletedCLIs:   deletedCLIFlags,
@@ -552,37 +582,15 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// Spec 12 Layers 2 & 3: Anti-AI-Slop universal code mechanics + opt-in UI/design-token checks (60d Kill Switch)!
 	hasStrictCodeSlop := strings.EqualFold(strings.TrimSpace(policyCfg.Verify.Profile), "platform")
-	hasUISlopPack := false
 	for _, pk := range policyCfg.Verify.Packs {
 		low := strings.ToLower(strings.TrimSpace(pk))
 		if low == "code-slop-strict" {
 			hasStrictCodeSlop = true
-		} else if low == "ui-slop" {
-			hasUISlopPack = true
 		}
 	}
 	rep.ActivePacks = slices.Clone(policyCfg.Verify.Packs)
 
-	hasUIChange := false
-	for _, ch := range filtered {
-		if design.IsWebUIFile(ch.Path) {
-			hasUIChange = true
-			break
-		}
-	}
-	var designProf model.DesignProfile
-	if hasUIChange || hasUISlopPack {
-		designProf = loadSplitTrustDesignProfile(ctx, repo, opts.BaseRef, opts.HeadRef, policyCfg, opts.WorkingFiles, headRawByPath)
-	}
 	rep.Findings = append(rep.Findings, CheckCodeSlop(astPairs, headRawByPath, addedLinesByPath, cstByPath, hasStrictCodeSlop)...)
-	// Opt-in UI/design checks: ONLY run when DESIGN.md / verify.design_system_path / packs=["ui-slop"] is opted in!
-	uiDesignOptIn := designProf.HasDESIGNMD || strings.TrimSpace(policyCfg.Verify.DesignSystemPath) != "" || hasUISlopPack
-	if uiDesignOptIn && hasUIChange {
-		rep.Findings = append(rep.Findings, CheckUIMechanics(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
-		if designProf.HasSemanticTokens {
-			rep.Findings = append(rep.Findings, CheckDesignTokenDrift(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
-		}
-	}
 
 	// Declarative custom rules (.loup/rules/*.toml) + BaseRef opt-in Anti-AI-Slop packs (verify.packs):
 	// loaded strictly from BaseRef; ejected user rules with matching canonical IDs override built-in pack rules!
@@ -598,12 +606,11 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			RawByPath:        headRawByPath,
 			CSTByPath:        cstByPath,
 			AddedLinesByPath: rep.AddedLinesByPath,
-			Design:           &designProf,
 		})...)
 	}
 
-	// Spec 10 A5: Diff-scoped AST-anchored memory staleness check (loads .loup/memory.jsonl from HeadRef in --ci!)
-	rep.Findings = append(rep.Findings, CheckMemoryAnchorStaleness(ctx, repo, opts.HeadRef, changedPaths, opts.RepoFiles, astPairs)...)
+	// Spec 10 A5: Diff-scoped AST-anchored memory staleness check (loads .loup/memory.jsonl from HeadRef/:0 when committed/staged!)
+	rep.Findings = append(rep.Findings, CheckMemoryAnchorStaleness(ctx, repo, targetRef, changedPaths, opts.RepoFiles, astPairs)...)
 	// Spec 10 C2: Diff-aware toolchain/CI config anti-tampering runs on RAW `changes` (never bypassed by exclude_paths!)
 	// Populate base/head raw bytes for any excluded toolchain config file so CheckToolchainConfigTampering sees them.
 	if repo != nil {
@@ -618,12 +625,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 				}
 			}
 			if _, ok := headRawByPath[p]; !ok && ch.Kind != gitrepo.ChangeDeleted {
-				var hb []byte
-				if opts.HeadRef == "" {
-					hb, _ = repo.ReadWorkingFile(ch.Path)
-				} else {
-					hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
-				}
+				hb, _ := readTargetFileBytes(ctx, repo, opts, ch.Path)
 				if len(hb) > 0 {
 					headRawByPath[p] = hb
 				}
@@ -672,7 +674,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	var numStat map[string]int
 	if repo != nil && stage != StageLocal {
-		numStat = repo.DiffNumStatByFile(ctx, opts.BaseRef, opts.HeadRef)
+		numStat = repo.DiffNumStatByFile(ctx, opts.BaseRef, targetRef)
 	}
 	rep.NumStatByFile = numStat
 	risk := graph.AssessDiffRisk(graph.RiskInput{
@@ -693,38 +695,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		prCfg.Verify.MaxBehavioralLOC = 0
 	}
 	rep.Findings = append(rep.Findings, CheckPRHygiene(stage, prCfg, risk, evalGraph, astPairs, addedLinesByPath, numStat)...)
-
-	// Optional diff-scoped micro-mutation check (explicit --mutate, opt-in verify.mutate_on_release, or opt-in verify.auto_mutate_high_risk)
-	explicitMutate := opts.Mutate || (stage == StageRelease && policyCfg.Verify.MutateOnRelease)
-	autoMutate := !explicitMutate && policyCfg.Verify.AutoMutateHighRisk && (risk.Tier == "high" || risk.Tier == "critical")
-	if (explicitMutate || autoMutate) && repo != nil && len(filtered) > 0 {
-		var overrideCmd []string
-		rawCmd := cmp.Or(strings.TrimSpace(opts.MutateCmd), strings.TrimSpace(policyCfg.Verify.MutateCmd))
-		if rawCmd != "" {
-			overrideCmd = splitShellArgs(rawCmd)
-		}
-		maxMut := 8
-		if autoMutate {
-			maxMut = 5
-		}
-		mutFindings, mutSummary, mErr := RunDiffMutationsWithSummary(ctx, repo, filtered, MutateOptions{
-			BaseRef:    opts.BaseRef,
-			HeadRef:    opts.HeadRef,
-			MaxMutants: maxMut,
-			Jobs:       opts.MutateJobs,
-			AutoMode:   autoMutate,
-			TestCmd:    overrideCmd,
-			Graph:      evalGraph,
-			RepoFiles:  opts.RepoFiles,
-		})
-		if mErr != nil && !autoMutate {
-			return nil, mErr
-		}
-		rep.Mutation = mutSummary
-		if len(mutFindings) > 0 {
-			rep.Findings = append(rep.Findings, mutFindings...)
-		}
-	}
 
 	// Spec 10 C1: Merge external Control Plane findings (--ingest / opt-in [[adapters]]) with diff-hunk filtering,
 	// scope-aware crash-safe rule superseding, and severity-safe semantic dedup BEFORE stage/risk/baseline/finalization!
@@ -750,11 +720,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if repo == nil {
 				return nil
 			}
-			if opts.HeadRef != "" {
-				b, _ := repo.ShowFile(ctx, opts.HeadRef, rel)
-				return b
-			}
-			b, _ := repo.ReadWorkingFile(rel)
+			b, _ := readTargetFileBytes(ctx, repo, opts, rel)
 			return b
 		}
 		factsByPath := make(map[string]*astcore.FileFacts, len(opts.RepoFiles)+len(astPairs))
@@ -867,38 +833,6 @@ func applyDemotedAdvisories(repo *gitrepo.Repo, ciMode bool, explicit []string, 
 		kept = append(kept, f)
 	}
 	return kept, demoted
-}
-
-func matchAnyScopeGlob(scopes []string, relPath string) bool {
-	for _, sc := range scopes {
-		if graph.MatchGlobPath(sc, relPath) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasActiveSASTCoverageForPath reports whether an external SAST scanner ACTUALLY executed and superseded
-// TAINT_SQL_OR_CMD_INJECTION for relPath (via opts.SupersededRules) or ingested a SAST finding for relPath/same language.
-// Unexecuted or failed [[adapters]] entries NEVER silence opt-in built-in taint!
-func hasActiveSASTCoverageForPath(relPath string, superseded map[string][]string, extFindings []model.Finding) bool {
-	if scopes, ok := superseded["TAINT_SQL_OR_CMD_INJECTION"]; ok {
-		if len(scopes) == 0 || matchAnyScopeGlob(scopes, relPath) {
-			return true
-		}
-	}
-	relExt := strings.ToLower(filepath.Ext(relPath))
-	relNorm := filepath.ToSlash(relPath)
-	for _, ef := range extFindings {
-		if !strings.EqualFold(ef.DedupDomain, "sast") && !strings.EqualFold(ef.Category, "tool:sast") {
-			continue
-		}
-		efNorm := filepath.ToSlash(ef.File)
-		if efNorm == relNorm || (relExt != "" && strings.EqualFold(filepath.Ext(efNorm), relExt)) {
-			return true
-		}
-	}
-	return false
 }
 
 // trustedArchetypeExcludeGlobs returns unit-scoped ExcludeGlobs/VendoredGlobs ONLY for game-engine

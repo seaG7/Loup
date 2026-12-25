@@ -20,10 +20,6 @@ import (
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-// PreEditDesignCapsuleFunc is Seam S3 for Spec 12: returns a once-per-session Design System Capsule
-// (<=880 chars) strictly on UI files in repos with semantic design tokens; nil until Spec 12 wires it.
-var PreEditDesignCapsuleFunc func(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, relPath string) string
-
 var (
 	pkgInstallPatterns = []struct {
 		ecosystem string
@@ -70,6 +66,13 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"},
 			})
 		}
+		if checkShellHookConfigWrite(cmdStr) {
+			return wrapPreBlock(cmdStr, Decision{
+				Blocked: true,
+				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification or uninstall of Loup hook configuration.\n  fix: " + verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true),
+				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
+			})
+		}
 		if checkShellPolicyWrite(cmdStr, cfg.Verify.BaselinePath) && hasDirtyCodeFiles(ctx, repo) {
 			return wrapPreBlock(cmdStr, Decision{
 				Blocked: true,
@@ -103,6 +106,12 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 						}
 					}
 				}
+			}
+		}
+		// Record `*bash*` sentinel for non-readonly shell commands so Bash-only edits NEVER skip Stop/SubagentStop!
+		if repo != nil && !isPureReadOnlyShellCommand(cmdStr) {
+			if sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID)); sessID != "" {
+				RecordSessionEditedPaths(repo.CacheDir(), sessID, []string{"*bash*"})
 			}
 		}
 		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks!
@@ -149,26 +158,6 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 						totalLen += len(jit)
 					}
 				}
-				// Opt-in Design System Capsule (default false): shares the SAME <=250-token ceiling!
-				if PreEditDesignCapsuleFunc != nil && cfg.Hooks.JITDesignCapsule != nil && *cfg.Hooks.JITDesignCapsule && totalLen < maxPreToolJITChars-80 {
-					for _, rel := range rels {
-						if capText := PreEditDesignCapsuleFunc(ctx, repo, cfg, ev, rel); capText != "" {
-							if len(jitParts) > 0 && strings.HasPrefix(jitParts[0], "[") {
-								if nl := strings.IndexByte(capText, '\n'); nl > 0 && strings.HasPrefix(capText, "[") {
-									capText = strings.TrimSpace(capText[nl+1:])
-								}
-							}
-							rem := maxPreToolJITChars - totalLen - 1
-							if rem > 40 {
-								if len(capText) > rem {
-									capText = strings.TrimSpace(truncateHookUTF8(capText, rem-3)) + "..."
-								}
-								jitParts = append(jitParts, capText)
-							}
-							break
-						}
-					}
-				}
 				if len(jitParts) > 0 {
 					combined := strings.Join(jitParts, "\n")
 					if len(combined) > maxPreToolJITChars {
@@ -201,6 +190,14 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 		rel := toRepoRel(repo.TopLevel, fp)
 		if rel == "" {
 			continue
+		}
+		// Unconditionally protect agent hook configs & .git/hooks/* EVEN on a clean working tree!
+		if verify.IsAgentHookConfigFile(rel) {
+			return Decision{
+				Blocked: true,
+				Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected Loup hook configuration %q.\n  fix: %s", rel, verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true)),
+				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
+			}
 		}
 		if verify.IsPolicyFile(rel) || extraSet[strings.ToLower(rel)] {
 			if policyRel == "" {
@@ -264,6 +261,11 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
 	if repo == nil || isReadOnlyTool(ev.ToolName) {
 		return Decision{}
+	}
+	if cmdStr := strings.TrimSpace(ev.ExtractCommand()); cmdStr != "" && !isPureReadOnlyShellCommand(cmdStr) {
+		if sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID)); sessID != "" {
+			RecordSessionEditedPaths(repo.CacheDir(), sessID, []string{"*bash*"})
+		}
 	}
 	rawPaths := ev.ExtractFilePaths()
 	if len(rawPaths) == 0 {

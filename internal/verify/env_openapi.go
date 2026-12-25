@@ -50,10 +50,17 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 	}
 	var findings []model.Finding
 
-	// Pre-list HeadRef tree once in --ci mode to avoid redundant negative `git show` subprocesses!
+	// Pre-list HeadRef tree once in --ci/--staged mode to avoid redundant negative `git show` subprocesses!
 	var treeSet map[string]bool
 	if headRef != "" {
-		if treeFiles, err := repo.ListTreeFiles(ctx, headRef, ""); err == nil && len(treeFiles) > 0 {
+		var treeFiles []string
+		var err error
+		if headRef == ":0" {
+			treeFiles, err = repo.ListIndexFiles(ctx)
+		} else {
+			treeFiles, err = repo.ListTreeFiles(ctx, headRef, "")
+		}
+		if err == nil && len(treeFiles) > 0 {
 			treeSet = make(map[string]bool, len(treeFiles))
 			for _, tf := range treeFiles {
 				treeSet[filepath.ToSlash(tf)] = true

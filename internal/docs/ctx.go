@@ -35,7 +35,6 @@ type ContextOptions struct {
 	TaskQuery     string   // Shift-Left: `--task "<intent>"` natural-language pre-flight query
 	BranchHandoff []string // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
 	Explain       bool     // Print deterministic budget allocation & ranking rationale
-	DesignCapsule string   // Seam S3 / Spec 12: optional <=220-tok Design System Capsule (UI targets only)
 }
 
 // ContextSlice returns sterile, targeted graph+doc context for a file, module, symbol, route, or SQL table.
@@ -539,11 +538,6 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		}
 	}
 
-	if opts.DesignCapsule != "" && b.Len() < budgetChars-120 {
-		b.WriteString("[Design System Anchor]\n")
-		b.WriteString(strings.TrimSpace(opts.DesignCapsule) + "\n")
-	}
-
 	if len(matchedFiles) == 0 && len(matchedNotes) == 0 && !hasDocHits {
 		b.WriteString("(no matching files, symbols, or KB notes found)\n")
 	}
@@ -560,8 +554,8 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		var exp strings.Builder
 		exp.WriteString("\n[Explain]\n")
 		fmt.Fprintf(&exp, "- budget: ~%d / %d tokens (truncated=%t)\n", usedTok, budgetTokens, truncated)
-		fmt.Fprintf(&exp, "- ranking: targets=%d matched_files=%d matched_kb=%d rules=%d memory=%d design_capsule=%t\n",
-			len(targets), len(matchedFiles), len(matchedNotes), len(opts.ActiveRules), len(opts.MemoryRecords), opts.DesignCapsule != "")
+		fmt.Fprintf(&exp, "- ranking: targets=%d matched_files=%d matched_kb=%d rules=%d memory=%d\n",
+			len(targets), len(matchedFiles), len(matchedNotes), len(opts.ActiveRules), len(opts.MemoryRecords))
 		out += exp.String()
 	}
 	var stats ContextStats

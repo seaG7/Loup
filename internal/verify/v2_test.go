@@ -213,18 +213,3 @@ func TestV2DeletedExportedTypesAndGoTestCallers(t *testing.T) {
 		t.Fatalf("external `package foo_test` must NOT false-positive on unqualified same-dir call: %+v", fs)
 	}
 }
-
-func TestV2MutateRoundRobinAndSafeRelational(t *testing.T) {
-	src := []byte("package a\nfunc Check(x int, ch chan int) bool {\n\tch <- x\n\treturn x < 10\n}\n")
-	muts := GenerateASTDiffMutants("a.go", nil, src, 8)
-	if len(muts) != 1 || muts[0].Line != 4 || muts[0].Description != "< -> <=" {
-		t.Fatalf("expected single safe `< -> <=` mutant on line 4 (skipping `ch <- x`), got: %+v", muts)
-	}
-	rr := selectMutantsRoundRobin([][]Mutant{
-		{{File: "a.go", Line: 1}, {File: "a.go", Line: 2}},
-		{{File: "b.go", Line: 1}, {File: "b.go", Line: 2}},
-	}, 3)
-	if len(rr) != 3 || rr[0].File != "a.go" || rr[1].File != "b.go" || rr[2].File != "a.go" {
-		t.Fatalf("expected round-robin [a, b, a], got: %+v", rr)
-	}
-}

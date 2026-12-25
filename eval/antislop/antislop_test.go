@@ -7,141 +7,41 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
-	"github.com/seaG7/Loup/internal/design"
-	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/verify"
 )
 
 func TestSpec12BuiltinPackFixturesAllPass(t *testing.T) {
-	for _, pk := range rules.BuiltinPacks() {
-		if pk.Kind != "declarative" {
+	pk, ok := rules.GetPack("code-slop-strict")
+	if !ok || pk.Kind != "preset" {
+		t.Fatalf("expected code-slop-strict built-in preset, got ok=%v pk=%+v", ok, pk)
+	}
+	for _, p := range rules.BuiltinPacks() {
+		if p.Kind != "declarative" {
 			continue
 		}
-		for _, r := range pk.Rules {
-			if err := rules.Validate(r); err != nil {
-				t.Fatalf("pack %s rule %s invalid: %v", pk.Name, r.ID, err)
+		if errs := rules.RunFixtures(p.Rules); len(errs) > 0 {
+			t.Fatalf("pack %s fixtures failed: %v", p.Name, errs)
+		}
+	}
+}
+
+func TestWave2B_CopySlopRemoved(t *testing.T) {
+	// UI/copy slop packs were pruned under Kill Switch while code-slop-strict stays active.
+	cases := []struct {
+		pack string
+		want bool
+	}{
+		{"copy-slop", false},
+		{"ui-slop", false},
+		{"code-slop-strict", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.pack, func(t *testing.T) {
+			if _, ok := rules.GetPack(tc.pack); ok != tc.want {
+				t.Fatalf("GetPack(%q) ok=%v, want %v", tc.pack, ok, tc.want)
 			}
-		}
-		if errs := rules.RunFixtures(pk.Rules); len(errs) > 0 {
-			t.Fatalf("pack %s fixtures failed: %v", pk.Name, errs)
-		}
-		tomlStr, err := rules.EjectPackTOML(pk.Name)
-		if err != nil {
-			t.Fatalf("EjectPackTOML(%s) failed: %v", pk.Name, err)
-		}
-		parsed, err := rules.ParseBytes(pk.Name+".toml", []byte(tomlStr))
-		if err != nil {
-			t.Fatalf("re-parse ejected %s.toml failed: %v", pk.Name, err)
-		}
-		// Zero duplicate findings when BOTH `packs = [pk.Name]` AND ejected `.loup/rules/<pk>.toml` exist!
-		resolved := rules.ResolveActiveRulesWithPacks([]string{pk.Name}, parsed)
-		if len(resolved) != len(pk.Rules) {
-			t.Fatalf("expected 0 duplicate rules on eject override for %s, got %d vs %d", pk.Name, len(resolved), len(pk.Rules))
-		}
-	}
-}
-
-func TestSpec12Layer2AndLayer3ZeroFPOnCleanNextJSShadcnAndTDD(t *testing.T) {
-	prof := design.Discover(map[string][]byte{
-		"app/globals.css": []byte(`
-@theme {
-  --color-*: initial;
-  --color-primary: #2563eb;
-  --color-background: #ffffff;
-  --color-foreground: #09090b;
-  --color-border: #e4e4e7;
-}
-`),
-		"app/layout.tsx": []byte(`const geist = Geist({ variable: "--font-geist-sans" });`),
-	}, []string{"app/globals.css", "app/layout.tsx", "components/ui/button.tsx"}, "")
-
-	// Clean production TSX: uses semantic tokens, next/font var, status emerald (no --success token),
-	// multi-line <Button> with layout-only classes, and rounded-full avatar!
-	cleanTSX := []byte(`import { Button } from "@/components/ui/button"
-
-export function ProfileCard() {
-  return (
-    <div className="bg-background text-foreground p-4 border border-border">
-      <img className="rounded-full h-10 w-10" alt="User avatar" />
-      <span className="text-emerald-600">Active</span>
-      <span style={{ fontFamily: "var(--font-geist-sans)" }}>Member</span>
-      <Button
-        variant="default"
-        className="mt-4 w-full sm:flex items-center gap-2"
-      >
-        Save
-      </Button>
-    </div>
-  )
-}
-`)
-	cst := astcore.ParseCST("app/profile.tsx", cleanTSX)
-	defer cst.Release()
-
-	added := map[string]map[int]string{"app/profile.tsx": splitAddedMap(string(cleanTSX))}
-	rawByPath := map[string][]byte{"app/profile.tsx": cleanTSX}
-	cstByPath := map[string]*astcore.ParsedCST{"app/profile.tsx": cst}
-
-	uiMech := verify.CheckUIMechanics(rawByPath, added, cstByPath, prof)
-	if len(uiMech) != 0 {
-		t.Fatalf("expected 0 Layer 2 UI findings on clean Next.js/shadcn UI, got %+v", uiMech)
-	}
-	// Multi-line Prettier JSX: `outline-none` on line N, `focus-visible:ring-2` on line N+1 MUST yield 0 FP!
-	prettierJSX := []byte(`export function Btn() {
-  return (
-    <button
-      className="outline-none
-        focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      Submit
-    </button>
-  )
-}
-`)
-	cstPrettier := astcore.ParseCST("app/btn.tsx", prettierJSX)
-	defer cstPrettier.Release()
-	if pm := verify.CheckUIMechanics(
-		map[string][]byte{"app/btn.tsx": prettierJSX},
-		map[string]map[int]string{"app/btn.tsx": splitAddedMap(string(prettierJSX))},
-		map[string]*astcore.ParsedCST{"app/btn.tsx": cstPrettier},
-		prof,
-	); len(pm) != 0 {
-		t.Fatalf("expected 0 FP on multi-line Prettier JSX outline-none + focus-visible, got %+v", pm)
-	}
-	drift := verify.CheckDesignTokenDrift(rawByPath, added, cstByPath, prof)
-	if len(drift) != 0 {
-		t.Fatalf("expected 0 Layer 3 token-drift findings on clean UI, got %+v", drift)
-	}
-
-	// Verify Layer 3 catches real restyle + raw hex + arbitrary px with nearest scale hint!
-	sloppyTSX := []byte(`import { Button } from "@/components/ui/button"
-export function Sloppy() {
-  return (
-    <div className="bg-[#2563eb] p-[17px]">
-      <Button
-        className="mt-2 bg-purple-600 rounded-full"
-      >Go</Button>
-    </div>
-  )
-}
-`)
-	cstSlop := astcore.ParseCST("app/sloppy.tsx", sloppyTSX)
-	defer cstSlop.Release()
-	driftSlop := verify.CheckDesignTokenDrift(
-		map[string][]byte{"app/sloppy.tsx": sloppyTSX},
-		map[string]map[int]string{"app/sloppy.tsx": splitAddedMap(string(sloppyTSX))},
-		map[string]*astcore.ParsedCST{"app/sloppy.tsx": cstSlop},
-		prof,
-	)
-	seen := make(map[string]bool)
-	for _, f := range driftSlop {
-		seen[f.RuleID] = true
-	}
-	for _, want := range []string{"RAW_COLOR_BYPASS", "ARBITRARY_DESIGN_VALUE", "UI_COMPONENT_RESTYLE"} {
-		if !seen[want] {
-			t.Fatalf("expected %s on sloppy UI, got %+v", want, driftSlop)
-		}
+		})
 	}
 }
 
@@ -182,18 +82,9 @@ func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 		t.Fatalf("expected CHATBOT_RESIDUE + autofixable PROD_DEBUG_LEFTOVER, got %+v", findings)
 	}
 
-	// Verify Layer 3 emits 0 findings when repo has NO semantic design tokens
-	emptyProf := model.DesignProfile{}
-	if res := verify.CheckDesignTokenDrift(raws, added, nil, emptyProf); len(res) != 0 {
-		t.Fatalf("expected 0 Layer 3 findings in repo without design tokens, got %+v", res)
-	}
-	// Verify Design Capsule is strictly empty on non-UI files
-	if design.IsWebUIFile("internal/verify/engine.go") || !design.IsWebUIFile("src/components/Hero.tsx") {
-		t.Fatalf("unexpected design.IsWebUIFile classification")
-	}
-	// Smoke check verify.Run with packs active flows cleanly into VerificationReceipt.PacksActive
+	// Smoke check verify.Run with code-slop-strict pack flows cleanly into VerificationReceipt.PacksActive
 	cfg := config.Default()
-	cfg.Verify.Packs = []string{"ui-slop"}
+	cfg.Verify.Packs = []string{"code-slop-strict"}
 	rep, err := verify.Run(context.Background(), nil, astcore.NewParser(), nil, verify.Options{
 		Config: cfg,
 	})
@@ -201,35 +92,8 @@ func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 		t.Fatalf("verify.Run with packs failed: %v", err)
 	}
 	rec := verify.BuildVerificationReceipt(rep, "test", "a", "b", "c", nil)
-	if strings.Join(rec.PacksActive, ",") != "ui-slop" {
-		t.Fatalf("expected VerificationReceipt.PacksActive=[ui-slop], got %v", rec.PacksActive)
-	}
-}
-
-func TestWave2B_CopySlopRemoved(t *testing.T) {
-	cases := []struct {
-		pack string
-		want bool
-	}{
-		{"copy-slop", false},
-		{"ui-slop", true},
-	}
-	prose := []byte("# Notes\n\nIt's not just fast — it's reliable.\n")
-	for _, tc := range cases {
-		t.Run(tc.pack, func(t *testing.T) {
-			pk, ok := rules.GetPack(tc.pack)
-			if ok != tc.want {
-				t.Fatalf("GetPack(%q) ok=%v, want %v", tc.pack, ok, tc.want)
-			}
-			if !ok {
-				if got := rules.Evaluate(pk.Rules, rules.EvalContext{
-					ChangedFiles: []string{"README.md"},
-					RawByPath:    map[string][]byte{"README.md": prose},
-				}); len(got) != 0 {
-					t.Fatalf("expected 0 copy-slop findings after Wave 2B removal, got %+v", got)
-				}
-			}
-		})
+	if strings.Join(rec.PacksActive, ",") != "code-slop-strict" {
+		t.Fatalf("expected VerificationReceipt.PacksActive=[code-slop-strict], got %v", rec.PacksActive)
 	}
 }
 

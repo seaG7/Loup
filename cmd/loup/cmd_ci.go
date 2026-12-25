@@ -10,13 +10,11 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/review"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/verify"
-	"github.com/seaG7/Loup/internal/view"
 )
 
 // cmdCI executes the single-pass Wave 12 CI pipeline (one `indexRepo`, rule fixture tests,
@@ -35,7 +33,6 @@ func cmdCI(ctx context.Context, args []string) int {
 	receiptOut := fs.String("receipt-out", "", "Write deterministic Verification Receipt JSON to this file")
 	changedTestsOut := fs.String("changed-tests-out", "", "Write GitHub Actions changed-tests outputs to this file in the same single pass")
 	mapOut := fs.String("map-out", "", "Write self-contained offline HTML architecture map to this file in the same single pass")
-	docsOut := fs.String("docs-out", "", "Optional directory to emit derived docs/architecture artifacts (zero git churn)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry")
 	var ingestFlags stringSliceFlag
 	fs.Var(&ingestFlags, "ingest", "Ingest external scanner report (<format>:<path> or <path>, repeatable)")
@@ -43,7 +40,7 @@ func cmdCI(ctx context.Context, args []string) int {
 	adaptersFlag := fs.Bool("adapters", false, "Execute BaseRef-trusted [[adapters]] commands (opt-in; also via LOUP_ALLOW_ADAPTERS=1)")
 	format := fs.String("format", "text", "Output format: text | agent | json | sarif | gitlab-codequality | github-review")
 	args = reorderFlags(args, map[string]bool{
-		"base": true, "stage": true, "mode": true, "summary-out": true, "sarif-out": true, "review-out": true, "fix-packet-out": true, "receipt-out": true, "changed-tests-out": true, "map-out": true, "docs-out": true, "format": true, "ingest": true, "ingest-scope": true,
+		"base": true, "stage": true, "mode": true, "summary-out": true, "sarif-out": true, "review-out": true, "fix-packet-out": true, "receipt-out": true, "changed-tests-out": true, "map-out": true, "format": true, "ingest": true, "ingest-scope": true,
 	})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -219,10 +216,10 @@ func cmdCI(ctx context.Context, args []string) int {
 		return model.ExitBlocker
 	}
 
-	// Fast-path empty diff BEFORE calling full-repo indexRepo() (only when neither docsOut nor mapOut needs the graph,
+	// Fast-path empty diff BEFORE calling full-repo indexRepo() (only when mapOut doesn't need the graph,
 	// while still emitting pass sinks + changed-tests-out so CI uploads never 404!).
 	repoWideIngest := len(ingestFlags) > 0 && strings.EqualFold(strings.TrimSpace(*ingestScope), "repo")
-	if len(changes) == 0 && !repoWideIngest && *docsOut == "" && sinks.mapOut == "" {
+	if len(changes) == 0 && !repoWideIngest && sinks.mapOut == "" {
 		emptyRep := &verify.Report{
 			BaseRef:  diffBase,
 			HeadRef:  cmp.Or(headRef, "HEAD"),
@@ -242,17 +239,7 @@ func cmdCI(ctx context.Context, args []string) int {
 	}
 
 	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
-
-	// Optional derived docs artifact output (zero git churn!)
-	if *docsOut != "" {
-		co := gitrepo.LoadCodeowners(repo.TopLevel)
-		mmd := view.Render(g, view.Options{Format: "mermaid", MaxNodes: cfg.View.MaxNodes, MaxEdges: cfg.View.MaxEdges})
-		enrich := buildDocsEnrichment(ctx, repo, cfg, files, workingFiles, g, false)
-		if _, dErr := docs.UpdateToDir(*docsOut, repo.TopLevel, cfg, g, files, co, mmd, enrich); dErr != nil {
-			fmt.Fprintf(os.Stderr, "loup ci: warning: docs-out: %v\n", dErr)
-		}
-	}
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg})
 
 	if len(changes) == 0 && !repoWideIngest {
 		emptyRep := &verify.Report{

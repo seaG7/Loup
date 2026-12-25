@@ -3,14 +3,9 @@ package verify
 import (
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-
-	"github.com/seaG7/Loup/internal/gitrepo"
 )
 
 func TestWave4CloneReuseHintAndSilentFallbacks(t *testing.T) {
@@ -87,59 +82,7 @@ func TestWave4LockfileTamperingAndOptInPhantomPackages(t *testing.T) {
 	}
 }
 
-func TestWave4DiffScopedMicroMutatorIsolatedWorktree(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Dev", "GIT_AUTHOR_EMAIL=dev@example.com",
-			"GIT_COMMITTER_NAME=Dev", "GIT_COMMITTER_EMAIL=dev@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-	}
-
-	runGit("init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/mut\n\ngo 1.24\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "calc.go"), []byte("package mut\n\nfunc IsAdult(age int) bool {\n\treturn age >= 18\n}\n"), 0o644)
-	// Weak test only checks age=25 (never checks boundary age=18!), so flipping `>=` -> `>` SURVIVES!
-	_ = os.WriteFile(filepath.Join(dir, "calc_test.go"), []byte("package mut\n\nimport \"testing\"\n\nfunc TestIsAdult(t *testing.T) {\n\tif !IsAdult(25) {\n\t\tt.Fatal(\"expected adult\")\n\t}\n}\n"), 0o644)
-	runGit("add", "-A")
-	runGit("commit", "-m", "init")
-
-	// Modify working tree with an added boundary condition (dirty, uncommitted!)
-	dirtySrc := "package mut\n\nfunc IsAdult(age int) bool {\n\treturn age >= 18\n}\n\nfunc IsSenior(age int) bool {\n\treturn age >= 65\n}\n"
-	_ = os.WriteFile(filepath.Join(dir, "calc.go"), []byte(dirtySrc), 0o644)
-
-	repo, err := gitrepo.Open(ctx, dir)
-	if err != nil {
-		t.Fatalf("open repo: %v", err)
-	}
-	changes, err := repo.DiffWorkingTree(ctx, "HEAD")
-	if err != nil {
-		t.Fatalf("diff working tree: %v", err)
-	}
-
-	findings, err := RunDiffMutations(ctx, repo, changes, MutateOptions{BaseRef: "HEAD", MaxMutants: 4})
-	if err != nil {
-		t.Fatalf("RunDiffMutations failed: %v", err)
-	}
-	if len(findings) != 1 || findings[0].RuleID != "MUTATION_SURVIVED" || !strings.Contains(findings[0].Message, ">= -> >") {
-		t.Fatalf("expected 1 MUTATION_SURVIVED for `>= -> >`, got %+v", findings)
-	}
-	// Working tree file MUST remain byte-for-byte untouched!
-	gotDirty, _ := os.ReadFile(filepath.Join(dir, "calc.go"))
-	if string(gotDirty) != dirtySrc {
-		t.Fatalf("RunDiffMutations corrupted user's working tree!")
-	}
-}
-
-func TestWave4RedTeamRegressionsLockfilesMutationsSilentAndSSRF(t *testing.T) {
+func TestWave4RedTeamRegressionsLockfilesSilentAndSSRF(t *testing.T) {
 	// 1. P0-10 + P1-5: Adding empty `if err != nil {}` ABOVE existing good `if err != nil {` MUST be caught,
 	//    AND string literals like `msg := "if err != nil {}"` MUST NOT false-positive!
 	baseGo := "package p\nfunc f() error {\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn nil\n}\n"
@@ -147,12 +90,6 @@ func TestWave4RedTeamRegressionsLockfilesMutationsSilentAndSSRF(t *testing.T) {
 	sf := CheckSilentFallbacks("pkg/f.go", []byte(baseGo), []byte(headGo))
 	if len(sf) != 2 {
 		t.Fatalf("expected exactly 2 silent fallbacks (empty block above good block + short-var if err := do()), 0 string FP; got %+v", sf)
-	}
-
-	// 2. P0-12: JS/TS `===` and `!==` MUST mutate cleanly to `!==`/`===`, NEVER `=!=` or `!!=`!
-	tsMut := GenerateASTDiffMutants("src/a.ts", nil, []byte("export function eq(a: number, b: number) {\n  return a === b;\n}\n"), 4)
-	if len(tsMut) != 1 || !strings.Contains(string(tsMut[0].MutatedSrc), "return a !== b;") {
-		t.Fatalf("expected `return a !== b;` in MutatedSrc, got %+v", tsMut)
 	}
 
 	// 3. P0-6: go.sum duplicate-line injection, package-lock stripped integrity & swapped resolved host, pnpm-lock, poetry.lock, uv.lock, and `/localhost/` URL bypass!

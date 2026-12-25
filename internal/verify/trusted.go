@@ -11,7 +11,6 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
-	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
@@ -252,85 +251,4 @@ func loadTrustedCustomRules(ctx context.Context, repo *gitrepo.Repo, baseRef str
 		}
 	}
 	return loaded
-}
-
-// loadSplitTrustDesignProfile enforces Spec 12's split trust model:
-//   - Governance (DESIGN.md strict_tokens, brand_colors, anti_patterns) comes strictly from BaseRef (or HEAD when baseRef == "")
-//   - Effective CSSVars are the union of BaseRef + HeadRef/working-tree so defining & using a new CSS var in one PR never FPs!
-func loadSplitTrustDesignProfile(
-	ctx context.Context,
-	repo *gitrepo.Repo,
-	baseRef, headRef string,
-	cfg config.Config,
-	workingFiles []string,
-	headRawByPath map[string][]byte,
-) model.DesignProfile {
-	if repo == nil {
-		return design.Discover(headRawByPath, workingFiles, cfg.Verify.DesignSystemPath)
-	}
-	loadRef := func(ref string) model.DesignProfile {
-		if ref == "" {
-			var allCands []string
-			for _, rel := range workingFiles {
-				if design.IsDesignCandidatePath(rel, cfg.Verify.DesignSystemPath) {
-					allCands = append(allCands, rel)
-				}
-			}
-			sorted := design.SortDesignCandidates(allCands, cfg.Verify.DesignSystemPath)
-			if len(sorted) > design.MaxCSSFiles+8 {
-				sorted = sorted[:design.MaxCSSFiles+8]
-			}
-			blobs := make(map[string][]byte, len(sorted))
-			for _, rel := range sorted {
-				if raw, ok := headRawByPath[rel]; ok && len(raw) > 0 {
-					blobs[rel] = raw
-				} else if b, err := repo.ReadWorkingFile(rel); err == nil && len(b) > 0 {
-					blobs[rel] = b
-				}
-			}
-			for rel, raw := range headRawByPath {
-				if design.IsDesignCandidatePath(rel, cfg.Verify.DesignSystemPath) && len(raw) > 0 {
-					blobs[rel] = raw
-				}
-			}
-			return design.Discover(blobs, workingFiles, cfg.Verify.DesignSystemPath)
-		}
-		treeFiles, err := repo.ListTreeFiles(ctx, ref, "")
-		if err != nil {
-			return model.DesignProfile{}
-		}
-		var allCands []string
-		for _, rel := range treeFiles {
-			if design.IsDesignCandidatePath(rel, cfg.Verify.DesignSystemPath) {
-				allCands = append(allCands, rel)
-			}
-		}
-		cands := design.SortDesignCandidates(allCands, cfg.Verify.DesignSystemPath)
-		if len(cands) > design.MaxCSSFiles+8 {
-			cands = cands[:design.MaxCSSFiles+8]
-		}
-		specs := make([]string, 0, len(cands))
-		for _, rel := range cands {
-			specs = append(specs, ref+":"+rel)
-		}
-		blobs := make(map[string][]byte, len(cands))
-		if len(specs) > 0 {
-			if rawMap, bErr := repo.BatchShowFiles(ctx, specs); bErr == nil {
-				for _, rel := range cands {
-					if b := rawMap[ref+":"+rel]; len(b) > 0 {
-						blobs[rel] = b
-					}
-				}
-			}
-		}
-		return design.Discover(blobs, treeFiles, cfg.Verify.DesignSystemPath)
-	}
-
-	trustedRef := baseRef
-	if trustedRef == "" {
-		trustedRef = "HEAD"
-	}
-	baseProf := loadRef(trustedRef)
-	headProf := loadRef(headRef)
-	return design.MergeForVerify(baseProf, headProf)
 }

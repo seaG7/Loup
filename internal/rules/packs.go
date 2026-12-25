@@ -36,110 +36,7 @@ func canonicalRuleID(r model.RuleSpec) string {
 
 // BuiltinPacks returns all built-in opt-in Anti-AI-Slop packs in deterministic order.
 func BuiltinPacks() []PackMeta {
-	uiScope := []string{"**/*.tsx", "**/*.jsx", "**/*.vue", "**/*.svelte", "**/*.astro", "**/*.html"}
 	return []PackMeta{
-		{
-			Name:        "ui-slop",
-			Kind:        "declarative",
-			Description: "Composite UI slop detector (neon/purple gradients, blur orbs, pulsing micro-pills, hype emojis, transition-all) — Advisory by default",
-			Rules: []model.RuleSpec{
-				{
-					ID:           "UI_SLOP_SIGNATURE",
-					Description:  "Composite multi-family AI UI slop signature (fires 1 consolidated finding when score >= 3.0 across >= 2 families)",
-					Kind:         model.RuleUISlop,
-					SlopMode:     "cluster",
-					Scope:        uiScope,
-					ExcludeTests: true,
-					MinScore:     3.0,
-					MinFamilies:  2,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Component exhibits composite AI-slop UI signature",
-					FixHint:      "Use project semantic tokens and restrained visual hierarchy instead of generic neon gradients, blur orbs, and pulsing micro-pills.",
-					Origin:       "pack:ui-slop",
-					Tests: []model.RuleTestFixture{
-						{
-							Name:        "catches_wave1_slop_hero",
-							FromFile:    "app/page.tsx",
-							Code:        "<div className=\"blur-3xl backdrop-blur-md\"><span className=\"rounded-full text-xs animate-pulse\">✨ Уже в проде</span><h1 className=\"bg-clip-text text-transparent from-indigo-500\">10x faster</h1></div>",
-							ShouldMatch: true,
-						},
-						{
-							Name:        "allows_clean_semantic_ui",
-							FromFile:    "app/page.tsx",
-							Code:        "<div className=\"bg-background text-foreground p-4\"><img className=\"rounded-full h-8 w-8\" alt=\"avatar\" /><h1 className=\"text-2xl font-semibold\">Dashboard</h1></div>",
-							ShouldMatch: false,
-						},
-					},
-				},
-				{
-					ID:           "UI_MICRO_PILL_BADGE",
-					Description:  "Decorative eyebrow micro-pill badge (`rounded-full` + `text-xs` + pulsing dot or promo label)",
-					Kind:         model.RuleUISlop,
-					SlopMode:     "micro_pill_badge",
-					Scope:        uiScope,
-					ExcludeTests: true,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Decorative AI-slop eyebrow micro-pill badge detected",
-					FixHint:      "Remove pulsing/promotional micro-pill badges or replace with plain metadata text.",
-					Origin:       "pack:ui-slop",
-					Tests: []model.RuleTestFixture{
-						{
-							Name:        "catches_pulsing_micro_pill",
-							FromFile:    "components/Hero.tsx",
-							Code:        "<span className=\"inline-flex rounded-full border px-3 py-1 text-xs\"><span className=\"animate-pulse\" />Уже в проде</span>",
-							ShouldMatch: true,
-						},
-						{
-							Name:        "allows_normal_avatar",
-							FromFile:    "components/Avatar.tsx",
-							Code:        "<img className=\"rounded-full h-10 w-10\" src=\"/u.png\" alt=\"User\" />",
-							ShouldMatch: false,
-						},
-					},
-				},
-				{
-					ID:           "UI_EMOJI_AS_ICON",
-					Description:  "Raw hype Unicode emojis (🚀✨⚡🔥🎯💡) used as UI icons",
-					Kind:         model.RuleUISlop,
-					SlopMode:     "ui_emoji_icon",
-					Scope:        uiScope,
-					ExcludeTests: true,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Raw Unicode hype emoji used as UI icon",
-					FixHint:      "Use the project's SVG icon set instead of decorative emojis in buttons/cards/badges.",
-					Origin:       "pack:ui-slop",
-				},
-				{
-					ID:           "UI_TRANSITION_ALL",
-					Description:  "Broad `transition-all` utility instead of explicit GPU-friendly transitions",
-					Kind:         model.RuleUISlop,
-					SlopMode:     "transition_all",
-					Scope:        uiScope,
-					ExcludeTests: true,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "`transition-all` animates layout properties unnecessarily",
-					FixHint:      "Replace `transition-all` with `transition-colors` or `transition-opacity`.",
-					Origin:       "pack:ui-slop",
-				},
-				{
-					ID:           "UI_GRADIENT_TEXT_HEADING",
-					Description:  "Gradient-clipped headline (`bg-clip-text text-transparent`) on h1-h3",
-					Kind:         model.RuleUISlop,
-					SlopMode:     "gradient_text_heading",
-					Scope:        uiScope,
-					ExcludeTests: true,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Gradient-clipped headline (`bg-clip-text text-transparent`) detected",
-					FixHint:      "Use solid high-contrast semantic text color (`text-foreground`) for headings.",
-					Origin:       "pack:ui-slop",
-				},
-			},
-		},
 		{
 			Name:        "code-slop-strict",
 			Kind:        "preset",
@@ -196,7 +93,7 @@ func ResolveActiveRulesWithPacks(activePacks []string, customRules []model.RuleS
 func EjectPackTOML(packName string) (string, error) {
 	pk, ok := GetPack(packName)
 	if !ok {
-		return "", fmt.Errorf("unknown pack %q (available: ui-slop | code-slop-strict)", packName)
+		return "", fmt.Errorf("unknown pack %q (available: code-slop-strict)", packName)
 	}
 	if pk.Kind != "declarative" {
 		return "", fmt.Errorf("pack %q is a built-in Go threshold preset (configure via verify.packs & verify.disabled_rules in loup.toml; nothing to eject)", pk.Name)

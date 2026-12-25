@@ -104,13 +104,10 @@ func run(ctx context.Context, args []string) int {
 	case "docs":
 		if len(args) > 1 && args[1] == "audit" {
 			warnDeprecatedAlias("docs audit", "loup doctor --context")
-		} else {
-			warnDeprecatedAlias("docs", "loup doctor --context / loup map")
+			return cmdDocsAudit(ctx, args[2:])
 		}
-		return cmdDocs(ctx, args[1:])
-	// Frozen under 60-day Kill Switch (hidden from help; 3 read-only tools)
-	case "mcp":
-		return cmdMCP(ctx, args[1:])
+		fmt.Fprintln(os.Stderr, "loup docs: derived 5-file Markdown docs were removed (zero-bloat North Star). Use `loup doctor --context`, `loup ctx`, or `loup map`.")
+		return model.ExitRuntimeError
 	default:
 		fmt.Fprintf(os.Stderr, "loup: unknown command %q\n\n", args[0])
 		printUsage()
@@ -151,7 +148,7 @@ func printUsageAll() {
 All Commands (12):
   loup init      [--team] [--local] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
   loup doctor    [--context [--strict] [--migrate [--apply]]] [--format text|json]
-  loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
+  loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ci        [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --task "<intent>" | --diff | --refs|--trace|--impact] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
   loup test      [changed [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix] | --base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]
@@ -301,8 +298,10 @@ func invalidateRepoSnapshot() {
 }
 
 type indexOpts struct {
-	SkipSave  bool
-	SkipGraph bool
+	SkipSave      bool
+	SkipGraph     bool
+	TrustedConfig *config.Config // SECURITY P0: BaseRef-trusted config (prevents untrusted working-tree exclude_paths from blinding verify/CI!)
+	StagedOnly    bool           // SECURITY P0: overlay Git index `:0:<path>` blobs for all dirty paths & prune untracked/staged-deleted files!
 }
 
 func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
@@ -321,23 +320,32 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	blobOIDs := snap.BlobOIDs
 	dirtyMap := snap.DirtyMap
 	dirtyErr := snap.DirtyErr
-	lastSnapMu.Lock()
-	lastSnap = &repoGitSnapshot{
-		repoRoot:     repo.TopLevel,
-		takenAt:      time.Now(),
-		blobOIDs:     blobOIDs,
-		dirtyMap:     dirtyMap,
-		hasUntracked: snap.HasUntracked,
-		dirtyErr:     dirtyErr,
+	if opts.StagedOnly {
+		opts.SkipSave = true
+		if idxPaths, idxErr := repo.ListIndexFiles(ctx); idxErr == nil {
+			paths = idxPaths
+		}
 	}
-	lastSnapMu.Unlock()
+	if !opts.StagedOnly {
+		lastSnapMu.Lock()
+		lastSnap = &repoGitSnapshot{
+			repoRoot:     repo.TopLevel,
+			takenAt:      time.Now(),
+			blobOIDs:     blobOIDs,
+			dirtyMap:     dirtyMap,
+			hasUntracked: snap.HasUntracked,
+			dirtyErr:     dirtyErr,
+		}
+		lastSnapMu.Unlock()
+	}
 	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
 	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
 
 	type parseJob struct {
-		idx int
-		rel string
-		oid string // non-empty when clean tracked file
+		idx       int
+		rel       string
+		oid       string // non-empty when clean tracked file or staged index blob OID
+		fromIndex bool   // true => read `:0:<rel>` from staged Git index instead of working tree!
 	}
 
 	arch := config.DetectArchetype(repo.TopLevel)
@@ -346,7 +354,11 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	excludeGlobs = append(excludeGlobs, arch.DefaultVendoredGlobs...)
 	var includeGlobs []string
 	var userExcludeGlobs []string
-	if loadedCfg, cErr := config.Load(repo.TopLevel); cErr == nil {
+	if opts.TrustedConfig != nil {
+		userExcludeGlobs = opts.TrustedConfig.Git.ExcludePaths
+		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
+		includeGlobs = opts.TrustedConfig.Git.IncludePaths
+	} else if loadedCfg, cErr := config.Load(repo.TopLevel); cErr == nil {
 		userExcludeGlobs = loadedCfg.Git.ExcludePaths
 		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
 		includeGlobs = loadedCfg.Git.IncludePaths
@@ -378,7 +390,30 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	activeKeys := make(map[string]bool, len(supported))
 	var jobs []parseJob
 
+	var stagedBatchSpecs []string
 	for i, rel := range supported {
+		if opts.StagedOnly {
+			// In --staged mode, `blobOIDs[rel]` from `ls-files --stage` IS the exact staged index blob OID!
+			// Reuse cache when OID hits; otherwise batch-read `:0:<rel>` from the Git index (never disk working tree!).
+			if oid, ok := blobOIDs[rel]; ok && oid != "" {
+				key := graph.BlobCacheKey(rel, oid)
+				activeKeys[key] = true
+				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
+					results[i] = cached
+					continue
+				}
+				if dirtyMap[rel] || dirtyErr != nil {
+					stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
+					jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid, fromIndex: true})
+					continue
+				}
+				jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid})
+				continue
+			}
+			stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
+			jobs = append(jobs, parseJob{idx: i, rel: rel, fromIndex: true})
+			continue
+		}
 		if canUseBlobOID && !dirtyMap[rel] {
 			if oid, ok := blobOIDs[rel]; ok && oid != "" {
 				key := graph.BlobCacheKey(rel, oid)
@@ -392,6 +427,10 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 			}
 		}
 		jobs = append(jobs, parseJob{idx: i, rel: rel})
+	}
+	var stagedBlobs map[string][]byte
+	if len(stagedBatchSpecs) > 0 {
+		stagedBlobs, _ = repo.BatchShowFiles(ctx, stagedBatchSpecs)
 	}
 
 	dirty := false
@@ -419,14 +458,27 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 					if ctx.Err() != nil {
 						return
 					}
-					fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel))
-					// Guard against symlinks escaping repoRoot and 50MB minified bundles / SQL dumps!
-					if info, sErr := os.Lstat(fullPath); sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 4*1024*1024 {
-						continue
-					}
-					raw, rErr := os.ReadFile(fullPath)
-					if rErr != nil || ctx.Err() != nil {
-						continue
+					var raw []byte
+					var rErr error
+					if j.fromIndex {
+						if b, hit := stagedBlobs[":0:"+j.rel]; hit {
+							raw = b
+						} else {
+							raw, rErr = repo.ShowStagedFile(ctx, j.rel)
+						}
+						if rErr != nil || len(raw) > 4*1024*1024 || ctx.Err() != nil {
+							continue
+						}
+					} else {
+						fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel))
+						// Guard against symlinks escaping repoRoot and 50MB minified bundles / SQL dumps!
+						if info, sErr := os.Lstat(fullPath); sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 4*1024*1024 {
+							continue
+						}
+						raw, rErr = os.ReadFile(fullPath)
+						if rErr != nil || ctx.Err() != nil {
+							continue
+						}
 					}
 					norm := gitrepo.NormalizeLF(raw)
 					key := ""
@@ -501,9 +553,6 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	if !opts.SkipSave && ctx.Err() == nil {
 		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
 			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
-			if hooks.IsHeadDesignProfileStale(repo.CacheDir(), fastSHA, headCfg.Verify.DesignSystemPath, paths) {
-				hooks.WarmHeadDesignProfileWithSHA(ctx, repo, fastSHA, paths)
-			}
 			if hooks.IsHeadJITCacheStaleFull(repo.CacheDir(), fastSHA, headCfg.Docs.KBDirs) {
 				hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)
 			}

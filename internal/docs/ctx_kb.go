@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -408,4 +409,27 @@ func scoreSectionMatch(sec model.DocSection, target string) int {
 		return 4
 	}
 	return 0
+}
+
+func sectionMatchesTarget(sec model.DocSection, target string) bool {
+	for _, p := range sec.ReferencedPath {
+		if p == target || strings.HasPrefix(p, target+"/") || strings.HasPrefix(target, p+"/") {
+			return true
+		}
+	}
+	for _, s := range sec.ReferencedSyms {
+		if strings.TrimSuffix(s, "()") == target {
+			return true
+		}
+	}
+	for _, sc := range sec.ExplicitScopes {
+		pre := strings.TrimSuffix(strings.TrimSuffix(sc, "**"), "/")
+		if pre != "" && (target == pre || strings.HasPrefix(target, pre+"/")) {
+			return true
+		}
+		if ok, _ := path.Match(sc, target); ok {
+			return true
+		}
+	}
+	return false
 }

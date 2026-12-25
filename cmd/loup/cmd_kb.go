@@ -133,7 +133,13 @@ func indexDocsAtRef(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, 
 	if repo == nil || ref == "" {
 		return nil, nil
 	}
-	treeFiles, err := repo.ListTreeFiles(ctx, ref, "")
+	var treeFiles []string
+	var err error
+	if ref == ":0" {
+		treeFiles, err = repo.ListIndexFiles(ctx)
+	} else {
+		treeFiles, err = repo.ListTreeFiles(ctx, ref, "")
+	}
 	if err != nil {
 		return nil, nil
 	}

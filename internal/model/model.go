@@ -215,7 +215,6 @@ const (
 	RuleCoChangeGuard   RuleKind = "co_change_guard"
 	RulePathGuard       RuleKind = "path_guard"
 	RuleASTPattern      RuleKind = "ast_pattern"
-	RuleUISlop          RuleKind = "ui_slop"
 )
 
 // RuleSignal defines one weighted signal family inside a composite `ui_slop` rule.
@@ -425,40 +424,4 @@ type VerificationReceipt struct {
 	Verdict          string   `json:"verdict"` // pass | block
 	AdaptersRun      []string `json:"adapters_run,omitzero"`
 	PacksActive      []string `json:"packs_active,omitzero"`
-}
-
-// DesignColorToken represents one discovered semantic color token with optional parsed sRGB value
-// for nearest-token FixHint matching (Spec 12 Layer 1 & Layer 3).
-type DesignColorToken struct {
-	Name   string `json:"name"`             // e.g. "--primary" or "primary"
-	Class  string `json:"class,omitempty"`  // e.g. "bg-primary" / "text-foreground"
-	Source string `json:"source,omitempty"` // "theme" (@theme) | "tailwind" (tailwind.config.*) | "cssvar" (:root)
-	Raw    string `json:"raw,omitempty"`    // e.g. "#6366f1" or "oklch(0.6 0.15 260)"
-	HasRGB bool   `json:"has_rgb,omitzero"`
-	R      uint8  `json:"r,omitzero"`
-	G      uint8  `json:"g,omitzero"`
-	B      uint8  `json:"b,omitzero"`
-}
-
-// DesignProfile holds a repository's discovered design system tokens, primitives, and DESIGN.md governance.
-// Lives in Layer 0 (zero internal dependencies) so Layer 2 `internal/design`, Layer 4 `internal/rules`,
-// Layer 5 `internal/verify`, Layer 6 `internal/hooks`, and Layer 8 `cmd/loup` share one schema cleanly.
-type DesignProfile struct {
-	Sources           []string           `json:"sources,omitzero"`
-	DesignSystemPath  string             `json:"design_system_path,omitempty"` // tracks explicit verify.design_system_path for cache key safety
-	HasSemanticTokens bool               `json:"has_semantic_tokens,omitzero"`
-	HasDESIGNMD       bool               `json:"has_design_md,omitzero"`
-	StrictTokens      bool               `json:"strict_tokens,omitzero"`
-	StrictTailwindV4  bool               `json:"strict_tailwind_v4,omitzero"`
-	HasStatusTokens   bool               `json:"has_status_tokens,omitzero"`
-	CSSScanTruncated  bool               `json:"css_scan_truncated,omitzero"`
-	CSSVars           map[string]bool    `json:"css_vars,omitzero"`
-	Colors            []DesignColorToken `json:"colors,omitzero"`
-	BrandColors       []string           `json:"brand_colors,omitzero"` // allowed Tailwind hue families (e.g. "indigo", "emerald")
-	Fonts             []string           `json:"fonts,omitzero"`
-	Radii             []string           `json:"radii,omitzero"`
-	PrimitivesDir     string             `json:"primitives_dir,omitempty"` // e.g. "components/ui" or "src/components/ui"
-	PrimitivesImport  string             `json:"primitives_import,omitempty"`
-	Primitives        []string           `json:"primitives,omitzero"`
-	AntiPatterns      []string           `json:"anti_patterns,omitzero"`
 }

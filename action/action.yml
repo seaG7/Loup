@@ -6,7 +6,7 @@ inputs:
     required: false
     default: "source"
   args:
-    description: "Arguments passed to loup (default: single-pass `ci`; supports quoted values like --mutate-cmd \"go test ./...\")"
+    description: "Arguments passed to loup (default: single-pass `ci`; supports quoted values like --stage pr)"
     required: false
     default: "ci"
   sha256:

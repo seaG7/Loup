@@ -2,27 +2,22 @@ package docsroi
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/graph"
 )
 
 // TestEvalDocsROIZeroTokenGeneration verifies:
-// 1. Auto-generated AI Context Map stays strictly within startup_token_budget ($0 LLM).
-// 2. Hybrid OVERVIEW.md preserves human prose outside <!-- loup:auto:overview --> markers.
-// 3. ContextSlice returns focused exports + dependents + doc links without bloating context.
+// 1. AuditContextFiles reports clean zero-bloat startup budget when no derived prose is committed.
+// 2. ContextSlice returns focused exports + dependents without leaking unrelated domains.
 func TestEvalDocsROIZeroTokenGeneration(t *testing.T) {
 	dir := t.TempDir()
-	cfg := config.Default()
-	cfg.Docs.StartupTokenBudget = 600
 
 	// Simulate a multi-domain repo with 25 source files and rich exported contracts
 	var files []*astcore.FileFacts
@@ -44,30 +39,9 @@ func TestEvalDocsROIZeroTokenGeneration(t *testing.T) {
 	}
 
 	g := graph.Build(dir, files)
-	res, err := docs.UpdateAll(dir, cfg, g, files, nil, "")
-	if err != nil {
-		t.Fatalf("UpdateAll failed: %v", err)
-	}
-	if res.AIContextTokens > cfg.Docs.StartupTokenBudget {
-		t.Fatalf("AI context map exceeded token budget: %d > %d", res.AIContextTokens, cfg.Docs.StartupTokenBudget)
-	}
-
-	// Add custom human prose to OVERVIEW.md and re-run UpdateAll — human prose MUST survive!
-	ovPath := filepath.Join(dir, "docs", "loup", "OVERVIEW.md")
-	rawOv, err := os.ReadFile(ovPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	custom := "CRITICAL BUSINESS GOAL: Zero-downtime settlement.\n\n" + string(rawOv)
-	if err := os.WriteFile(ovPath, []byte(custom), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := docs.UpdateAll(dir, cfg, g, files, nil, ""); err != nil {
-		t.Fatalf("second UpdateAll failed: %v", err)
-	}
-	afterOv, _ := os.ReadFile(ovPath)
-	if !strings.Contains(string(afterOv), "CRITICAL BUSINESS GOAL: Zero-downtime settlement.") {
-		t.Fatalf("UpdateAll overwrote human prose in hybrid OVERVIEW.md!")
+	audit := docs.AuditContextFiles(dir, g, nil)
+	if !audit.Passed || audit.TotalTokens > 150 {
+		t.Fatalf("clean repo should have <=150 startup tokens, got passed=%v tok=%d", audit.Passed, audit.TotalTokens)
 	}
 
 	// Verify ContextSlice stays surgical (ProcessOrder_A is in src/execution, ProcessOrder_Y is in src/billing!)
@@ -75,7 +49,7 @@ func TestEvalDocsROIZeroTokenGeneration(t *testing.T) {
 	if !strings.Contains(ctxOut, "ProcessOrder_A") || strings.Contains(ctxOut, "ProcessOrder_Y") {
 		t.Errorf("ContextSlice was not properly scoped:\n%s", ctxOut)
 	}
-	t.Logf("eval/docs-roi: AIContextTokens=%d (budget=%d), FilesWritten=%d", res.AIContextTokens, cfg.Docs.StartupTokenBudget, len(res.FilesWritten))
+	t.Logf("eval/docs-roi: StartupTokens=%d, ContextChars=%d", audit.TotalTokens, len(ctxOut))
 }
 
 // TestEvalDocsROISpeedAndDigestCompression enforces:

@@ -141,60 +141,6 @@ pub fn calc_bill(entries: &[Item], vat: f64, rebate: f64) -> f64 {
 	}
 }
 
-// 3. Taint soundness: branch-scoped Go allowlist (`else` branch NOT cleared!) & CST outer sanitizer only!
-func TestCorpusFP_TaintBranchScopingAndCSTOuterSanitizer(t *testing.T) {
-	// Go branch-scoping: `if allowed { safe } else { SQLi }` MUST still flag SQLi in `else`!
-	goSrc := []byte(`package api
-
-import (
-	"database/sql"
-	"net/http"
-)
-
-var allowedCols = map[string]bool{"name": true}
-
-func Handler(db *sql.DB, r *http.Request) {
-	col := r.URL.Query().Get("col")
-	if allowedCols[col] {
-		_, _ = db.Query("SELECT * FROM users ORDER BY " + col)
-	} else {
-		_, _ = db.Query("SELECT * FROM users WHERE name = '" + col + "'")
-	}
-}
-`)
-	goFindings := verify.CheckIntrafileTaint("api/handler.go", nil, goSrc)
-	hasElseSQLi := false
-	for _, f := range goFindings {
-		if f.RuleID == "TAINT_SQL_OR_CMD_INJECTION" && f.Severity == model.SevBlocker && f.Line >= 15 {
-			hasElseSQLi = true
-		}
-		if f.RuleID == "TAINT_SQL_OR_CMD_INJECTION" && f.Severity == model.SevBlocker && f.Line == 13 {
-			t.Fatalf("allowlisted then-branch line 13 should NOT be a blocker: %+v", f)
-		}
-	}
-	if !hasElseSQLi {
-		t.Fatalf("expected blocker TAINT_SQL_OR_CMD_INJECTION on else-branch line >=15, got: %+v", goFindings)
-	}
-
-	// CST substring sanitizer bypass: `"SELECT ... " + uid + str(int(limit))` MUST STILL FLAG!
-	pySrc := []byte(`def fetch_user(request, cursor):
-    uid = request.args.get("id")
-    limit = request.args.get("limit")
-    q = "SELECT * FROM users WHERE id = " + uid + " LIMIT " + str(int(limit))
-    cursor.execute(q)
-`)
-	pyFindings := verify.CheckIntrafileTaint("api/views.py", nil, pySrc)
-	foundPySQLi := false
-	for _, f := range pyFindings {
-		if f.RuleID == "TAINT_SQL_OR_CMD_INJECTION" && f.Severity == model.SevBlocker {
-			foundPySQLi = true
-		}
-	}
-	if !foundPySQLi {
-		t.Fatalf("expected blocker TAINT_SQL_OR_CMD_INJECTION when int() only wraps one concatenated operand, got: %+v", pyFindings)
-	}
-}
-
 // 4. Control Plane end-to-end: --ingest diff-hunk filtering, semantic dedup, AdvisoryOnly non-promotion,
 //    $0 GitHub inline review, diff-aware TOOLCHAIN_CONFIG_TAMPERING (0% FP on feature CI additions!), and Go evalPublicInterface!
 func TestCorpusFP_ControlPlaneIngestAndToolchainAntiTamper(t *testing.T) {
@@ -566,20 +512,6 @@ func TestAuditP0Regressions(t *testing.T) {
 	sFindings, err := digest.ParseSARIFWithFixes(sarifBase, "/repo")
 	if err != nil || len(sFindings) != 1 || sFindings[0].File != "pkg/db.go" {
 		t.Fatalf("SARIF originalUriBaseIds resolution failed: err=%v findings=%+v", err, sFindings)
-	}
-
-	// B2. Go pgx v5 taint + CST closure taint + prompt.system 0% FP
-	goPgx := []byte("package api\nimport \"net/http\"\nfunc H(w http.ResponseWriter, r *http.Request, pool any) {\n\tid := r.URL.Query().Get(\"id\")\n\t_, _ = pool.Query(r.Context(), \"SELECT * FROM users WHERE id = \" + id)\n}\n")
-	if tf := verify.CheckIntrafileTaint("api/h.go", nil, goPgx); len(tf) == 0 || tf[0].RuleID != "TAINT_SQL_OR_CMD_INJECTION" {
-		t.Fatalf("expected Go pgx v5 arg-1 SQL injection blocker, got: %+v", tf)
-	}
-	tsSafe := []byte("export function buildPrompt(req: any, prompt: any) {\n  const text = req.body.text;\n  return prompt.system(text);\n}\n")
-	if tf := verify.CheckIntrafileTaint("ai/prompt.ts", nil, tsSafe); len(tf) != 0 {
-		t.Fatalf("false positive on prompt.system(text): %+v", tf)
-	}
-	tsClosure := []byte("export function handle(req: any, db: any) {\n  const id = req.query.id;\n  const run = () => db.query(`SELECT * FROM t WHERE id = ${id}`);\n  return run();\n}\n")
-	if tf := verify.CheckIntrafileTaint("api/h.ts", nil, tsClosure); len(tf) == 0 || tf[0].RuleID != "TAINT_SQL_OR_CMD_INJECTION" {
-		t.Fatalf("expected TS closure SQL injection blocker, got: %+v", tf)
 	}
 
 	// B3. Severity-safe dedup: external Advisory MUST NEVER drop built-in HardBlocker!

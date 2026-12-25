@@ -36,6 +36,21 @@ func CheckFullStackRouteDrift(
 	workingFiles []string,
 	headRawByPath map[string][]byte,
 ) []model.Finding {
+	return CheckFullStackRouteDriftWithStaged(ctx, repo, headRef, false, stage, deletedRoutes, astPairs, repoFiles, workingFiles, headRawByPath)
+}
+
+func CheckFullStackRouteDriftWithStaged(
+	ctx context.Context,
+	repo *gitrepo.Repo,
+	headRef string,
+	stagedOnly bool,
+	stage ExecutionStage,
+	deletedRoutes map[string]bool,
+	astPairs []FilePair,
+	repoFiles []*astcore.FileFacts,
+	workingFiles []string,
+	headRawByPath map[string][]byte,
+) []model.Finding {
 	if len(deletedRoutes) == 0 || stage == StageLocal {
 		return nil
 	}
@@ -87,7 +102,11 @@ func CheckFullStackRouteDrift(
 	// Collect candidate frontend files (prioritize dedicated UI/client roots BEFORE capping at 400 so
 	// monorepos with backend-first alphabetical paths never starve frontend callers!).
 	candPool := workingFiles
-	if headRef != "" && repo != nil {
+	if stagedOnly && repo != nil {
+		if idxFiles, err := repo.ListIndexFiles(ctx); err == nil {
+			candPool = idxFiles
+		}
+	} else if headRef != "" && repo != nil {
 		if tree, err := repo.ListTreeFiles(ctx, headRef, ""); err == nil {
 			candPool = tree
 		}
@@ -112,7 +131,7 @@ func CheckFullStackRouteDrift(
 		return nil
 	}
 
-	// Load contents (HeadRef BatchShowFiles in --ci; working tree locally)
+	// Load contents (Staged index `:0:` when stagedOnly, HeadRef BatchShowFiles in --ci; working tree locally)
 	contents := make(map[string][]byte, len(feFiles))
 	var batchSpecs []string
 	var batchPaths []string
@@ -121,7 +140,10 @@ func CheckFullStackRouteDrift(
 			contents[p] = raw
 			continue
 		}
-		if headRef != "" && repo != nil {
+		if stagedOnly && repo != nil {
+			batchSpecs = append(batchSpecs, ":0:"+p)
+			batchPaths = append(batchPaths, p)
+		} else if headRef != "" && repo != nil {
 			batchSpecs = append(batchSpecs, headRef+":"+p)
 			batchPaths = append(batchPaths, p)
 		} else if repo != nil {

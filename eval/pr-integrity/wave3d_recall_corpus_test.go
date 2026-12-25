@@ -122,12 +122,6 @@ func TestEvalWave3D_40PlusPolyglotRecallCorpus(t *testing.T) {
 			},
 		},
 		{
-			name: "ts_taint_sql_injection", wantRule: "TAINT_SQL_OR_CMD_INJECTION",
-			run: func() []model.Finding {
-				return verify.CheckIntrafileTaint("src/api.ts", nil, []byte("export function get(req: any, db: any) { const id = req.query.id; return db.query('SELECT * FROM users WHERE id=' + id); }\n"))
-			},
-		},
-		{
 			name: "ts_client_secret_env_prefix", wantRule: "ENV_SECRET_EXPOSED_TO_CLIENT",
 			run: func() []model.Finding {
 				fs, _ := verify.CheckTextFile("web/config.ts", nil, []byte("export const k = process.env.NEXT_PUBLIC_STRIPE_SECRET_KEY;\n"))
@@ -167,12 +161,6 @@ func TestEvalWave3D_40PlusPolyglotRecallCorpus(t *testing.T) {
 			},
 		},
 		{
-			name: "py_taint_cmd_injection", wantRule: "TAINT_SQL_OR_CMD_INJECTION",
-			run: func() []model.Finding {
-				return verify.CheckIntrafileTaint("app/views.py", nil, []byte("import os\ndef view(request):\n    host = request.args.get('host')\n    os.system('ping -c 1 ' + host)\n"))
-			},
-		},
-		{
 			name: "py_prod_stub_not_implemented", wantRule: "PROD_STUB_PLACEHOLDER",
 			run: func() []model.Finding {
 				src := "def charge(x):\n    raise NotImplementedError('todo')\n"
@@ -200,20 +188,8 @@ func TestEvalWave3D_40PlusPolyglotRecallCorpus(t *testing.T) {
 			"public class SaveTests {\n  [Fact]\n  public void SavesA() { Assert.Equal(1, Save.A()); }\n  [Fact]\n  public void SavesB() { Assert.Equal(2, Save.B()); }\n}\n",
 			"public class SaveTests {\n  [Fact]\n  public void SavesA() { Assert.Equal(1, Save.A()); }\n}\n",
 			"TEST_DELETED"),
-		{
-			name: "cs_taint_sql_injection", wantRule: "TAINT_SQL_OR_CMD_INJECTION",
-			run: func() []model.Finding {
-				return verify.CheckIntrafileTaint("Services/UserRepo.cs", nil, []byte("public class UserRepo { public void Get(HttpContext ctx) { var id = ctx.Request.Query[\"id\"]; new SqlCommand(\"SELECT * FROM Users WHERE Id=\" + id); } }\n"))
-			},
-		},
 
-		// --- Cross-cutting Security, Policy, Supply Chain, Slop & SQL (11 cases -> total 44!) ---
-		{
-			name: "go_taint_sql_injection", wantRule: "TAINT_SQL_OR_CMD_INJECTION",
-			run: func() []model.Finding {
-				return verify.CheckIntrafileTaint("api/user.go", nil, []byte("package api\nimport (\"database/sql\"; \"net/http\")\nfunc Get(db *sql.DB, r *http.Request) { id := r.FormValue(\"id\"); db.Query(\"SELECT * FROM u WHERE id=\" + id) }\n"))
-			},
-		},
+		// --- Cross-cutting Security, Policy, Supply Chain, Slop & SQL (10 cases -> total 40 default-on!) ---
 		{
 			name: "raw_secret_aws_key", wantRule: "RAW_SECRET_IN_CODE",
 			run: func() []model.Finding {

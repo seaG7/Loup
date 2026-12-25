@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/docindex"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/verify"
 )
 
@@ -92,18 +95,19 @@ func TestWave16RememberLifecycleAndMCPWarmCache(t *testing.T) {
 		t.Fatalf("unexpected memory.jsonl after --prune:\n%s", string(rawAfter))
 	}
 
-	// 2. MCP warm session cache + loup_impact surfaces code invariant & memory!
-	cache := &mcpSessionCache{}
-	rawArgs, _ := json.Marshal(map[string]any{"paths": []string{"pkg/auth/token.go"}})
-	impactOut, err := runMCPImpact(ctx, rawArgs, cache)
+	// 2. CLI `renderImpactReport` surfaces code invariant & .loup/memory.jsonl!
+	repo, err := gitrepo.Open(ctx, dir)
 	if err != nil {
-		t.Fatalf("runMCPImpact: %v", err)
+		t.Fatal(err)
+	}
+	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
+	activeRules, _ := rules.LoadDir(repo.TopLevel)
+	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+	impactOut, err := renderImpactReport(repo.TopLevel, g, files, workingFiles, activeRules, memRecs, []string{"pkg/auth/token.go"})
+	if err != nil {
+		t.Fatalf("renderImpactReport: %v", err)
 	}
 	if !strings.Contains(impactOut, "Rotate tokens strictly on write") || !strings.Contains(impactOut, "Never log raw bearer tokens") {
-		t.Fatalf("expected loup_impact to surface code invariant and .loup/memory.md, got:\n%s", impactOut)
-	}
-	// Second call hits warm cache cleanly
-	if impactOut2, err := runMCPImpact(ctx, rawArgs, cache); err != nil || impactOut2 != impactOut {
-		t.Fatalf("warm cache call mismatch: err=%v out=%s", err, impactOut2)
+		t.Fatalf("expected renderImpactReport to surface code invariant and .loup/memory.jsonl, got:\n%s", impactOut)
 	}
 }

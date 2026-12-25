@@ -215,7 +215,13 @@ func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docS
 
 	var findings []model.Finding
 	if repo != nil && headRef != "" {
-		treeFiles, err := repo.ListTreeFiles(ctx, headRef, "")
+		var treeFiles []string
+		var err error
+		if headRef == ":0" {
+			treeFiles, err = repo.ListIndexFiles(ctx)
+		} else {
+			treeFiles, err = repo.ListTreeFiles(ctx, headRef, "")
+		}
 		if err != nil {
 			return nil
 		}

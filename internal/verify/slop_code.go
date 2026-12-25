@@ -84,6 +84,12 @@ func CheckChatbotResidue(relPath string, addedLines map[int]string) []model.Find
 	return out
 }
 
+// isMarkdownDocPath reports whether rel is a Markdown/RST/AsciiDoc prose document.
+func isMarkdownDocPath(rel string) bool {
+	ext := strings.ToLower(filepath.Ext(filepath.ToSlash(rel)))
+	return ext == ".md" || ext == ".mdx" || ext == ".rst" || ext == ".adoc"
+}
+
 // CheckCodeSlop runs Spec 12 Layer 2 universal mechanical code-slop checks on diff-added lines.
 func CheckCodeSlop(
 	pairs []FilePair,

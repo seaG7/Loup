@@ -337,7 +337,12 @@ func (r *Repo) DiffNumStatByFile(ctx context.Context, baseRef, headRef string) m
 		return out
 	}
 	args := []string{"-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--numstat", "--ignore-cr-at-eol", "-z", "-M40%"}
-	if headRef != "" {
+	if headRef == ":0" {
+		args = append(args, "--cached")
+		if baseRef != "" {
+			args = append(args, baseRef)
+		}
+	} else if headRef != "" {
 		args = append(args, baseRef+".."+headRef)
 	} else if baseRef != "" {
 		args = append(args, baseRef)
@@ -459,6 +464,30 @@ func (r *Repo) ShowFile(ctx context.Context, ref, relPath string) ([]byte, error
 		return nil, err
 	}
 	return NormalizeLF(raw), nil
+}
+
+// ShowStagedFile reads the exact stage-0 blob from the Git index (`:0:<relPath>`), normalized to LF.
+// Used by `loup check --staged` and pre-commit hooks so staged blobs (never disk working tree) are verified!
+func (r *Repo) ShowStagedFile(ctx context.Context, relPath string) ([]byte, error) {
+	return r.ShowFile(ctx, ":0", relPath)
+}
+
+// ListIndexFiles returns all paths currently staged in the Git index (`git ls-files --cached -z`),
+// excluding untracked files and staged deletions (`git rm --cached`).
+func (r *Repo) ListIndexFiles(ctx context.Context) ([]string, error) {
+	out, err := r.gitBytes(ctx, "ls-files", "--cached", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		files = append(files, filepath.ToSlash(string(entry)))
+	}
+	slices.Sort(files)
+	return slices.Compact(files), nil
 }
 
 // ReadWorkingFile reads a regular file from the working tree confined via os.OpenRoot

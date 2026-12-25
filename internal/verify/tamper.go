@@ -218,23 +218,6 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 				break
 			}
 		}
-		// Spec 12 Seam S1/S6: block weakening `strict_tokens: true` -> `false` (or removing it) inside DESIGN.md!
-		if strings.EqualFold(filepath.Base(p), "design.md") {
-			baseStrict := strings.Contains(strings.ToLower(string(baseRaw[p])), "strict_tokens: true")
-			headStrict := strings.Contains(strings.ToLower(string(headRaw[p])), "strict_tokens: true")
-			if baseStrict && !headStrict {
-				out = append(out, model.Finding{
-					RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
-					Category:       "agent-sec",
-					Severity:       model.SevBlocker,
-					NoInlineWaiver: true,
-					File:           p,
-					Line:           1,
-					Message:        "Weakened `strict_tokens: true` governance inside " + p,
-					FixHint:        "Keep `strict_tokens: true` enabled or make design-governance changes in a dedicated reviewable commit.",
-				})
-			}
-		}
 	}
 	return out
 }
@@ -279,8 +262,7 @@ func IsToolchainConfigFile(p string, extraGlobs []string) bool {
 		"ruff.toml", ".ruff.toml", "pyproject.toml", "pytest.ini", "setup.cfg", "mypy.ini", "pyrightconfig.json",
 		"biome.json", "biome.jsonc", "tsconfig.json", "package.json",
 		"oxlint.json", ".oxlintrc.json",
-		".gitleaks.toml", "gitleaks.toml", ".osv-scanner.toml", "zizmor.yml", "zizmor.yaml", "squawk.toml", "clippy.toml",
-		"design.md":
+		".gitleaks.toml", "gitleaks.toml", ".osv-scanner.toml", "zizmor.yml", "zizmor.yaml", "squawk.toml", "clippy.toml":
 		return true
 	}
 	if strings.HasPrefix(base, ".eslintrc") || strings.HasPrefix(base, "eslint.config.") ||
@@ -466,12 +448,11 @@ func IsPolicyDocCompanion(p string) bool {
 		strings.HasPrefix(l, "docs/loup/")
 }
 
-func isPolicyFile(p string) bool {
-	l := strings.ToLower(filepath.ToSlash(p))
-	return l == "loup.toml" ||
-		l == ".loup/baseline.json" ||
-		l == ".loup/filters.toml" ||
-		l == ".claude/settings.json" ||
+// IsAgentHookConfigFile reports whether p is an AI harness hook config or git hook script
+// that MUST be protected from agent tampering even on a clean working tree.
+func IsAgentHookConfigFile(p string) bool {
+	l := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(p), "./"))
+	return l == ".claude/settings.json" ||
 		l == ".claude/settings.local.json" ||
 		l == ".codex/hooks.json" ||
 		l == ".cursor/hooks.json" ||
@@ -480,6 +461,15 @@ func isPolicyFile(p string) bool {
 		l == ".windsurf/hooks.json" ||
 		l == ".grok/hooks/loup.json" ||
 		l == ".opencode/plugins/loup-hook.js" ||
+		strings.HasPrefix(l, ".git/hooks/")
+}
+
+func isPolicyFile(p string) bool {
+	l := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(p), "./"))
+	return IsAgentHookConfigFile(l) ||
+		l == "loup.toml" ||
+		l == ".loup/baseline.json" ||
+		l == ".loup/filters.toml" ||
 		strings.HasPrefix(l, ".loup/rules/") ||
 		strings.HasPrefix(l, ".loup/sg-rules/") ||
 		strings.HasPrefix(l, ".loup/languages/") ||

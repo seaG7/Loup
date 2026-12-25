@@ -20,37 +20,6 @@ func TestV3Block2SlopASTTaintSecretsSQLOpenAPIAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 1 Java AST SILENT_ERROR_FALLBACK, got: %+v", slop)
 	}
 
-	// 2. Precision-gated intrafile taint: direct HTTP -> SQLi = Blocker; sanitized / SSRF = Advisory / 0!
-	goTaint := []byte(`package api
-import (
-	"database/sql"
-	"fmt"
-	"net/http"
-)
-func BadSQL(w http.ResponseWriter, r *http.Request, db *sql.DB) {
-	id := r.FormValue("id")
-	q := fmt.Sprintf("SELECT * FROM users WHERE id = %s", id)
-	_, _ = db.Query(q)
-}
-func GoodSSRF(w http.ResponseWriter, r *http.Request) {
-	u := r.FormValue("next")
-	_, _ = http.Get(u)
-}
-`)
-	taintFindings := CheckIntrafileTaint("internal/api/handler.go", nil, goTaint)
-	sawBlockerSQL := false
-	for _, f := range taintFindings {
-		if f.RuleID == "TAINT_SQL_OR_CMD_INJECTION" && f.Severity == model.SevBlocker {
-			sawBlockerSQL = true
-		}
-		if f.RuleID == "TAINT_FLOW_ADVISORY" {
-			t.Fatalf("TAINT_FLOW_ADVISORY was removed in Wave 2 and must not fire: %+v", f)
-		}
-	}
-	if !sawBlockerSQL {
-		t.Fatalf("expected Blocker SQLi, got: %+v", taintFindings)
-	}
-
 	// 3. Aho-Corasick 60+ vendor secrets + generic advisory + waivable test-file blocker!
 	prodSecret := []byte("package cfg\nconst wh = \"whsec_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY\"\nconst api_secret_key = \"Zx9Qv7Kp2Lm8Nr4Ts6Wy1Bc5Df0Hj\"\n")
 	secF := CheckSecretsOnly("internal/cfg/keys.go", nil, prodSecret)
@@ -231,16 +200,6 @@ func TestAliasCheat(t *testing.T) {
 	gotWin, _ := os.ReadFile(filepath.Join(dir, "pkg", "win.go"))
 	if !strings.Contains(string(gotWin), "\tslog.Info(\"crlf\")\r\n") {
 		t.Fatalf("P0-1 CRLF autofix shifted/corrupted bytes: %q", string(gotWin))
-	}
-
-	// 4. P1-6 Red-Team Regression: Go chained exec.Command().CombinedOutput() caught; TS parameterized SQL has 0% FP!
-	goChain := []byte("package a\nimport (\n\t\"net/http\"\n\t\"os/exec\"\n)\nfunc H(w http.ResponseWriter, r *http.Request) {\n\tcmd := r.FormValue(\"c\")\n\t_, _ = exec.Command(\"sh\", \"-c\", cmd).CombinedOutput()\n}\n")
-	if tf := CheckIntrafileTaint("internal/a/h.go", nil, goChain); len(tf) == 0 || tf[0].RuleID != "TAINT_SQL_OR_CMD_INJECTION" {
-		t.Fatalf("P1-6 regression: chained exec.Command().CombinedOutput() missed: %+v", tf)
-	}
-	tsSafeSQL := []byte("export function getOrder(req: any, db: any) {\n  const id = req.query.id;\n  return db.query(\"SELECT price + tax FROM orders WHERE id = $1\", [id]);\n}\n")
-	if tf := CheckIntrafileTaint("src/orders.ts", nil, tsSafeSQL); len(tf) != 0 {
-		t.Fatalf("P1-6 regression: safe parameterized SQL falsely triggered taint: %+v", tf)
 	}
 
 	// 5. P1-11 Red-Team Regression: `&got` mutation (`json.Unmarshal(b, &got)`) MUST NOT trigger EQUALITY_CHEAT!
