@@ -27,7 +27,8 @@ var (
 		"как языковая модель",
 		"как ии-модель",
 	})
-	prodStubRe  = model.NewLazyRegexp(`(?i)\b(?:todo!\s*\(|unimplemented!\s*\(|raise\s+NotImplementedError\b|throw\s+new\s+Error\s*\(\s*["']not\s+implemented|panic\s*\(\s*["']not\s+implemented)`)
+	prodStubRe   = model.NewLazyRegexp(`(?i)\b(?:todo!\s*\(|unimplemented!\s*\(|raise\s+NotImplementedError\b|throw\s+new\s+(?:System\.)?(?:NotImplementedException|UnsupportedOperationException)\b|throw\s+new\s+Error\s*\(\s*["'` + "`" + `]not\s+implemented|panic\s*\(\s*["'` + "`" + `](?:not\s+implemented|unimplemented|todo)\b)`)
+	kotlinTodoRe = model.NewLazyRegexp(`\bTODO\s*\(`)
 	debugHardRe = model.NewLazyRegexp(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry\b)`)
 	debugSoftRe = model.NewLazyRegexp(`\b(?:console\.log\s*\(|console\.debug\s*\(|fmt\.Println\s*\(\s*"DEBUG|print\s*\(\s*["']debug)`)
 	placeholderPersonaAC = rules.NewAhoCorasick([]string{
@@ -151,19 +152,38 @@ func CheckCodeSlop(
 
 		// 2a. PROD_STUB_PLACEHOLDER (deferred from PostToolUse to Stop/CI)
 		stubReported := false
+		extLow := strings.ToLower(filepath.Ext(p.Path))
+		isHashLang := extLow == ".py" || extLow == ".rb" || extLow == ".sh" || extLow == ".bash" || extLow == ".ex" || extLow == ".exs" || extLow == ".r"
+		isRustLang := extLow == ".rs"
+		isKotlinLang := extLow == ".kt" || extLow == ".kts"
 		for _, ln := range addedNums {
 			text := strings.TrimSpace(added[ln])
-			if text == "" || strings.HasPrefix(text, "//") || strings.HasPrefix(text, "#") {
+			if text == "" || strings.HasPrefix(text, "//") || strings.HasPrefix(text, "/*") || strings.HasPrefix(text, "*") || (isHashLang && strings.HasPrefix(text, "#")) {
 				continue
 			}
-			if prodStubRe.MatchString(text) {
+			matched := false
+			for _, loc := range prodStubRe.FindAllStringIndex(text, -1) {
+				if !isByteInsideQuotesOrCommentForLang(text, loc[0], isHashLang, isRustLang) {
+					matched = true
+					break
+				}
+			}
+			if !matched && isKotlinLang {
+				for _, loc := range kotlinTodoRe.FindAllStringIndex(text, -1) {
+					if !isByteInsideQuotesOrCommentForLang(text, loc[0], false, false) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
 				out = append(out, model.Finding{
 					RuleID:   "PROD_STUB_PLACEHOLDER",
 					Category: "prod-integrity",
 					Severity: model.SevBlocker,
 					File:     p.Path,
 					Line:     ln,
-					Message:  "Unimplemented stub/placeholder (`todo!`/`NotImplementedError`/\"not implemented\") added to production code",
+					Message:  "Unimplemented stub/placeholder (`todo!`/`NotImplementedError`/`NotImplementedException`/\"not implemented\") added to production code",
 					FixHint:  "Implement the behavior or return a typed domain error instead of shipping a placeholder stub.",
 				})
 				stubReported = true
@@ -299,13 +319,25 @@ func isDebugExemptPath(rel string) bool {
 // isByteInsideQuotesOrComment reports whether byte index target in line lies inside a string literal
 // or trailing comment so `"breakpoint("` / `"debugger;"` in strings never FP as PROD_DEBUG_LEFTOVER.
 func isByteInsideQuotesOrComment(line string, target int) bool {
+	return isByteInsideQuotesOrCommentForLang(line, target, true, false)
+}
+
+func isByteInsideQuotesOrCommentForLang(line string, target int, allowHashComment, isRust bool) bool {
 	if target < 0 || target >= len(line) {
 		return false
 	}
 	var quote byte
 	escaped := false
+	inBlockComment := false
 	for i := 0; i < target; i++ {
 		c := line[i]
+		if inBlockComment {
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
 		if quote != 0 {
 			if escaped {
 				escaped = false
@@ -320,15 +352,34 @@ func isByteInsideQuotesOrComment(line string, target int) bool {
 			}
 			continue
 		}
-		if c == '"' || c == '\'' || c == '`' {
+		if c == '"' || c == '`' {
 			quote = c
 			continue
 		}
-		if (c == '/' && i+1 < len(line) && line[i+1] == '/') || c == '#' {
+		if c == '\'' {
+			// In Rust, `'a` / `'static` lifetimes are NOT string literals (char literals close at i+2 or i+3 with escape).
+			if isRust {
+				isCharLit := (i+2 < len(line) && line[i+2] == '\'') || (i+3 < len(line) && line[i+1] == '\\' && line[i+3] == '\'')
+				if !isCharLit {
+					continue
+				}
+			}
+			quote = c
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return true
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+		if allowHashComment && c == '#' {
 			return true
 		}
 	}
-	return quote != 0
+	return quote != 0 || inBlockComment
 }
 
 // hasTrailingCodeAfterCall returns true when a line has executable statements after its primary call/keyword

@@ -385,10 +385,20 @@ func buildStripInvisibleRuneEdit(relPath, norm string, lineNum int) *model.TextE
 		return nil
 	}
 	line := norm[start:end]
+	i18nFile := isI18nOrCopyFile(relPath)
 	var cleaned strings.Builder
 	cleaned.Grow(len(line))
 	found := false
-	for _, r := range line {
+	for idx, r := range line {
+		// Preserve legitimate leading UTF-8 BOM at byte 0 of file, and preserve valid RTL/ZWNJ/SHY in i18n/locale files!
+		if r == 0xFEFF && start == 0 && idx == 0 {
+			cleaned.WriteRune(r)
+			continue
+		}
+		if i18nFile && (r == 0x200C || r == 0x200E || r == 0x200F || r == 0x00AD) {
+			cleaned.WriteRune(r)
+			continue
+		}
 		if isDangerousInvisibleRune(r) {
 			found = true
 			continue
@@ -505,5 +515,7 @@ func extractColorTokenSlug(tok string) string {
 func isDangerousInvisibleRune(r rune) bool {
 	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) ||
 		(r >= 0xE0000 && r <= 0xE007F) ||
-		r == 0x200B || r == 0x200C || r == 0x200E || r == 0x200F || r == 0x2060 || r == 0xFEFF
+		(r >= 0xE0100 && r <= 0xE01EF) ||
+		(r >= 0xFE00 && r <= 0xFE0E) ||
+		r == 0x200B || r == 0x200C || r == 0x200E || r == 0x200F || r == 0x2060 || r == 0x00AD || r == 0xFEFF
 }

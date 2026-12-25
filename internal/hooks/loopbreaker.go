@@ -15,6 +15,7 @@ import (
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/rules"
 )
 
 // loup:invariant: Loop-breaker must never flip PreToolUse, Tier-A HardBlocker, Tier-B NoInlineWaiver, or Core Integrity blocks to allowed.
@@ -22,7 +23,7 @@ const (
 	hookLoopTTL      = 2 * time.Hour
 	hookLoopLimit    = 3
 	headJitCacheFile = "kb-cache.json"
-	headJitSchemaVer = 3
+	headJitSchemaVer = 4
 )
 
 type hookLoopEntry struct {
@@ -142,13 +143,14 @@ type headMemoryEntry struct {
 }
 
 type headJITCache struct {
-	SchemaVersion int                 `json:"schema_version"`
-	HeadSHA       string              `json:"head_sha"`
-	KBDirsKey     string              `json:"kb_dirs_key"`
-	Notes         []model.KBNote      `json:"notes"`
-	Rules         []model.RuleSpec    `json:"rules"`
-	Memory        []headMemoryEntry   `json:"memory,omitempty"`
-	Invariants    map[string][]string `json:"invariants,omitempty"`
+	SchemaVersion      int                 `json:"schema_version"`
+	HeadSHA            string              `json:"head_sha"`
+	KBDirsKey          string              `json:"kb_dirs_key"`
+	InvariantsComplete bool                `json:"invariants_complete"`
+	Notes              []model.KBNote      `json:"notes"`
+	Rules              []model.RuleSpec    `json:"rules"`
+	Memory             []headMemoryEntry   `json:"memory,omitempty"`
+	Invariants         map[string][]string `json:"invariants,omitempty"`
 }
 
 // loadHeadJITCacheReadOnly reads committed HEAD KB notes, custom rules, memory, and code invariants strictly
@@ -184,6 +186,16 @@ func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []strin
 
 // IsHeadJITCacheStale reports whether `<cacheDir>/kb-cache.json` is missing or stale for headSHA.
 func IsHeadJITCacheStale(cacheDir, headSHA string, kbDirs []string) bool {
+	return isHeadJITCacheStale(cacheDir, headSHA, kbDirs, false)
+}
+
+// IsHeadJITCacheStaleFull reports whether `<cacheDir>/kb-cache.json` is missing, stale, or only light-warmed
+// (missing full code-invariant coverage) so off-hot-path `indexRepo` upgrades light Stop caches.
+func IsHeadJITCacheStaleFull(cacheDir, headSHA string, kbDirs []string) bool {
+	return isHeadJITCacheStale(cacheDir, headSHA, kbDirs, true)
+}
+
+func isHeadJITCacheStale(cacheDir, headSHA string, kbDirs []string, requireCompleteInvariants bool) bool {
 	if cacheDir == "" || headSHA == "" {
 		return false
 	}
@@ -195,23 +207,37 @@ func IsHeadJITCacheStale(cacheDir, headSHA string, kbDirs []string) bool {
 	slices.Sort(sortedDirs)
 	dirsKey := strings.Join(sortedDirs, "\x00")
 	var c headJITCache
-	return json.Unmarshal(raw, &c) != nil || c.SchemaVersion != headJitSchemaVer || c.HeadSHA != headSHA || c.KBDirsKey != dirsKey
+	if json.Unmarshal(raw, &c) != nil || c.SchemaVersion != headJitSchemaVer || c.HeadSHA != headSHA || c.KBDirsKey != dirsKey {
+		return true
+	}
+	if requireCompleteInvariants && !c.InvariantsComplete {
+		return true
+	}
+	return false
 }
 
 // WarmHeadJITCache pre-warms `<git-dir>/loup/kb-cache.json` strictly from committed HEAD off the hot path
 // (called by indexRepo / check / init so PreToolUse hits disk in <0.5ms with zero git subprocesses).
 func WarmHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string) {
-	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, nil)
+	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, nil, true)
+}
+
+// WarmHeadJITCacheLight pre-warms `<git-dir>/loup/kb-cache.json` strictly for KB notes, `.loup/rules/*.toml`,
+// and `.loup/memory.{jsonl,md}` in at most 1 ListTreeFiles + 1 BatchShowFiles (NEVER scanning 200 arbitrary
+// source files on interactive Stop hooks). Preserves previously cached code invariants if present.
+func WarmHeadJITCacheLight(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string) {
+	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, nil, false)
 }
 
 // WarmHeadJITCacheWithFiles pre-warms `<git-dir>/loup/kb-cache.json` using indexed FileFacts to pinpoint
 // files containing `// loup:invariant:` comments while still loading their bytes strictly from committed HEAD.
 func WarmHeadJITCacheWithFiles(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string, files []*astcore.FileFacts) {
-	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, files)
+	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, files, false)
 }
 
-// loadHeadJITCache loads (and warms) committed HEAD KB notes, custom rules, memory, and code invariants in `<git-dir>/loup/kb-cache.json`.
-func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string, indexedFiles []*astcore.FileFacts) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string) {
+// loadHeadJITCache loads (and warms) committed HEAD KB notes, custom rules, memory, and code invariants in `<git-dir>/loup/kb-cache.json`
+// using at most 1 `ListTreeFiles("HEAD", "")` + 1 `BatchShowFiles` call!
+func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string, indexedFiles []*astcore.FileFacts, scanBlindInvariants bool) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string) {
 	if repo == nil {
 		return nil, nil, nil, nil
 	}
@@ -227,153 +253,203 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 	dirsKey := strings.Join(sortedDirs, "\x00")
 
 	cachePath := ""
+	wantCompleteInvariants := len(indexedFiles) > 0 || scanBlindInvariants
+	var prevInvPaths []string
 	if repo.CacheDir() != "" && headSHA != "" {
 		cachePath = filepath.Join(repo.CacheDir(), headJitCacheFile)
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var c headJITCache
-			if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer && c.HeadSHA == headSHA && c.KBDirsKey == dirsKey {
-				return c.Notes, c.Rules, c.Memory, c.Invariants
+			if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer {
+				if c.HeadSHA == headSHA && c.KBDirsKey == dirsKey && (!wantCompleteInvariants || c.InvariantsComplete) {
+					return c.Notes, c.Rules, c.Memory, c.Invariants
+				}
+				for p := range c.Invariants {
+					prevInvPaths = append(prevInvPaths, filepath.ToSlash(p))
+				}
+				slices.Sort(prevInvPaths)
 			}
 		}
 	}
 
-	var notes []model.KBNote
-	var headFiles []string
-	if hfList, err := repo.ListTreeFiles(ctx, "HEAD", ""); err == nil {
-		headFiles = hfList
-		var kbCandidates []string
+	headFiles, err := repo.ListTreeFiles(ctx, "HEAD", "")
+	if err != nil || ctx.Err() != nil {
+		return nil, nil, nil, nil
+	}
+
+	rulesPrefix := rules.RulesDir + "/"
+	var kbCandidates, ruleCandidates, invCandidates []string
+	hasMemJSONL, hasMemMD := false, false
+	headSet := make(map[string]bool, len(headFiles))
+	for _, hf := range headFiles {
+		norm := filepath.ToSlash(hf)
+		headSet[norm] = true
+		low := strings.ToLower(norm)
+		if len(kbCandidates) < maxJITDocFiles && strings.HasSuffix(low, ".md") && docindex.IsKBPath(norm, kbDirs) {
+			kbCandidates = append(kbCandidates, norm)
+		}
+		if strings.HasPrefix(norm, rulesPrefix) && strings.HasSuffix(low, ".toml") {
+			ruleCandidates = append(ruleCandidates, norm)
+		}
+		if norm == docindex.MemoryJSONLRelPath {
+			hasMemJSONL = true
+		} else if norm == docindex.MemoryMDRelPath {
+			hasMemMD = true
+		}
+	}
+
+	if len(indexedFiles) > 0 {
+		for _, f := range indexedFiles {
+			if f != nil && len(f.Invariants) > 0 {
+				p := filepath.ToSlash(f.Path)
+				if headSet[p] {
+					invCandidates = append(invCandidates, p)
+					if len(invCandidates) >= maxJITDocFiles {
+						break
+					}
+				}
+			}
+		}
+	} else if scanBlindInvariants {
 		for _, hf := range headFiles {
-			if strings.HasSuffix(strings.ToLower(hf), ".md") && docindex.IsKBPath(hf, kbDirs) {
-				kbCandidates = append(kbCandidates, hf)
-				if len(kbCandidates) >= maxJITDocFiles {
+			if len(invCandidates) >= maxJITDocFiles {
+				break
+			}
+			ext := strings.ToLower(filepath.Ext(hf))
+			switch ext {
+			case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".cs", ".java", ".kt", ".c", ".cpp", ".h", ".sql":
+				invCandidates = append(invCandidates, filepath.ToSlash(hf))
+			}
+		}
+	} else if len(prevInvPaths) > 0 {
+		// Light Stop refresh: re-verify only previously known invariant files strictly from current HEAD
+		// inside the SAME single BatchShowFiles call (zero stale/cross-branch carryover!).
+		for _, p := range prevInvPaths {
+			if headSet[p] {
+				invCandidates = append(invCandidates, p)
+				if len(invCandidates) >= maxJITDocFiles {
 					break
 				}
 			}
 		}
-		if len(kbCandidates) > 0 {
-			specs := make([]string, len(kbCandidates))
-			for i, hf := range kbCandidates {
-				specs[i] = "HEAD:" + hf
-			}
-			blobs, bErr := repo.BatchShowFiles(ctx, specs)
-			for _, hf := range kbCandidates {
-				var raw []byte
-				if bErr == nil && blobs != nil {
-					raw = blobs["HEAD:"+hf]
-				} else {
-					raw, _ = repo.ShowFile(ctx, "HEAD", hf)
-				}
-				if len(raw) == 0 || len(raw) > maxJITDocBytes || hasUnsafePromptRunes(raw) {
-					continue
-				}
-				if note, isKB := docindex.ParseKBNote(hf, raw, kbDirs); isKB {
-					notes = append(notes, note)
-				}
-			}
+	}
+
+	// Single consolidated BatchShowFiles call for ALL KB notes, rules, memory, and code invariants!
+	specSet := make(map[string]bool, len(kbCandidates)+len(ruleCandidates)+len(invCandidates)+2)
+	specs := make([]string, 0, len(kbCandidates)+len(ruleCandidates)+len(invCandidates)+2)
+	addSpec := func(rel string) {
+		spec := "HEAD:" + rel
+		if !specSet[spec] {
+			specSet[spec] = true
+			specs = append(specs, spec)
+		}
+	}
+	for _, p := range kbCandidates {
+		addSpec(p)
+	}
+	for _, p := range ruleCandidates {
+		addSpec(p)
+	}
+	for _, p := range invCandidates {
+		addSpec(p)
+	}
+	if hasMemJSONL {
+		addSpec(docindex.MemoryJSONLRelPath)
+	}
+	if hasMemMD {
+		addSpec(docindex.MemoryMDRelPath)
+	}
+
+	var blobs map[string][]byte
+	if len(specs) > 0 {
+		var bErr error
+		blobs, bErr = repo.BatchShowFiles(ctx, specs)
+		if bErr != nil || ctx.Err() != nil {
+			return nil, nil, nil, nil
 		}
 	}
 
-	if ctx.Err() != nil {
-		return nil, nil, nil, nil
-	}
-	headInvs := collectHeadCodeInvariants(ctx, repo, headFiles, indexedFiles)
-	if ctx.Err() != nil {
-		return nil, nil, nil, nil
+	var notes []model.KBNote
+	for _, hf := range kbCandidates {
+		raw := blobs["HEAD:"+hf]
+		if len(raw) == 0 || len(raw) > maxJITDocBytes || hasUnsafePromptRunes(raw) {
+			continue
+		}
+		if note, isKB := docindex.ParseKBNote(hf, raw, kbDirs); isKB {
+			notes = append(notes, note)
+		}
 	}
 
-	headRules := loadHeadRules(ctx, repo)
-	var allHeadRecs []model.MemoryRecord
-	if memJSONL, mErr := repo.ShowFile(ctx, "HEAD", docindex.MemoryJSONLRelPath); mErr == nil && len(memJSONL) > 0 && len(memJSONL) <= maxJITDocBytes && !hasUnsafePromptRunes(memJSONL) {
-		allHeadRecs = append(allHeadRecs, docindex.ParseMemoryJSONL(memJSONL)...)
+	var headRules []model.RuleSpec
+	for _, rel := range ruleCandidates {
+		raw := blobs["HEAD:"+rel]
+		if len(raw) == 0 || hasUnsafePromptRunes(raw) {
+			continue
+		}
+		if parsed, pErr := rules.ParseBytes(rel, raw); pErr == nil {
+			headRules = append(headRules, parsed...)
+		}
 	}
-	if memRaw, mErr := repo.ShowFile(ctx, "HEAD", docindex.MemoryMDRelPath); mErr == nil && len(memRaw) > 0 && len(memRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(memRaw) {
-		allHeadRecs = append(allHeadRecs, docindex.ParseMemoryMD(memRaw)...)
+
+	var allHeadRecs []model.MemoryRecord
+	if hasMemJSONL {
+		if memJSONL := blobs["HEAD:"+docindex.MemoryJSONLRelPath]; len(memJSONL) > 0 && len(memJSONL) <= maxJITDocBytes && !hasUnsafePromptRunes(memJSONL) {
+			allHeadRecs = append(allHeadRecs, docindex.ParseMemoryJSONL(memJSONL)...)
+		}
+	}
+	if hasMemMD {
+		if memRaw := blobs["HEAD:"+docindex.MemoryMDRelPath]; len(memRaw) > 0 && len(memRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(memRaw) {
+			allHeadRecs = append(allHeadRecs, docindex.ParseMemoryMD(memRaw)...)
+		}
 	}
 	var headMem []headMemoryEntry
 	for _, r := range docindex.SortMemoriesBySpecificity(docindex.DeduplicateActiveMemories(allHeadRecs)) {
 		headMem = append(headMem, headMemoryEntry{Scope: r.Scope, Text: r.Text})
 	}
+
+	var headInvs map[string][]string
+	if len(invCandidates) > 0 {
+		out := make(map[string][]string)
+		for _, p := range invCandidates {
+			raw := blobs["HEAD:"+p]
+			if len(raw) == 0 || len(raw) > maxJITDocBytes || hasUnsafePromptRunes(raw) {
+				continue
+			}
+			var invs []string
+			for _, inv := range astcore.ExtractInvariantsRaw(p, raw) {
+				if len(invs) >= 3 {
+					break
+				}
+				if txt := firstMeaningfulLines(inv.Text, 160); txt != "" {
+					invs = append(invs, txt)
+				}
+			}
+			if len(invs) > 0 {
+				out[p] = invs
+			}
+		}
+		if len(out) > 0 {
+			headInvs = out
+		}
+	}
+
 	// Never persist partial/empty kb-cache.json if ctx expired midway (prevents commit-long JIT blackout!).
 	if cachePath != "" && ctx.Err() == nil {
 		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
 			if encoded, mErr := json.Marshal(headJITCache{
-				SchemaVersion: headJitSchemaVer,
-				HeadSHA:       headSHA,
-				KBDirsKey:     dirsKey,
-				Notes:         notes,
-				Rules:         headRules,
-				Memory:        headMem,
-				Invariants:    headInvs,
+				SchemaVersion:      headJitSchemaVer,
+				HeadSHA:            headSHA,
+				KBDirsKey:          dirsKey,
+				InvariantsComplete: wantCompleteInvariants,
+				Notes:              notes,
+				Rules:              headRules,
+				Memory:             headMem,
+				Invariants:         headInvs,
 			}); mErr == nil {
 				writeHookFileAtomic(cachePath, encoded)
 			}
 		}
 	}
 	return notes, headRules, headMem, headInvs
-}
-
-// collectHeadCodeInvariants extracts committed HEAD `// loup:invariant:` comments into kb-cache.json
-// off the hot path so PreToolUse delivers HEAD-trusted code invariants with 0 git.exe spawns.
-func collectHeadCodeInvariants(ctx context.Context, repo *gitrepo.Repo, headFiles []string, indexedFiles []*astcore.FileFacts) map[string][]string {
-	if repo == nil {
-		return nil
-	}
-	var candPaths []string
-	if len(indexedFiles) > 0 {
-		for _, f := range indexedFiles {
-			if f != nil && len(f.Invariants) > 0 {
-				candPaths = append(candPaths, filepath.ToSlash(f.Path))
-				if len(candPaths) >= maxJITDocFiles {
-					break
-				}
-			}
-		}
-	} else {
-		for _, hf := range headFiles {
-			if len(candPaths) >= maxJITDocFiles {
-				break
-			}
-			ext := strings.ToLower(filepath.Ext(hf))
-			switch ext {
-			case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".cs", ".java", ".kt", ".c", ".cpp", ".h", ".sql":
-				candPaths = append(candPaths, filepath.ToSlash(hf))
-			}
-		}
-	}
-	if len(candPaths) == 0 {
-		return nil
-	}
-	specs := make([]string, len(candPaths))
-	for i, p := range candPaths {
-		specs[i] = "HEAD:" + p
-	}
-	blobs, err := repo.BatchShowFiles(ctx, specs)
-	if err != nil || len(blobs) == 0 {
-		return nil
-	}
-	out := make(map[string][]string)
-	for _, p := range candPaths {
-		raw := blobs["HEAD:"+p]
-		if len(raw) == 0 || len(raw) > maxJITDocBytes || hasUnsafePromptRunes(raw) {
-			continue
-		}
-		var invs []string
-		for _, inv := range astcore.ExtractInvariantsRaw(p, raw) {
-			if len(invs) >= 3 {
-				break
-			}
-			if txt := firstMeaningfulLines(inv.Text, 160); txt != "" {
-				invs = append(invs, txt)
-			}
-		}
-		if len(invs) > 0 {
-			out[p] = invs
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func toRepoRel(repoRoot, rawPath string) string {

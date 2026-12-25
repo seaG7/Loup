@@ -20,6 +20,7 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/setup"
 	"github.com/seaG7/Loup/internal/verify"
 	"github.com/seaG7/Loup/internal/view"
@@ -465,6 +466,10 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 		if it.Status == "RISK" || it.Status == "GAP" {
 			risks++
 		}
+	}
+	activeRules, _ := rules.LoadDir(repoRoot)
+	if auditRep := docs.AuditContextFiles(repoRoot, g, activeRules); !auditRep.Passed {
+		risks++
 	}
 	hubStr := "none"
 	if len(hubs) > 0 {

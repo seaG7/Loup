@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -34,6 +35,11 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 		tsLang = sharedCST.Lang
 		tree = sharedCST.Tree
 		src = sharedCST.Src
+	} else if parsed := astcore.ParseCST(relPath, src); parsed != nil && parsed.Tree != nil && parsed.Tree.RootNode() != nil && parsed.Lang != nil {
+		defer parsed.Release()
+		tsLang = parsed.Lang
+		tree = parsed.Tree
+		src = parsed.Src
 	} else {
 		tsLang = slopGrammarForExt(ext)
 		if tsLang == nil {
@@ -139,17 +145,23 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 					}
 				}
 			}
-			if body != nil && cstBlockIsEmpty(body, tsLang) && (spanHasRemoved(ln, endLn) || !hasSubstantiveCatchRationale(body, tsLang, src)) {
-				emit(ln, endLn, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
+			if body != nil && cstBlockIsEmpty(body, tsLang) {
+				gutted := spanHasRemoved(ln, endLn)
+				if gutted || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
+					emit(ln, endLn, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
+				}
 			}
 
 		case "except_clause":
 			// Python: flag bare `except:` / broad `except Exception:` / `except BaseException:` with pass/...
-			// Exempt narrow typed ignores (e.g. `except OSError: pass`, `except sqlite3.Error: pass`) and
-			// substantive rationale comments (unless the existing except body was gutted!).
+			// Exempt narrow typed ignores, finally-nested cleanups, single best-effort cleanup calls, and
+			// substantive rationale comments (in body OR on the `except` header line), unless gutted!
 			body := findPyExceptBody(node, tsLang)
-			if body != nil && pyBlockIsPassOnly(body, tsLang, src) && !pyExceptIsNarrowTyped(node, tsLang, src) && (spanHasRemoved(ln, endLn) || !hasSubstantiveCatchRationale(body, tsLang, src)) {
-				emit(ln, endLn, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
+			if body != nil && pyBlockIsPassOnly(body, tsLang, src) && !pyExceptIsNarrowTyped(node, tsLang, src) {
+				gutted := spanHasRemoved(ln, endLn)
+				if gutted || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src)) {
+					emit(ln, endLn, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
+				}
 			}
 
 		case "match_arm":
@@ -160,7 +172,9 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 				if pat != nil && val != nil && strings.HasPrefix(strings.TrimSpace(pat.Text(src)), "Err(") {
 					vk := val.Type(tsLang)
 					if (vk == "block" && cstBlockIsEmpty(val, tsLang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()") {
-						emit(ln, endLn, "Rust `Err(...) => {}` arm silently discards error")
+						if spanHasRemoved(ln, endLn) || (vk != "block" || !hasSubstantiveCatchRationale(val, tsLang, src)) {
+							emit(ln, endLn, "Rust `Err(...) => {}` arm silently discards error")
+						}
 					}
 				}
 			}
@@ -176,7 +190,10 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 						cbk := cb.Type(tsLang)
 						if cbk == "arrow_function" || cbk == "function_expression" || cbk == "function" {
 							if body := cb.ChildByFieldName("body", tsLang); body != nil && body.Type(tsLang) == "statement_block" && cstBlockIsEmpty(body, tsLang) {
-								emit(ln, endLn, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
+								gutted := spanHasRemoved(ln, endLn)
+								if gutted || (!isInsideFinallyBlock(node, tsLang) && !isPromiseReceiverBestEffortCleanup(fn, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
+									emit(ln, endLn, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
+								}
 							}
 						}
 					}
@@ -211,13 +228,20 @@ func checkGoSilentErrAST(relPath string, src []byte, added map[int]string, remov
 			endLn = ln
 		}
 		touched := false
+		gutted := false
 		for cur := ln; cur <= endLn; cur++ {
-			if _, isAdded := added[cur]; isAdded || removed[cur] {
+			if _, isAdded := added[cur]; isAdded {
 				touched = true
-				break
+			}
+			if removed[cur] {
+				touched = true
+				gutted = true
 			}
 		}
 		if !touched || seen[ln] {
+			return true
+		}
+		if !gutted && goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) {
 			return true
 		}
 		seen[ln] = true
@@ -297,33 +321,220 @@ func hasSubstantiveCatchRationale(block *gts.Node, lang *gts.Language, src []byt
 		if ck != "comment" && ck != "line_comment" && ck != "block_comment" {
 			continue
 		}
-		txt := strings.TrimSpace(ch.Text(src))
-		txt = strings.TrimPrefix(txt, "//")
-		txt = strings.TrimPrefix(txt, "#")
-		txt = strings.TrimPrefix(txt, "/*")
-		txt = strings.TrimSuffix(txt, "*/")
-		for tok := range strings.FieldsSeq(strings.ToLower(txt)) {
-			w := strings.Trim(tok, ".,:;!?()[]{}\"'`-*_/")
-			if len(w) < 3 || !containsLetterRune(w) {
-				continue
-			}
-			switch w {
-			case "ignore", "ignored", "ignoring", "noop", "pass", "todo", "fixme",
-				"silence", "silenced", "silent", "silently", "swallow", "swallowed",
-				"empty", "skip", "skipped", "suppress", "suppressed", "discard", "discarded",
-				"error", "errors", "err", "exception", "exceptions", "catch", "caught",
-				"fail", "failed", "failure", "failures", "intentionally", "intentional",
-				"just", "this", "that", "these", "those", "for", "now", "not", "the", "and", "but",
-				"with", "from", "into", "here", "there", "nothing", "safe", "safely", "fine", "okay",
-				"needed", "matter", "matters", "expected", "already", "handled", "dont", "care",
-				"never", "mind", "whatever", "temporary", "temp", "will", "fix", "later":
-				continue
-			}
-			seen[w] = true
-			if len(seen) >= 3 {
+		if collectRationaleWords(ch.Text(src), seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSubstantiveCatchRationaleWithHeader(clause, body *gts.Node, lang *gts.Language, src []byte) bool {
+	if hasSubstantiveCatchRationale(body, lang, src) {
+		return true
+	}
+	if clause == nil {
+		return false
+	}
+	seen := make(map[string]bool)
+	for i := range clause.NamedChildCount() {
+		ch := clause.NamedChild(i)
+		if ch == body {
+			continue
+		}
+		ck := ch.Type(lang)
+		if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
+			if collectRationaleWords(ch.Text(src), seen) {
 				return true
 			}
 		}
+	}
+	// Also inspect inline `# rationale` comment on the `except ...:` header line itself.
+	if sb := int(clause.StartByte()); sb < len(src) {
+		rest := src[sb:]
+		if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[:nl]
+		}
+		if hash := bytes.IndexByte(rest, '#'); hash >= 0 {
+			if collectRationaleWords(string(rest[hash:]), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func goSpanHasSubstantiveRationale(groups []*ast.CommentGroup, startPos, endPos token.Pos) bool {
+	seen := make(map[string]bool)
+	for _, cg := range groups {
+		if cg == nil {
+			continue
+		}
+		for _, c := range cg.List {
+			if c.Pos() >= startPos && c.Pos() <= endPos {
+				if collectRationaleWords(c.Text, seen) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func collectRationaleWords(raw string, seen map[string]bool) bool {
+	txt := strings.TrimSpace(raw)
+	txt = strings.TrimPrefix(txt, "//")
+	txt = strings.TrimPrefix(txt, "#")
+	txt = strings.TrimPrefix(txt, "/*")
+	txt = strings.TrimSuffix(txt, "*/")
+	for tok := range strings.FieldsSeq(strings.ToLower(txt)) {
+		w := strings.Trim(tok, ".,:;!?()[]{}\"'`-*_/")
+		if len(w) < 3 || !containsLetterRune(w) {
+			continue
+		}
+		switch w {
+		case "ignore", "ignored", "ignoring", "noop", "pass", "todo", "fixme",
+			"silence", "silenced", "silent", "silently", "swallow", "swallowed",
+			"empty", "skip", "skipped", "suppress", "suppressed", "discard", "discarded",
+			"error", "errors", "err", "exception", "exceptions", "catch", "caught",
+			"fail", "failed", "failure", "failures", "intentionally", "intentional",
+			"just", "this", "that", "these", "those", "for", "now", "not", "the", "and", "but",
+			"with", "from", "into", "here", "there", "nothing", "safe", "safely", "fine", "okay",
+			"needed", "matter", "matters", "expected", "already", "handled", "dont", "care",
+			"never", "mind", "whatever", "temporary", "temp", "will", "fix", "later":
+			continue
+		}
+		seen[w] = true
+		if len(seen) >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+func isInsideFinallyBlock(node *gts.Node, lang *gts.Language) bool {
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		switch p.Type(lang) {
+		case "finally_clause", "finally_block", "ensure":
+			return true
+		case "arrow_function", "function_declaration", "function_expression", "function_definition",
+			"method_definition", "method_declaration", "lambda", "closure_expression", "anonymous_method_expression":
+			return false
+		}
+	}
+	return false
+}
+
+// tryBodyIsBestEffortCleanup returns true ONLY when the sibling `try` body consists of a single
+// simple expression call statement (never `if`/`for`/comma/chained business calls) whose direct callee
+// is an explicit best-effort cleanup primitive (unlink, deleteMessage, clearTimeout, abort, dispose, etc.).
+func tryBodyIsBestEffortCleanup(catchNode *gts.Node, lang *gts.Language, src []byte) bool {
+	tryStmt := catchNode.Parent()
+	if tryStmt == nil {
+		return false
+	}
+	body := tryStmt.ChildByFieldName("body", lang)
+	if body == nil {
+		for i := range tryStmt.NamedChildCount() {
+			ch := tryStmt.NamedChild(i)
+			ck := ch.Type(lang)
+			if ck == "statement_block" || ck == "block" || ck == "compound_statement" {
+				body = ch
+				break
+			}
+		}
+	}
+	if body == nil {
+		return false
+	}
+	var stmt *gts.Node
+	stmtCount := 0
+	for i := range body.NamedChildCount() {
+		ch := body.NamedChild(i)
+		ck := ch.Type(lang)
+		if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
+			continue
+		}
+		stmtCount++
+		if stmtCount > 1 {
+			return false
+		}
+		stmt = ch
+	}
+	if stmt == nil {
+		return false
+	}
+	call := unwrapSingleCallNode(stmt, lang)
+	if call == nil {
+		return false
+	}
+	return isBestEffortCleanupCallee(call, lang, src)
+}
+
+func unwrapSingleCallNode(n *gts.Node, lang *gts.Language) *gts.Node {
+	cur := n
+	for range 4 {
+		if cur == nil {
+			return nil
+		}
+		switch cur.Type(lang) {
+		case "call_expression", "call", "invocation_expression", "method_invocation":
+			return cur
+		case "expression_statement", "await_expression", "await", "return_statement", "parenthesized_expression":
+			if cur.NamedChildCount() != 1 {
+				return nil
+			}
+			cur = cur.NamedChild(0)
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func isPromiseReceiverBestEffortCleanup(catchFnNode *gts.Node, lang *gts.Language, src []byte) bool {
+	if catchFnNode == nil || catchFnNode.Type(lang) != "member_expression" {
+		return false
+	}
+	obj := catchFnNode.ChildByFieldName("object", lang)
+	if obj == nil {
+		return false
+	}
+	call := unwrapSingleCallNode(obj, lang)
+	if call == nil {
+		return false
+	}
+	return isBestEffortCleanupCallee(call, lang, src)
+}
+
+func isBestEffortCleanupCallee(call *gts.Node, lang *gts.Language, src []byte) bool {
+	fn := call.ChildByFieldName("function", lang)
+	if fn == nil {
+		fn = call.ChildByFieldName("name", lang)
+	}
+	if fn == nil && call.NamedChildCount() > 0 {
+		fn = call.NamedChild(0)
+	}
+	if fn == nil {
+		return false
+	}
+	// Reject chained calls like `chargeCard().then(...).abort()`!
+	fnTxt := strings.TrimSpace(fn.Text(src))
+	if fnTxt == "" || len(fnTxt) > 80 || strings.ContainsAny(fnTxt, "(\n,;") {
+		return false
+	}
+	low := strings.ToLower(fnTxt)
+	if low == "os.remove" || low == "os.unlink" || low == "fs.unlinksync" || low == "fs.rmsync" {
+		return true
+	}
+	leaf := low
+	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+		leaf = leaf[dot+1:]
+	}
+	switch leaf {
+	case "unlink", "unlinksync", "rmsync", "deletemessage", "delete_message",
+		"answercallbackquery", "answer_callback_query",
+		"cleartimeout", "clearinterval", "abort", "disconnect", "dispose":
+		return true
 	}
 	return false
 }

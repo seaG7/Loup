@@ -39,19 +39,47 @@ var symbolStopList = map[string]bool{
 }
 
 // IsExcludedDocPath returns true for archival/historical/generated docs exempt from code-drift/dup checks.
+// Never excludes active `docs/kb/` notes or domain READMEs under code packages (e.g. `packages/billing/plans/README.md`).
 func IsExcludedDocPath(relPath string) bool {
-	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	p := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./"))
 	base := filepath.Base(p)
 	if base == "changelog.md" || strings.HasPrefix(base, "migration") || strings.HasPrefix(base, "loup-") ||
-		strings.HasSuffix(base, "-spec.md") || strings.HasSuffix(base, "-rfc.md") {
+		strings.HasSuffix(base, "-spec.md") || strings.HasSuffix(base, "-rfc.md") || isDatedHistoricalDoc(base) {
 		return true
 	}
-	for _, seg := range []string{"docs/adr/", "docs/rfcs/", "docs/specs/", "docs/proposals/", "docs/archive/", "docs/loup/", ".loup/"} {
-		if strings.HasPrefix(p, seg) || strings.Contains(p, "/"+seg) {
-			return true
+	if strings.HasPrefix(p, "docs/kb/") || strings.Contains(p, "/docs/kb/") {
+		return false
+	}
+	// Generated Loup output anywhere
+	if strings.HasPrefix(p, "docs/loup/") || strings.Contains(p, "/docs/loup/") ||
+		strings.HasPrefix(p, ".loup/") || strings.Contains(p, "/.loup/") {
+		return true
+	}
+	// Archival/planning directories strictly under top-level or `docs/` / `superpowers/` doc roots
+	for _, rootPref := range []string{"", "docs/", "doc/", "docs/superpowers/", ".superpowers/"} {
+		for _, sub := range []string{"adr/", "adrs/", "rfcs/", "specs/", "plans/", "proposals/", "archive/", "archived/"} {
+			if strings.HasPrefix(p, rootPref+sub) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// isDatedHistoricalDoc reports whether base matches an immutable dated plan/spec filename `YYYY-MM-DD-*.md`.
+func isDatedHistoricalDoc(base string) bool {
+	if len(base) < 15 || !strings.HasSuffix(base, ".md") {
+		return false
+	}
+	if base[4] != '-' || base[7] != '-' || base[10] != '-' {
+		return false
+	}
+	for _, idx := range []int{0, 1, 2, 3, 5, 6, 8, 9} {
+		if base[idx] < '0' || base[idx] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // IsRetrievableDoc returns true for human/KB/ADR markdown files and native agent rules

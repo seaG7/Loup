@@ -49,6 +49,15 @@ func cmdDigest(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
+	var cwd string
+	var repo *gitrepo.Repo
+	if wd, wdErr := os.Getwd(); wdErr == nil {
+		cwd = wd
+		if r, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
+			repo = r
+		}
+	}
+
 	var brief *digest.Brief
 	var rawBytes int
 	var rawStdin []byte
@@ -65,18 +74,18 @@ func cmdDigest(ctx context.Context, args []string) int {
 			fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by LOUP_OFFLINE=1")
 			return model.ExitRuntimeError
 		}
-		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-			if repo, gErr := gitrepo.Open(ctx, cwd); gErr == nil {
-				repoCfg, cErr := config.Load(repo.TopLevel)
-				if cErr != nil {
-					fmt.Fprintf(os.Stderr, "loup digest --from-gh: refusing network call with unreadable %s: %v\n", config.DefaultFileName, cErr)
-					return model.ExitRuntimeError
-				}
-				if repoCfg.IsOffline() {
-					fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by offline = true in loup.toml")
-					return model.ExitRuntimeError
-				}
-			} else if _, statErr := os.Stat(filepath.Join(cwd, config.DefaultFileName)); statErr == nil {
+		if repo != nil {
+			repoCfg, cErr := config.Load(repo.TopLevel)
+			if cErr != nil {
+				fmt.Fprintf(os.Stderr, "loup digest --from-gh: refusing network call with unreadable %s: %v\n", config.DefaultFileName, cErr)
+				return model.ExitRuntimeError
+			}
+			if repoCfg.IsOffline() {
+				fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by offline = true in loup.toml")
+				return model.ExitRuntimeError
+			}
+		} else if cwd != "" {
+			if _, statErr := os.Stat(filepath.Join(cwd, config.DefaultFileName)); statErr == nil {
 				repoCfg, cErr := config.Load(cwd)
 				if cErr != nil || repoCfg.IsOffline() {
 					fmt.Fprintf(os.Stderr, "loup digest --from-gh: blocked by %s\n", config.DefaultFileName)
@@ -125,11 +134,9 @@ func cmdDigest(ctx context.Context, args []string) int {
 		}
 	}
 
-	var repoRoot string
-	if cwd, err := os.Getwd(); err == nil {
-		if repo, _, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
-			repoRoot = repo.TopLevel
-		}
+	repoRoot := ""
+	if repo != nil {
+		repoRoot = repo.TopLevel
 	}
 	for _, pair := range []struct {
 		p     string
@@ -167,12 +174,10 @@ func cmdDigest(ctx context.Context, args []string) int {
 	}
 
 	// Best-effort 5-line source snippet enrichment when running inside a repository.
-	if cwd, err := os.Getwd(); err == nil {
-		if repo, rErr := gitrepo.Open(ctx, cwd); rErr == nil {
-			brief.EnrichWithSourceSnippets(repo.TopLevel)
-		} else {
-			brief.EnrichWithSourceSnippets(cwd)
-		}
+	if repoRoot != "" {
+		brief.EnrichWithSourceSnippets(repoRoot)
+	} else if cwd != "" {
+		brief.EnrichWithSourceSnippets(cwd)
 	}
 
 	explicitRecord := false

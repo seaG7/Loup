@@ -68,7 +68,15 @@ type Repo struct {
 }
 
 // Open locates the Git repository containing dir (supports worktrees).
+// Uses pure-Go `.git` resolution (<0.5ms, 0 git.exe spawns) with automatic fallback to `git rev-parse`.
 func Open(ctx context.Context, dir string) (*Repo, error) {
+	if repo, _, ok := tryOpenFast(dir); ok {
+		return repo, nil
+	}
+	return openWithGitCLI(ctx, dir)
+}
+
+func openWithGitCLI(ctx context.Context, dir string) (*Repo, error) {
 	out, err := runGit(ctx, dir, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--is-shallow-repository")
 	if err != nil {
 		return nil, fmt.Errorf("open git repo at %s: %w", dir, err)
@@ -107,8 +115,13 @@ func (r *Repo) CacheDir() string {
 	return filepath.Join(r.GitDir, "loup")
 }
 
-// CurrentBranch returns the checked-out branch name (or "HEAD" if detached).
+// CurrentBranch returns the checked-out branch name (or "HEAD" if detached/unborn).
 func (r *Repo) CurrentBranch(ctx context.Context) string {
+	if r != nil {
+		if br, sha, ok := readHeadFast(r.GitDir, r.CommonDir); ok && br != "" && sha != "" {
+			return br
+		}
+	}
 	out, err := r.git(ctx, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return "HEAD"
@@ -118,6 +131,11 @@ func (r *Repo) CurrentBranch(ctx context.Context) string {
 
 // HeadSHA returns the full HEAD commit SHA (empty if repository has no commits).
 func (r *Repo) HeadSHA(ctx context.Context) (string, error) {
+	if r != nil {
+		if _, sha, ok := readHeadFast(r.GitDir, r.CommonDir); ok && sha != "" {
+			return sha, nil
+		}
+	}
 	return r.ResolveCommitSHA(ctx, "HEAD")
 }
 

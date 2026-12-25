@@ -201,11 +201,11 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 						hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
 					}
 				}
-			} else if cErr == nil && len(changes) == 0 && headSHA != "" && cfg.Hooks.JITContext {
+			} else if cErr == nil && len(changes) == 0 && headSHA != "" && cfg.Hooks.JITContext && hooks.AgentSupportsAdditionalContext(*agent) {
 				// Clean tree (e.g. right after `git commit`): opportunistically refresh stale kb-cache.json
-				// inside the remaining Stop budget so PreToolUse JIT never stays silent after commits!
+				// using the light 2-git-call path (never scanning 200 arbitrary files on Stop!).
 				if hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
-					hooks.WarmHeadJITCache(stopCtx, repo, headSHA, cfg.Docs.KBDirs)
+					hooks.WarmHeadJITCacheLight(stopCtx, repo, headSHA, cfg.Docs.KBDirs)
 				}
 			} else if stopCtx.Err() != nil {
 				stopTimedOut = true

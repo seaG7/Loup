@@ -496,9 +496,9 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
 			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
 			if hooks.IsHeadDesignProfileStale(repo.CacheDir(), fastSHA, headCfg.Verify.DesignSystemPath, paths) {
-				hooks.WarmHeadDesignProfile(ctx, repo, paths)
+				hooks.WarmHeadDesignProfileWithSHA(ctx, repo, fastSHA, paths)
 			}
-			if hooks.IsHeadJITCacheStale(repo.CacheDir(), fastSHA, headCfg.Docs.KBDirs) {
+			if hooks.IsHeadJITCacheStaleFull(repo.CacheDir(), fastSHA, headCfg.Docs.KBDirs) {
 				hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)
 			}
 			hooks.PruneCacheDir(repo.CacheDir(), fastSHA)

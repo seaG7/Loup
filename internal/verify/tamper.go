@@ -471,11 +471,15 @@ func isPolicyFile(p string) bool {
 	return l == "loup.toml" ||
 		l == ".loup/baseline.json" ||
 		l == ".loup/filters.toml" ||
+		l == ".claude/settings.json" ||
 		l == ".claude/settings.local.json" ||
+		l == ".codex/hooks.json" ||
+		l == ".cursor/hooks.json" ||
 		l == ".gemini/settings.json" ||
 		l == ".agents/hooks.json" ||
 		l == ".windsurf/hooks.json" ||
 		l == ".grok/hooks/loup.json" ||
+		l == ".opencode/plugins/loup-hook.js" ||
 		strings.HasPrefix(l, ".loup/rules/") ||
 		strings.HasPrefix(l, ".loup/sg-rules/") ||
 		strings.HasPrefix(l, ".loup/languages/") ||

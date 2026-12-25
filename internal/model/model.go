@@ -336,9 +336,10 @@ const DemotedAdvisoriesFileName = "advisory-demoted.json"
 // DemotedAdvisories persists advisory-only rules automatically silenced under North Star §7
 // (`fired >= 20` in 30d with `fix_rate < 10%` or `override_rate > 25%`).
 type DemotedAdvisories struct {
-	SchemaVersion int       `json:"schema_version"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	Rules         []string  `json:"rules"`
+	SchemaVersion int                  `json:"schema_version"`
+	UpdatedAt     time.Time            `json:"updated_at"`
+	Rules         []string             `json:"rules"`
+	DemotedAt     map[string]time.Time `json:"demoted_at,omitempty"`
 }
 
 // MemoryRecord represents one merge-safe, typed institutional memory entry stored in `.loup/memory.jsonl`

@@ -870,7 +870,9 @@ func MergeRunFiles(destCacheDir string, srcPaths []string) (int, error) {
 }
 
 // SyncDemotedAdvisories persists advisory-only rules flagged with AutoDemote under North Star §7
-// to `<cacheDir>/advisory-demoted.json`. Removes the file when no advisories qualify.
+// to `<cacheDir>/advisory-demoted.json`. Stores per-rule `DemotedAt` timestamps (never reset on
+// subsequent syncs!) so a suppressed rule stays demoted for its 90-day TTL without 30-day sliding-window
+// oscillation (`20 -> 19 -> 0` rolloff), and expires cleanly after 90 days for re-evaluation.
 func SyncDemotedAdvisories(cacheDir string, health []RuleHealth, now time.Time) ([]string, error) {
 	if cacheDir == "" {
 		return nil, nil
@@ -878,16 +880,45 @@ func SyncDemotedAdvisories(cacheDir string, health []RuleHealth, now time.Time) 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var demoted []string
-	for _, h := range health {
-		if h.AutoDemote && h.RuleID != "" {
-			demoted = append(demoted, h.RuleID)
+	const demoteTTL = 90 * 24 * time.Hour
+
+	demotedAt := make(map[string]time.Time)
+	dst := filepath.Join(cacheDir, model.DemotedAdvisoriesFileName)
+	if raw, err := os.ReadFile(dst); err == nil && len(raw) > 0 {
+		var prev model.DemotedAdvisories
+		if json.Unmarshal(raw, &prev) == nil {
+			for _, id := range prev.Rules {
+				if id == "" {
+					continue
+				}
+				ts := prev.DemotedAt[id]
+				if ts.IsZero() {
+					ts = prev.UpdatedAt
+				}
+				if !ts.IsZero() && now.Sub(ts) <= demoteTTL {
+					demotedAt[id] = ts.UTC()
+				}
+			}
 		}
 	}
-	slices.Sort(demoted)
-	demoted = slices.Compact(demoted)
 
-	dst := filepath.Join(cacheDir, model.DemotedAdvisoriesFileName)
+	for _, h := range health {
+		if h.RuleID == "" {
+			continue
+		}
+		if h.AutoDemote {
+			if _, exists := demotedAt[h.RuleID]; !exists {
+				demotedAt[h.RuleID] = now.UTC()
+			}
+		}
+	}
+
+	demoted := make([]string, 0, len(demotedAt))
+	for id := range demotedAt {
+		demoted = append(demoted, id)
+	}
+	slices.Sort(demoted)
+
 	if len(demoted) == 0 {
 		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -898,6 +929,7 @@ func SyncDemotedAdvisories(cacheDir string, health []RuleHealth, now time.Time) 
 		SchemaVersion: 1,
 		UpdatedAt:     now.UTC(),
 		Rules:         demoted,
+		DemotedAt:     demotedAt,
 	}, "", "  ")
 	if err != nil {
 		return nil, err

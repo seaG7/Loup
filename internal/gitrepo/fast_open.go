@@ -24,26 +24,30 @@ func (r *Repo) SharedCacheDir() string {
 	return r.CacheDir()
 }
 
-// OpenFast resolves TopLevel, GitDir, CommonDir, and HEAD commit SHA in pure Go (<0.5ms, zero git forks!)
-// by walking parents for `.git` (directory or worktree gitfile) and reading `HEAD` + loose/packed refs.
-// Automatically falls back to `Open(ctx, cwd)` when encountering reftable or unusual git layouts.
-func OpenFast(ctx context.Context, cwd string) (*Repo, string, error) {
-	if cwd == "" {
-		return nil, "", errors.New("empty working directory")
+// hasGitEnvOverride reports whether git repository location env vars are overridden
+// (in which case pure-Go `.git` walking must defer to `git.exe`).
+func hasGitEnvOverride() bool {
+	return os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" ||
+		os.Getenv("GIT_COMMON_DIR") != "" || os.Getenv("GIT_CEILING_DIRECTORIES") != ""
+}
+
+// tryOpenFast resolves TopLevel, GitDir, CommonDir, and HEAD commit SHA in pure Go (<0.5ms, zero git forks!).
+func tryOpenFast(cwd string) (*Repo, string, bool) {
+	if cwd == "" || hasGitEnvOverride() {
+		return nil, "", false
 	}
 	cur, err := filepath.Abs(cwd)
 	if err != nil {
-		return OpenWithHeadFallback(ctx, cwd)
+		return nil, "", false
+	}
+	if _, statErr := os.Stat(cur); statErr != nil {
+		return nil, "", false
 	}
 	for {
 		dotGit := filepath.Join(cur, ".git")
 		fi, statErr := os.Lstat(dotGit)
 		if statErr == nil {
-			repo, headSHA, ok := parseDotGitFast(cur, dotGit, fi)
-			if ok {
-				return repo, headSHA, nil
-			}
-			return OpenWithHeadFallback(ctx, cwd)
+			return parseDotGitFast(cur, dotGit, fi)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -51,11 +55,59 @@ func OpenFast(ctx context.Context, cwd string) (*Repo, string, error) {
 		}
 		cur = parent
 	}
+	return nil, "", false
+}
+
+// readHeadFast reads the current branch name ("HEAD" when detached) and commit SHA (empty when unborn)
+// directly from `<gitDir>/HEAD` + loose/packed refs without spawning `git.exe`.
+func readHeadFast(gitDir, commonDir string) (branch string, sha string, ok bool) {
+	if gitDir == "" || hasGitEnvOverride() {
+		return "", "", false
+	}
+	if commonDir == "" {
+		commonDir = gitDir
+	}
+	if _, err := os.Stat(filepath.Join(commonDir, "reftable")); err == nil {
+		return "", "", false
+	}
+	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", "", false
+	}
+	headStr := strings.TrimSpace(string(headRaw))
+	if ref, isRef := strings.CutPrefix(headStr, "ref:"); isRef {
+		ref = strings.TrimSpace(ref)
+		if !strings.HasPrefix(ref, "refs/heads/") || strings.Contains(ref, "..") || strings.ContainsAny(ref, "\\\x00") {
+			return "", "", false
+		}
+		resolvedSHA, resolved := resolveLooseOrPackedRef(gitDir, commonDir, ref)
+		if !resolved {
+			return "", "", false
+		}
+		branch = strings.TrimPrefix(ref, "refs/heads/")
+		return branch, resolvedSHA, true
+	}
+	if isHexSHA(headStr) {
+		return "HEAD", headStr, true
+	}
+	return "", "", false
+}
+
+// OpenFast resolves TopLevel, GitDir, CommonDir, and HEAD commit SHA in pure Go (<0.5ms, zero git forks!)
+// by walking parents for `.git` (directory or worktree gitfile) and reading `HEAD` + loose/packed refs.
+// Automatically falls back to `Open(ctx, cwd)` when encountering reftable, GIT_DIR overrides, or unusual git layouts.
+func OpenFast(ctx context.Context, cwd string) (*Repo, string, error) {
+	if cwd == "" {
+		return nil, "", errors.New("empty working directory")
+	}
+	if repo, headSHA, ok := tryOpenFast(cwd); ok {
+		return repo, headSHA, nil
+	}
 	return OpenWithHeadFallback(ctx, cwd)
 }
 
 func OpenWithHeadFallback(ctx context.Context, cwd string) (*Repo, string, error) {
-	repo, err := Open(ctx, cwd)
+	repo, err := openWithGitCLI(ctx, cwd)
 	if err != nil {
 		return nil, "", err
 	}
@@ -139,12 +191,10 @@ func resolveLooseOrPackedRef(gitDir, commonDir, ref string) (string, bool) {
 	for _, base := range []string{gitDir, commonDir} {
 		if raw, err := os.ReadFile(filepath.Join(base, refRel)); err == nil {
 			s := strings.TrimSpace(string(raw))
-			if strings.HasPrefix(s, "ref:") {
-				return "", false // Symbolic ref chain -> fall back to git CLI
-			}
 			if isHexSHA(s) {
 				return s, true
 			}
+			return "", false // Symbolic ref chain or malformed loose ref -> fall back to git CLI
 		}
 	}
 	f, err := os.Open(filepath.Join(commonDir, "packed-refs"))
@@ -165,6 +215,9 @@ func resolveLooseOrPackedRef(gitDir, commonDir, ref string) (string, bool) {
 		if len(fields) >= 2 && fields[1] == ref && isHexSHA(fields[0]) {
 			return fields[0], true
 		}
+	}
+	if sc.Err() != nil {
+		return "", false
 	}
 	return "", true
 }

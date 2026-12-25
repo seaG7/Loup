@@ -1,7 +1,9 @@
 package docs
 
 import (
+	"bytes"
 	"cmp"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,7 +18,29 @@ import (
 func loadDocsOnDemand(repoRoot string, workingFiles, kbDirs []string) ([]model.KBNote, []model.DocSection) {
 	var notes []model.KBNote
 	var sections []model.DocSection
-	for _, rel := range workingFiles {
+	sortedFiles := slices.Clone(workingFiles)
+	// Prioritize canonical KB paths & `.claude/rules/` over `.agents/rules/` mirrors so non-KB files
+	// can never shadow a KBNote and mirror winners match `AuditContextFiles`.
+	slices.SortFunc(sortedFiles, func(a, b string) int {
+		aKB, bKB := docindex.IsKBPath(a, kbDirs), docindex.IsKBPath(b, kbDirs)
+		if aKB != bKB {
+			if aKB {
+				return -1
+			}
+			return 1
+		}
+		aMirror := strings.HasPrefix(strings.ToLower(filepath.ToSlash(a)), ".agents/rules/")
+		bMirror := strings.HasPrefix(strings.ToLower(filepath.ToSlash(b)), ".agents/rules/")
+		if aMirror != bMirror {
+			if !aMirror {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a, b)
+	})
+	seenKBContent := make(map[[32]byte]bool)
+	for _, rel := range sortedFiles {
 		if !docindex.IsRetrievableDoc(rel) {
 			continue
 		}
@@ -32,6 +56,19 @@ func loadDocsOnDemand(repoRoot string, workingFiles, kbDirs []string) ([]model.K
 		raw, err := os.ReadFile(full)
 		if err != nil || len(raw) == 0 {
 			continue
+		}
+		// Deduplicate mirrored KB/rule files (`.claude/rules/*.md` <-> `.agents/rules/*.md`) by content hash
+		// without suppressing unrelated package READMEs or letting non-KB files shadow KB notes.
+		isKBOrRule := docindex.IsKBPath(rel, kbDirs)
+		if isKBOrRule {
+			normRaw := bytes.TrimSpace(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
+			if len(normRaw) > 0 {
+				h := sha256.Sum256(normRaw)
+				if seenKBContent[h] {
+					continue
+				}
+				seenKBContent[h] = true
+			}
 		}
 		if note, ok := docindex.ParseKBNote(rel, raw, kbDirs); ok {
 			notes = append(notes, note)

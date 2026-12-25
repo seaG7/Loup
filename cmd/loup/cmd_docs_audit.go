@@ -92,6 +92,7 @@ func rootContextFilesContainQualifiedSymbols(repoRoot string) bool {
 	candidates := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".github/copilot-instructions.md"}
 	for _, sub := range []struct{ dir, ext string }{
 		{".claude/rules", ".md"},
+		{".agents/rules", ".md"},
 		{".cursor/rules", ".mdc"},
 	} {
 		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(sub.dir))); err == nil {

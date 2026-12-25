@@ -134,8 +134,15 @@ func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docS
 		var out []model.Finding
 		raw = gitrepo.NormalizeLF(raw)
 		for _, sec := range docindex.ParseMarkdown(rel, raw) {
+			// Skip sections whose heading explicitly denotes historical/deprecated/removed content (`## Deprecated`, `## Removed`).
+			if docindex.HasNegativeAssertion(sec.Heading) {
+				continue
+			}
+			// Filter out fenced code blocks AND negative-assertion lines (`removed`, `deprecated`, etc.)
+			// across ALL drift dimensions (files, symbols, CLI flags, routes, and SQL tables).
+			activeBody := stripFencesAndNegativeLines(sec.Body)
 			for _, refPath := range sec.ReferencedPath {
-				if delta.deletedFiles[refPath] {
+				if delta.deletedFiles[refPath] && strings.Contains(activeBody, strings.ToLower(refPath)) {
 					out = append(out, model.Finding{
 						RuleID:   "DOC_SYMBOL_OR_PATH_DRIFT",
 						Category: "doc-integrity",
@@ -149,7 +156,7 @@ func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docS
 			}
 			for _, sym := range sec.ReferencedSyms {
 				clean := strings.TrimSuffix(sym, "()")
-				if delta.deletedSyms[clean] && !survivingSyms[clean] {
+				if delta.deletedSyms[clean] && !survivingSyms[clean] && strings.Contains(activeBody, strings.ToLower(clean)) {
 					out = append(out, model.Finding{
 						RuleID:   "DOC_SYMBOL_OR_PATH_DRIFT",
 						Category: "doc-integrity",
@@ -162,7 +169,7 @@ func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docS
 				}
 			}
 			for _, cliFlag := range sec.ReferencedCLIs {
-				if delta.deletedCLIs[cliFlag] {
+				if delta.deletedCLIs[cliFlag] && strings.Contains(activeBody, strings.ToLower(cliFlag)) {
 					out = append(out, model.Finding{
 						RuleID:   "DOC_SYMBOL_OR_PATH_DRIFT",
 						Category: "doc-integrity",
@@ -175,8 +182,6 @@ func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docS
 				}
 			}
 			if len(delta.deletedRoutes) > 0 || len(delta.deletedTables) > 0 {
-				// Filter out fenced code blocks AND negative-assertion lines (`removed`, `deprecated`, etc.)!
-				activeBody := stripFencesAndNegativeLines(sec.Body)
 				for rt := range delta.deletedRoutes {
 					if !survivingRoutes[rt] && mentionsBacktickRoute(activeBody, rt) {
 						out = append(out, model.Finding{

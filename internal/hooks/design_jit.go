@@ -188,14 +188,23 @@ func IsHeadDesignProfileStale(cacheDir, headSHA, designPath string, paths []stri
 // WarmHeadDesignProfile pre-warms `<cacheDir>/design-profile.json` during off-hot-path indexRepo
 // ONLY when the repo has UI/design files and the cache for (HEAD, designSystemPath) is not yet populated.
 func WarmHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, paths []string) {
+	WarmHeadDesignProfileWithSHA(ctx, repo, "", paths)
+}
+
+// WarmHeadDesignProfileWithSHA pre-warms `<cacheDir>/design-profile.json` using an already-resolved headSHA
+// (avoiding any extra git lookup) ONLY when the repo has UI/design files and the cache is stale.
+func WarmHeadDesignProfileWithSHA(ctx context.Context, repo *gitrepo.Repo, headSHA string, paths []string) {
 	if repo == nil || len(paths) == 0 {
 		return
 	}
 	wCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
-	headSHA, err := repo.HeadSHA(wCtx)
-	if err != nil || len(headSHA) < 8 {
-		return
+	if headSHA == "" {
+		var err error
+		headSHA, err = repo.HeadSHA(wCtx)
+		if err != nil || len(headSHA) < 8 {
+			return
+		}
 	}
 	cfg := LoadHeadConfigCached(wCtx, repo, headSHA)
 	hasUIOrDesign := false

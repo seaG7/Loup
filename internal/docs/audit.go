@@ -1,6 +1,8 @@
 package docs
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,6 +108,7 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 		ext string
 	}{
 		{".claude/rules", ".md"},
+		{".agents/rules", ".md"},
 		{".cursor/rules", ".mdc"},
 	} {
 		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(sub.dir))); err == nil {
@@ -116,7 +119,9 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 			}
 		}
 	}
-	// Audit installed Agent Skills (.claude/skills/*/SKILL.md and .agents/skills/*/SKILL.md) for prompt bloat (>500 tok)!
+	seenMirrorHash := make(map[[32]byte]bool)
+	// Audit installed Agent Skills (.claude/skills/*/SKILL.md and .agents/skills/*/SKILL.md):
+	// Agent Skills use progressive disclosure (only YAML frontmatter loads at startup; body loads on demand).
 	for _, skillRoot := range []string{".claude/skills", ".agents/skills"} {
 		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(skillRoot))); err == nil {
 			for _, e := range entries {
@@ -125,28 +130,44 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 				}
 				skillRel := skillRoot + "/" + e.Name() + "/SKILL.md"
 				if raw, rErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(skillRel))); rErr == nil {
-					toks := max(1, len(raw)/4)
-					dirs := countDirectiveBullets(string(raw))
+					norm := bytes.TrimSpace(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
+					if len(norm) > 0 {
+						h := sha256.Sum256(norm)
+						if seenMirrorHash[h] {
+							continue
+						}
+						seenMirrorHash[h] = true
+					}
+					bodyToks := max(1, len(raw)/4)
+					startupToks := extractSkillStartupTokens(raw)
 					rep.Files = append(rep.Files, AuditFileSummary{
 						File:       skillRel,
-						Tokens:     toks,
-						Directives: dirs,
+						Tokens:     startupToks,
+						Directives: 0, // Progressive-disclosure skill body directives load on demand, not at startup
 					})
-					rep.TotalTokens += toks
-					rep.TotalDirectives += dirs
-					ceiling := 500
-					target := 350
-					if strings.EqualFold(e.Name(), "loup") {
-						ceiling = LoupSkillTokenCeiling
-						target = 120
-					}
-					if toks > ceiling {
-						rep.RecoverableTokens += toks - target
+					rep.TotalTokens += startupToks
+					if startupToks > 250 {
+						rep.RecoverableTokens += startupToks - 100
 						rep.Issues = append(rep.Issues, AuditIssue{
 							Kind:    "skill_bloat",
 							File:    skillRel,
 							Line:    1,
-							Message: fmt.Sprintf("%s is ~%d tokens (exceeds %d-token Agent Skill budget)", skillRel, toks, ceiling),
+							Message: fmt.Sprintf("%s frontmatter is ~%d startup tokens (exceeds 250-token startup frontmatter budget)", skillRel, startupToks),
+							FixHint: fmt.Sprintf("Trim the YAML description in %s frontmatter to ~50-100 tokens.", skillRel),
+						})
+					}
+					ceiling := 2500
+					target := 1500
+					if strings.EqualFold(e.Name(), "loup") {
+						ceiling = LoupSkillTokenCeiling
+						target = 120
+					}
+					if bodyToks > ceiling {
+						rep.Issues = append(rep.Issues, AuditIssue{
+							Kind:    "skill_bloat",
+							File:    skillRel,
+							Line:    1,
+							Message: fmt.Sprintf("%s body is ~%d tokens (exceeds %d-token on-demand Agent Skill budget)", skillRel, bodyToks, ceiling),
 							FixHint: fmt.Sprintf("Keep %s under ~%d tokens and move reference details into on-demand docs/kb/ notes.", skillRel, target),
 						})
 					}
@@ -158,6 +179,14 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
 		if err != nil {
 			continue
+		}
+		norm := bytes.TrimSpace(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
+		if len(norm) > 0 {
+			h := sha256.Sum256(norm)
+			if seenMirrorHash[h] {
+				continue // Skip mirrored rule files (e.g. `.agents/rules` synced 1:1 with `.claude/rules`)
+			}
+			seenMirrorHash[h] = true
 		}
 		text := string(raw)
 		toks := max(1, len(text)/4)
@@ -356,6 +385,21 @@ func countDirectiveBullets(text string) int {
 		}
 	}
 	return count
+}
+
+func extractSkillStartupTokens(raw []byte) int {
+	clean := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	text := strings.ReplaceAll(string(clean), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) >= 2 && strings.TrimSpace(lines[0]) == "---" {
+		for i := 1; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "---" {
+				fm := strings.Join(lines[1:i], "\n")
+				return max(1, (len(fm)+3)/4)
+			}
+		}
+	}
+	return max(1, len(clean)/4)
 }
 
 func isStdlibQualifier(s string) bool {

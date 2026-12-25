@@ -72,32 +72,36 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	}
 	rep.Findings = append(rep.Findings, CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, policyCfg.Verify.BaselinePath)...)
 
-	// 2. Filter by trusted Include/Exclude while still enforcing Unicode backdoor, secrets & lockfile checks on excluded files.
+	// 2. Filter by binary/asset skip + trusted Include/Exclude + lazy game-engine archetype excludes
+	// (only invokes DiscoverWorkspace/BatchShowFiles when at least one non-binary changed path matches
+	// a Unity/Godot candidate exclude glob, keeping Stop p95 fast on regular code edits!).
+	var archExcludeGlobs []string
+	if repo != nil && hasPotentialGameEngineExcludeCandidate(changes) {
+		archExcludeGlobs = trustedArchetypeExcludeGlobs(ctx, repo, rep.BaseRef, config.DiscoverWorkspace(repo.TopLevel))
+	}
+
 	filtered := make([]gitrepo.FileChange, 0, len(changes))
 	changedPaths := make([]string, 0, len(changes))
+	var excludedTextChanges []gitrepo.FileChange
 	var batchSpecs []string
 	for _, ch := range changes {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
 		}
+		if isNonCodeBinaryOrAssetPath(ch.Path) && (ch.OldPath == "" || isNonCodeBinaryOrAssetPath(ch.OldPath)) {
+			continue
+		}
 		negatedByUser := rules.HasNegationMatch(policyCfg.Git.ExcludePaths, ch.Path)
 		excluded := (len(policyCfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(policyCfg.Git.IncludePaths, ch.Path)) ||
 			(len(policyCfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(policyCfg.Git.ExcludePaths, ch.Path)) ||
-			(!negatedByUser && config.IsVendoredPath(ch.Path))
+			(!negatedByUser && config.IsVendoredPath(ch.Path)) ||
+			(!negatedByUser && len(archExcludeGlobs) > 0 && rules.MatchAnyGlob(archExcludeGlobs, ch.Path))
 		if excluded {
 			if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
-				if hb, err := repo.ReadWorkingFile(ch.Path); err == nil && len(hb) > 0 && !isBinaryForPath(ch.Path, hb) {
-					if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
-						rep.Findings = append(rep.Findings, f)
-					}
-					var bb []byte
-					if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
-						bb, _ = repo.ShowFile(ctx, rep.BaseRef, cmp.Or(ch.OldPath, ch.Path))
-					}
-					rep.Findings = append(rep.Findings, CheckSecretsOnly(ch.Path, bb, hb)...)
-					if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
-						rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, bb, hb)...)
-					}
+				excludedTextChanges = append(excludedTextChanges, ch)
+				if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
+					refPath := cmp.Or(ch.OldPath, ch.Path)
+					batchSpecs = append(batchSpecs, rep.BaseRef+":"+filepath.ToSlash(refPath))
 				}
 			}
 			continue
@@ -114,7 +118,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		return rep, ctx.Err()
 	}
 
-	// 3. Batch-load all BaseRef blobs in ONE git cat-file --batch call (for filtered files + excluded toolchain configs).
+	// 3. Batch-load all BaseRef blobs in ONE git cat-file --batch call (for filtered files, excluded text files, and excluded toolchain configs).
 	protectToolchain := policyCfg.Verify.ProtectLinterConfigs == nil || *policyCfg.Verify.ProtectLinterConfigs
 	var excludedToolchain []gitrepo.FileChange
 	if protectToolchain {
@@ -122,12 +126,20 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		for _, ch := range filtered {
 			filteredSet[ch.Path] = true
 		}
+		specSet := make(map[string]bool, len(batchSpecs))
+		for _, s := range batchSpecs {
+			specSet[s] = true
+		}
 		for _, ch := range changes {
 			if !filteredSet[ch.Path] && IsToolchainConfigFile(ch.Path, policyCfg.Verify.ProtectedConfigs) {
 				excludedToolchain = append(excludedToolchain, ch)
 				if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
 					refPath := cmp.Or(ch.OldPath, ch.Path)
-					batchSpecs = append(batchSpecs, rep.BaseRef+":"+filepath.ToSlash(refPath))
+					spec := rep.BaseRef + ":" + filepath.ToSlash(refPath)
+					if !specSet[spec] {
+						specSet[spec] = true
+						batchSpecs = append(batchSpecs, spec)
+					}
 				}
 			}
 		}
@@ -137,6 +149,33 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	if repo != nil && len(batchSpecs) > 0 {
 		if b, err := repo.BatchShowFiles(ctx, batchSpecs); err == nil {
 			batchBlobs = b
+		}
+	}
+
+	for _, ch := range excludedTextChanges {
+		if ctx.Err() != nil {
+			return rep, ctx.Err()
+		}
+		hb, err := repo.ReadWorkingFile(ch.Path)
+		if err != nil || len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
+			continue
+		}
+		if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
+			rep.Findings = append(rep.Findings, f)
+		}
+		var bb []byte
+		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
+			refPath := cmp.Or(ch.OldPath, ch.Path)
+			spec := rep.BaseRef + ":" + filepath.ToSlash(refPath)
+			if batchBlobs != nil {
+				bb = batchBlobs[spec]
+			} else {
+				bb, _ = repo.ShowFile(ctx, rep.BaseRef, refPath)
+			}
+		}
+		rep.Findings = append(rep.Findings, CheckSecretsOnly(ch.Path, bb, hb)...)
+		if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
+			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, bb, hb)...)
 		}
 	}
 
@@ -324,4 +363,26 @@ func loadStopBaselineCached(ctx context.Context, repo *gitrepo.Repo, headSHA, ba
 		}
 	}
 	return b
+}
+
+// hasPotentialGameEngineExcludeCandidate reports in O(len(changes)) (0 disk / 0 git calls) whether any
+// non-binary changed path looks like a Unity/Godot excluded/vendored directory so Stop skips
+// DiscoverWorkspace + trustedArchetypeExcludeGlobs on normal source edits.
+func hasPotentialGameEngineExcludeCandidate(changes []gitrepo.FileChange) bool {
+	for _, ch := range changes {
+		if isNonCodeBinaryOrAssetPath(ch.Path) {
+			continue
+		}
+		l := "/" + strings.ToLower(filepath.ToSlash(ch.Path))
+		for _, seg := range []string{
+			"/library/", "/temp/", "/obj/", "/logs/", "/projectsettings/", "/usersettings/",
+			"/packages/", "/assets/plugins/", "/assets/thirdparty/", "/assets/textmesh pro/",
+			"/assets/streamingassets/", "/assets/addressableassetsdata/", "/.godot/", "/addons/",
+		} {
+			if strings.Contains(l, seg) {
+				return true
+			}
+		}
+	}
+	return false
 }

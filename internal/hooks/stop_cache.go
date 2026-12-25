@@ -232,8 +232,8 @@ func MarkFilesCtxSeen(cacheDir string, relPaths []string) {
 	}
 	now := time.Now()
 	for _, rel := range relPaths {
-		rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
-		if rel == "" {
+		rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rel)), "./")
+		if rel == "" || rel == "." {
 			continue
 		}
 		fHash := shortSHA256(rel)[:12]
@@ -247,7 +247,7 @@ func IsFileCtxRecentlySeen(cacheDir, relPath string) bool {
 	if cacheDir == "" || relPath == "" {
 		return false
 	}
-	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(relPath)), "./")
 	markerPath := filepath.Join(cacheDir, fmt.Sprintf("hook-ctx-seen-%s.mark", shortSHA256(rel)[:12]))
 	st, err := os.Stat(markerPath)
 	return err == nil && time.Since(st.ModTime()) < 10*time.Minute
@@ -291,6 +291,8 @@ func PruneCacheDir(cacheDir, _ string) {
 			strings.HasPrefix(name, "hook-sig-"),
 			strings.HasPrefix(name, "hook-loop-"),
 			strings.HasPrefix(name, "hook-jit-count-"),
+			strings.HasPrefix(name, "pre-active-"),
+			strings.HasPrefix(name, "turn-clean-"),
 			strings.HasPrefix(name, "session-edits-"),
 			strings.HasPrefix(name, "compact-"),
 			strings.HasSuffix(name, ".tmp"):
