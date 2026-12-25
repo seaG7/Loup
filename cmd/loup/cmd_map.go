@@ -363,9 +363,10 @@ func cmdMap(ctx context.Context, args []string) int {
 		hotspots = snap.Hotspots
 		knowledge = snap.Knowledge
 		hasGitMetrics = snap.HasGitMetrics
-		ent = analytics.ComputeStructuralEntropyFromCache(files, g, snap.Changesets, analytics.DefaultCoChangeOptions())
-		if !snap.HasGitMetrics {
-			fmt.Fprintln(os.Stderr, "loup map: structural map built (run 'loup map --refresh-metrics' to populate churn/rework/bus-factor history)")
+		if snap.HasGitMetrics {
+			ent = analytics.ComputeStructuralEntropyFromCache(files, g, snap.Changesets, analytics.DefaultCoChangeOptions())
+		} else {
+			fmt.Fprintln(os.Stderr, "loup map: structural map built (run 'loup map --refresh-metrics' to populate churn/rework/clones/bus-factor history)")
 		}
 	}
 

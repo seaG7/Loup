@@ -138,7 +138,14 @@ func isNonSourceAssetOrLockPath(path string) bool {
 		".overridecontroller", ".shadergraph", ".shadersubgraph", ".rendertexture",
 		".lighting", ".preset", ".shader", ".cginc", ".tscn", ".tres", ".import",
 		".uid", ".uasset", ".umap", ".uproject", ".uplugin", ".csproj", ".sln",
-		".conf", ".pem":
+		".conf", ".pem",
+		".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".psd", ".tif", ".tiff", ".webp", ".ico", ".exr", ".hdr",
+		".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".mp4", ".mov", ".avi", ".webm",
+		".fbx", ".obj", ".blend", ".dae", ".3ds", ".glb", ".gltf", ".vox",
+		".dds", ".ktx", ".ktx2", ".astc", ".mesh", ".raw", ".r16", ".bytes", ".bank", ".fsb",
+		".ttf", ".otf", ".woff", ".woff2", ".eot",
+		".zip", ".gz", ".tar", ".tgz", ".7z", ".rar", ".bz2", ".xz", ".pdf",
+		".dll", ".so", ".dylib", ".exe", ".a", ".lib", ".bin", ".dat", ".pak", ".bundle", ".pdb":
 		return true
 	}
 	return false
@@ -221,6 +228,9 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 // extractLineDirectives extracts `loup:allow` directives strictly from language-appropriate comments
 // (`#` ONLY for hash-comment langs, `--` ONLY for SQL/Lua/Haskell, `//` for C-style) while skipping string literals!
 func extractLineDirectives(src string, facts *FileFacts) {
+	if !strings.Contains(src, "loup:allow") {
+		return
+	}
 	lineNum := 0
 	for line := range strings.SplitSeq(src, "\n") {
 		lineNum++

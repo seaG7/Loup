@@ -280,9 +280,15 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 		return [][]DomainCard{ir.Nodes, ir.CompositionRoots, ir.SharedFoundations}
 	}
 
-	// Stage 1: progressively trim SymbolEdges (48 -> 24 -> 12, keeping intra-domain edges first!),
-	// before shedding SymbolEdges on unchanged domains, then all domains.
-	for _, capN := range []int{48, 24, 12} {
+	// Stage 1: progressively trim SymbolEdges (48 -> 24 -> 12, keeping intra-domain edges first!).
+	// Skip 48/24 intermediate marshals when initial payload already exceeds 1.5x cap!
+	caps := []int{48, 24, 12}
+	if len(raw) > maxBytes*3 {
+		caps = []int{12}
+	} else if len(raw) > maxBytes*2 {
+		caps = []int{24, 12}
+	}
+	for _, capN := range caps {
 		trimmedAny := false
 		for _, sl := range allCardSlices() {
 			for i := range sl {

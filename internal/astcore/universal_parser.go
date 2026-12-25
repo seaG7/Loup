@@ -119,7 +119,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 			EndLine:   endLine,
 			LineCount: max(1, endLine-startLine+1),
 		}
-		if sym.LineCount >= 5 && spanText != "" {
+		if sym.LineCount >= 5 && spanText != "" && IsFuncOrMethodKind(sym.Kind) {
 			if isTest {
 				sym.BodySig, sym.HasBodySig = ComputeMinHash(spanText)
 			} else {
@@ -142,6 +142,13 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	//    - Universal Production Security Signals (TLS/cert bypass)
 	seenTests := make(map[string]bool)
 	isCSharp := strings.EqualFold(entry.Name, "c_sharp")
+	// O(1) file-level byte pre-checks eliminate per-node node.Text(src)+strings.ToLower churn on 99% of files!
+	hasProdSignalKw := !isTest && hasUniversalProdSignalBytes(src)
+	hasTestAttrKw := hasUniversalTestAttrBytes(src)
+	canHaveRequireCall := !isCSharp && !strings.EqualFold(entry.Name, "java") && !strings.EqualFold(entry.Name, "kotlin") &&
+		!strings.EqualFold(entry.Name, "c") && !strings.EqualFold(entry.Name, "cpp") &&
+		(bytes.Contains(src, []byte("require")) || bytes.Contains(src, []byte("include")) ||
+			bytes.Contains(src, []byte("alias ")) || bytes.Contains(src, []byte("import ")) || bytes.Contains(src, []byte("use ")))
 	var csVarDecls []csVarTypeDecl
 	var csMemberCallIdx []int
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
@@ -189,8 +196,10 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		}
 		// Ruby/Lua/JS/PHP require/include + Elixir alias/import/use/require + universal member-call refs + TLS checks
 		if isUniversalCallNode(kind) {
-			if target, ok := extractRequireCallTarget(node, tsLang, src); ok {
-				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, Bindings: universalImportBindings(target)})
+			if canHaveRequireCall {
+				if target, ok := extractRequireCallTarget(node, tsLang, src); ok {
+					facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, Bindings: universalImportBindings(target)})
+				}
 			}
 			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
 				if isCSharp && ref.Qualifier != "" {
@@ -198,7 +207,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 				}
 				tagRefs = append(tagRefs, ref)
 			}
-			if !isTest {
+			if hasProdSignalKw {
 				checkUniversalProdSignal(node, line, src, facts)
 			}
 		}
@@ -232,7 +241,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 				}
 			}
 		}
-		if !isTest && (kind == "assignment_expression" || kind == "assignment" || kind == "init_declarator" || kind == "array_element_initializer" || kind == "object_creation_expression" || kind == "class_declaration") {
+		if hasProdSignalKw && (kind == "assignment_expression" || kind == "assignment" || kind == "init_declarator" || kind == "array_element_initializer" || kind == "object_creation_expression" || kind == "class_declaration") {
 			checkUniversalProdSignal(node, line, src, facts)
 		}
 
@@ -252,7 +261,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 						EndLine:   endLine,
 						LineCount: max(1, endLine-line+1),
 					}
-					if sym.LineCount >= 5 {
+					if sym.LineCount >= 5 && IsFuncOrMethodKind(sym.Kind) {
 						if isTest {
 							sym.BodySig, sym.HasBodySig = ComputeMinHash(txt)
 						} else {
@@ -266,7 +275,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 
 		// 3c. Universal Test Function/Method Extraction (Java @Test, C# [Fact]/[Theory], C++ TEST(...),
 		//     PHP test*, Ruby it/def test_, Kotlin @Test, Swift func test*, Dart test(...), Elixir test "...")
-		if isTest || kind == "test_declaration" || kind == "TestDecl" || isAnnotatedUniversalTest(node, kind, tsLang, src) {
+		if isTest || kind == "test_declaration" || kind == "TestDecl" || (hasTestAttrKw && isAnnotatedUniversalTest(node, kind, tsLang, src)) {
 			if tc, ok := tryExtractUniversalTest(node, kind, line, endLine, tsLang, src, isTest); ok {
 				testKey := tc.Name + ":" + strconv.Itoa(line)
 				if !seenTests[testKey] {
@@ -296,12 +305,20 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		}
 		if isCSharp && len(csMemberCallIdx) > 0 {
 			var csVarTypes map[scopedVarKey]string
+			var classEncBySym []int16
 			if len(csVarDecls) > 0 {
-				csVarTypes = make(map[scopedVarKey]string, min(len(csVarDecls), 64))
+				// Map each method/member symbol index to its enclosing class/struct symbol index
+				// so C# instance field & property calls like `_health.TakeDamage()` / `Armor.Absorb()`
+				// resolve to `HealthService.TakeDamage` / `ArmorService.Absorb`!
+				classEncBySym = buildEnclosingContainerIdx(facts.Symbols)
+				csVarTypes = make(map[scopedVarKey]string, min(len(csVarDecls), 128))
 				for _, d := range csVarDecls {
 					enc := symIdx.find(d.line)
+					if enc >= 0 && int(enc) < len(facts.Symbols) && !IsFuncOrMethodKind(facts.Symbols[enc].Kind) && classEncBySym[enc] >= 0 {
+						enc = classEncBySym[enc]
+					}
 					k := scopedVarKey{enc: enc, name: d.varName}
-					if _, exists := csVarTypes[k]; !exists && len(csVarTypes) >= 64 {
+					if _, exists := csVarTypes[k]; !exists && len(csVarTypes) >= 128 {
 						continue
 					}
 					csVarTypes[k] = d.tyName
@@ -313,8 +330,22 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 				if csVarTypes != nil {
 					if ty, ok := csVarTypes[scopedVarKey{enc: ref.EnclosingSymIdx, name: ref.Qualifier}]; ok {
 						ref.Qualifier = ty
-					} else if ty, ok := csVarTypes[scopedVarKey{enc: -1, name: ref.Qualifier}]; ok {
-						ref.Qualifier = ty
+					} else {
+						resolved := false
+						if ref.EnclosingSymIdx >= 0 && int(ref.EnclosingSymIdx) < len(classEncBySym) {
+							for c := classEncBySym[ref.EnclosingSymIdx]; c >= 0; c = classEncBySym[c] {
+								if ty, ok := csVarTypes[scopedVarKey{enc: c, name: ref.Qualifier}]; ok {
+									ref.Qualifier = ty
+									resolved = true
+									break
+								}
+							}
+						}
+						if !resolved {
+							if ty, ok := csVarTypes[scopedVarKey{enc: -1, name: ref.Qualifier}]; ok {
+								ref.Qualifier = ty
+							}
+						}
 					}
 				}
 				if isCSharpCustomTypeIdent(ref.Qualifier) {
@@ -770,4 +801,59 @@ func assignUniversalParentSyms(syms []SymbolDecl) {
 			}
 		}
 	}
+}
+
+// buildEnclosingContainerIdx maps each symbol index to its innermost enclosing class/struct/interface/enum index (-1 if none).
+func buildEnclosingContainerIdx(syms []SymbolDecl) []int16 {
+	out := make([]int16, len(syms))
+	for i := range out {
+		out[i] = -1
+	}
+	var containers []int
+	for i, s := range syms {
+		if s.Kind == "class" || s.Kind == "struct" || s.Kind == "interface" || s.Kind == "enum" {
+			containers = append(containers, i)
+		}
+	}
+	if len(containers) == 0 {
+		return out
+	}
+	for i, s := range syms {
+		bestSpan := 1 << 30
+		bestIdx := int16(-1)
+		for _, ci := range containers {
+			if ci == i {
+				continue
+			}
+			c := syms[ci]
+			if c.StartLine <= s.StartLine && s.EndLine <= c.EndLine {
+				span := c.EndLine - c.StartLine
+				if span < bestSpan {
+					bestSpan = span
+					bestIdx = int16(ci)
+				}
+			}
+		}
+		out[i] = bestIdx
+	}
+	return out
+}
+
+func hasUniversalProdSignalBytes(src []byte) bool {
+	return bytes.Contains(src, []byte("CURLOPT_SSL_VERIFYPEER")) ||
+		bytes.Contains(src, []byte("ServerCertificateCustomValidationCallback")) ||
+		bytes.Contains(src, []byte("VERIFY_NONE")) ||
+		bytes.Contains(src, []byte("ALLOW_ALL_HOSTNAME_VERIFIER")) ||
+		bytes.Contains(src, []byte("X509TrustManager")) ||
+		bytes.Contains(src, []byte("DangerousAcceptAnyServerCertificateValidator")) ||
+		(bytes.Contains(src, []byte("=>")) && (bytes.Contains(src, []byte("verify")) || bytes.Contains(src, []byte("Verify")) || bytes.Contains(src, []byte("VERIFY"))))
+}
+
+func hasUniversalTestAttrBytes(src []byte) bool {
+	return bytes.Contains(src, []byte("@Test")) ||
+		bytes.Contains(src, []byte("@ParameterizedTest")) ||
+		bytes.Contains(src, []byte("[Fact")) ||
+		bytes.Contains(src, []byte("[Theory")) ||
+		bytes.Contains(src, []byte("[Test")) ||
+		bytes.Contains(src, []byte("[UnityTest"))
 }

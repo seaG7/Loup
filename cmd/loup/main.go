@@ -352,20 +352,26 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		includeGlobs = loadedCfg.Git.IncludePaths
 	}
 
-	supported := make([]string, 0, len(paths))
+	excludeSet := rules.CompileGlobSet(excludeGlobs)
+	userExcludeSet := rules.CompileGlobSet(userExcludeGlobs)
+	includeSet := rules.CompileGlobSet(includeGlobs)
+
+	supported := make([]string, 0, min(len(paths), 4096))
 	for _, rel := range paths {
-		if len(excludeGlobs) > 0 && rules.MatchAnyGlob(excludeGlobs, rel) {
+		// Fast-path extension/asset filter FIRST (skips 100k .meta/.png/.vox assets in O(1) before globs!).
+		if _, ok := parser.Supports(rel); !ok {
 			continue
 		}
-		if config.IsVendoredPath(rel) && !rules.HasNegationMatch(userExcludeGlobs, rel) {
+		if excludeSet != nil && excludeSet.Match(rel) {
 			continue
 		}
-		if len(includeGlobs) > 0 && !rules.MatchAnyGlob(includeGlobs, rel) {
+		if config.IsVendoredPath(rel) && !userExcludeSet.HasNegationMatch(rel) {
 			continue
 		}
-		if _, ok := parser.Supports(rel); ok {
-			supported = append(supported, rel)
+		if includeSet != nil && !includeSet.Match(rel) {
+			continue
 		}
+		supported = append(supported, rel)
 	}
 
 	results := make([]*astcore.FileFacts, len(supported))

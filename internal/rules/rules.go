@@ -490,6 +490,114 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 	return false
 }
 
+// GlobSet pre-expands and pre-splits glob patterns once for zero-allocation hot-path matching across 100k+ files.
+type GlobSet struct {
+	pos []compiledGlob
+	neg []compiledGlob
+}
+
+type compiledGlob struct {
+	matchAll  bool
+	dirPrefix string   // fast path for simple `foo/bar/**` (no wildcards before `/**`)
+	segs      []string // fallback segment list
+}
+
+func compileOneGlob(pat string) compiledGlob {
+	slash := filepath.ToSlash(pat)
+	if slash == "**" || slash == "*" {
+		return compiledGlob{matchAll: true}
+	}
+	trimmed := strings.Trim(slash, "/")
+	if trimmed == "**" {
+		return compiledGlob{matchAll: true}
+	}
+	if strings.HasSuffix(trimmed, "/**") {
+		pfx := strings.TrimSuffix(trimmed, "/**")
+		if pfx != "" && !strings.ContainsAny(pfx, `*?[\`) {
+			return compiledGlob{dirPrefix: pfx}
+		}
+	}
+	return compiledGlob{segs: strings.Split(trimmed, "/")}
+}
+
+func (cg compiledGlob) matches(p string, tSegs *[]string) bool {
+	if cg.matchAll {
+		return true
+	}
+	if cg.dirPrefix != "" {
+		return p == cg.dirPrefix || strings.HasPrefix(p, cg.dirPrefix+"/")
+	}
+	if *tSegs == nil {
+		*tSegs = strings.Split(strings.Trim(p, "/"), "/")
+	}
+	return matchSegments(cg.segs, *tSegs)
+}
+
+// CompileGlobSet compiles globs (supporting `**`, `{a,b}`, and `!negation`) for repeated matching.
+func CompileGlobSet(globs []string) *GlobSet {
+	if len(globs) == 0 {
+		return nil
+	}
+	gs := &GlobSet{}
+	for _, raw := range globs {
+		g := strings.TrimSpace(raw)
+		if g == "" {
+			continue
+		}
+		if after, isNeg := strings.CutPrefix(g, "!"); isNeg {
+			if after == "" {
+				continue
+			}
+			for _, exp := range expandBraceGlob(filepath.ToSlash(after)) {
+				gs.neg = append(gs.neg, compileOneGlob(exp))
+			}
+			continue
+		}
+		for _, exp := range expandBraceGlob(filepath.ToSlash(g)) {
+			gs.pos = append(gs.pos, compileOneGlob(exp))
+		}
+	}
+	if len(gs.pos) == 0 && len(gs.neg) == 0 {
+		return nil
+	}
+	return gs
+}
+
+// Match reports whether relPath matches any positive pattern and no `!negation` pattern.
+func (gs *GlobSet) Match(relPath string) bool {
+	if gs == nil || len(gs.pos) == 0 {
+		return false
+	}
+	p := strings.Trim(filepath.ToSlash(relPath), "/")
+	var tSegs []string
+	for _, ng := range gs.neg {
+		if ng.matches(p, &tSegs) {
+			return false
+		}
+	}
+	for _, pg := range gs.pos {
+		if pg.matches(p, &tSegs) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasNegationMatch reports whether any `!pattern` negation entry in gs explicitly matches relPath.
+func (gs *GlobSet) HasNegationMatch(relPath string) bool {
+	if gs == nil || len(gs.neg) == 0 {
+		return false
+	}
+	p := strings.Trim(filepath.ToSlash(relPath), "/")
+	var tSegs []string
+	for _, ng := range gs.neg {
+		if ng.matches(p, &tSegs) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchAnyGlob matches POSIX paths with support for `**` recursive globs, `{a,b}` brace expansion,
 // and `!pattern` negation globs (if any negation matches, returns false).
 func MatchAnyGlob(globs []string, relPath string) bool {

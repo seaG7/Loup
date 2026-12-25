@@ -85,12 +85,12 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 		end := min(s.EndLine, len(lines))
 		bodyLines := lines[s.StartLine-1 : end]
 
-		cc, maxNest := computeCognitiveComplexity(bodyLines, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
+		needCalls := len(s.CallSites) == 0 && len(bodyLines) <= 2000
+		cc, maxNest, calls := analyzeFuncMetricsSinglePass(bodyLines, s.StartLine, needCalls, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
 		s.CognitiveComplexity = cc
 		s.MaxNesting = maxNest
-
-		if len(s.CallSites) == 0 && len(bodyLines) <= 2000 {
-			s.CallSites = extractCallSites(bodyLines, s.StartLine, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
+		if needCalls {
+			s.CallSites = calls
 		}
 	}
 }
@@ -228,35 +228,54 @@ func findMatchingParen(s string, openPos int, isRust bool) int {
 	return -1
 }
 
-// computeCognitiveComplexity implements Sonar-standard cognitive complexity with multi-line raw/template string masking
-// and control-structure-only nesting tracking across brace, indent (Python/Nim/Haskell), and do...end (Ruby/Elixir/Lua) languages.
-func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS bool) (complexity, maxNesting int) {
+// analyzeFuncMetricsSinglePass runs ONE string/comment masking pass over bodyLines to compute
+// Sonar-standard Cognitive Complexity, MaxNesting, and (when needCalls) CallSites in a single scan.
+func analyzeFuncMetricsSinglePass(bodyLines []string, startLine int, needCalls, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS bool) (complexity, maxNesting int, calls []CallSite) {
 	baseIndent := -1
 	braceDepth := 0
-	var controlBraceStack []int // stores braceDepth at entry of each active control structure
+	var controlBraceStack []int
 	var indentStack []int
 	doEndDepth := 0
 	var state maskState
 
 	for idx, raw := range bodyLines {
+		work := raw
 		if idx == 0 {
 			if isIndentLang {
 				baseIndent = leadingSpaces(raw)
+				if needCalls {
+					// Slice after signature's closing `):` (not first `:` inside default strings!) and never leak line-0 maskState!
+					colonStart := 0
+					if op := strings.IndexByte(work, '('); op >= 0 {
+						if cp := findMatchingParen(work, op, false); cp > op {
+							colonStart = cp + 1
+						}
+					}
+					if ci := strings.IndexByte(work[colonStart:], ':'); ci >= 0 && colonStart+ci+1 < len(work) {
+						line0Masked, _ := maskStringsAndCommentsState(work[colonStart+ci+1:], isHashComment, isRust, isGo, isJS, maskState{})
+						if strings.ContainsRune(line0Masked, '(') {
+							calls = appendCallSitesFromMaskedLine(calls, line0Masked, startLine, isRust)
+						}
+					}
+				}
 				continue
-			}
-			if isDoEndLang {
+			} else if isDoEndLang {
 				continue
-			}
-			// Single-line function body after first `{`
-			if bi := strings.IndexByte(raw, '{'); bi >= 0 {
-				raw = raw[bi+1:]
 			} else {
-				continue
+				if bi := strings.IndexByte(work, '{'); bi >= 0 {
+					work = work[bi+1:]
+				} else {
+					continue
+				}
 			}
 		}
 
-		masked, nextState := maskStringsAndCommentsState(raw, isHashComment, isRust, isGo, isJS, state)
+		masked, nextState := maskStringsAndCommentsState(work, isHashComment, isRust, isGo, isJS, state)
 		state = nextState
+
+		if needCalls && strings.ContainsRune(masked, '(') {
+			calls = appendCallSitesFromMaskedLine(calls, masked, startLine+idx, isRust)
+		}
 		trimmed := strings.TrimSpace(masked)
 		if trimmed == "" {
 			continue
@@ -280,7 +299,6 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, i
 			}
 			curControlNest = doEndDepth
 		} else {
-			// Pop closed control blocks for leading `}` on this line before evaluating control structures
 			leadingClose := 0
 			for _, r := range trimmed {
 				if r == '}' {
@@ -296,7 +314,6 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, i
 			curControlNest = len(controlBraceStack)
 		}
 
-		// Language-gated control structures (prevents Go variable `match` from double-pushing nesting!).
 		ctrlRe := controlWordRe
 		switch {
 		case isGo:
@@ -312,7 +329,7 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, i
 		if locs := ctrlRe.FindAllStringIndex(trimmed, -1); len(locs) > 0 {
 			for _, loc := range locs {
 				if loc[0] > 0 && (trimmed[loc[0]-1] == '.' || trimmed[loc[0]-1] == ':') {
-					continue // Method call like `re.match(...)` or `promise.catch(...)`, NOT a control keyword!
+					continue
 				}
 				ml := strings.ToLower(trimmed[loc[0]:loc[1]])
 				if strings.HasPrefix(ml, "else") || ml == "elif" || ml == "elsif" {
@@ -331,12 +348,10 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, i
 					if isIndentLang {
 						indentStack = append(indentStack, leadingSpaces(raw))
 					} else if isDoEndLang {
-						// Single-line `return if cond` (modifier form) does not open a multi-line `end` block
 						if strings.HasPrefix(trimmed, ml) && !strings.HasSuffix(trimmed, " end") {
 							doEndDepth++
 						}
 					} else if !pushedBraceThisLine && strings.ContainsRune(masked, '{') {
-						// Push at most ONCE per line when this control statement opens a `{` block!
 						controlBraceStack = append(controlBraceStack, max(0, braceDepth-leadingCloseCount(trimmed)))
 						pushedBraceThisLine = true
 					}
@@ -351,7 +366,6 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, i
 			}
 		}
 
-		// Boolean operator sequence changes (`&&`/`||` for C-style, `and`/`or` ONLY for Python/Ruby/Elixir/Lua!)
 		var ops []string
 		if isIndentLang || isDoEndLang || isHashComment {
 			ops = pyBoolOpRe.FindAllString(trimmed, -1)
@@ -381,7 +395,12 @@ func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, i
 			}
 		}
 	}
-	return complexity, maxNesting
+	return complexity, maxNesting, calls
+}
+
+func computeCognitiveComplexity(bodyLines []string, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS bool) (complexity, maxNesting int) {
+	c, m, _ := analyzeFuncMetricsSinglePass(bodyLines, 1, false, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
+	return c, m
 }
 
 func leadingCloseCount(trimmed string) int {
@@ -424,33 +443,44 @@ func extractCallSites(bodyLines []string, startLine int, isIndentLang, isDoEndLa
 		if !strings.ContainsRune(masked, '(') {
 			continue
 		}
-		locs := callSiteLineRe.FindAllStringSubmatchIndex(masked, -1)
-		for _, loc := range locs {
-			qual := ""
-			if loc[2] >= 0 && loc[3] > loc[2] {
-				qual = masked[loc[2]:loc[3]]
-			}
-			callee := masked[loc[4]:loc[5]]
-			if isControlKeyword(callee) {
-				continue
-			}
-			openPos := loc[1] - 1
-			argCount, hasSpread, ok := countCallArgs(masked, openPos, isRust)
-			if !ok {
-				// Multi-line call: still record CallSite with HasSpread=true so deleted-function checks fire without arity FPs!
-				argCount = 0
-				hasSpread = true
-			}
-			sites = append(sites, CallSite{
-				Qualifier: qual,
-				Callee:    callee,
-				ArgCount:  argCount,
-				HasSpread: hasSpread,
-				Line:      startLine + idx,
-			})
-			if len(sites) >= 512 {
-				return sites
-			}
+		sites = appendCallSitesFromMaskedLine(sites, masked, startLine+idx, isRust)
+		if len(sites) >= 512 {
+			return sites
+		}
+	}
+	return sites
+}
+
+func appendCallSitesFromMaskedLine(sites []CallSite, masked string, lineNum int, isRust bool) []CallSite {
+	if len(sites) >= 512 {
+		return sites
+	}
+	locs := callSiteLineRe.FindAllStringSubmatchIndex(masked, -1)
+	for _, loc := range locs {
+		qual := ""
+		if loc[2] >= 0 && loc[3] > loc[2] {
+			qual = masked[loc[2]:loc[3]]
+		}
+		callee := masked[loc[4]:loc[5]]
+		if isControlKeyword(callee) {
+			continue
+		}
+		openPos := loc[1] - 1
+		argCount, hasSpread, ok := countCallArgs(masked, openPos, isRust)
+		if !ok {
+			// Multi-line call: still record CallSite with HasSpread=true so deleted-function checks fire without arity FPs!
+			argCount = 0
+			hasSpread = true
+		}
+		sites = append(sites, CallSite{
+			Qualifier: qual,
+			Callee:    callee,
+			ArgCount:  argCount,
+			HasSpread: hasSpread,
+			Line:      lineNum,
+		})
+		if len(sites) >= 512 {
+			return sites
 		}
 	}
 	return sites

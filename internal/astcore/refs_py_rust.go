@@ -34,20 +34,21 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			}
 		}
 	}
-	varTypes := collectPyLocalVarTypes(root, lang, src, facts.Symbols)
+	symIdx := newSymSpanIndex(facts.Symbols)
+	varTypes := collectPyLocalVarTypes(root, lang, src, symIdx)
 
 	var rawRefs []SymbolRef
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		k := node.Type(lang)
-		ln := int(node.StartPoint().Row) + 1
 		switch k {
 		case "call":
 			fnNode := node.ChildByFieldName("function", lang)
 			if fnNode == nil {
 				return gts.WalkContinue
 			}
+			ln := int(node.StartPoint().Row) + 1
 			q, name := pyCalleeQualName(fnNode, lang, src)
-			encIdx := findEnclosingSymIdx(facts.Symbols, ln)
+			encIdx := symIdx.find(ln)
 			if q != "" {
 				if ty, ok := varTypes[scopedVarKey{enc: encIdx, name: q}]; ok {
 					q = ty
@@ -102,6 +103,8 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 				}
 			}
 		case "decorator":
+			ln := int(node.StartPoint().Row) + 1
+			enclosing := symIdx.find(ln)
 			for _, ch := range node.Children() {
 				ck := ch.Type(lang)
 				if ck == "identifier" || ck == "attribute" {
@@ -111,7 +114,7 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 							Name:            name,
 							Qualifier:       q,
 							Kind:            "call",
-							EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+							EnclosingSymIdx: enclosing,
 							Line:            ln,
 						})
 					}
@@ -119,7 +122,8 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			}
 		case "class_definition":
 			if supers := node.ChildByFieldName("superclasses", lang); supers != nil {
-				symIdx := findEnclosingSymIdx(facts.Symbols, ln)
+				ln := int(node.StartPoint().Row) + 1
+				enclosing := symIdx.find(ln)
 				for _, ch := range supers.Children() {
 					ck := ch.Type(lang)
 					if ck == "identifier" || ck == "attribute" {
@@ -129,7 +133,7 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 								Name:            name,
 								Qualifier:       q,
 								Kind:            "extends",
-								EnclosingSymIdx: symIdx,
+								EnclosingSymIdx: enclosing,
 								Line:            ln,
 							})
 						}
@@ -197,13 +201,12 @@ func markPyInitReExports(root *gts.Node, lang *gts.Language, src []byte, facts *
 
 // collectPyLocalVarTypes builds a function-scoped bounded map of `svc = BillingService()` and `svc: BillingService`
 // so `svc.charge_card()` resolves cleanly without cross-function shadowing.
-func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms []SymbolDecl) map[scopedVarKey]string {
+func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symIdx symSpanIndex) map[scopedVarKey]string {
 	out := make(map[scopedVarKey]string)
 	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
 		if len(out) >= 64 {
 			return gts.WalkStop
 		}
-		enc := findEnclosingSymIdx(syms, int(n.StartPoint().Row)+1)
 		switch n.Type(lang) {
 		case "assignment":
 			lhs := n.ChildByFieldName("left", lang)
@@ -212,6 +215,7 @@ func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms
 				vName := strings.TrimSpace(lhs.Text(src))
 				if tyNode := n.ChildByFieldName("type", lang); tyNode != nil {
 					if ty := extractPySimpleTypeName(tyNode.Text(src)); ty != "" {
+						enc := symIdx.find(int(n.StartPoint().Row) + 1)
 						out[scopedVarKey{enc: enc, name: vName}] = ty
 						return gts.WalkContinue
 					}
@@ -219,6 +223,7 @@ func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms
 				if rhs != nil && rhs.Type(lang) == "call" {
 					if fn := rhs.ChildByFieldName("function", lang); fn != nil {
 						if _, cName := pyCalleeQualName(fn, lang, src); len(cName) >= 2 && cName[0] >= 'A' && cName[0] <= 'Z' {
+							enc := symIdx.find(int(n.StartPoint().Row) + 1)
 							out[scopedVarKey{enc: enc, name: vName}] = cName
 						}
 					}
@@ -234,6 +239,7 @@ func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms
 			}
 			if tyNode := n.ChildByFieldName("type", lang); vName != "" && tyNode != nil {
 				if ty := extractPySimpleTypeName(tyNode.Text(src)); ty != "" {
+					enc := symIdx.find(int(n.StartPoint().Row) + 1)
 					out[scopedVarKey{enc: enc, name: vName}] = ty
 				}
 			}

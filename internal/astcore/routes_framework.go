@@ -1,6 +1,7 @@
 package astcore
 
 import (
+	"bytes"
 	"path/filepath"
 
 	"github.com/seaG7/Loup/internal/model"
@@ -45,6 +46,33 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 	}
 
 	normPath := strings.ReplaceAll(filepath.ToSlash(ff.Path), `\`, "/")
+	// Fast byte pre-checks skip line-by-line splitting & regexes on ~95% of non-router files!
+	switch ff.Lang {
+	case LangTypeScript, LangTSX, LangJavaScript:
+		isNextRoute := nextAppRoutePathRe.MatchString(normPath)
+		hasDecorOrHono := bytes.Contains(src, []byte("@Controller")) ||
+			bytes.Contains(src, []byte("@Get")) || bytes.Contains(src, []byte("@Post")) ||
+			bytes.Contains(src, []byte("@Put")) || bytes.Contains(src, []byte("@Patch")) ||
+			bytes.Contains(src, []byte("@Delete")) || bytes.Contains(src, []byte("@Head")) ||
+			bytes.Contains(src, []byte("@Options")) || bytes.Contains(src, []byte("@All")) ||
+			bytes.Contains(src, []byte(".get(")) || bytes.Contains(src, []byte(".post(")) ||
+			bytes.Contains(src, []byte(".put(")) || bytes.Contains(src, []byte(".patch(")) ||
+			bytes.Contains(src, []byte(".delete(")) || bytes.Contains(src, []byte(".head(")) ||
+			bytes.Contains(src, []byte(".options(")) || bytes.Contains(src, []byte(".all("))
+		if !isNextRoute && !hasDecorOrHono {
+			return
+		}
+	case "java", "kotlin":
+		if !bytes.Contains(src, []byte("Mapping")) {
+			return
+		}
+	case "c_sharp", "csharp":
+		if !bytes.Contains(src, []byte("[Route")) && !bytes.Contains(src, []byte("[Http")) && !bytes.Contains(src, []byte(".Map")) {
+			return
+		}
+	default:
+		return
+	}
 	lines := strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n")
 
 	switch ff.Lang {

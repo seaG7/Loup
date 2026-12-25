@@ -439,7 +439,10 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		var importDeps []string
 		var testImporters []string
 		if fid, ok := g.FileNodeID(f.Path); ok {
-			for _, e := range g.InEdges(fid, model.EdgeImports) {
+			for _, e := range g.InEdges(fid, 0) {
+				if e.Kind != model.EdgeImports && e.Kind != model.EdgeTypeImports {
+					continue
+				}
 				if df := g.Nodes[e.From].File; df != "" {
 					if astcore.IsTestFile(df) {
 						testImporters = append(testImporters, df)
@@ -452,21 +455,23 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 		slices.Sort(importDeps)
 		importDeps = slices.Compact(importDeps)
 
-		// Use symbol-verified callers for Hub status in Go (package-level EdgeImports fans out to every file in the pkg!),
-		// while keeping EdgeImports fallback for Dependents when symbol refs are sparse.
-		var symDeps []string
-		for _, caller := range g.SymbolBlastRadius([]string{f.Path}, 1) {
-			if caller != f.Path {
-				if astcore.IsTestFile(caller) {
-					testImporters = append(testImporters, caller)
-				} else {
-					symDeps = append(symDeps, caller)
-				}
-			}
+		// O(1) direct symbol-verified callers for Hub status (eliminates O(N) BFS allocations in WriteJITIndex!).
+		// For namespace-fanout languages (Go/C#/Java/Kotlin/Scala), prefer verified symDeps to suppress fan-out noise;
+		// for 1-to-1 import languages (TS/JS/Python/Rust), union symDeps + importDeps (matching SymbolBlastRadius)!
+		symDeps := g.DirectSymbolCallers(f.Path)
+		for _, tc := range g.SymbolTestDependents(f.Path) {
+			testImporters = append(testImporters, tc)
 		}
-		deps := symDeps
-		if len(deps) == 0 {
-			deps = importDeps
+		var deps []string
+		if graph.IsNamespaceFanoutFile(f.Path) {
+			deps = symDeps
+			if len(deps) == 0 {
+				deps = importDeps
+			}
+		} else {
+			deps = append(append([]string(nil), symDeps...), importDeps...)
+			slices.Sort(deps)
+			deps = slices.Compact(deps)
 		}
 		isHub := len(symDeps) >= 3
 		if len(symDeps) == 0 && f.Lang != astcore.LangGo {

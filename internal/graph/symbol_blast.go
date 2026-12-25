@@ -61,6 +61,38 @@ func (g *Graph) SymbolTestDependents(relPath string) []string {
 	return slices.Compact(out)
 }
 
+// DirectSymbolCallers returns 1-hop verified production symbol callers from `g.symFileIn[fid]` in O(deg)
+// (zero BFS/map allocations — ideal for O(N) loops like `WriteJITIndex`).
+func (g *Graph) DirectSymbolCallers(filePath string) []string {
+	if g == nil {
+		return nil
+	}
+	fid, ok := g.FileNodeID(filePath)
+	if !ok {
+		return nil
+	}
+	ins := g.symFileIn[fid]
+	if len(ins) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ins))
+	for _, cid := range ins {
+		if int(cid) < len(g.Nodes) && g.Nodes[cid].Kind == model.NodeFile {
+			if f := g.Nodes[cid].File; f != "" && f != filePath {
+				out = append(out, f)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// IsNamespaceFanoutFile reports whether filePath uses directory/namespace imports (Go, C#, Java, Kotlin, Scala)
+// where raw EdgeImports fan out across siblings and symbol-verified callers should take precedence.
+func IsNamespaceFanoutFile(filePath string) bool {
+	return isNamespaceDirImportFile(filePath)
+}
+
 // SymbolBlastRadius runs Reverse-BFS using symbol-resolved file callers (eliminating Go/C#/Java/Kotlin/Scala
 // namespace/package fan-out noise while catching intra-package callers!), falling back to EdgeImports
 // for file-specific 1-to-1 imports or files without multi-file namespace fan-out.

@@ -265,7 +265,7 @@ func collectCSharpLocalVarDecl(n *gts.Node, kind string, line int, lang *gts.Lan
 		return
 	}
 	switch kind {
-	case "declaration_pattern", "parameter":
+	case "declaration_pattern", "parameter", "property_declaration":
 		ty, nm := n.ChildByFieldName("type", lang), n.ChildByFieldName("name", lang)
 		if ty == nil && kind == "declaration_pattern" && n.NamedChildCount() >= 2 {
 			ty, nm = n.NamedChild(0), n.NamedChild(1)

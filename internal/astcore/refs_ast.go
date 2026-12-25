@@ -38,7 +38,8 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			knownNames[s.Name] = true
 		}
 	}
-	varTypes := collectTSLocalVarTypes(root, lang, src, facts.Symbols)
+	symIdx := newSymSpanIndex(facts.Symbols)
+	varTypes := collectTSLocalVarTypes(root, lang, src, symIdx)
 	impLocals := make(map[string]bool, len(facts.Imports)*2)
 	for _, imp := range facts.Imports {
 		for _, b := range imp.Bindings {
@@ -51,7 +52,6 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 	var rawRefs []SymbolRef
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		k := node.Type(lang)
-		ln := int(node.StartPoint().Row) + 1
 		switch k {
 		case "call_expression", "new_expression":
 			fnNode := node.ChildByFieldName("function", lang)
@@ -61,8 +61,9 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			if fnNode == nil {
 				return gts.WalkContinue
 			}
+			ln := int(node.StartPoint().Row) + 1
 			q, name := tsCalleeQualName(fnNode, lang, src)
-			encIdx := findEnclosingSymIdx(facts.Symbols, ln)
+			encIdx := symIdx.find(ln)
 			if q != "" {
 				if ty, ok := varTypes[scopedVarKey{enc: encIdx, name: q}]; ok {
 					q = ty
@@ -118,11 +119,12 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			if nameNode := node.ChildByFieldName("name", lang); nameNode != nil {
 				q, name := tsCalleeQualName(nameNode, lang, src)
 				if name != "" && name[0] >= 'A' && name[0] <= 'Z' {
+					ln := int(node.StartPoint().Row) + 1
 					rawRefs = append(rawRefs, SymbolRef{
 						Name:            name,
 						Qualifier:       q,
 						Kind:            "call",
-						EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+						EnclosingSymIdx: symIdx.find(ln),
 						Line:            ln,
 					})
 				}
@@ -132,10 +134,11 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 				if p := node.Parent(); p != nil {
 					pk := p.Type(lang)
 					if pk != "interface_declaration" && pk != "type_alias_declaration" && pk != "class_declaration" && pk != "enum_declaration" {
+						ln := int(node.StartPoint().Row) + 1
 						rawRefs = append(rawRefs, SymbolRef{
 							Name:            name,
 							Kind:            "type",
-							EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+							EnclosingSymIdx: symIdx.find(ln),
 							Line:            ln,
 						})
 					}
@@ -146,14 +149,16 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			if k == "implements_clause" {
 				refKind = "implements"
 			}
-			symIdx := findEnclosingSymIdx(facts.Symbols, ln)
+			ln := int(node.StartPoint().Row) + 1
+			enclosing := symIdx.find(ln)
 			for _, ch := range node.Children() {
 				ck := ch.Type(lang)
 				if ck == "identifier" || ck == "type_identifier" {
-					rawRefs = append(rawRefs, SymbolRef{Name: ch.Text(src), Kind: refKind, EnclosingSymIdx: symIdx, Line: ln})
+					rawRefs = append(rawRefs, SymbolRef{Name: ch.Text(src), Kind: refKind, EnclosingSymIdx: enclosing, Line: ln})
 				}
 			}
 		case "method_definition":
+			ln := int(node.StartPoint().Row) + 1
 			if parent := findAncestorClass(node, lang, src); parent != "" {
 				for i := range facts.Symbols {
 					if facts.Symbols[i].StartLine == ln && facts.Symbols[i].ParentSym == "" {
@@ -175,13 +180,12 @@ type scopedVarKey struct {
 
 // collectTSLocalVarTypes builds a function-scoped bounded map of `const svc = new Foo()` and `svc: Foo`
 // so `svc.bar()` resolves against `Foo.bar` without cross-function variable shadowing.
-func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms []SymbolDecl) map[scopedVarKey]string {
+func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symIdx symSpanIndex) map[scopedVarKey]string {
 	out := make(map[scopedVarKey]string)
 	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
 		if len(out) >= 64 {
 			return gts.WalkStop
 		}
-		enc := findEnclosingSymIdx(syms, int(n.StartPoint().Row)+1)
 		switch n.Type(lang) {
 		case "variable_declarator":
 			nm := n.ChildByFieldName("name", lang)
@@ -195,18 +199,21 @@ func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms
 			if val := n.ChildByFieldName("value", lang); val != nil && val.Type(lang) == "new_expression" {
 				if ctor := val.ChildByFieldName("constructor", lang); ctor != nil {
 					if _, cName := tsCalleeQualName(ctor, lang, src); cName != "" && cName[0] >= 'A' && cName[0] <= 'Z' {
+						enc := symIdx.find(int(n.StartPoint().Row) + 1)
 						out[scopedVarKey{enc: enc, name: vName}] = cName
 						return gts.WalkContinue
 					}
 				}
 			}
 			if ty := extractTSTypeAnnotationIdent(n.ChildByFieldName("type", lang), lang, src); ty != "" {
+				enc := symIdx.find(int(n.StartPoint().Row) + 1)
 				out[scopedVarKey{enc: enc, name: vName}] = ty
 			}
 		case "required_parameter", "optional_parameter":
 			pat := n.ChildByFieldName("pattern", lang)
 			if pat != nil && pat.Type(lang) == "identifier" {
 				if ty := extractTSTypeAnnotationIdent(n.ChildByFieldName("type", lang), lang, src); ty != "" {
+					enc := symIdx.find(int(n.StartPoint().Row) + 1)
 					out[scopedVarKey{enc: enc, name: strings.TrimSpace(pat.Text(src))}] = ty
 				}
 			}
