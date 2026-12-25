@@ -139,8 +139,11 @@ func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSumm
 		}
 		return false
 	}
+	const maxInlineBlockerComments = 10
+	const maxOverflowNotes = 15
 	blockers := 0
 	advisories := 0
+	overflowSuppressed := 0
 	comments := make([]GitHubReviewComment, 0)
 	var outOfDiffNotes []string
 
@@ -148,33 +151,32 @@ func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSumm
 		if f.OverriddenBy != "" {
 			continue
 		}
-		if f.Severity == model.SevBlocker {
-			blockers++
-		} else {
+		if f.Severity != model.SevBlocker {
 			advisories++
+			continue // Wave 5: 0 advisory inline PR comments (advisories stay in summary / SARIF only!)
 		}
+		blockers++
 		normPath := filepath.ToSlash(f.File)
-		tag := "ADVISORY"
-		if f.Severity == model.SevBlocker {
-			tag = "BLOCKER"
-		}
-		// Only attach inline comments to files AND lines actually present in the right-side diff hunk!
+		// Only attach inline comments to Blocker findings whose file AND line are inside the right-side diff hunk (<= 10 per PR).
 		_, inRightDiff := rawMap[normPath]
-		if normPath == "" || f.Line <= 0 || (rawMap != nil && !inRightDiff) || !lineInDiffHunk(normPath, f.Line) || len(comments) >= 30 {
-			if len(outOfDiffNotes) < 15 {
-				outOfDiffNotes = append(outOfDiffNotes, fmt.Sprintf("- **[%s] `%s`** `%s:%d` — %s", tag, f.RuleID, normPath, max(1, f.Line), f.Message))
+		if normPath == "" || f.Line <= 0 || (rawMap != nil && !inRightDiff) || !lineInDiffHunk(normPath, f.Line) || len(comments) >= maxInlineBlockerComments {
+			if len(outOfDiffNotes) < maxOverflowNotes {
+				outOfDiffNotes = append(outOfDiffNotes, fmt.Sprintf("- **[BLOCKER] `%s`** `%s:%d` — %s", f.RuleID, normPath, max(1, f.Line), f.Message))
+			} else {
+				overflowSuppressed++
 			}
 			continue
 		}
 		var cb strings.Builder
-		fmt.Fprintf(&cb, "**[%s] `%s`** — %s", tag, f.RuleID, f.Message)
+		fmt.Fprintf(&cb, "**[BLOCKER] `%s`** — %s", f.RuleID, f.Message)
 		if f.FixHint != "" {
 			fmt.Fprintf(&cb, "\n\n**Fix:** %s", f.FixHint)
 		}
-		if f.Fix != nil && f.Fix.Replacement != "" && !strings.Contains(f.Fix.Replacement, "```") {
-			if sugLine, ok := spliceFixIntoFullLine(rawMap[normPath], f.Fix); ok {
+		if f.Fix != nil && (f.Fix.File == "" || filepath.ToSlash(f.Fix.File) == normPath) &&
+			(f.Fix.Replacement != "" || f.Fix.EndByte > f.Fix.StartByte) && !strings.Contains(f.Fix.Replacement, "```") {
+			if sugLine, ok := spliceFixIntoFullLine(rawMap[normPath], f.Fix); ok && !strings.Contains(sugLine, "```") {
 				fmt.Fprintf(&cb, "\n\n```suggestion\n%s\n```", sugLine)
-			} else if rawMap == nil && !strings.Contains(f.Fix.Replacement, "\n") {
+			} else if rawMap == nil && f.Fix.Replacement != "" && !strings.Contains(f.Fix.Replacement, "\n") {
 				fmt.Fprintf(&cb, "\n\n```suggestion\n%s\n```", f.Fix.Replacement)
 			}
 		}
@@ -194,8 +196,11 @@ func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSumm
 	fmt.Fprintf(&body, "Loup Verification Gate: **%d blocker(s)**, **%d advisory** across %d file(s) (Risk: %s %d/100).",
 		blockers, advisories, filesChecked, strings.ToUpper(risk.Tier), risk.Score)
 	if len(outOfDiffNotes) > 0 {
-		body.WriteString("\n\n### Cross-File / Impacted Findings\n")
+		body.WriteString("\n\n### Cross-File / Overflow Blockers\n")
 		body.WriteString(strings.Join(outOfDiffNotes, "\n"))
+		if overflowSuppressed > 0 {
+			fmt.Fprintf(&body, "\n- _(+%d more blocker(s))_", overflowSuppressed)
+		}
 	}
 	return GitHubReviewPayload{
 		Event:    event,
@@ -206,21 +211,26 @@ func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSumm
 
 // spliceFixIntoFullLine splices a single-line byte-span TextEdit into its enclosing source line
 // so GitHub's full-line suggestion block preserves indentation and surrounding tokens!
+// Normalizes CRLF -> LF first to match verify's LF-normalized TextEdit byte offsets.
 func spliceFixIntoFullLine(raw []byte, fix *model.TextEdit) (string, bool) {
-	if len(raw) == 0 || fix == nil || fix.StartByte < 0 || fix.EndByte > len(raw) || fix.StartByte > fix.EndByte || (fix.StartByte == fix.EndByte && fix.Replacement == "") {
+	if len(raw) == 0 || fix == nil {
+		return "", false
+	}
+	norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if fix.StartByte < 0 || fix.EndByte > len(norm) || fix.StartByte > fix.EndByte || (fix.StartByte == fix.EndByte && fix.Replacement == "") {
 		return "", false
 	}
 	// Reject multi-line span replacements for single-line suggestion blocks
-	if strings.Contains(string(raw[fix.StartByte:fix.EndByte]), "\n") || strings.Contains(fix.Replacement, "\n") {
+	if strings.Contains(norm[fix.StartByte:fix.EndByte], "\n") || strings.Contains(fix.Replacement, "\n") {
 		return "", false
 	}
 	lineStart := fix.StartByte
-	for lineStart > 0 && raw[lineStart-1] != '\n' {
+	for lineStart > 0 && norm[lineStart-1] != '\n' {
 		lineStart--
 	}
 	lineEnd := fix.EndByte
-	for lineEnd < len(raw) && raw[lineEnd] != '\n' && raw[lineEnd] != '\r' {
+	for lineEnd < len(norm) && norm[lineEnd] != '\n' {
 		lineEnd++
 	}
-	return string(raw[lineStart:fix.StartByte]) + fix.Replacement + string(raw[fix.EndByte:lineEnd]), true
+	return norm[lineStart:fix.StartByte] + fix.Replacement + norm[fix.EndByte:lineEnd], true
 }

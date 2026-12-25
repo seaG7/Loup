@@ -166,7 +166,7 @@ func (g *Graph) computeFunctionalClusters() []FunctionalCluster {
 	clusters := make([]FunctionalCluster, 0, len(byComm))
 	for _, files := range byComm {
 		slices.Sort(files)
-		lbl := dominantDirLabel(files)
+		lbl := dominantDirLabel(g, files)
 		clusters = append(clusters, FunctionalCluster{
 			ID:    lbl + ":" + files[0],
 			Label: lbl,
@@ -311,7 +311,7 @@ func groupByDomainFallback(g *Graph, fileIDs []uint32) []FunctionalCluster {
 	byDom := make(map[string][]string)
 	for _, id := range fileIDs {
 		f := g.Nodes[id].File
-		d := InferDomain(f)
+		d := g.FileDomain(f)
 		byDom[d] = append(byDom[d], f)
 	}
 	out := make([]FunctionalCluster, 0, len(byDom))
@@ -325,10 +325,10 @@ func groupByDomainFallback(g *Graph, fileIDs []uint32) []FunctionalCluster {
 	return out
 }
 
-func dominantDirLabel(files []string) string {
+func dominantDirLabel(g *Graph, files []string) string {
 	counts := make(map[string]int)
 	for _, f := range files {
-		d := InferDomain(f)
+		d := g.FileDomain(f)
 		if d == "" || d == "." {
 			d = path.Dir(f)
 		}

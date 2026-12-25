@@ -43,6 +43,17 @@ type KnowledgeReport struct {
 
 // ComputeKnowledgeDistribution runs a single `.mailmap`-aware, rename-aware `git log` pass over 180 days.
 func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots *HotspotReport) *KnowledgeReport {
+	return ComputeKnowledgeDistributionWithGraph(ctx, repoRoot, hotspots, nil)
+}
+
+// ComputeKnowledgeDistributionWithGraph uses `g.FileDomain` (preserving Unity `.asmdef` & monorepo domains) when `g != nil`.
+func ComputeKnowledgeDistributionWithGraph(ctx context.Context, repoRoot string, hotspots *HotspotReport, g *graph.Graph) *KnowledgeReport {
+	domainOf := func(fp string) string {
+		if g != nil {
+			return g.FileDomain(fp)
+		}
+		return graph.InferDomain(fp)
+	}
 	rep := &KnowledgeReport{
 		BusFactorByDomain: make(map[string]int),
 	}
@@ -98,7 +109,7 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 					continue
 				}
 				seenFile[fp] = true
-				dom := graph.InferDomain(fp)
+				dom := domainOf(fp)
 				if !seenDom[dom] {
 					seenDom[dom] = true
 					if domAuthors[dom] == nil {
@@ -193,7 +204,7 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 		if share >= 0.85 && hScore >= 3.0 {
 			rep.KnowledgeIslands = append(rep.KnowledgeIslands, KnowledgeIsland{
 				Path:          fp,
-				Domain:        graph.InferDomain(fp),
+				Domain:        domainOf(fp),
 				PrimaryAuthor: topAuthor,
 				OwnerShare:    math.Round(share*1000) / 1000,
 				HotspotScore:  hScore,
@@ -220,7 +231,7 @@ func ComputeKnowledgeDistribution(ctx context.Context, repoRoot string, hotspots
 			}
 			rep.Bottlenecks = append(rep.Bottlenecks, CoordinationBottleneck{
 				Path:               fp,
-				Domain:             graph.InferDomain(fp),
+				Domain:             domainOf(fp),
 				DistinctAuthors30d: len(am),
 				Commits30d:         fileCommits30d[fp],
 			})

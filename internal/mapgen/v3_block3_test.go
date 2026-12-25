@@ -97,14 +97,14 @@ func TestV3Block3StudioFeaturesAndSecurityInvariants(t *testing.T) {
 	}
 	allCards := append(append([]DomainCard{}, ir.CompositionRoots...), ir.Nodes...)
 	allCards = append(allCards, ir.SharedFoundations...)
-	foundHealth := false
+	foundMetrics := false
 	for _, c := range allCards {
-		if c.ID == "internal/api" && c.CodeHealth > 0 && c.CodeHealth < 10.0 {
-			foundHealth = true
+		if c.ID == "internal/api" && c.MaxComplexity == 20 && c.MaxNesting == 4 {
+			foundMetrics = true
 		}
 	}
-	if !foundHealth {
-		t.Fatalf("expected domain CodeHealth computed from Layer-2 astcore.ComputeFileHealth")
+	if !foundMetrics {
+		t.Fatalf("expected objective domain MaxComplexity/MaxNesting on internal/api")
 	}
 
 	// Verify --no-abs-paths suppresses RepoRoot completely

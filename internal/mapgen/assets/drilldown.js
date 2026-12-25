@@ -210,13 +210,14 @@ function renderDrillDown(domainID){
     const p = pos[f.path];
     const isSel = selFile === f.path;
     const g = svgEl("g", {transform:"translate(" + p.x + "," + p.y + ")", class:"node-g"});
-    const stroke = isSel ? cssVar("--accent") : (f.changed ? cssVar("--changed") : (f.oversized || (f.code_health || 10) < 5 ? cssVar("--danger") : cssVar("--border")));
+    const stroke = isSel ? cssVar("--accent") : (f.changed ? cssVar("--changed") : ((f.hotspot_score || 0) >= 20 || (f.complexity || 0) >= 25 ? cssVar("--danger") : cssVar("--border")));
     g.appendChild(svgEl("rect", {width:p.w, height:p.h, rx:8, ry:8, fill:cssVar("--card"), stroke, "stroke-width": isSel ? 2.6 : 1.6}));
-    // Reserve right-side badge space (`H:x.x` ~42px) so filename NEVER collides with health badge!
-    g.appendChild(svgEl("text", {x:10, y:22, fill:cssVar("--fg"), "font-size":"12", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(f.path.split("/").pop(), 17)));
-    const hVal = f.code_health !== undefined ? f.code_health.toFixed(1) : "10.0";
-    const hCol = (f.code_health || 10) < 5 ? cssVar("--danger") : ((f.code_health || 10) < 8 ? cssVar("--changed") : cssVar("--ok"));
-    g.appendChild(svgEl("text", {x:p.w - 8, y:22, "text-anchor":"end", fill:hCol, "font-size":"10", "font-weight":"700"}, "H:" + hVal));
+    const showCC = (f.complexity || 0) >= 10;
+    g.appendChild(svgEl("text", {x:10, y:22, fill:cssVar("--fg"), "font-size":"12", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(f.path.split("/").pop(), showCC ? 17 : 22)));
+    if (showCC) {
+      const ccCol = (f.complexity || 0) >= 25 ? cssVar("--danger") : cssVar("--changed");
+      g.appendChild(svgEl("text", {x:p.w - 8, y:22, "text-anchor":"end", fill:ccCol, "font-size":"10", "font-weight":"700"}, "CC:" + f.complexity));
+    }
     g.appendChild(svgEl("text", {x:10, y:41, fill:cssVar("--muted"), "font-size":"11"}, f.lang + " | " + f.loc + " LOC | " + f.exports + " exp"));
     const extras = ((f.routes || []).length ? (f.routes.length + " routes ") : "") + ((f.tables || []).length ? (f.tables.length + " tables ") : "") + "deps:" + (f.dependents || 0);
     g.appendChild(svgEl("text", {x:10, y:58, fill:cssVar("--accent"), "font-size":"10.5"}, extras.trim()));
@@ -240,8 +241,9 @@ function renderMinimap(){
   minimapSvg.setAttribute("viewBox", "0 0 " + w + " " + h);
   if (!state.drillDomain) {
     const hidden = (overviewCache && overviewCache.hiddenBySub) || {};
+    const filtered = (overviewCache && overviewCache.hiddenByFilter) || {};
     allNodes.forEach(n => {
-      if (hidden[n.id]) return;
+      if (hidden[n.id] || filtered[n.id]) return;
       minimapSvg.appendChild(svgEl("rect", {
         x: n.x, y: n.y, width: n.w, height: n.h, rx: 4,
         fill: state.selectedID === n.id ? cssVar("--accent") : nodeStroke(n), opacity: 0.72

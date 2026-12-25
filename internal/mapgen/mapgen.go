@@ -37,10 +37,14 @@ type Input struct {
 	ChangedFiles   []string
 	ImpactedTests  []string
 	SigDeltas      map[string][]string // file -> ["BEFORE -> AFTER", ...]
-	ReworkByDomain map[string]float64  // domain -> 14d rework ratio [0..1]
-	BusFactorByDom map[string]int      // domain -> bus factor (>=1)
-	HiddenCoChange []CoChangeArc
-	Health         *StudioHealth // Optional unified Studio KPIs (populated by Layer 8)
+	ReworkByDomain  map[string]float64 // domain -> 14d rework ratio [0..1]
+	BusFactorByDom  map[string]int     // domain -> bus factor (>=1)
+	HotspotByFile   map[string]float64 // file -> churn_90d * complexity hotspot score
+	ChurnByFile     map[string]int     // file -> 90d commit churn count
+	CloneCountByDom map[string]int     // domain -> AST LSH clone pair count
+	HasGitMetrics   bool               // true when git-history cache/refresh populated churn/rework/bus-factor
+	HiddenCoChange  []CoChangeArc
+	Health          *StudioHealth // Optional unified Studio KPIs (populated by Layer 8)
 }
 
 // StudioWeekPoint is one weekly ROI bucket for the 8-week sparkline in map.html#metrics.
@@ -122,6 +126,7 @@ type MapIR struct {
 	CoChanges         []CoChangeArc       `json:"co_changes,omitempty"`
 	Flows              []FlowTrace         `json:"flows,omitempty"`
 	HasDiff            bool                `json:"has_diff,omitempty"`
+	HasGitMetrics      bool                `json:"has_git_metrics,omitempty"`
 	SymbolEdgesTrimmed bool                `json:"symbol_edges_trimmed,omitempty"`
 	Health             *StudioHealth       `json:"health,omitempty"`
 }
@@ -144,11 +149,11 @@ type DomainCard struct {
 	TotalLOC       int            `json:"total_loc"`
 	MaxComplexity  int            `json:"max_complexity,omitempty"`
 	MaxNesting     int            `json:"max_nesting,omitempty"`
-	CodeHealth     float64        `json:"code_health,omitempty"`
-	HealthTier     string         `json:"health_tier,omitempty"`
+	HotspotScore   float64        `json:"hotspot_score,omitempty"`
+	Churn90d       int            `json:"churn_90d,omitempty"`
+	CloneCount     int            `json:"clone_count,omitempty"`
 	BusFactor      int            `json:"bus_factor,omitempty"`
 	TruncatedFiles int            `json:"truncated_files,omitempty"`
-	ToxicFiles     []string       `json:"toxic_files,omitempty"`
 	ReworkRate     float64        `json:"rework_rate,omitempty"`
 	Summary        string         `json:"summary,omitempty"`
 	Owner          string         `json:"owner,omitempty"`
@@ -172,20 +177,19 @@ type KBNoteRef struct {
 }
 
 type FileCard struct {
-	Path       string   `json:"path"`
-	Lang       string   `json:"lang"`
-	LOC        int      `json:"loc"`
-	Exports    int      `json:"exports"`
-	Complexity int      `json:"complexity,omitempty"`
-	Nesting    int      `json:"nesting,omitempty"`
-	CodeHealth float64  `json:"code_health,omitempty"`
-	HealthTier string   `json:"health_tier,omitempty"`
-	Dependents int      `json:"dependents,omitempty"`
-	TopSymbols []string `json:"top_symbols,omitempty"`
-	Routes     []string `json:"routes,omitempty"`
-	Tables     []string `json:"tables,omitempty"`
-	Changed    bool     `json:"changed,omitempty"`
-	Oversized  bool     `json:"oversized,omitempty"`
+	Path         string   `json:"path"`
+	Lang         string   `json:"lang"`
+	LOC          int      `json:"loc"`
+	Exports      int      `json:"exports"`
+	Complexity   int      `json:"complexity,omitempty"`
+	Nesting      int      `json:"nesting,omitempty"`
+	HotspotScore float64  `json:"hotspot_score,omitempty"`
+	Churn90d     int      `json:"churn_90d,omitempty"`
+	Dependents   int      `json:"dependents,omitempty"`
+	TopSymbols   []string `json:"top_symbols,omitempty"`
+	Routes       []string `json:"routes,omitempty"`
+	Tables       []string `json:"tables,omitempty"`
+	Changed      bool     `json:"changed,omitempty"`
 }
 
 type FlowTrace struct {
@@ -204,7 +208,7 @@ func BuildIR(in Input) MapIR {
 	maxDomains := cmp.Or(in.MaxDomains, 40)
 	domains, domEdges := in.Graph.DomainEdges()
 	if in.Scope != "" {
-		domains, domEdges = filterScopeDomains(domains, domEdges, in.Scope)
+		domains, domEdges = graph.FilterScopeDomains(domains, domEdges, in.Scope)
 	}
 	if len(domains) == 0 {
 		return MapIR{RepoName: in.RepoName, Scope: in.Scope, Health: in.Health}
@@ -264,15 +268,14 @@ func BuildIR(in Input) MapIR {
 		}
 	}
 
-	// Group files by domain for Level-1 Drill-Down + compute Layer-2 Code Health & ranked top-12 exports.
+	// Group files by domain for Level-1 Drill-Down + objective complexity/churn/hotspot metrics & ranked top-12 exports.
 	filesByDom := make(map[string][]FileCard)
 	testCountByDom := make(map[string]int)
 	locByDom := make(map[string]int)
-	healthWeightedSum := make(map[string]float64)
-	healthWeight := make(map[string]float64)
 	maxCompByDom := make(map[string]int)
 	maxNestByDom := make(map[string]int)
-	toxicByDom := make(map[string][]string)
+	hotspotByDom := make(map[string]float64)
+	churnByDom := make(map[string]int)
 	sigByDom := make(map[string][]string)
 	for _, f := range in.Files {
 		if f == nil {
@@ -331,29 +334,33 @@ func BuildIR(in Input) MapIR {
 		for _, tb := range f.Tables {
 			tbls = append(tbls, tb.Name)
 		}
-		oversized := f.LineCount > 800
-		if oversized {
-			toxicByDom[d] = append(toxicByDom[d], f.Path)
+		fChurn := in.ChurnByFile[f.Path]
+		var fHotspot float64
+		if fChurn > 0 {
+			// Objective Hotspot = Churn90d * MaxComplexity * 0.1 (no synthetic CodeHealth score).
+			fHotspot = math.Round(float64(fChurn)*float64(max(1, fh.MaxComplexity))*0.1*10) / 10
+		} else if hs, ok := in.HotspotByFile[f.Path]; ok && hs > 0 {
+			fHotspot = math.Round(hs*10) / 10
 		}
+		if fHotspot > hotspotByDom[d] {
+			hotspotByDom[d] = fHotspot
+		}
+		churnByDom[d] += fChurn
 		locByDom[d] += f.LineCount
-		w := float64(max(1, f.LineCount))
-		healthWeightedSum[d] += fh.Score * w
-		healthWeight[d] += w
 		filesByDom[d] = append(filesByDom[d], FileCard{
-			Path:       f.Path,
-			Lang:       string(f.Lang),
-			LOC:        f.LineCount,
-			Exports:    expCount,
-			Complexity: fh.MaxComplexity,
-			Nesting:    fh.MaxNesting,
-			CodeHealth: fh.Score,
-			HealthTier: fh.Tier,
-			Dependents: deps,
-			TopSymbols: topSyms,
-			Routes:     rts,
-			Tables:     tbls,
-			Changed:    changedFileSet[f.Path],
-			Oversized:  oversized,
+			Path:         f.Path,
+			Lang:         string(f.Lang),
+			LOC:          f.LineCount,
+			Exports:      expCount,
+			Complexity:   fh.MaxComplexity,
+			Nesting:      fh.MaxNesting,
+			HotspotScore: math.Round(fHotspot*10) / 10,
+			Churn90d:     fChurn,
+			Dependents:   deps,
+			TopSymbols:   topSyms,
+			Routes:       rts,
+			Tables:       tbls,
+			Changed:      changedFileSet[f.Path],
 		})
 		if deltas := in.SigDeltas[f.Path]; len(deltas) > 0 {
 			sigByDom[d] = append(sigByDom[d], deltas...)
@@ -439,8 +446,8 @@ func BuildIR(in Input) MapIR {
 			if u.File == "" || v.File == "" || u.File == v.File {
 				continue
 			}
-			du := graph.InferDomain(u.File)
-			dv := graph.InferDomain(v.File)
+			du := in.Graph.FileDomain(u.File)
+			dv := in.Graph.FileDomain(v.File)
 			if du == dv {
 				addIntEdge(du, u.File, v.File)
 			} else {
@@ -449,7 +456,7 @@ func BuildIR(in Input) MapIR {
 		}
 	}
 
-	// Rules & KB notes mapped to domains
+	// Rules & KB notes mapped to domains (via in.Graph.FileDomain so Unity .asmdef domains match!)
 	domainFromPattern := func(raw string) string {
 		norm := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./")
 		isDirGlob := strings.HasSuffix(norm, "/") || strings.HasSuffix(norm, "/**") || strings.HasSuffix(norm, "/*")
@@ -458,9 +465,9 @@ func BuildIR(in Input) MapIR {
 			return ""
 		}
 		if isDirGlob {
-			return graph.InferDomain(pre + "/x")
+			return in.Graph.FileDomain(pre + "/x")
 		}
-		return graph.InferDomain(pre)
+		return in.Graph.FileDomain(pre)
 	}
 	rulesByDom := make(map[string][]string)
 	for _, r := range in.Rules {
@@ -488,7 +495,7 @@ func BuildIR(in Input) MapIR {
 		}
 		for _, as := range n.AppliesSyms {
 			if fp, _, ok := strings.Cut(as, "#"); ok {
-				d := graph.InferDomain(fp)
+				d := in.Graph.FileDomain(fp)
 				if !seenD[d] {
 					seenD[d] = true
 					kbByDom[d] = append(kbByDom[d], ref)
@@ -502,9 +509,8 @@ func BuildIR(in Input) MapIR {
 		// Aggregate real metrics for synthetic `other (+N)` collapsed-tail cards so they NEVER render `0 files | 0 LOC`!
 		if len(res.CollapsedDomains) > 0 && strings.HasPrefix(ln.Label, "other (+") && len(filesByDom[d]) == 0 {
 			var aggFiles []FileCard
-			var aggToxic []string
-			aggTests, aggLOC, aggMaxC, aggMaxN := 0, 0, 0, 0
-			aggHW, aggHS, aggRework := 0.0, 0.0, 0.0
+			aggTests, aggLOC, aggMaxC, aggMaxN, aggChurn, aggClones := 0, 0, 0, 0, 0, 0
+			aggHotspot, aggRework := 0.0, 0.0
 			reworkCnt := 0
 			for _, cd := range res.CollapsedDomains {
 				aggFiles = append(aggFiles, filesByDom[cd]...)
@@ -512,23 +518,13 @@ func BuildIR(in Input) MapIR {
 				aggLOC += locByDom[cd]
 				aggMaxC = max(aggMaxC, maxCompByDom[cd])
 				aggMaxN = max(aggMaxN, maxNestByDom[cd])
-				aggToxic = append(aggToxic, toxicByDom[cd]...)
-				aggHW += healthWeight[cd]
-				aggHS += healthWeightedSum[cd]
+				aggHotspot = max(aggHotspot, hotspotByDom[cd])
+				aggChurn += churnByDom[cd]
+				aggClones += in.CloneCountByDom[cd]
 				if r, ok := in.ReworkByDomain[cd]; ok {
 					aggRework += r
 					reworkCnt++
 				}
-			}
-			domHealth := 10.0
-			if aggHW > 0 {
-				domHealth = math.Round((aggHS/aggHW)*10) / 10
-			}
-			healthTier := "green"
-			if domHealth < 5.0 {
-				healthTier = "red"
-			} else if domHealth < 8.0 {
-				healthTier = "yellow"
 			}
 			avgRework := 0.0
 			if reworkCnt > 0 {
@@ -556,10 +552,10 @@ func BuildIR(in Input) MapIR {
 				TotalLOC:       aggLOC,
 				MaxComplexity:  aggMaxC,
 				MaxNesting:     aggMaxN,
-				CodeHealth:     domHealth,
-				HealthTier:     healthTier,
+				HotspotScore:   aggHotspot,
+				Churn90d:       aggChurn,
+				CloneCount:     aggClones,
 				TruncatedFiles: trunc,
-				ToxicFiles:     aggToxic,
 				ReworkRate:     avgRework,
 				Summary:        "Collapsed domains: " + strings.Join(res.CollapsedDomains, ", "),
 				Files:          aggFiles,
@@ -631,16 +627,6 @@ func BuildIR(in Input) MapIR {
 		if len(extOut) > 24 {
 			extOut = extOut[:24]
 		}
-		domHealth := 10.0
-		if healthWeight[d] > 0 {
-			domHealth = math.Round((healthWeightedSum[d]/healthWeight[d])*10) / 10
-		}
-		healthTier := "green"
-		if domHealth < 5.0 {
-			healthTier = "red"
-		} else if domHealth < 8.0 {
-			healthTier = "yellow"
-		}
 		return DomainCard{
 			ID:             ln.ID,
 			Label:          ln.Label,
@@ -658,11 +644,11 @@ func BuildIR(in Input) MapIR {
 			TotalLOC:       locByDom[d],
 			MaxComplexity:  maxCompByDom[d],
 			MaxNesting:     maxNestByDom[d],
-			CodeHealth:     domHealth,
-			HealthTier:     healthTier,
+			HotspotScore:   hotspotByDom[d],
+			Churn90d:       churnByDom[d],
+			CloneCount:     in.CloneCountByDom[d],
 			BusFactor:      in.BusFactorByDom[d],
 			TruncatedFiles: truncated,
-			ToxicFiles:     toxicByDom[d],
 			ReworkRate:     in.ReworkByDomain[d],
 			Summary:        summary,
 			Owner:          owner,
@@ -725,6 +711,7 @@ func BuildIR(in Input) MapIR {
 		CoChanges:         in.HiddenCoChange,
 		Flows:             flows,
 		HasDiff:           len(in.ChangedFiles) > 0,
+		HasGitMetrics:     in.HasGitMetrics || len(in.ChurnByFile) > 0 || len(in.ReworkByDomain) > 0 || len(in.BusFactorByDom) > 0,
 		Health:            in.Health,
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -28,12 +29,15 @@ type ciArtifactSinks struct {
 	mapOut          string
 }
 
-const maxGitHubStepSummaryBytes = 900 * 1024 // Hard cap below GitHub's 1 MiB Step Summary limit!
+const (
+	maxGitHubStepSummaryBytes = 900 * 1024 // Hard cap below GitHub's 1 MiB Step Summary limit!
+	defaultReviewBudgetTokens = 2500       // 30-second scannable review packet (~40-60 visible lines on a 20-file PR)
+)
 
 func emitCISinks(rep *verify.Report, pkt *review.Packet, sinks ciArtifactSinks, baseSHA, headSHA, policySHA string, adaptersRun []string) {
 	var mdSummary string
 	if (sinks.summaryOut != "" || sinks.reviewOut != "") && pkt != nil {
-		mdSummary = pkt.FormatMarkdown()
+		mdSummary = pkt.FormatMarkdownWithBudget(defaultReviewBudgetTokens)
 	}
 	if sinks.summaryOut != "" && mdSummary != "" {
 		writeBoundedStepSummary(sinks.summaryOut, mdSummary)
@@ -180,31 +184,18 @@ func renderCIReport(rep *verify.Report, format string) error {
 	return renderReport(rep, format)
 }
 
-func loadCachedHotspotScores(cacheDir, headSHA string) map[string]float64 {
-	if cacheDir == "" || headSHA == "" {
+func loadHotspotScoresForReview(ctx context.Context, repo *gitrepo.Repo, headSHA string, files []*astcore.FileFacts, g *graph.Graph) map[string]float64 {
+	if repo == nil {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(cacheDir, "analytics-cache.json"))
-	if err != nil || len(raw) == 0 {
-		return nil
+	if scores := analytics.LoadCachedHotspotScores(repo.CacheDir(), headSHA); len(scores) > 0 {
+		return scores
 	}
-	var cached struct {
-		HeadSHA  string `json:"head_sha"`
-		Hotspots []struct {
-			Path  string  `json:"path"`
-			Score float64 `json:"score"`
-		} `json:"hotspots"`
+	if hs := analytics.ComputeHotspotsWithGraph(ctx, repo.TopLevel, files, g); hs != nil && len(hs.HotspotScoreByFile) > 0 {
+		analytics.SaveCachedHotspotScores(repo.CacheDir(), headSHA, hs.HotspotScoreByFile)
+		return hs.HotspotScoreByFile
 	}
-	if json.Unmarshal(raw, &cached) != nil || cached.HeadSHA != headSHA || len(cached.Hotspots) == 0 {
-		return nil
-	}
-	out := make(map[string]float64, len(cached.Hotspots))
-	for _, h := range cached.Hotspots {
-		if h.Path != "" && h.Score > 0 {
-			out[filepath.ToSlash(h.Path)] = h.Score
-		}
-	}
-	return out
+	return nil
 }
 
 func emitGitHubAnnotations(findings []model.Finding, limit int) {

@@ -41,6 +41,7 @@ function buildOverviewDOM(){
 
   const frameG = svgEl("g", {id:"frames"});
   const hiddenBySub = Object.create(null);
+  const frameRecords = [];
   (IR.subsystems || []).forEach(sub => {
     const members = (sub.domains || []).map(id => nodeByID[id]).filter(Boolean);
     if (members.length < 2) return;
@@ -80,6 +81,7 @@ function buildOverviewDOM(){
       members.forEach(m => { hiddenBySub[m.id] = true; });
     }
     frameG.appendChild(fg);
+    frameRecords.push({fg, domains: members.map(m => m.id), collapsed});
   });
   vp.appendChild(frameG);
 
@@ -111,6 +113,7 @@ function buildOverviewDOM(){
   });
 
   const diffRemG = svgEl("g", {id:"diffRem"});
+  const diffRemRecords = [];
   (IR.diff_removed_edges || []).forEach(pair => {
     const a = nodeByID[pair[0]], b = nodeByID[pair[1]];
     if (!a || !b || hiddenBySub[a.id] || hiddenBySub[b.id]) return;
@@ -118,10 +121,12 @@ function buildOverviewDOM(){
     const p = svgEl("path", {d, fill:"none", stroke:cssVar("--danger"), "stroke-width":2, "stroke-dasharray":"6 4", "marker-end":"url(#arrow-rem)", opacity:0.85});
     p.appendChild(svgEl("title", null, "REMOVED EDGE: " + pair[0] + " -> " + pair[1]));
     diffRemG.appendChild(p);
+    diffRemRecords.push({from: a.id, to: b.id, path: p});
   });
   edgeG.appendChild(diffRemG);
 
   const coG = svgEl("g", {id:"coChanges"});
+  const coRecords = [];
   (IR.co_changes || []).forEach(cc => {
     const a = nodeByID[cc.from], b = nodeByID[cc.to];
     if (!a || !b || a.id === b.id || hiddenBySub[a.id] || hiddenBySub[b.id]) return;
@@ -139,6 +144,7 @@ function buildOverviewDOM(){
       render();
     });
     coG.appendChild(hit);
+    coRecords.push({from: a.id, to: b.id, path: p, hit});
   });
   edgeG.appendChild(coG);
   vp.appendChild(edgeG);
@@ -150,18 +156,13 @@ function buildOverviewDOM(){
     const g = svgEl("g", {transform:"translate(" + n.x + "," + n.y + ")", class:"node-g"});
     const rect = svgEl("rect", {width:n.w, height:n.h, rx:10, ry:10, fill:cssVar("--card"), filter:"url(#card-shadow)"});
     g.appendChild(rect);
-    const hasToxic = !!(n.toxic_files && n.toxic_files.length);
     const hasKB = !!(n.kb_notes && n.kb_notes.length);
-    const lblMax = hasToxic ? 16 : 22;
-    g.appendChild(svgEl("text", {x:12, y:24, fill:cssVar("--fg"), "font-size":"13", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(n.label, lblMax)));
+    g.appendChild(svgEl("text", {x:12, y:24, fill:cssVar("--fg"), "font-size":"13", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(n.label, 22)));
     g.appendChild(svgEl("text", {x:12, y:43, fill:cssVar("--muted"), "font-size":"11"}, n.file_count + " files | " + n.total_loc + " LOC"));
     const tagEl = svgEl("text", {x:12, y:62, "font-size":"10.5", "font-weight":"600"}, "");
     g.appendChild(tagEl);
     if (hasKB) {
       g.appendChild(svgEl("text", {x:n.w - 10, y:62, "text-anchor":"end", fill:cssVar("--accent"), "font-size":"10.5"}, "KB:" + n.kb_notes.length));
-    }
-    if (hasToxic) {
-      g.appendChild(svgEl("text", {x:n.w - 10, y:24, "text-anchor":"end", fill:cssVar("--danger"), "font-size":"10.5", "font-weight":"700"}, ">800"));
     }
     g.addEventListener("click", ev => {
       ev.stopPropagation();
@@ -188,7 +189,7 @@ function buildOverviewDOM(){
   const flowBadgeG = svgEl("g", {id:"flowBadges"});
   vp.appendChild(flowBadgeG);
 
-  overviewCache = {vp, markerPaths, edgeRecords, nodeRecords, diffRemG, coG, flowBadgeG, hiddenBySub};
+  overviewCache = {vp, markerPaths, frameRecords, edgeRecords, nodeRecords, diffRemG, diffRemRecords, coG, coRecords, flowBadgeG, hiddenBySub, hiddenByFilter: Object.create(null)};
 }
 
 function updateOverviewStyles(){
@@ -211,10 +212,37 @@ function updateOverviewStyles(){
   c.diffRemG.style.display = state.lens === "diff" ? "" : "none";
   c.coG.style.display = state.lens === "health" ? "" : "none";
 
+  const hiddenByFilter = Object.create(null);
+  allNodes.forEach(n => {
+    const hideFound = state.hideFoundations && n.role === "shared_foundation";
+    const hideDiff = state.diffOnly && IR.has_diff && !n.diff_status;
+    if (hideFound || hideDiff) hiddenByFilter[n.id] = true;
+  });
+  c.hiddenByFilter = hiddenByFilter;
+
+  (c.frameRecords || []).forEach(fr => {
+    const visCount = fr.domains.filter(id => !hiddenByFilter[id]).length;
+    fr.fg.style.display = (fr.collapsed ? visCount > 0 : visCount >= 2) ? "" : "none";
+  });
+  (c.diffRemRecords || []).forEach(r => {
+    r.path.style.display = (hiddenByFilter[r.from] || hiddenByFilter[r.to]) ? "none" : "";
+  });
+  (c.coRecords || []).forEach(r => {
+    const hide = !!(hiddenByFilter[r.from] || hiddenByFilter[r.to]);
+    r.path.style.display = hide ? "none" : "";
+    r.hit.style.display = hide ? "none" : "";
+  });
+
+  const minW = Math.max(1, state.minWeight || 1);
   const edgeByKey = Object.create(null);
   c.edgeRecords.forEach(rec => {
     edgeByKey[rec.key] = rec;
     const e = rec.edge;
+    if (hiddenByFilter[e.from] || hiddenByFilter[e.to]) {
+      rec.path.style.display = "none";
+      rec.hit.style.display = "none";
+      return;
+    }
     const isSelEdge = state.selectedEdge && state.selectedEdge.from === e.from && state.selectedEdge.to === e.to;
     const inPath = state.pathEdges && state.pathEdges.has(rec.key);
     let dirMatch = false;
@@ -228,7 +256,8 @@ function updateOverviewStyles(){
     const inFocus = focusSet && focusSet.has(e.from) && focusSet.has(e.to) && (state.pathNodes ? inPath : dirMatch);
     const inFlow = flowSet && flowSet.has(e.from) && flowSet.has(e.to);
     const isActiveStep = activeStep && activeStep.from === e.from && activeStep.to === e.to;
-    const show = state.showTransitive || rec.isPrimary || isSelEdge || inPath || inFocus || inFlow || (state.lens === "diff" && rec.isDiffAdd);
+    const passesWeight = (e.weight || 1) >= minW || e.is_cycle || isSelEdge || inPath || isActiveStep || (state.lens === "diff" && rec.isDiffAdd);
+    const show = passesWeight && (state.showTransitive || rec.isPrimary || isSelEdge || inPath || inFocus || inFlow || (state.lens === "diff" && rec.isDiffAdd));
     rec.path.style.display = show ? "" : "none";
     rec.hit.style.display = show ? "" : "none";
     if (!show) return;
@@ -253,6 +282,11 @@ function updateOverviewStyles(){
 
   c.nodeRecords.forEach(rec => {
     const n = rec.node;
+    if (hiddenByFilter[n.id]) {
+      rec.g.style.display = "none";
+      return;
+    }
+    rec.g.style.display = "";
     const isSelected = state.selectedID === n.id || state.pathTargetID === n.id;
     const isSelEdgeEnd = state.selectedEdge && (state.selectedEdge.from === n.id || state.selectedEdge.to === n.id);
     const matchSearch = !q || n.id.toLowerCase().includes(q) || (n.files || []).some(f => f.path.toLowerCase().includes(q) || (f.top_symbols || []).some(s => s.toLowerCase().includes(q)));
@@ -267,7 +301,13 @@ function updateOverviewStyles(){
     rec.rect.setAttribute("stroke-dasharray", n.diff_status === "hop2" ? "5 3" : "none");
 
     let tagTxt = "in:" + n.in_degree + " out:" + n.out_degree;
-    if (state.lens === "health") tagTxt = "health " + (n.code_health !== undefined ? n.code_health.toFixed(1) : "10.0") + " | rw " + Math.round((n.rework_rate || 0) * 100) + "%";
+    if (state.lens === "health") {
+      if ((n.hotspot_score || 0) > 0 || (n.rework_rate || 0) > 0) {
+        tagTxt = "hot " + (n.hotspot_score || 0).toFixed(1) + " | rw " + Math.round((n.rework_rate || 0) * 100) + "%";
+      } else {
+        tagTxt = "CC " + (n.max_complexity || 0) + " | clones " + (n.clone_count || 0);
+      }
+    }
     else if (state.lens === "diff" && n.diff_status) tagTxt = n.diff_status.toUpperCase();
     else if (n.role === "composition_root") tagTxt = "ROOT";
     else if (n.role === "shared_foundation") tagTxt = "FOUNDATION";
@@ -280,7 +320,7 @@ function updateOverviewStyles(){
   if (flowObj && flowObj.steps && flowObj.steps.length) {
     flowObj.steps.forEach((st, idx) => {
       const a = nodeByID[st.from], b = nodeByID[st.to];
-      if (!a || !b) return;
+      if (!a || !b || c.hiddenBySub[st.from] || c.hiddenBySub[st.to] || hiddenByFilter[st.from] || hiddenByFilter[st.to]) return;
       const er = edgeByKey[st.from + "\0" + st.to];
       const mid = (er && er.edge && er.edge.points && er.edge.points.length >= 2)
         ? polylineMidpoint(er.edge.points)

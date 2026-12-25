@@ -17,20 +17,23 @@ func domainSubsystemMap(g *graph.Graph, domains []string) map[string]string {
 	if len(domains) < 3 {
 		return out
 	}
-	byPrefix := make(map[string][]string)
-	for _, d := range domains {
-		if idx := strings.IndexByte(d, '/'); idx > 0 {
-			pre := d[:idx]
-			byPrefix[pre] = append(byPrefix[pre], d)
+	groupBySep := func(sep byte) (map[string][]string, int) {
+		byPre := make(map[string][]string)
+		for _, d := range domains {
+			if idx := strings.IndexByte(d, sep); idx > 0 {
+				pre := d[:idx]
+				byPre[pre] = append(byPre[pre], d)
+			}
 		}
-	}
-	validPrefix := 0
-	for _, list := range byPrefix {
-		if len(list) >= 2 && len(list) < len(domains) {
-			validPrefix++
+		valid := 0
+		for _, list := range byPre {
+			if len(list) >= 2 && len(list) < len(domains) {
+				valid++
+			}
 		}
+		return byPre, valid
 	}
-	if validPrefix >= 2 {
+	if byPrefix, validPrefix := groupBySep('/'); validPrefix >= 2 {
 		for pre, list := range byPrefix {
 			if len(list) >= 2 && len(list) < len(domains) {
 				for _, d := range list {
@@ -40,6 +43,19 @@ func domainSubsystemMap(g *graph.Graph, domains []string) map[string]string {
 		}
 		return out
 	}
+	// Unity `.asmdef` dot-prefix grouping (`Gameplay.Actions`, `Gameplay.UI` -> `Gameplay.*`)
+	if byDot, validDot := groupBySep('.'); validDot >= 1 {
+		for pre, list := range byDot {
+			if len(list) >= 2 && len(list) < len(domains) {
+				for _, d := range list {
+					out[d] = "sub:" + pre
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
 	if g == nil {
 		return out
 	}
@@ -47,11 +63,11 @@ func domainSubsystemMap(g *graph.Graph, domains []string) map[string]string {
 	for _, d := range domains {
 		domSet[d] = true
 	}
-	// Assign each domain to its dominant Leiden cluster by file count
+	// Assign each domain to its dominant Leiden cluster by file count (using g.FileDomain for Unity .asmdef fidelity!)
 	votes := make(map[string]map[string]int)
 	for _, cl := range g.FunctionalClusters() {
 		for _, f := range cl.Files {
-			d := graph.InferDomain(f)
+			d := g.FileDomain(f)
 			if !domSet[d] {
 				continue
 			}
@@ -89,29 +105,38 @@ func buildSubsystems(g *graph.Graph, res layout.Result) []SubsystemFrame {
 		nodeByID[n.ID] = n
 	}
 
-	// 1. Try top-level prefix grouping (e.g., internal/*, cmd/*, pkg/*, services/*)
-	byPrefix := make(map[string][]string)
-	for _, n := range res.Nodes {
-		if idx := strings.IndexByte(n.ID, '/'); idx > 0 {
-			pre := n.ID[:idx]
-			byPrefix[pre] = append(byPrefix[pre], n.ID)
+	// 1. Try top-level `/` prefix grouping (e.g., internal/*, cmd/*, pkg/*, services/*)
+	//    and Unity `.asmdef` dot-prefix grouping (`Gameplay.*`, `Engine.*`)!
+	buildPrefixFrames := func(sep byte, suffix string, minGroups int) []SubsystemFrame {
+		byPrefix := make(map[string][]string)
+		for _, n := range res.Nodes {
+			if idx := strings.IndexByte(n.ID, sep); idx > 0 {
+				pre := n.ID[:idx]
+				byPrefix[pre] = append(byPrefix[pre], n.ID)
+			}
 		}
-	}
-	// If prefix grouping creates >= 2 distinct non-trivial groups (not just one giant `internal/`), use it.
-	var prefixFrames []SubsystemFrame
-	for pre, doms := range byPrefix {
-		if len(doms) >= 2 && len(doms) < len(res.Nodes) {
-			slices.Sort(doms)
-			prefixFrames = append(prefixFrames, SubsystemFrame{
-				ID:      "sub:" + pre,
-				Label:   pre + "/",
-				Domains: doms,
-			})
+		var pf []SubsystemFrame
+		for pre, doms := range byPrefix {
+			if len(doms) >= 2 && len(doms) < len(res.Nodes) {
+				slices.Sort(doms)
+				pf = append(pf, SubsystemFrame{
+					ID:      "sub:" + pre,
+					Label:   pre + suffix,
+					Domains: doms,
+				})
+			}
 		}
+		if len(pf) >= minGroups {
+			slices.SortFunc(pf, func(a, b SubsystemFrame) int { return cmp.Compare(a.ID, b.ID) })
+			return filterNonOverlappingSubsystems(pf, res.Nodes, nodeByID)
+		}
+		return nil
 	}
-	if len(prefixFrames) >= 2 {
-		slices.SortFunc(prefixFrames, func(a, b SubsystemFrame) int { return cmp.Compare(a.ID, b.ID) })
-		return filterNonOverlappingSubsystems(prefixFrames, res.Nodes, nodeByID)
+	if pf := buildPrefixFrames('/', "/", 2); len(pf) > 0 {
+		return pf
+	}
+	if pf := buildPrefixFrames('.', ".*", 1); len(pf) > 0 {
+		return pf
 	}
 
 	// 2. Otherwise project Leiden functional clusters onto core domains.
@@ -124,7 +149,7 @@ func buildSubsystems(g *graph.Graph, res layout.Result) []SubsystemFrame {
 	for _, cl := range clusters {
 		domSet := make(map[string]bool)
 		for _, f := range cl.Files {
-			d := graph.InferDomain(f)
+			d := g.FileDomain(f)
 			if coreSet[d] && !usedDom[d] {
 				domSet[d] = true
 			}

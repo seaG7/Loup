@@ -15,7 +15,10 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 )
 
-const analyticsCacheFile = "analytics-cache.json"
+const (
+	analyticsCacheFile          = "analytics-cache.json"
+	analyticsCacheSchemaVersion = 2
+)
 
 type analyticsCacheDisk struct {
 	SchemaVersion int                        `json:"schema_version"`
@@ -39,7 +42,7 @@ func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return nil
 	}
-	if disk.SchemaVersion != 1 || disk.HeadSHA != headSHA {
+	if disk.SchemaVersion != analyticsCacheSchemaVersion || disk.HeadSHA != headSHA {
 		return nil
 	}
 	if disk.Survival == nil {
@@ -83,7 +86,7 @@ func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
 			}
 		}
 	}
-	disk.SchemaVersion = 1
+	disk.SchemaVersion = analyticsCacheSchemaVersion
 	raw, err := json.Marshal(disk)
 	if err != nil {
 		return
@@ -119,6 +122,11 @@ func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
 // ComputeCodeSurvivalCached returns a HEAD-SHA cached SurvivalReport when available,
 // falling back to ComputeCodeSurvival and atomically updating `<git-dir>/loup/analytics-cache.json`.
 func ComputeCodeSurvivalCached(ctx context.Context, repoRoot, cacheDir, headSHA string, lookbackDays, minCommits int) (*SurvivalReport, error) {
+	return ComputeCodeSurvivalCachedWithGraph(ctx, repoRoot, cacheDir, headSHA, lookbackDays, minCommits, nil)
+}
+
+// ComputeCodeSurvivalCachedWithGraph preserves Unity `.asmdef` & monorepo domains via `g.FileDomain` on cache miss.
+func ComputeCodeSurvivalCachedWithGraph(ctx context.Context, repoRoot, cacheDir, headSHA string, lookbackDays, minCommits int, g *graph.Graph) (*SurvivalReport, error) {
 	lookbackDays = cmp.Or(lookbackDays, 104)
 	key := fmt.Sprintf("%d:%d", lookbackDays, minCommits)
 	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil {
@@ -126,7 +134,7 @@ func ComputeCodeSurvivalCached(ctx context.Context, repoRoot, cacheDir, headSHA 
 			return rep, nil
 		}
 	}
-	rep, err := ComputeCodeSurvival(ctx, repoRoot, lookbackDays, minCommits)
+	rep, err := ComputeCodeSurvivalWithGraph(ctx, repoRoot, lookbackDays, minCommits, g)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +228,7 @@ func SaveCachedHotspotScores(cacheDir, headSHA string, scores map[string]float64
 		return
 	}
 	saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
-		SchemaVersion: 1,
+		SchemaVersion: analyticsCacheSchemaVersion,
 		HeadSHA:       headSHA,
 		HotspotScores: scores,
 	})
@@ -229,13 +237,18 @@ func SaveCachedHotspotScores(cacheDir, headSHA string, scores map[string]float64
 // ComputeHotspotsCached returns a HEAD-SHA cached HotspotReport when available,
 // avoiding repeated cold 90-day `git log` churn scans across consecutive `loup stats` / `loup map` runs.
 func ComputeHotspotsCached(ctx context.Context, repoRoot, cacheDir, headSHA string, files []*astcore.FileFacts) *HotspotReport {
+	return ComputeHotspotsCachedWithGraph(ctx, repoRoot, cacheDir, headSHA, files, nil)
+}
+
+// ComputeHotspotsCachedWithGraph preserves Unity `.asmdef` & monorepo domains via `g.FileDomain` on cache miss.
+func ComputeHotspotsCachedWithGraph(ctx context.Context, repoRoot, cacheDir, headSHA string, files []*astcore.FileFacts, g *graph.Graph) *HotspotReport {
 	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.Hotspots != nil {
 		return disk.Hotspots
 	}
-	hs := ComputeHotspots(ctx, repoRoot, files)
+	hs := ComputeHotspotsWithGraph(ctx, repoRoot, files, g)
 	if hs != nil && cacheDir != "" && headSHA != "" {
 		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
-			SchemaVersion: 1,
+			SchemaVersion: analyticsCacheSchemaVersion,
 			HeadSHA:       headSHA,
 			HotspotScores: hs.HotspotScoreByFile,
 			Hotspots:      hs,
@@ -246,18 +259,91 @@ func ComputeHotspotsCached(ctx context.Context, repoRoot, cacheDir, headSHA stri
 
 // ComputeKnowledgeDistributionCached returns a HEAD-SHA cached KnowledgeReport when available.
 func ComputeKnowledgeDistributionCached(ctx context.Context, repoRoot, cacheDir, headSHA string, hotspots *HotspotReport) *KnowledgeReport {
+	return ComputeKnowledgeDistributionCachedWithGraph(ctx, repoRoot, cacheDir, headSHA, hotspots, nil)
+}
+
+// ComputeKnowledgeDistributionCachedWithGraph preserves Unity `.asmdef` & monorepo domains via `g.FileDomain` on cache miss.
+func ComputeKnowledgeDistributionCachedWithGraph(ctx context.Context, repoRoot, cacheDir, headSHA string, hotspots *HotspotReport, g *graph.Graph) *KnowledgeReport {
 	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.Knowledge != nil {
 		return disk.Knowledge
 	}
-	kn := ComputeKnowledgeDistribution(ctx, repoRoot, hotspots)
+	kn := ComputeKnowledgeDistributionWithGraph(ctx, repoRoot, hotspots, g)
 	if kn != nil && cacheDir != "" && headSHA != "" {
 		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
-			SchemaVersion: 1,
+			SchemaVersion: analyticsCacheSchemaVersion,
 			HeadSHA:       headSHA,
 			Knowledge:     kn,
 		})
 	}
 	return kn
+}
+
+// AnalyticsSnapshot holds cached git-history analytics read strictly from disk (ZERO git-log spawns).
+type AnalyticsSnapshot struct {
+	Survival      *SurvivalReport
+	Changesets    []Changeset
+	Hotspots      *HotspotReport
+	Knowledge     *KnowledgeReport
+	HasGitMetrics bool
+}
+
+// LoadAnalyticsSnapshot reads cached survival/changesets/hotspots/knowledge from `<cacheDir>/analytics-cache.json`
+// for `headSHA` in <5ms without spawning any `git log` subprocess.
+func LoadAnalyticsSnapshot(cacheDir, headSHA string) AnalyticsSnapshot {
+	disk := loadAnalyticsCache(cacheDir, headSHA)
+	if disk == nil {
+		return AnalyticsSnapshot{}
+	}
+	var snap AnalyticsSnapshot
+	if s, ok := disk.Survival["104:50"]; ok && s != nil {
+		snap.Survival = s
+	} else {
+		var keys []string
+		for k := range disk.Survival {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if disk.Survival[k] != nil {
+				snap.Survival = disk.Survival[k]
+				break
+			}
+		}
+	}
+	if cs, ok := disk.Changesets[300]; ok && len(cs) > 0 {
+		snap.Changesets = cs
+	} else {
+		var keys []int
+		for k := range disk.Changesets {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for i := len(keys) - 1; i >= 0; i-- {
+			if len(disk.Changesets[keys[i]]) > 0 {
+				snap.Changesets = disk.Changesets[keys[i]]
+				break
+			}
+		}
+	}
+	snap.Hotspots = disk.Hotspots
+	snap.Knowledge = disk.Knowledge
+	snap.HasGitMetrics = snap.Survival != nil || len(snap.Changesets) > 0 || snap.Hotspots != nil || snap.Knowledge != nil
+	return snap
+}
+
+// ComputeStructuralEntropyFromCache computes pure AST LSH clone metrics plus hidden co-changes
+// strictly from pre-cached changesets (ZERO git-log spawns).
+func ComputeStructuralEntropyFromCache(files []*astcore.FileFacts, g *graph.Graph, changesets []Changeset, opts CoChangeOptions) *EntropyReport {
+	rep := computeASTEntropyOnly(files, g)
+	if len(changesets) > 0 {
+		pairs, analyzed, insuff := MineHiddenCoChanges(changesets, g, opts)
+		rep.HiddenCoChanges = pairs
+		rep.CommitsAnalyzed = analyzed
+		rep.InsufficientHist = insuff
+	} else {
+		rep.InsufficientHist = true
+	}
+	return rep
 }
 
 // LoadCachedHotspots reads strictly from `<cacheDir>/analytics-cache.json` (ZERO git-log spawn!)
@@ -267,11 +353,16 @@ func LoadCachedHotspots(cacheDir, headSHA string, g *graph.Graph, targets []stri
 	if disk == nil {
 		return nil
 	}
-	targetSet := make(map[string]bool, len(targets))
+	targetSet := make(map[string]bool, len(targets)*2)
 	for _, t := range targets {
 		norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(t)), `\`, "/"), "./")
 		if norm != "" {
 			targetSet[norm] = true
+			if g != nil {
+				if dom := g.FileDomain(norm); dom != "" {
+					targetSet[dom] = true
+				}
+			}
 		}
 	}
 	matchesTarget := func(p string) bool {
@@ -282,8 +373,11 @@ func LoadCachedHotspots(cacheDir, headSHA string, g *graph.Graph, targets []stri
 		if targetSet[norm] {
 			return true
 		}
+		if g != nil && targetSet[g.FileDomain(norm)] {
+			return true
+		}
 		for t := range targetSet {
-			if strings.HasPrefix(norm, t+"/") || strings.HasPrefix(t, norm+"/") {
+			if strings.HasPrefix(norm, t+"/") || strings.HasPrefix(norm, t+".") || strings.HasPrefix(t, norm+"/") || strings.HasPrefix(t, norm+".") {
 				return true
 			}
 		}

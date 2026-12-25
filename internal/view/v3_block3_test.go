@@ -37,31 +37,13 @@ func buildViewTestGraph(t *testing.T) *graph.Graph {
 func TestV3Block3Box2DCompactD2AndGraphQueries(t *testing.T) {
 	g := buildViewTestGraph(t)
 
-	// 1. 2D Unicode Box-and-Arrow ASCII (NO_COLOR -> zero ANSI escapes)
-	boxOut := Render(g, Options{Format: "ascii", Box2D: true, Color: false, Width: 90})
-	if !strings.Contains(boxOut, "╭") || !strings.Contains(boxOut, "╯") {
-		t.Fatalf("expected 2D Unicode boxes in Box2D output:\n%s", boxOut)
-	}
-	if strings.Contains(boxOut, "\x1b[") {
-		t.Fatalf("expected zero ANSI codes when Color=false:\n%s", boxOut)
+	// 1. Stratified ASCII renders clean domains without 2D box bloat
+	asciiOut := Render(g, Options{Format: "ascii"})
+	if !strings.Contains(asciiOut, "internal/api") || !strings.Contains(asciiOut, "internal/store") {
+		t.Fatalf("expected domain names in stratified ASCII:\n%s", asciiOut)
 	}
 
-	// 2. Compact LLM mode stays dense without Unicode boxes
-	compactOut := Render(g, Options{Format: "ascii", Compact: true})
-	if strings.Contains(compactOut, "╭") {
-		t.Fatalf("Compact mode must stay dense single-line ASCII:\n%s", compactOut)
-	}
-	if !strings.Contains(compactOut, "internal/api") {
-		t.Fatalf("expected domain names in compact ASCII:\n%s", compactOut)
-	}
-
-	// 3. D2 format output
-	d2Out := Render(g, Options{Format: "d2"})
-	if !strings.Contains(d2Out, "direction: down") || !strings.Contains(d2Out, " -> ") {
-		t.Fatalf("expected valid D2 diagram output:\n%s", d2Out)
-	}
-
-	// 4. --reaches, --deps-of, --path
+	// 2. --reaches, --deps-of, --path
 	reaches := RenderReaches(g, "internal/store", "ascii")
 	if !strings.Contains(reaches, "cmd/app") || !strings.Contains(reaches, "internal/service") {
 		t.Fatalf("expected reverse slice reaching internal/store, got:\n%s", reaches)
@@ -129,18 +111,5 @@ func TestV3Block3RedTeamMermaidD2EscapingAndUnknownPath(t *testing.T) {
 	san := sanitizeMermaidLabel("pkg/`evil`\\x")
 	if strings.Contains(san, "`") || strings.Contains(san, `\`) {
 		t.Fatalf("expected backtick and backslash escaped, got %q", san)
-	}
-
-	// P1-4: D2 escapes $ interpolation & emits root/foundation edges
-	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/d2\n\ngo 1.24\n"), 0o644)
-	files := []*astcore.FileFacts{
-		{Path: "internal/${id}/page.go", Lang: astcore.LangGo, Imports: []astcore.ImportSpec{{Target: "example.com/d2/internal/core"}}},
-		{Path: "internal/core/c.go", Lang: astcore.LangGo},
-	}
-	dg := graph.Build(dir, files)
-	d2Out := Render(dg, Options{Format: "d2"})
-	if !strings.Contains(d2Out, `\$`) {
-		t.Fatalf("expected $ escaped in D2 output, got:\n%s", d2Out)
 	}
 }

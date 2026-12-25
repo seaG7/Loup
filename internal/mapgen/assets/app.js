@@ -19,8 +19,11 @@ const state = {
   lens: IR.has_diff ? "diff" : "arch",
   healthView: "graph", // graph | treemap
   tmArea: "loc",       // loc | files
-  tmColor: "health",   // health | rework | complexity | bus_factor
+  tmColor: "hotspot",  // hotspot | rework | clones | bus_factor
   showTransitive: false,
+  hideFoundations: false,
+  minWeight: 1,
+  diffOnly: false,
   focusDir: "all",     // all | up | down
   focusHops: 1,
   selectedID: null,
@@ -263,9 +266,8 @@ function nodeStroke(n){
     if (n.diff_status === "hop2") return cssVar("--hop2");
   }
   if (state.lens === "health") {
-    const h = n.code_health !== undefined ? n.code_health : 10;
-    if (h < 5.0 || (n.toxic_files && n.toxic_files.length) || (n.rework_rate || 0) >= 0.30) return cssVar("--danger");
-    if (h < 8.0 || (n.rework_rate || 0) >= 0.15) return cssVar("--changed");
+    if ((n.hotspot_score || 0) >= 20 || (n.rework_rate || 0) >= 0.30 || (n.max_complexity || 0) >= 25 || (n.clone_count || 0) >= 3 || n.bus_factor === 1) return cssVar("--danger");
+    if ((n.hotspot_score || 0) >= 8 || (n.rework_rate || 0) >= 0.15 || (n.max_complexity || 0) >= 15 || (n.clone_count || 0) >= 1 || n.bus_factor === 2) return cssVar("--changed");
     return cssVar("--ok");
   }
   if (n.in_cycle) return cssVar("--danger");
@@ -281,6 +283,9 @@ function syncURLHash(){
   if (state.focusDir !== "all") parts.push("focus=" + encodeURIComponent(state.focusDir));
   if (state.focusHops !== 1) parts.push("hops=" + state.focusHops);
   if (state.flowID) parts.push("flow=" + encodeURIComponent(state.flowID));
+  if (state.hideFoundations) parts.push("nf=1");
+  if ((state.minWeight || 1) > 1) parts.push("mw=" + state.minWeight);
+  if (state.diffOnly) parts.push("do=1");
   const next = "#" + parts.join("&");
   try { if (window.location.hash !== next) history.replaceState(null, "", next); } catch {}
 }
@@ -297,6 +302,9 @@ function restoreFromHash(){
   state.focusHops = 1;
   state.flowID = "";
   state.flowStepIdx = -1;
+  state.hideFoundations = false;
+  state.minWeight = 1;
+  state.diffOnly = false;
   overviewCache = null;
   const raw = (window.location.hash || "").replace(/^#/, "");
   if (!raw) return;
@@ -315,6 +323,9 @@ function restoreFromHash(){
     if (k === "focus" && ["all","up","down"].includes(v)) state.focusDir = v;
     if (k === "hops") state.focusHops = Math.max(1, Math.min(3, parseInt(v, 10) || 1));
     if (k === "flow" && (IR.flows || []).some(f => f.id === v)) { state.flowID = v; state.flowStepIdx = 0; }
+    if (k === "nf") state.hideFoundations = (v === "1" || v === "true");
+    if (k === "mw") { const mw = parseInt(v, 10) || 1; state.minWeight = [1, 2, 5].includes(mw) ? mw : 1; }
+    if (k === "do") state.diffOnly = (v === "1" || v === "true") && !!IR.has_diff;
   });
 }
 
@@ -370,6 +381,11 @@ function updateControls(){
   hopSlider.value = String(state.focusHops);
   hopVal.textContent = state.focusHops + "h";
   document.getElementById("toggleTrans").textContent = "Transitive: " + (state.showTransitive ? "On" : "Off");
+  document.getElementById("toggleFoundations").classList.toggle("active", state.hideFoundations);
+  document.getElementById("minWeight").value = String(state.minWeight || 1);
+  const diffOnlyBtn = document.getElementById("toggleDiffOnly");
+  diffOnlyBtn.style.display = IR.has_diff ? "" : "none";
+  diffOnlyBtn.classList.toggle("active", state.diffOnly);
   flowSelect.value = state.flowID;
   treemapBar.style.display = (state.lens === "health" && !state.drillDomain) ? "flex" : "none";
   document.getElementById("hv-graph").classList.toggle("active", state.healthView === "graph");
@@ -424,7 +440,7 @@ function renderLegend(){
   const items = state.lens === "diff"
     ? [["--changed","Changed"],["--hop1","1-Hop Blast"],["--hop2","2-Hop Blast"],["--ok","+NEW Edge"],["--danger","-REMOVED Edge"]]
     : state.lens === "health"
-    ? [["--ok","Healthy (>=8.0)"],["--changed","Moderate (5.0-7.9)"],["--danger","Hotspot (<5.0 / >800 LOC)"],["--cochange","Hidden Co-Change"]]
+    ? [["--ok","Low Risk"],["--changed","Watch (CC>=15 / rw>=15% / Clones)"],["--danger","Hotspot (Churn\u00d7CC / rw>=30% / Bus=1)"],["--cochange","Hidden Co-Change"]]
     : [["--root","Composition Root"],["--found","Shared Foundation"],["--danger","Cycle (SCC)"],["--accent","Selected / Path / Flow"]];
   items.forEach(([v, lbl]) => {
     const sp = el("span");
@@ -432,6 +448,9 @@ function renderLegend(){
     sp.appendChild(d); sp.appendChild(document.createTextNode(lbl));
     legend.appendChild(sp);
   });
+  if (state.lens === "health" && !IR.has_git_metrics) {
+    legend.appendChild(el("span", "muted", "Git history not cached — run: loup map --refresh-metrics"));
+  }
   if (IR.symbol_edges_trimmed) {
     legend.appendChild(el("span", "muted", "Symbol edges trimmed for size budget"));
   }
@@ -586,7 +605,21 @@ document.getElementById("hv-graph").addEventListener("click", () => { state.heal
 document.getElementById("hv-treemap").addEventListener("click", () => { state.healthView = "treemap"; render(); fitView(); });
 document.getElementById("tmArea").addEventListener("change", ev => { state.tmArea = ev.target.value; render(); });
 document.getElementById("tmColor").addEventListener("change", ev => { state.tmColor = ev.target.value; render(); });
+function pruneHiddenSelection(){
+  const isHidden = id => {
+    const n = id ? nodeByID[id] : null;
+    if (!n) return false;
+    return (state.hideFoundations && n.role === "shared_foundation") || (state.diffOnly && IR.has_diff && !n.diff_status);
+  };
+  if (state.selectedID && isHidden(state.selectedID)) clearSelection();
+  if (state.pathTargetID && isHidden(state.pathTargetID)) { state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null; }
+  if (state.selectedEdge && (isHidden(state.selectedEdge.from) || isHidden(state.selectedEdge.to))) state.selectedEdge = null;
+  if (state.selectedCoChange && (isHidden(state.selectedCoChange.from) || isHidden(state.selectedCoChange.to))) state.selectedCoChange = null;
+}
 document.getElementById("toggleTrans").addEventListener("click", () => { state.showTransitive = !state.showTransitive; render(); });
+document.getElementById("toggleFoundations").addEventListener("click", () => { state.hideFoundations = !state.hideFoundations; pruneHiddenSelection(); render(); });
+document.getElementById("minWeight").addEventListener("change", ev => { state.minWeight = Math.max(1, parseInt(ev.target.value, 10) || 1); render(); });
+document.getElementById("toggleDiffOnly").addEventListener("click", () => { state.diffOnly = !state.diffOnly; pruneHiddenSelection(); render(); });
 document.getElementById("btnPalette").addEventListener("click", openPalette);
 document.getElementById("btnZoomIn").addEventListener("click", () => { const r = stage.getBoundingClientRect(); zoomAt(1.2, r.width / 2, r.height / 2); });
 document.getElementById("btnZoomOut").addEventListener("click", () => { const r = stage.getBoundingClientRect(); zoomAt(1 / 1.2, r.width / 2, r.height / 2); });

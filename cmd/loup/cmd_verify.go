@@ -237,13 +237,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
 	var hotspotByFile map[string]float64
 	if *reviewFlag {
-		hotspotByFile = analytics.LoadCachedHotspotScores(repo.CacheDir(), headSHA)
-		if hotspotByFile == nil {
-			if hs := analytics.ComputeHotspots(ctx, repo.TopLevel, files); hs != nil {
-				hotspotByFile = hs.HotspotScoreByFile
-				analytics.SaveCachedHotspotScores(repo.CacheDir(), headSHA, hotspotByFile)
-			}
-		}
+		hotspotByFile = loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 	}
 	ingestedFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
 	if ingErr != nil {
@@ -409,7 +403,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	}
 
 	if *reviewFlag {
-		if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, rep, nil, nil, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, 4000, *format); err != nil {
+		if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, rep, nil, nil, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, defaultReviewBudgetTokens, *format); err != nil {
 			fmt.Fprintf(os.Stderr, "loup check --review: %v\n", err)
 			return model.ExitRuntimeError
 		}
@@ -450,7 +444,7 @@ func cmdReview(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref")
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD")
-	budgetFlag := fs.Int("budget", 4000, "Max output token budget for text/markdown (0 = unlimited)")
+	budgetFlag := fs.Int("budget", defaultReviewBudgetTokens, "Max output token budget for text/markdown (0 = unlimited)")
 	format := fs.String("format", "text", "Output format: text | json | markdown")
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "format": true})
 	if err := fs.Parse(args); err != nil {
@@ -489,10 +483,14 @@ func cmdReview(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	effStage := verify.DetectStage(verify.Options{CI: *ciFlag, Config: trustedCfg})
+	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
+
+	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
 	kbCfg := cfg
-	kbCfg.Docs.KBDirs = trustedKBDirsFromRef(ctx, repo, diffBase, cfg.Docs.KBDirs)
+	kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
 	var kbNotes []model.KBNote
 	if headRef == "" {
 		kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
@@ -500,17 +498,23 @@ func cmdReview(ctx context.Context, args []string) int {
 		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
 	}
 	customRules, _ := rules.LoadDir(repo.TopLevel)
+	hotspotByFile := loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 
 	vRep, vErr := verify.Run(ctx, repo, parser, changes, verify.Options{
-		BaseRef:     diffBase,
-		HeadRef:     headRef,
-		CI:          *ciFlag,
-		CurrentSHA:  headSHA,
-		Config:      cfg,
-		CustomRules: customRules,
-		Graph:       g,
-		RepoFiles:   files,
-		KBNotes:     kbNotes,
+		BaseRef:             diffBase,
+		HeadRef:             headRef,
+		CI:                  *ciFlag,
+		AllKB:               allKB,
+		CurrentSHA:          headSHA,
+		Config:              trustedCfg,
+		CustomRules:         customRules,
+		Graph:               g,
+		RepoFiles:           files,
+		WorkingFiles:        workingFiles,
+		KBNotes:             kbNotes,
+		HotspotScoreByFile:  hotspotByFile,
+		TrustedPolicyLoaded: true,
+		TrustedParserLoaded: true,
 	})
 	if vErr != nil {
 		fmt.Fprintf(os.Stderr, "loup review: warning: verify: %v\n", vErr)
@@ -518,7 +522,7 @@ func cmdReview(ctx context.Context, args []string) int {
 	baseFacts := make(map[string]*astcore.FileFacts)
 	headFacts := make(map[string]*astcore.FileFacts)
 	if vRep != nil {
-		// Reuse already-parsed ASTPairs from verify.Run (avoids redundant double parse on non-excluded files!)
+		// Mirror `loup ci` strictly: use rep.ASTPairs so excluded paths never diverge SurfaceDelta / HumanReviewTier.
 		for _, pair := range vRep.ASTPairs {
 			if pair.Base != nil {
 				baseFacts[pair.Path] = pair.Base
@@ -528,24 +532,26 @@ func cmdReview(ctx context.Context, args []string) int {
 			}
 		}
 	}
-	// Backfill any supported changed files not present in vRep.ASTPairs (e.g. excluded paths or verify error)
+	// Backfill only when verify.Run failed (vRep == nil) so normal review matches loup ci 1:1.
 	var missingSpecs []string
 	var missingChanges []gitrepo.FileChange
-	for _, ch := range changes {
-		if _, ok := parser.Supports(ch.Path); !ok {
-			continue
-		}
-		needBase := ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && baseFacts[ch.Path] == nil
-		needHead := ch.Kind != gitrepo.ChangeDeleted && headFacts[ch.Path] == nil
-		if !needBase && !needHead {
-			continue
-		}
-		missingChanges = append(missingChanges, ch)
-		if needBase {
-			missingSpecs = append(missingSpecs, diffBase+":"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
-		}
-		if needHead && headRef != "" {
-			missingSpecs = append(missingSpecs, headRef+":"+filepath.ToSlash(ch.Path))
+	if vRep == nil {
+		for _, ch := range changes {
+			if _, ok := parser.Supports(ch.Path); !ok {
+				continue
+			}
+			needBase := ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && baseFacts[ch.Path] == nil
+			needHead := ch.Kind != gitrepo.ChangeDeleted && headFacts[ch.Path] == nil
+			if !needBase && !needHead {
+				continue
+			}
+			missingChanges = append(missingChanges, ch)
+			if needBase {
+				missingSpecs = append(missingSpecs, diffBase+":"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
+			}
+			if needHead && headRef != "" {
+				missingSpecs = append(missingSpecs, headRef+":"+filepath.ToSlash(ch.Path))
+			}
 		}
 	}
 	if len(missingChanges) > 0 {
@@ -596,7 +602,7 @@ func cmdReview(ctx context.Context, args []string) int {
 		}
 	}
 
-	if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, nil, *budgetFlag, *format); err != nil {
+	if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, *budgetFlag, *format); err != nil {
 		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -658,12 +664,6 @@ func buildAndPrintReviewPacket(
 			Format:       "mermaid",
 		})
 	}
-	reviewHotspots := hotspotByFile
-	if reviewHotspots == nil {
-		if hs := analytics.ComputeHotspots(ctx, repoRoot, files); hs != nil {
-			reviewHotspots = hs.HotspotScoreByFile
-		}
-	}
 	pkt := review.BuildWithOptions(changes, baseFacts, headFacts, findings, g, review.BuildOptions{
 		Codeowners:         gitrepo.LoadCodeowners(repoRoot),
 		KBNotes:            kbNotes,
@@ -675,7 +675,7 @@ func buildAndPrintReviewPacket(
 		NumStatByFile:      numStat,
 		BaseRawByPath:      baseRaw,
 		HeadRawByPath:      headRaw,
-		HotspotScoreByFile: reviewHotspots,
+		HotspotScoreByFile: hotspotByFile,
 		ProjectMemory:      filterMemoryForPaths(repoRoot, changedPaths),
 	})
 	switch format {

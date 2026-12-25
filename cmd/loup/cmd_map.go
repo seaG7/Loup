@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,15 +24,13 @@ import (
 
 func cmdView(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("view", flag.ContinueOnError)
-	format := fs.String("format", "auto", "Output format: auto | ascii | mermaid | d2")
+	format := fs.String("format", "auto", "Output format: auto | ascii | mermaid")
 	flowQuery := fs.String("flow", "", "Trace end-to-end execution flow for a route, file, symbol, or domain")
 	diffMode := fs.Bool("diff", false, "Render compact diff & blast-radius architecture map (optional range arg)")
 	baseFlag := fs.String("base", "", "Base git ref for --diff")
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree for --diff")
-	compactFlag := fs.Bool("compact", false, "Compact dense ASCII layout optimized for LLM tokens")
-	boxFlag := fs.Bool("box", false, "Render 2D Unicode box-and-arrow ASCII diagram")
+	_ = fs.Bool("compact", false, "Compact dense ASCII layout (default)")
 	mermaidELK := fs.Bool("mermaid-elk", false, "Opt-in Mermaid v11 ELK layout frontmatter for >=12-node graphs (default false)")
-	widthFlag := fs.Int("width", 0, "Terminal width for 2D ASCII wrap (default 92 or $COLUMNS)")
 	reachesFlag := fs.String("reaches", "", "Show reverse transitive dependency slice reaching <target>")
 	depsOfFlag := fs.String("deps-of", "", "Show forward transitive dependency slice from <source>")
 	pathFlag := fs.Bool("path", false, "Show shortest dependency path between two positional targets <from> <to>")
@@ -42,7 +39,6 @@ func cmdView(ctx context.Context, args []string) int {
 		"--format": true, "-format": true,
 		"--flow": true, "-flow": true,
 		"--base": true, "-base": true,
-		"--width": true, "-width": true,
 		"--reaches": true, "-reaches": true,
 		"--deps-of": true, "-deps-of": true,
 	}
@@ -67,7 +63,7 @@ func cmdView(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	posArgs = append(posArgs, fs.Args()...)
-	if err := validateFormat(*format, "auto", "ascii", "mermaid", "d2"); err != nil {
+	if err := validateFormat(*format, "auto", "ascii", "mermaid"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup view: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -146,34 +142,18 @@ func cmdView(ctx context.Context, args []string) int {
 	if len(posArgs) > 0 {
 		scope = posArgs[0]
 	}
-	isTTY := false
-	if fi, stErr := os.Stdout.Stat(); stErr == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
-		isTTY = true
-	}
-	useColor := isTTY && os.Getenv("NO_COLOR") == ""
-	useBox2D := (*boxFlag || (isTTY && (*format == "auto" || *format == "ascii"))) && !*compactFlag
-	termW := *widthFlag
-	if termW <= 0 {
-		if cols, pErr := strconv.Atoi(strings.TrimSpace(os.Getenv("COLUMNS"))); pErr == nil && cols >= 60 {
-			termW = cols
-		}
-	}
 	fmt.Print(view.Render(g, view.Options{
 		Scope:    scope,
 		Format:   fmtMode,
 		MaxNodes: cfg.View.MaxNodes,
 		MaxEdges: cfg.View.MaxEdges,
-		Compact:  *compactFlag,
-		Box2D:    useBox2D,
 		UseELK:   *mermaidELK,
-		Width:    termW,
-		Color:    useColor,
 	}))
 	return model.ExitOK
 }
 
 // cmdMap generates the self-contained, zero-CDN, file://-safe interactive Architecture Map (`map.html`)
-// and also routes CLI diagram/query flags (`--ascii`, `--mermaid`, `--d2`, `--reaches`, `--deps-of`, `--path`, `--flow`)
+// and also routes CLI diagram/query flags (`--ascii`, `--mermaid`, `--reaches`, `--deps-of`, `--path`, `--flow`)
 // directly to `cmdView` so `loup map` is the single unified architecture verb.
 func cmdMap(ctx context.Context, args []string) int {
 	if viewArgs, ok := routeMapToViewArgs(args); ok {
@@ -187,6 +167,7 @@ func cmdMap(ctx context.Context, args []string) int {
 	openFlag := fs.Bool("open", false, "Open generated map.html in default browser")
 	noAbsPaths := fs.Bool("no-abs-paths", false, "Omit local repo_root and IDE deep-links for shareable HTML")
 	ideFlag := fs.String("ide", "vscode", "IDE deep-link scheme: vscode | cursor | zed | idea")
+	refreshMetrics := fs.Bool("refresh-metrics", false, "Run git log to refresh 14d rework, churn hotspots, bus factor, and co-changes")
 	args = reorderFlags(args, map[string]bool{"out": true, "diff": true, "scope": true, "max-domains": true, "ide": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -352,18 +333,42 @@ func cmdMap(ctx context.Context, args []string) int {
 		}
 	}
 
-	// Best-effort 14d rework, hidden co-change, and Studio Health KPIs + proposals (aligned 104:50 key with loup stats!)
+	// Decoupled git-history analytics: by default read strictly from analytics-cache.json (<5ms, 0 git log spawns!).
+	// Pass --refresh-metrics to compute & cache 14d rework, churn hotspots, bus factor, and hidden co-changes.
 	headSHA, _ := repo.HeadSHA(ctx)
+	var surv *analytics.SurvivalReport
+	var ent *analytics.EntropyReport
+	var hotspots *analytics.HotspotReport
+	var knowledge *analytics.KnowledgeReport
+	var hasGitMetrics bool
+	if *refreshMetrics {
+		surv, _ = analytics.ComputeCodeSurvivalCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 104, 50, g)
+		ent, _ = analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
+		hotspots = analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
+		knowledge = analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
+		hasGitMetrics = surv != nil || hotspots != nil || knowledge != nil
+	} else {
+		snap := analytics.LoadAnalyticsSnapshot(repo.CacheDir(), headSHA)
+		surv = snap.Survival
+		hotspots = snap.Hotspots
+		knowledge = snap.Knowledge
+		hasGitMetrics = snap.HasGitMetrics
+		ent = analytics.ComputeStructuralEntropyFromCache(files, g, snap.Changesets, analytics.DefaultCoChangeOptions())
+		if !snap.HasGitMetrics {
+			fmt.Fprintln(os.Stderr, "loup map: structural map built (run 'loup map --refresh-metrics' to populate churn/rework/bus-factor history)")
+		}
+	}
+
 	reworkByDom := make(map[string]float64)
-	surv, _ := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 104, 50)
 	if surv != nil {
 		for _, m := range surv.Modules {
 			reworkByDom[m.Domain] = m.ReworkRate
 		}
 	}
-	ent, _ := analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
 	var coArcs []mapgen.CoChangeArc
+	var cloneCountByDom map[string]int
 	if ent != nil {
+		cloneCountByDom = ent.ClonedByDomain
 		for _, cc := range ent.HiddenCoChanges[:min(len(ent.HiddenCoChanges), 16)] {
 			da, db := g.FileDomain(cc.FileA), g.FileDomain(cc.FileB)
 			if da != db {
@@ -384,8 +389,6 @@ func cmdMap(ctx context.Context, args []string) int {
 	for _, r := range activeRules {
 		customIDs = append(customIDs, r.ID)
 	}
-	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
-	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
 	runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
 	trace := analytics.LoadHookTrace(sharedRunsDir(repo), time.Time{})
 	gain := analytics.BuildGainSummaryWithTrace(events, trace, 0)
@@ -411,27 +414,41 @@ func cmdMap(ctx context.Context, args []string) int {
 	if knowledge != nil {
 		busByDom = knowledge.BusFactorByDomain
 	}
+	var churnByFile map[string]int
+	if hotspots != nil {
+		if len(hotspots.Churn90dByFile) > 0 {
+			churnByFile = hotspots.Churn90dByFile
+		} else {
+			churnByFile = make(map[string]int, len(hotspots.TopHotspots))
+			for _, fh := range hotspots.TopHotspots {
+				churnByFile[fh.Path] = fh.Churn90d
+			}
+		}
+	}
 	ir := mapgen.BuildIR(mapgen.Input{
-		RepoName:       filepath.Base(repo.TopLevel),
-		RepoRoot:       repo.TopLevel,
-		NoAbsPaths:     *noAbsPaths,
-		IDE:            *ideFlag,
-		Scope:          *scopeFlag,
-		MaxDomains:     *maxDomains,
-		Graph:          headGraph,
-		BaseGraph:      baseGraph,
-		Files:          headFiles,
-		Notes:          notes,
-		Rules:          activeRules,
-		Config:         cfg,
-		Codeowners:     co,
-		ChangedFiles:   changedFiles,
-		ImpactedTests:  impactedTests,
-		SigDeltas:      sigDeltas,
-		ReworkByDomain: reworkByDom,
-		BusFactorByDom: busByDom,
-		HiddenCoChange: coArcs,
-		Health:         studioHealth,
+		RepoName:        filepath.Base(repo.TopLevel),
+		RepoRoot:        repo.TopLevel,
+		NoAbsPaths:      *noAbsPaths,
+		IDE:             *ideFlag,
+		Scope:           *scopeFlag,
+		MaxDomains:      *maxDomains,
+		Graph:           headGraph,
+		BaseGraph:       baseGraph,
+		Files:           headFiles,
+		Notes:           notes,
+		Rules:           activeRules,
+		Config:          cfg,
+		Codeowners:      co,
+		ChangedFiles:    changedFiles,
+		ImpactedTests:   impactedTests,
+		SigDeltas:       sigDeltas,
+		ReworkByDomain:  reworkByDom,
+		BusFactorByDom:  busByDom,
+		ChurnByFile:     churnByFile,
+		CloneCountByDom: cloneCountByDom,
+		HasGitMetrics:   hasGitMetrics,
+		HiddenCoChange:  coArcs,
+		Health:          studioHealth,
 	})
 
 	outPath := strings.TrimSpace(*outFlag)
@@ -583,22 +600,40 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 	if fullRep != nil && fullRep.Knowledge != nil {
 		busByDom = fullRep.Knowledge.BusFactorByDomain
 	}
+	var churnByFile map[string]int
+	if fullRep != nil && fullRep.Hotspots != nil {
+		if len(fullRep.Hotspots.Churn90dByFile) > 0 {
+			churnByFile = fullRep.Hotspots.Churn90dByFile
+		} else {
+			churnByFile = make(map[string]int, len(fullRep.Hotspots.TopHotspots))
+			for _, fh := range fullRep.Hotspots.TopHotspots {
+				churnByFile[fh.Path] = fh.Churn90d
+			}
+		}
+	}
+	var cloneCountByDom map[string]int
+	if fullRep != nil && fullRep.Entropy != nil {
+		cloneCountByDom = fullRep.Entropy.ClonedByDomain
+	}
 	events, _ := loadRepoRunEvents(repo)
 	ir := mapgen.BuildIR(mapgen.Input{
-		RepoName:       filepath.Base(repo.TopLevel),
-		RepoRoot:       repo.TopLevel,
-		IDE:            "vscode",
-		MaxDomains:     40,
-		Graph:          g,
-		Files:          files,
-		Notes:          notes,
-		Rules:          activeRules,
-		Config:         cfg,
-		Codeowners:     co,
-		ReworkByDomain: reworkByDom,
-		BusFactorByDom: busByDom,
-		HiddenCoChange: coArcs,
-		Health:         buildStudioHealth(fullRep, events),
+		RepoName:        filepath.Base(repo.TopLevel),
+		RepoRoot:        repo.TopLevel,
+		IDE:             "vscode",
+		MaxDomains:      40,
+		Graph:           g,
+		Files:           files,
+		Notes:           notes,
+		Rules:           activeRules,
+		Config:          cfg,
+		Codeowners:      co,
+		ReworkByDomain:  reworkByDom,
+		BusFactorByDom:  busByDom,
+		ChurnByFile:     churnByFile,
+		CloneCountByDom: cloneCountByDom,
+		HasGitMetrics:   true,
+		HiddenCoChange:  coArcs,
+		Health:          buildStudioHealth(fullRep, events),
 	})
 	outPath := filepath.Join(repo.CacheDir(), "map.html")
 	if err := mapgen.WriteFile(outPath, ir); err != nil {
@@ -675,9 +710,6 @@ func routeMapToViewArgs(args []string) ([]string, bool) {
 		case "--mermaid":
 			isView = true
 			out = append(out, "--format", "mermaid")
-		case "--d2":
-			isView = true
-			out = append(out, "--format", "d2")
 		case "--reaches", "--deps-of", "--path", "--flow":
 			isView = true
 			out = append(out, a)

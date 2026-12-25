@@ -3,225 +3,13 @@ package view
 import (
 	"cmp"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/graph"
-	"github.com/seaG7/Loup/internal/layout"
-	"github.com/seaG7/Loup/internal/model"
 )
 
-// renderBox2DASCII renders a 2D Unicode box-and-arrow architecture diagram (`╭─╮│╰─╯`, `▼`, `──▶`)
-// respecting `opts.Width` (default 92 cols) and `NO_COLOR`-aware subtle ANSI highlights.
-func renderBox2DASCII(g *graph.Graph, res layout.Result, edges []layout.LayoutEdge, opts Options) string {
-	width := cmp.Or(opts.Width, 92)
-	if width < 60 {
-		width = 60
-	}
-	useANSI := opts.Color && os.Getenv("NO_COLOR") == ""
-
-	cyan := func(s string) string {
-		if !useANSI {
-			return s
-		}
-		return "\x1b[36m" + s + "\x1b[0m"
-	}
-	dim := func(s string) string {
-		if !useANSI {
-			return s
-		}
-		return "\x1b[2m" + s + "\x1b[0m"
-	}
-	red := func(s string) string {
-		if !useANSI {
-			return s
-		}
-		return "\x1b[31m" + s + "\x1b[0m"
-	}
-	bold := func(s string) string {
-		if !useANSI {
-			return s
-		}
-		return "\x1b[1m" + s + "\x1b[0m"
-	}
-
-	var b strings.Builder
-	title := "=== LOUP ARCHITECTURE MAP ==="
-	if opts.Scope != "" {
-		title = fmt.Sprintf("=== LOUP ARCHITECTURE MAP (%s) ===", strings.Trim(opts.Scope, "/"))
-	}
-	b.WriteString(bold(title) + "\n")
-
-	renderBoxRow := func(label string, nodes []layout.LayoutNode, accent func(string) string) {
-		if len(nodes) == 0 {
-			return
-		}
-		b.WriteString(dim("  "+label) + "\n")
-		// Pack boxes onto lines fitting within `width`
-		const pad = 2
-		var row []layout.LayoutNode
-		curW := pad
-		flush := func() {
-			if len(row) == 0 {
-				return
-			}
-			var top, mid, bot strings.Builder
-			top.WriteString("  ")
-			mid.WriteString("  ")
-			bot.WriteString("  ")
-			for i, n := range row {
-				lbl := sanitizeBoxLabel(n.Label)
-				if utf8.RuneCountInString(lbl) > 22 {
-					rs := []rune(lbl)
-					lbl = string(rs[:19]) + "..."
-				}
-				innerW := utf8.RuneCountInString(lbl) + 2
-				if i > 0 {
-					top.WriteString("  ")
-					mid.WriteString("  ")
-					bot.WriteString("  ")
-				}
-				boxTop := "╭" + strings.Repeat("─", innerW) + "╮"
-				boxMid := "│ " + lbl + " │"
-				boxBot := "╰" + strings.Repeat("─", innerW) + "╯"
-				if n.InCycle {
-					top.WriteString(red(boxTop))
-					mid.WriteString(red(boxMid))
-					bot.WriteString(red(boxBot))
-				} else if accent != nil {
-					top.WriteString(accent(boxTop))
-					mid.WriteString(accent(boxMid))
-					bot.WriteString(accent(boxBot))
-				} else {
-					top.WriteString(boxTop)
-					mid.WriteString(boxMid)
-					bot.WriteString(boxBot)
-				}
-			}
-			b.WriteString(top.String() + "\n" + mid.String() + "\n" + bot.String() + "\n")
-			row = nil
-			curW = pad
-		}
-		for _, n := range nodes {
-			w := min(22, utf8.RuneCountInString(n.Label)) + 6
-			if len(row) > 0 && curW+w > width {
-				flush()
-			}
-			row = append(row, n)
-			curW += w
-		}
-		flush()
-	}
-
-	edgeSet := make(map[[2]string]bool, len(edges))
-	for _, e := range edges {
-		edgeSet[[2]string{e.From, e.To}] = true
-	}
-	hasEdgeBetween := func(src, dst []layout.LayoutNode) bool {
-		for _, a := range src {
-			for _, b := range dst {
-				if edgeSet[[2]string{a.ID, b.ID}] {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	maxLayer := 0
-	for _, n := range res.Nodes {
-		if n.Layer > maxLayer {
-			maxLayer = n.Layer
-		}
-	}
-	byLayer := make([][]layout.LayoutNode, maxLayer+1)
-	for _, n := range res.Nodes {
-		byLayer[n.Layer] = append(byLayer[n.Layer], n)
-	}
-
-	if len(res.CompositionRoots) > 0 {
-		renderBoxRow("Composition Roots", res.CompositionRoots, cyan)
-		if len(byLayer) > 0 && hasEdgeBetween(res.CompositionRoots, res.Nodes) {
-			b.WriteString(dim("         │\n         ▼\n"))
-		}
-	}
-	for li, row := range byLayer {
-		if len(row) == 0 {
-			continue
-		}
-		renderBoxRow(fmt.Sprintf("Layer %d", li+1), row, nil)
-		if li < maxLayer && hasEdgeBetween(row, byLayer[li+1]) {
-			b.WriteString(dim("         │\n         ▼\n"))
-		}
-	}
-
-	if len(res.SharedFoundations) > 0 {
-		if hasEdgeBetween(res.Nodes, res.SharedFoundations) || hasEdgeBetween(res.CompositionRoots, res.SharedFoundations) {
-			b.WriteString(dim("         │\n         ▼\n"))
-		}
-		renderBoxRow("Shared Foundations (fan-in >= 55%)", res.SharedFoundations, cyan)
-	}
-
-	// Compact edge ledger beneath the 2D boxes
-	if len(edges) > 0 {
-		b.WriteString("\n" + bold("  Dependencies") + "\n")
-		outMap := make(map[string][]string)
-		for _, e := range edges {
-			tag := e.To
-			if e.IsCycle {
-				tag = e.To + " [CYCLE]"
-			}
-			outMap[e.From] = append(outMap[e.From], tag)
-		}
-		keys := make([]string, 0, len(outMap))
-		for k := range outMap {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys[:min(16, len(keys))] {
-			fmt.Fprintf(&b, "  • %s ──▶ %s\n", k, strings.Join(outMap[k], ", "))
-		}
-	}
-
-	if len(res.Cycles) > 0 {
-		var cyc []string
-		for _, c := range res.Cycles {
-			cyc = append(cyc, strings.Join(c, " <-> "))
-		}
-		b.WriteString(red(fmt.Sprintf("\n  [CYCLES] %s\n", strings.Join(cyc, "; "))))
-	}
-	if opts.Scope != "" && g != nil {
-		appendScopeDrillDown(&b, g, opts.Scope)
-	}
-	return b.String()
-}
-
-func appendScopeDrillDown(b *strings.Builder, g *graph.Graph, scope string) {
-	norm := strings.Trim(strings.ReplaceAll(scope, `\`, "/"), "/")
-	var files []string
-	for _, n := range g.Nodes {
-		if n.Kind == model.NodeFile && (n.Domain == norm || strings.HasPrefix(n.File, norm+"/")) {
-			files = append(files, n.File)
-		}
-	}
-	if len(files) == 0 {
-		return
-	}
-	slices.Sort(files)
-	fmt.Fprintf(b, "\n  [Files in %s] (%d)\n", norm, len(files))
-	for _, f := range files[:min(12, len(files))] {
-		deps := g.DirectDependencies(f)
-		if len(deps) > 0 {
-			fmt.Fprintf(b, "    • %s ──▶ %s\n", f, strings.Join(deps[:min(4, len(deps))], ", "))
-		} else {
-			fmt.Fprintf(b, "    • %s\n", f)
-		}
-	}
-}
-
-// RenderReaches answers "what transitively depends on <target>?" (upstream impact query for `loup view --reaches`).
+// RenderReaches answers "what transitively depends on <target>?" (upstream impact query for `loup map --reaches`).
 func RenderReaches(g *graph.Graph, target, format string) string {
 	if g == nil || strings.TrimSpace(target) == "" {
 		return "(no target specified)\n"
@@ -236,23 +24,21 @@ func RenderReaches(g *graph.Graph, target, format string) string {
 		slices.Sort(inAdj[k])
 	}
 
-	// Match exact domain or prefix
 	var seeds []string
 	for _, d := range domains {
-		if d == t || strings.HasPrefix(d, t+"/") || strings.HasSuffix(d, "/"+t) {
+		if d == t || strings.HasPrefix(d, t+"/") || strings.HasPrefix(d, t+".") || strings.HasSuffix(d, "/"+t) {
 			seeds = append(seeds, d)
 		}
 	}
 	if len(seeds) == 0 {
-		// Try file-level BlastRadius
 		if _, ok := g.FileNodeID(t); ok {
 			br := g.SymbolBlastRadius([]string{t}, 3)
 			if format == "mermaid" {
-				var edges [][2]string
+				var mEdges [][2]string
 				for _, f := range br {
-					edges = append(edges, [2]string{f, t})
+					mEdges = append(mEdges, [2]string{f, t})
 				}
-				return renderMermaidEdgeList(edges, []string{t})
+				return renderMermaidEdgeList(mEdges, []string{t})
 			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "=== REACHES %s (%d file(s)) ===\n", t, len(br))
@@ -261,10 +47,10 @@ func RenderReaches(g *graph.Graph, target, format string) string {
 			}
 			return b.String()
 		}
-		return fmt.Sprintf("loup view --reaches: no domain or file matched %q\n", target)
+		return fmt.Sprintf("loup map --reaches: no domain or file matched %q\n", target)
 	}
 
-	visited := make(map[string]int) // domain -> hop distance
+	visited := make(map[string]int)
 	type item struct {
 		d   string
 		hop int
@@ -306,7 +92,7 @@ func RenderReaches(g *graph.Graph, target, format string) string {
 	return b.String()
 }
 
-// RenderDepsOf answers "what does <source> transitively depend on?" (`loup view --deps-of`).
+// RenderDepsOf answers "what does <source> transitively depend on?" (`loup map --deps-of`).
 func RenderDepsOf(g *graph.Graph, source, format string) string {
 	if g == nil || strings.TrimSpace(source) == "" {
 		return "(no source specified)\n"
@@ -322,7 +108,7 @@ func RenderDepsOf(g *graph.Graph, source, format string) string {
 	}
 	var seeds []string
 	for _, d := range domains {
-		if d == s || strings.HasPrefix(d, s+"/") || strings.HasSuffix(d, "/"+s) {
+		if d == s || strings.HasPrefix(d, s+"/") || strings.HasPrefix(d, s+".") || strings.HasSuffix(d, "/"+s) {
 			seeds = append(seeds, d)
 		}
 	}
@@ -342,7 +128,7 @@ func RenderDepsOf(g *graph.Graph, source, format string) string {
 			}
 			return b.String()
 		}
-		return fmt.Sprintf("loup view --deps-of: no domain or file matched %q\n", source)
+		return fmt.Sprintf("loup map --deps-of: no domain or file matched %q\n", source)
 	}
 	visited := make(map[string]int)
 	type item struct {
@@ -386,7 +172,7 @@ func RenderDepsOf(g *graph.Graph, source, format string) string {
 	return b.String()
 }
 
-// RenderShortestPath computes and prints the shortest dependency path `from -> ... -> to` (`loup view --path`).
+// RenderShortestPath computes and prints the shortest dependency path `from -> ... -> to` (`loup map --path`).
 func RenderShortestPath(g *graph.Graph, from, to, format string) string {
 	if g == nil || strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
 		return "(both source and target are required for --path)\n"
@@ -394,7 +180,6 @@ func RenderShortestPath(g *graph.Graph, from, to, format string) string {
 	fNorm := strings.Trim(strings.ReplaceAll(strings.TrimSpace(from), `\`, "/"), "/")
 	tNorm := strings.Trim(strings.ReplaceAll(strings.TrimSpace(to), `\`, "/"), "/")
 
-	// Try exact file-level path first if both are indexed files
 	if _, ok1 := g.FileNodeID(fNorm); ok1 {
 		if _, ok2 := g.FileNodeID(tNorm); ok2 {
 			if fNorm == tNorm {
@@ -407,14 +192,13 @@ func RenderShortestPath(g *graph.Graph, from, to, format string) string {
 		}
 	}
 
-	// Domain-level shortest BFS path (strict membership verification!)
 	domains, edges := g.DomainEdges()
 	domSet := make(map[string]bool, len(domains))
 	for _, d := range domains {
 		domSet[d] = true
 	}
 	if !domSet[fNorm] || !domSet[tNorm] {
-		return fmt.Sprintf("loup view --path: unknown domain or file (from=%q, to=%q)\n", from, to)
+		return fmt.Sprintf("loup map --path: unknown domain or file (from=%q, to=%q)\n", from, to)
 	}
 	if fNorm == tNorm {
 		return formatChain([]string{fNorm}, format)
@@ -505,17 +289,4 @@ func renderMermaidEdgeList(edges [][2]string, fallbackNodes []string) string {
 	}
 	b.WriteString("```\n")
 	return b.String()
-}
-
-func sanitizeBoxLabel(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return strings.TrimSpace(b.String())
 }

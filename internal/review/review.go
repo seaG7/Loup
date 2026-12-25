@@ -282,22 +282,27 @@ func computeHumanReviewTriage(pkt *Packet) (string, []string) {
 	if len(pkt.Blockers) > 0 {
 		recReasons = append(recReasons, fmt.Sprintf("%d verification blocker(s)", len(pkt.Blockers)))
 	}
-	if pkt.Risk.Tier == "critical" {
-		recReasons = append(recReasons, fmt.Sprintf("critical risk (%d/100)", pkt.Risk.Score))
-	}
-	if pkt.DeliveryRisk >= 8 {
-		recReasons = append(recReasons, fmt.Sprintf("high delivery risk (%d/10)", pkt.DeliveryRisk))
-	}
-	if breakingSurface > 0 && len(pkt.UntouchedCallers) >= 3 && pkt.Risk.Score >= 60 {
-		recReasons = append(recReasons, fmt.Sprintf("breaking contract delta with %d untouched caller(s)", len(pkt.UntouchedCallers)))
+	if breakingSurface > 0 {
+		if pkt.Risk.Tier == "critical" {
+			recReasons = append(recReasons, fmt.Sprintf("critical risk (%d/100) with breaking surface", pkt.Risk.Score))
+		}
+		if pkt.DeliveryRisk >= 8 {
+			recReasons = append(recReasons, fmt.Sprintf("high delivery risk (%d/10) with breaking surface", pkt.DeliveryRisk))
+		}
+		if len(pkt.UntouchedCallers) >= 3 && pkt.Risk.Score >= 60 {
+			recReasons = append(recReasons, fmt.Sprintf("breaking contract delta with %d untouched caller(s)", len(pkt.UntouchedCallers)))
+		}
 	}
 	if len(recReasons) > 0 {
 		return "recommended", recReasons
 	}
 
 	var scanReasons []string
-	if pkt.Risk.Tier == "high" {
-		scanReasons = append(scanReasons, fmt.Sprintf("high risk (%d/100)", pkt.Risk.Score))
+	if pkt.Risk.Tier == "critical" || pkt.Risk.Tier == "high" {
+		scanReasons = append(scanReasons, fmt.Sprintf("%s risk (%d/100)", pkt.Risk.Tier, pkt.Risk.Score))
+	}
+	if pkt.DeliveryRisk >= 8 {
+		scanReasons = append(scanReasons, fmt.Sprintf("delivery risk (%d/10)", pkt.DeliveryRisk))
 	}
 	if breakingSurface > 0 {
 		scanReasons = append(scanReasons, fmt.Sprintf("%d contract/schema change(s)", breakingSurface))

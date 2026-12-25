@@ -64,7 +64,7 @@ func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[stri
 	if scope != "" {
 		sc := strings.Trim(strings.TrimSpace(scope), "/")
 		for d := range domCent {
-			if d == sc || strings.HasPrefix(d, sc+"/") {
+			if d == sc || strings.HasPrefix(d, sc+"/") || strings.HasPrefix(d, sc+".") {
 				allowed[d] = true
 			}
 		}
@@ -331,7 +331,6 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			sl[i].Files = nil
 			sl[i].KBNotes = nil
 			sl[i].SigDeltas = nil
-			sl[i].ToxicFiles = nil
 			sl[i].Rules = nil
 			sl[i].Summary = ""
 		}
@@ -581,37 +580,4 @@ func buildFlowsForMap(g *graph.Graph, res layout.Result, limit int) []FlowTrace 
 		}
 	}
 	return out
-}
-
-func filterScopeDomains(domains []string, edges map[[2]string]int, scope string) ([]string, map[[2]string]int) {
-	scope = strings.Trim(strings.TrimSpace(scope), "/")
-	inScope := make(map[string]bool)
-	keep := make(map[string]bool)
-	for _, d := range domains {
-		if d == scope || strings.HasPrefix(d, scope+"/") {
-			inScope[d] = true
-			keep[d] = true
-		}
-	}
-	for pair := range edges {
-		if inScope[pair[0]] {
-			keep[pair[1]] = true
-		}
-		if inScope[pair[1]] {
-			keep[pair[0]] = true
-		}
-	}
-	var outD []string
-	for _, d := range domains {
-		if keep[d] {
-			outD = append(outD, d)
-		}
-	}
-	outE := make(map[[2]string]int)
-	for pair, w := range edges {
-		if keep[pair[0]] && keep[pair[1]] {
-			outE[pair] = w
-		}
-	}
-	return outD, outE
 }

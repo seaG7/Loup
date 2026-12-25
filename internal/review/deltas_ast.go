@@ -109,8 +109,8 @@ func buildSymbolWalkthrough(relPath string, bf, hf *astcore.FileFacts, g *graph.
 	return entries
 }
 
-// computeASTBehavioralDeltas supplements line-level risk-param deltas with 6 AST-anchored behavioral deltas:
-// guard_removed, concurrency_delta, side_effect_added, risk_param_ast, error_handling_ast, dependency_delta.
+// computeASTBehavioralDeltas supplements line-level risk-param deltas with high-signal CST behavioral deltas:
+// guard_removed, concurrency_delta, side_effect_added (noisy import-count & FileHealth deltas removed in Wave 5).
 func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFacts map[string]*astcore.FileFacts, baseRaw, headRaw map[string][]byte) []BehavioralDeltaItem {
 	var out []BehavioralDeltaItem
 	seen := make(map[string]bool)
@@ -134,8 +134,6 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 		if astcore.IsTestFile(norm) || astcore.IsTestHelperFile(norm) || isReviewDocPath(norm) {
 			continue
 		}
-		bf := baseFacts[ch.Path]
-		hf := headFacts[ch.Path]
 		bStr := string(baseRaw[ch.Path])
 		if bStr == "" {
 			bStr = string(baseRaw[norm])
@@ -145,36 +143,11 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 			hStr = string(headRaw[norm])
 		}
 
-		// 1. dependency_delta: new external/internal imports added
-		if bf != nil && hf != nil {
-			baseImp := make(map[string]bool, len(bf.Imports))
-			for _, imp := range bf.Imports {
-				baseImp[imp.Target] = true
-			}
-			var addedImps []string
-			for _, imp := range hf.Imports {
-				if !baseImp[imp.Target] {
-					addedImps = append(addedImps, imp.Target)
-				}
-			}
-			if len(addedImps) >= 2 {
-				slices.Sort(addedImps)
-				add(norm, 1, "dependency_delta", fmt.Sprintf("Added %d new import(s): %s", len(addedImps), strings.Join(addedImps[:min(4, len(addedImps))], ", ")))
-			}
-
-			// 2. error_handling_ast / complexity delta from FileHealth
-			bHealth := astcore.ComputeFileHealth(bf)
-			hHealth := astcore.ComputeFileHealth(hf)
-			if bHealth.Score-hHealth.Score >= 1.2 {
-				add(norm, 1, "error_handling_ast", fmt.Sprintf("Structural FileHealth dropped %.1f -> %.1f (%s)", bHealth.Score, hHealth.Score, strings.Join(hHealth.Findings, ", ")))
-			}
-		}
-
 		if hStr == "" {
 			continue
 		}
 
-		// 3-5. CST-based behavioral counts (skips comments and string literals -> 0% comment/string FP!)
+		// CST-based behavioral counts (skips comments and string literals -> 0% comment/string FP!)
 		bC := countBehavioralCST(norm, []byte(bStr))
 		hC := countBehavioralCST(norm, []byte(hStr))
 
@@ -338,8 +311,14 @@ func computeDeliveryRiskScore(pkt *Packet, changes []gitrepo.FileChange, hotspot
 	if len(pkt.Blockers) > 0 {
 		score += min(3, len(pkt.Blockers))
 	}
-	if len(pkt.SurfaceDelta) > 0 {
-		score += min(2, len(pkt.SurfaceDelta))
+	nonAdditiveSurface := 0
+	for _, sd := range pkt.SurfaceDelta {
+		if sd.Action != "added" || sd.Kind == "schema" {
+			nonAdditiveSurface++
+		}
+	}
+	if nonAdditiveSurface > 0 {
+		score += min(2, nonAdditiveSurface)
 	}
 	if len(pkt.BehavioralDeltas) > 0 {
 		score++

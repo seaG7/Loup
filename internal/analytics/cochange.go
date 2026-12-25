@@ -31,6 +31,7 @@ type EntropyReport struct {
 	TotalFunctions   int            `json:"total_functions"`
 	ClonedFunctions  int            `json:"cloned_functions"`
 	ASTCloneRatio    float64        `json:"ast_clone_ratio"` // Type-2/3 MinHash >= 0.80
+	ClonedByDomain   map[string]int `json:"cloned_by_domain,omitzero"`
 	TopClonePairs    []string       `json:"top_clone_pairs,omitzero"`
 	ToxicFiles       []string       `json:"toxic_files,omitzero"`
 	HighFanInModules []string       `json:"high_fan_in_modules,omitzero"`
@@ -118,7 +119,14 @@ func computeASTEntropyOnly(files []*astcore.FileFacts, g *graph.Graph) *EntropyR
 		}
 	}
 	rep.TotalFunctions = len(funcs)
-	rep.ClonedFunctions, rep.TopClonePairs = countClonedFunctionsLSH(funcs)
+	var clonedByFile map[string]int
+	rep.ClonedFunctions, rep.TopClonePairs, clonedByFile = countClonedFunctionsLSHDetailed(funcs)
+	if len(clonedByFile) > 0 {
+		rep.ClonedByDomain = make(map[string]int)
+		for fp, cnt := range clonedByFile {
+			rep.ClonedByDomain[g.FileDomain(fp)] += cnt
+		}
+	}
 	if rep.TotalFunctions > 0 {
 		rep.ASTCloneRatio = float64(rep.ClonedFunctions) / float64(rep.TotalFunctions)
 	}
@@ -176,8 +184,13 @@ func cloneLOCRatioOK(locA, locB int) bool {
 }
 
 func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
+	cnt, pairs, _ := countClonedFunctionsLSHDetailed(funcs)
+	return cnt, pairs
+}
+
+func countClonedFunctionsLSHDetailed(funcs []lshFuncEntry) (int, []string, map[string]int) {
 	if len(funcs) < 2 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	// Group identical 64-lane signatures first so exact duplicates resolve in O(M log M).
 	type sigGroup struct {
@@ -317,12 +330,17 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 	}
 
 	count := 0
-	for _, c := range cloned {
+	var byFile map[string]int
+	for i, c := range cloned {
 		if c {
 			count++
+			if byFile == nil {
+				byFile = make(map[string]int)
+			}
+			byFile[funcs[i].file]++
 		}
 	}
-	return count, topPairs
+	return count, topPairs, byFile
 }
 
 // Changeset is one first-parent commit's author + touched file list.

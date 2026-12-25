@@ -15,11 +15,7 @@ import (
 // Options controls architecture diagram rendering.
 type Options struct {
 	Scope    string // optional domain prefix zoom (with file-level drill-down in ASCII!)
-	Format   string // ascii | mermaid | d2
-	Compact  bool   // true => dense <=80-col stratified ASCII (ideal for LLM chat/docs); false => 2D Unicode boxes when TTY/requested
-	Width    int    // optional terminal width for 2D ASCII wrapping (default 92)
-	Color    bool   // optional NO_COLOR-aware ANSI highlight for 2D ASCII
-	Box2D    bool   // true => render 2D Unicode box-and-arrow diagram
+	Format   string // ascii | mermaid
 	UseELK   bool   // opt-in Mermaid v11 ELK layout frontmatter (default false for GitHub/Obsidian portability)
 	MaxNodes int
 	MaxEdges int
@@ -33,7 +29,7 @@ func Render(g *graph.Graph, opts Options) string {
 
 	domains, edges := g.DomainEdges()
 	if opts.Scope != "" {
-		domains, edges = filterScope(domains, edges, opts.Scope)
+		domains, edges = graph.FilterScopeDomains(domains, edges, opts.Scope)
 	}
 	if len(domains) == 0 {
 		return "(no modules indexed)\n"
@@ -88,12 +84,7 @@ func Render(g *graph.Graph, opts Options) string {
 	switch opts.Format {
 	case "mermaid":
 		return renderMermaid(res, primaryEdges, opts.UseELK)
-	case "d2":
-		return renderD2(res, primaryEdges)
 	default:
-		if opts.Box2D && !opts.Compact {
-			return renderBox2DASCII(g, res, primaryEdges, opts)
-		}
 		return renderStratifiedASCII(g, res, primaryEdges, opts.Scope)
 	}
 }
@@ -237,7 +228,7 @@ func renderMermaid(res layout.Result, edges []layout.LayoutEdge, useELK bool) st
 		for i, n := range res.SharedFoundations {
 			names[i] = n.ID
 		}
-		fmt.Fprintf(&b, "_Shared foundation (fan-in >= 55%%): `%s`_\n", strings.Join(names, "`, `"))
+		fmt.Fprintf(&b, "_Shared foundation (fan-in >= 45%%): `%s`_\n", strings.Join(names, "`, `"))
 	}
 	if len(res.Cycles) > 0 {
 		var cycStrs []string
@@ -378,7 +369,7 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 		normScope := strings.Trim(strings.TrimSpace(scope), "/")
 		var domainFiles []string
 		for _, n := range g.Nodes {
-			if n.Kind == model.NodeFile && !astcore.IsTestFile(n.File) && (n.Domain == normScope || strings.HasPrefix(n.File, normScope+"/")) {
+			if n.Kind == model.NodeFile && !astcore.IsTestFile(n.File) && (n.Domain == normScope || strings.HasPrefix(n.Domain, normScope+"/") || strings.HasPrefix(n.Domain, normScope+".") || strings.HasPrefix(n.File, normScope+"/")) {
 				domainFiles = append(domainFiles, n.File)
 			}
 		}
@@ -406,40 +397,6 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 		b.WriteString("... (narrow with `loup view <scope>` or open `loup map`)\n")
 	}
 	return b.String()
-}
-
-func filterScope(domains []string, edges map[[2]string]int, scope string) ([]string, map[[2]string]int) {
-	scope = strings.Trim(strings.TrimSpace(scope), "/")
-	inScope := make(map[string]bool)
-	keep := make(map[string]bool)
-	for _, d := range domains {
-		if d == scope || strings.HasPrefix(d, scope+"/") {
-			inScope[d] = true
-			keep[d] = true
-		}
-	}
-	// Include ONLY direct 1-hop neighbors of inScope (never cascade through already-added neighbors!).
-	for pair := range edges {
-		if inScope[pair[0]] {
-			keep[pair[1]] = true
-		}
-		if inScope[pair[1]] {
-			keep[pair[0]] = true
-		}
-	}
-	var outD []string
-	for _, d := range domains {
-		if keep[d] {
-			outD = append(outD, d)
-		}
-	}
-	outE := make(map[[2]string]int)
-	for pair, w := range edges {
-		if keep[pair[0]] && keep[pair[1]] {
-			outE[pair] = w
-		}
-	}
-	return outD, outE
 }
 
 func sanitizeMermaidLabel(s string) string {

@@ -46,14 +46,21 @@ type HotspotReport struct {
 	Domains            []DomainHealthSummary `json:"domains,omitempty"`
 	TopHotspots        []FileHotspot         `json:"top_hotspots,omitempty"`
 	HotspotScoreByFile map[string]float64    `json:"hotspot_score_by_file,omitempty"`
+	Churn90dByFile     map[string]int        `json:"churn_90d_by_file,omitempty"`
 }
 
 // ComputeHotspots combines Layer-2 `astcore.ComputeFileHealth` with rename-aware 90-day exponential-decay churn.
 func ComputeHotspots(ctx context.Context, repoRoot string, files []*astcore.FileFacts) *HotspotReport {
+	return ComputeHotspotsWithGraph(ctx, repoRoot, files, nil)
+}
+
+// ComputeHotspotsWithGraph uses `g.FileDomain` (preserving Unity `.asmdef` & monorepo domains) when `g != nil`.
+func ComputeHotspotsWithGraph(ctx context.Context, repoRoot string, files []*astcore.FileFacts, g *graph.Graph) *HotspotReport {
 	rep := &HotspotReport{
 		RepoCodeHealth:     10.0,
 		RepoHealthTier:     "green",
 		HotspotScoreByFile: make(map[string]float64),
+		Churn90dByFile:     make(map[string]int),
 	}
 	if len(files) == 0 {
 		return rep
@@ -76,7 +83,7 @@ func ComputeHotspots(ctx context.Context, repoRoot string, files []*astcore.File
 			continue
 		}
 		np := filepath.ToSlash(f.Path)
-		dom := graph.InferDomain(np)
+		dom := g.FileDomain(np)
 		fh := astcore.ComputeFileHealth(f)
 		w := float64(max(1, f.LineCount))
 		totalWeighted += fh.Score * w
@@ -95,6 +102,9 @@ func ComputeHotspots(ctx context.Context, repoRoot string, files []*astcore.File
 		}
 		score := math.Round(effChurn*(10.0-fh.Score)*100) / 100
 		rep.HotspotScoreByFile[np] = score
+		if rc > 0 {
+			rep.Churn90dByFile[np] = rc
+		}
 
 		hs := FileHotspot{
 			Path:          np,

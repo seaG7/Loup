@@ -3,6 +3,7 @@ package review
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // FormatText renders a self-contained, anti-noise review brief with blockers, delivery risk,
@@ -37,6 +38,74 @@ func (p *Packet) FormatTextWithBudget(budgetTokens int) string {
 				fmt.Fprintf(&b, "    fix: %s\n", f.FixHint)
 			}
 		}
+	}
+
+	if len(p.SurfaceDelta) > 0 {
+		b.WriteString("\n[External Surface Delta]\n")
+		limit := min(len(p.SurfaceDelta), 20)
+		for _, d := range p.SurfaceDelta[:limit] {
+			if d.Callers > 0 {
+				fmt.Fprintf(&b, "  %s %-7s %s (%s, %d direct dependents)\n", actionMark(d.Action), d.Kind, d.Name, d.File, d.Callers)
+			} else {
+				fmt.Fprintf(&b, "  %s %-7s %s (%s)\n", actionMark(d.Action), d.Kind, d.Name, d.File)
+			}
+			if d.Action == "changed" && (d.BeforeSig != "" || d.AfterSig != "") {
+				fmt.Fprintf(&b, "    BEFORE: %s\n    AFTER:  %s\n", d.BeforeSig, d.AfterSig)
+			} else if d.Action == "added" && d.AfterSig != "" {
+				fmt.Fprintf(&b, "    AFTER:  %s\n", d.AfterSig)
+			} else if d.Action == "removed" && d.BeforeSig != "" {
+				fmt.Fprintf(&b, "    BEFORE: %s\n", d.BeforeSig)
+			}
+		}
+		if len(p.SurfaceDelta) > limit {
+			fmt.Fprintf(&b, "  ... (+%d more surface delta(s))\n", len(p.SurfaceDelta)-limit)
+		}
+	}
+
+	if len(p.BehavioralDeltas) > 0 {
+		b.WriteString("\n[Behavioral Deltas]\n")
+		limit := min(len(p.BehavioralDeltas), 10)
+		for _, bd := range p.BehavioralDeltas[:limit] {
+			fmt.Fprintf(&b, "  - %s:%d [%s] %s\n", bd.File, bd.Line, bd.Kind, bd.Detail)
+		}
+		if len(p.BehavioralDeltas) > limit {
+			fmt.Fprintf(&b, "  ... (+%d more behavioral delta(s))\n", len(p.BehavioralDeltas)-limit)
+		}
+	}
+
+	if len(p.UntouchedCallers) > 0 {
+		limit := min(len(p.UntouchedCallers), 8)
+		fmt.Fprintf(&b, "\n[Untouched Callers of Changed Contracts] %s", strings.Join(p.UntouchedCallers[:limit], ", "))
+		if len(p.UntouchedCallers) > limit {
+			fmt.Fprintf(&b, " (+%d more)", len(p.UntouchedCallers)-limit)
+		}
+		b.WriteByte('\n')
+	}
+
+	b.WriteString("\n[Suggested Review Order]\n")
+	maxItems := len(p.Items)
+	if budgetTokens > 0 && maxItems > 15 {
+		maxItems = 15
+	}
+	for _, it := range p.Items[:maxItems] {
+		ownerSuffix := ""
+		if len(it.Owners) > 0 {
+			ownerSuffix = " [owners: " + strings.Join(it.Owners, ", ") + "]"
+		}
+		fmt.Fprintf(&b, "  %-18s %-4s %s — %s%s\n", "["+string(it.Bucket)+"]", it.Kind, it.Path, it.Reason, ownerSuffix)
+		if len(it.Walkthrough) > 0 {
+			var syms []string
+			for _, w := range it.Walkthrough[:min(len(it.Walkthrough), 3)] {
+				syms = append(syms, fmt.Sprintf("%s %s", actionMark(w.Action), w.Name))
+			}
+			if len(it.Walkthrough) > 3 {
+				syms = append(syms, fmt.Sprintf("+%d more", len(it.Walkthrough)-3))
+			}
+			fmt.Fprintf(&b, "    walkthrough: %s\n", strings.Join(syms, ", "))
+		}
+	}
+	if len(p.Items) > maxItems {
+		fmt.Fprintf(&b, "  ... (+%d more file(s); pass --budget 0 for full list)\n", len(p.Items)-maxItems)
 	}
 
 	if len(p.Advisories) > 0 {
@@ -80,74 +149,6 @@ func (p *Packet) FormatTextWithBudget(budgetTokens int) string {
 			fmt.Fprintf(&b, "  - %s\n", m)
 		}
 	}
-
-	if len(p.SurfaceDelta) > 0 {
-		b.WriteString("\n[External Surface Delta]\n")
-		limit := min(len(p.SurfaceDelta), 25)
-		for _, d := range p.SurfaceDelta[:limit] {
-			if d.Callers > 0 {
-				fmt.Fprintf(&b, "  %s %-7s %s (%s, %d direct dependents)\n", actionMark(d.Action), d.Kind, d.Name, d.File, d.Callers)
-			} else {
-				fmt.Fprintf(&b, "  %s %-7s %s (%s)\n", actionMark(d.Action), d.Kind, d.Name, d.File)
-			}
-			if d.Action == "changed" && (d.BeforeSig != "" || d.AfterSig != "") {
-				fmt.Fprintf(&b, "    BEFORE: %s\n    AFTER:  %s\n", d.BeforeSig, d.AfterSig)
-			} else if d.Action == "added" && d.AfterSig != "" {
-				fmt.Fprintf(&b, "    AFTER:  %s\n", d.AfterSig)
-			} else if d.Action == "removed" && d.BeforeSig != "" {
-				fmt.Fprintf(&b, "    BEFORE: %s\n", d.BeforeSig)
-			}
-		}
-		if len(p.SurfaceDelta) > limit {
-			fmt.Fprintf(&b, "  ... (+%d more surface delta(s))\n", len(p.SurfaceDelta)-limit)
-		}
-	}
-
-	if len(p.BehavioralDeltas) > 0 {
-		b.WriteString("\n[Behavioral Deltas]\n")
-		limit := min(len(p.BehavioralDeltas), 15)
-		for _, bd := range p.BehavioralDeltas[:limit] {
-			fmt.Fprintf(&b, "  - %s:%d [%s] %s\n", bd.File, bd.Line, bd.Kind, bd.Detail)
-		}
-		if len(p.BehavioralDeltas) > limit {
-			fmt.Fprintf(&b, "  ... (+%d more behavioral delta(s))\n", len(p.BehavioralDeltas)-limit)
-		}
-	}
-
-	if len(p.UntouchedCallers) > 0 {
-		limit := min(len(p.UntouchedCallers), 8)
-		fmt.Fprintf(&b, "\n[Untouched Callers of Changed Contracts] %s", strings.Join(p.UntouchedCallers[:limit], ", "))
-		if len(p.UntouchedCallers) > limit {
-			fmt.Fprintf(&b, " (+%d more)", len(p.UntouchedCallers)-limit)
-		}
-		b.WriteByte('\n')
-	}
-
-	b.WriteString("\n[Suggested Review Order]\n")
-	maxItems := len(p.Items)
-	if budgetTokens > 0 && maxItems > 30 {
-		maxItems = 30
-	}
-	for _, it := range p.Items[:maxItems] {
-		ownerSuffix := ""
-		if len(it.Owners) > 0 {
-			ownerSuffix = " [owners: " + strings.Join(it.Owners, ", ") + "]"
-		}
-		fmt.Fprintf(&b, "  %-18s %-4s %s — %s%s\n", "["+string(it.Bucket)+"]", it.Kind, it.Path, it.Reason, ownerSuffix)
-		if len(it.Walkthrough) > 0 {
-			var syms []string
-			for _, w := range it.Walkthrough[:min(len(it.Walkthrough), 3)] {
-				syms = append(syms, fmt.Sprintf("%s %s", actionMark(w.Action), w.Name))
-			}
-			if len(it.Walkthrough) > 3 {
-				syms = append(syms, fmt.Sprintf("+%d more", len(it.Walkthrough)-3))
-			}
-			fmt.Fprintf(&b, "    walkthrough: %s\n", strings.Join(syms, ", "))
-		}
-	}
-	if len(p.Items) > maxItems {
-		fmt.Fprintf(&b, "  ... (+%d more file(s); pass --budget 0 for full list)\n", len(p.Items)-maxItems)
-	}
 	if len(p.SuggestedReviewers) > 0 {
 		fmt.Fprintf(&b, "\n[CODEOWNERS] %s\n", strings.Join(p.SuggestedReviewers, ", "))
 	}
@@ -175,9 +176,12 @@ func (p *Packet) FormatMarkdown() string {
 	return p.FormatMarkdownWithBudget(0)
 }
 
-// FormatMarkdownWithBudget renders GFM review output capped at `budgetTokens` (0 = unlimited).
+// FormatMarkdownWithBudget renders a 30-second-scannable GFM review packet capped at `budgetTokens` (0 = unlimited).
+// Hierarchy: (1) 1-line Triage/Blockers/LOC/Blast, (2) Blockers + FixHint, (3) External Surface Delta (BEFORE -> AFTER),
+// (4) High-Signal Behavioral Deltas, (5) Diff Mermaid, (6) bounded Reading Order + collapsed <details> for Advisories/Mechanical/Waivers.
 func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 	var b strings.Builder
+	// 1. 1-line Triage + Blockers + Behavioral/Mechanical LOC + Blast Radius
 	fmt.Fprintf(&b, "## Loup Commit Review (%d file(s), %d blocker(s), %d advisory)\n\n",
 		len(p.Items), len(p.Blockers), p.AdvisoryCount)
 	if meta := p.formatHeaderMeta(true); meta != "" {
@@ -186,13 +190,8 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 	if p.BatchWarning != "" {
 		fmt.Fprintf(&b, "> **Batch Size Advisory:** %s\n\n", mdEscapeInline(p.BatchWarning))
 	}
-	if len(p.SplitSuggestions) > 0 {
-		b.WriteString("### Suggested PR Splits\n\n")
-		for _, sp := range p.SplitSuggestions[:min(len(p.SplitSuggestions), 5)] {
-			fmt.Fprintf(&b, "- **%s** (%d file(s), ~%d LOC) — %s\n", mdEscapeInline(sp.Name), len(sp.Files), sp.LOC, mdEscapeInline(sp.Reason))
-		}
-		b.WriteByte('\n')
-	}
+
+	// 2. Blockers + 1-step FixHint (always visible at top)
 	if len(p.Blockers) > 0 {
 		b.WriteString("### Verification Blockers\n\n")
 		for _, f := range p.Blockers {
@@ -203,74 +202,72 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 		}
 		b.WriteByte('\n')
 	}
-	if len(p.Advisories) > 0 {
-		b.WriteString("### Algorithmic Review & Advisories\n\n")
-		limit := min(len(p.Advisories), 15)
-		for _, f := range p.Advisories[:limit] {
-			fmt.Fprintf(&b, "- **%s** %s — %s\n", mdCodeSpan(f.RuleID), mdCodeSpan(fmt.Sprintf("%s:%d", f.File, f.Line)), mdEscapeInline(f.Message))
-			if f.FixHint != "" {
-				fmt.Fprintf(&b, "  - _Hint:_ %s\n", mdEscapeInline(f.FixHint))
-			}
-		}
-		if len(p.Advisories) > limit {
-			fmt.Fprintf(&b, "- _(+%d more advisory finding(s))_\n", len(p.Advisories)-limit)
-		}
-		b.WriteByte('\n')
-	}
-	if len(p.Waivers) > 0 {
-		b.WriteString("### Waiver & Baseline Audit\n\n| Override | Rule | Location | Message |\n| :--- | :--- | :--- | :--- |\n")
-		limit := min(len(p.Waivers), 20)
-		for _, w := range p.Waivers[:limit] {
-			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
-				mdCodeSpan(w.OverriddenBy), mdCodeSpan(w.RuleID), mdCodeSpan(fmt.Sprintf("%s:%d", w.File, w.Line)), mdEscapeCell(w.Message))
-		}
-		b.WriteByte('\n')
-	}
-	if len(p.ApplicableKBNotes) > 0 {
-		b.WriteString("### Applicable Knowledge Base\n\n")
-		for _, n := range p.ApplicableKBNotes {
-			fmt.Fprintf(&b, "- **%s** (%s, %s): %s\n", mdEscapeInline(n.Title), mdCodeSpan(n.File), mdCodeSpan(n.ID), mdEscapeInline(n.Summary))
-		}
-		b.WriteByte('\n')
-	}
-	if len(p.ProjectMemory) > 0 {
-		b.WriteString("### Project Memory\n\n")
-		limit := min(len(p.ProjectMemory), 8)
-		for _, m := range p.ProjectMemory[:limit] {
-			fmt.Fprintf(&b, "- %s\n", mdEscapeInline(m))
-		}
-		b.WriteByte('\n')
-	}
+
+	// 3. External Surface Delta with BEFORE -> AFTER signatures
 	if len(p.SurfaceDelta) > 0 {
-		b.WriteString("### External Surface Delta\n\n| Action | Kind | Symbol | File | Dependents |\n| :---: | :--- | :--- | :--- | :---: |\n")
-		limit := min(len(p.SurfaceDelta), 30)
+		b.WriteString("### External Surface Delta\n\n| Action | Kind | Symbol | Signature | Dependents |\n| :---: | :--- | :--- | :--- | :---: |\n")
+		limit := min(len(p.SurfaceDelta), 20)
 		for _, d := range p.SurfaceDelta[:limit] {
-			fmt.Fprintf(&b, "| %s | %s | %s | %s | %d |\n",
-				mdCodeSpan(actionMark(d.Action)), mdEscapeCell(d.Kind), mdCodeSpan(mdEscapeCell(d.Name)), mdCodeSpan(mdEscapeCell(d.File)), d.Callers)
+			sig := mdCodeSpan(mdEscapeCell(d.File))
+			switch {
+			case d.Action == "changed" && (d.BeforeSig != "" || d.AfterSig != ""):
+				sig = mdCodeSpan(mdEscapeCell(d.BeforeSig)) + " -> " + mdCodeSpan(mdEscapeCell(d.AfterSig))
+			case d.Action == "added" && d.AfterSig != "":
+				sig = mdCodeSpan(mdEscapeCell(d.AfterSig))
+			case d.Action == "removed" && d.BeforeSig != "":
+				sig = mdCodeSpan(mdEscapeCell(d.BeforeSig))
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s (%s) | %s | %d |\n",
+				mdCodeSpan(actionMark(d.Action)), mdEscapeCell(d.Kind), mdCodeSpan(mdEscapeCell(d.Name)), mdCodeSpan(mdEscapeCell(d.File)), sig, d.Callers)
+		}
+		if len(p.SurfaceDelta) > limit {
+			fmt.Fprintf(&b, "\n_(+%d more surface delta(s))_\n", len(p.SurfaceDelta)-limit)
 		}
 		b.WriteByte('\n')
 	}
+
+	// 4. High-Signal Behavioral Deltas (+ Untouched Callers if any)
 	if len(p.BehavioralDeltas) > 0 {
 		b.WriteString("### Behavioral Deltas\n\n")
-		limit := min(len(p.BehavioralDeltas), 15)
+		limit := min(len(p.BehavioralDeltas), 10)
 		for _, bd := range p.BehavioralDeltas[:limit] {
 			fmt.Fprintf(&b, "- %s (`%s`): %s\n", mdCodeSpan(fmt.Sprintf("%s:%d", bd.File, bd.Line)), mdEscapeInline(bd.Kind), mdEscapeInline(bd.Detail))
 		}
 		b.WriteByte('\n')
 	}
 	if len(p.UntouchedCallers) > 0 {
-		b.WriteString("### Untouched Callers of Changed Contracts\n\n")
-		limit := min(len(p.UntouchedCallers), 10)
+		limit := min(len(p.UntouchedCallers), 8)
+		parts := make([]string, 0, limit)
 		for _, c := range p.UntouchedCallers[:limit] {
-			fmt.Fprintf(&b, "- %s\n", mdCodeSpan(c))
+			parts = append(parts, mdCodeSpan(c))
 		}
+		extra := ""
 		if len(p.UntouchedCallers) > limit {
-			fmt.Fprintf(&b, "- _(+%d more untouched callers)_\n", len(p.UntouchedCallers)-limit)
+			extra = fmt.Sprintf(" (+%d more)", len(p.UntouchedCallers)-limit)
+		}
+		fmt.Fprintf(&b, "**Untouched Callers of Changed Contracts:** %s%s\n\n", strings.Join(parts, ", "), extra)
+	}
+
+	// 5. Diff Mermaid
+	if p.DiffMermaid != "" {
+		body := stripOuterCodeFence(strings.TrimSpace(p.DiffMermaid))
+		if body != "" {
+			fence := mdFenceFor(body)
+			b.WriteString("### Diff & Blast Radius\n\n" + fence + "mermaid\n" + body + "\n" + fence + "\n\n")
+		}
+	}
+
+	// 6. Bounded Reading Order + PR Splits + Applicable KB
+	if len(p.SplitSuggestions) > 0 {
+		b.WriteString("### Suggested PR Splits\n\n")
+		for _, sp := range p.SplitSuggestions[:min(len(p.SplitSuggestions), 5)] {
+			fmt.Fprintf(&b, "- **%s** (%d file(s), ~%d LOC) — %s\n", mdEscapeInline(sp.Name), len(sp.Files), sp.LOC, mdEscapeInline(sp.Reason))
 		}
 		b.WriteByte('\n')
 	}
+	var mechanical []Item
 	if len(p.Items) > 0 {
-		var behavioral, mechanical []Item
+		var behavioral []Item
 		for _, it := range p.Items {
 			if it.Bucket == BucketMechanical {
 				mechanical = append(mechanical, it)
@@ -280,8 +277,8 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 		}
 		b.WriteString("### Suggested Reading Order\n\n")
 		maxBeh := len(behavioral)
-		if budgetTokens > 0 && maxBeh > 30 {
-			maxBeh = 30
+		if budgetTokens > 0 && maxBeh > 15 {
+			maxBeh = 15
 		}
 		for _, it := range behavioral[:maxBeh] {
 			wt := ""
@@ -297,28 +294,60 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 		if len(behavioral) > maxBeh {
 			fmt.Fprintf(&b, "- _(+%d more behavioral file(s); pass `--budget 0` for full list)_\n", len(behavioral)-maxBeh)
 		}
-		if len(mechanical) > 0 {
-			fmt.Fprintf(&b, "\n<details><summary>Mechanical / Generated Files (%d)</summary>\n\n", len(mechanical))
-			for _, it := range mechanical[:min(len(mechanical), 30)] {
-				fmt.Fprintf(&b, "- %s — %s\n", mdCodeSpan(it.Path), mdEscapeInline(it.Reason))
-			}
-			b.WriteString("\n</details>\n")
+		b.WriteByte('\n')
+	}
+	if len(p.ApplicableKBNotes) > 0 {
+		b.WriteString("### Applicable Knowledge Base\n\n")
+		for _, n := range p.ApplicableKBNotes[:min(len(p.ApplicableKBNotes), 5)] {
+			fmt.Fprintf(&b, "- **%s** (%s, %s): %s\n", mdEscapeInline(n.Title), mdCodeSpan(n.File), mdCodeSpan(n.ID), mdEscapeInline(n.Summary))
 		}
 		b.WriteByte('\n')
 	}
-	if p.DiffMermaid != "" {
-		body := stripOuterCodeFence(strings.TrimSpace(p.DiffMermaid))
-		if body != "" {
-			fence := mdFenceFor(body)
-			b.WriteString("### Diff & Blast Radius\n\n" + fence + "mermaid\n" + body + "\n" + fence + "\n\n")
+	if len(p.ProjectMemory) > 0 {
+		b.WriteString("### Project Memory\n\n")
+		for _, m := range p.ProjectMemory[:min(len(p.ProjectMemory), 5)] {
+			fmt.Fprintf(&b, "- %s\n", mdEscapeInline(m))
 		}
+		b.WriteByte('\n')
 	}
 	if len(p.TestCommands) > 0 {
 		body := strings.Join(p.TestCommands, "\n")
 		fence := mdFenceFor(body)
-		b.WriteString("### Affected Test Commands\n\n" + fence + "bash\n" + body + "\n" + fence + "\n")
+		b.WriteString("### Affected Test Commands\n\n" + fence + "bash\n" + body + "\n" + fence + "\n\n")
 	}
-	return capReviewOutput(b.String(), budgetTokens)
+
+	// Collapsed <details> sections for low-priority noise: Advisories, Mechanical Files, Waivers
+	if len(p.Advisories) > 0 {
+		fmt.Fprintf(&b, "<details><summary>Advisories (%d)</summary>\n\n", len(p.Advisories))
+		limit := min(len(p.Advisories), 15)
+		for _, f := range p.Advisories[:limit] {
+			fmt.Fprintf(&b, "- **%s** %s — %s\n", mdCodeSpan(f.RuleID), mdCodeSpan(fmt.Sprintf("%s:%d", f.File, f.Line)), mdEscapeInline(f.Message))
+			if f.FixHint != "" {
+				fmt.Fprintf(&b, "  - _Hint:_ %s\n", mdEscapeInline(f.FixHint))
+			}
+		}
+		if len(p.Advisories) > limit {
+			fmt.Fprintf(&b, "- _(+%d more advisory finding(s))_\n", len(p.Advisories)-limit)
+		}
+		b.WriteString("\n</details>\n\n")
+	}
+	if len(mechanical) > 0 {
+		fmt.Fprintf(&b, "<details><summary>Mechanical / Generated Files (%d)</summary>\n\n", len(mechanical))
+		for _, it := range mechanical[:min(len(mechanical), 30)] {
+			fmt.Fprintf(&b, "- %s — %s\n", mdCodeSpan(it.Path), mdEscapeInline(it.Reason))
+		}
+		b.WriteString("\n</details>\n\n")
+	}
+	if len(p.Waivers) > 0 {
+		fmt.Fprintf(&b, "<details><summary>Waiver &amp; Baseline Audit (%d)</summary>\n\n| Override | Rule | Location | Message |\n| :--- | :--- | :--- | :--- |\n", len(p.Waivers))
+		limit := min(len(p.Waivers), 20)
+		for _, w := range p.Waivers[:limit] {
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+				mdCodeSpan(w.OverriddenBy), mdCodeSpan(w.RuleID), mdCodeSpan(fmt.Sprintf("%s:%d", w.File, w.Line)), mdEscapeCell(w.Message))
+		}
+		b.WriteString("\n</details>\n")
+	}
+	return capMarkdownOutput(b.String(), budgetTokens)
 }
 
 func capReviewOutput(s string, budgetTokens int) string {
@@ -331,9 +360,70 @@ func capReviewOutput(s string, budgetTokens int) string {
 	}
 	cut := strings.LastIndexByte(s[:maxChars], '\n')
 	if cut < maxChars/2 {
-		cut = maxChars
+		cut = snapUTF8Boundary(s, maxChars)
 	}
 	return s[:cut] + fmt.Sprintf("\n... (review truncated to ~%d token budget; pass --budget 0 for full output)\n", budgetTokens)
+}
+
+// capMarkdownOutput truncates Markdown to `budgetTokens` while closing any open fenced code block
+// and any open <details> block so appended $GITHUB_STEP_SUMMARY output never corrupts GFM rendering.
+func capMarkdownOutput(s string, budgetTokens int) string {
+	if budgetTokens <= 0 {
+		return s
+	}
+	maxChars := max(1200, budgetTokens*4)
+	if len(s) <= maxChars {
+		return s
+	}
+	cut := strings.LastIndexByte(s[:maxChars], '\n')
+	if cut < maxChars/2 {
+		cut = snapUTF8Boundary(s, maxChars)
+	}
+	head := s[:cut]
+	var openFence string
+	openDetails := 0
+	for line := range strings.SplitSeq(head, "\n") {
+		tr := strings.TrimSpace(line)
+		if openFence != "" {
+			if strings.HasPrefix(tr, openFence) && strings.Trim(tr, "`") == "" {
+				openFence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(tr, "```") {
+			n := 0
+			for n < len(tr) && tr[n] == '`' {
+				n++
+			}
+			openFence = strings.Repeat("`", n)
+			continue
+		}
+		if strings.Contains(tr, "<details>") {
+			openDetails++
+		}
+		if strings.Contains(tr, "</details>") && openDetails > 0 {
+			openDetails--
+		}
+	}
+	var tail strings.Builder
+	if openFence != "" {
+		tail.WriteString("\n" + openFence)
+	}
+	for range openDetails {
+		tail.WriteString("\n\n</details>")
+	}
+	fmt.Fprintf(&tail, "\n\n_... (review truncated to ~%d token budget; pass `--budget 0` for full output)_\n", budgetTokens)
+	return head + tail.String()
+}
+
+func snapUTF8Boundary(s string, idx int) int {
+	if idx >= len(s) {
+		return len(s)
+	}
+	for idx > 0 && !utf8.RuneStart(s[idx]) {
+		idx--
+	}
+	return idx
 }
 
 func mdEscapeInline(s string) string {
@@ -416,6 +506,13 @@ func (p *Packet) formatHeaderMeta(markdown bool) string {
 			meta = append(meta, fmt.Sprintf("**Behavioral LOC:** %d | **Mechanical LOC:** %d", p.BehavioralLOC, p.MechanicalLOC))
 		} else {
 			meta = append(meta, fmt.Sprintf("Behavioral LOC: %d | Mechanical LOC: %d", p.BehavioralLOC, p.MechanicalLOC))
+		}
+	}
+	if len(p.BlastRadius) > 0 {
+		if markdown {
+			meta = append(meta, fmt.Sprintf("**Blast Radius:** %d file(s)", len(p.BlastRadius)))
+		} else {
+			meta = append(meta, fmt.Sprintf("Blast Radius: %d file(s)", len(p.BlastRadius)))
 		}
 	}
 	if markdown {

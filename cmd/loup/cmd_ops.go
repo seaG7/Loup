@@ -188,7 +188,7 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 
 	now := time.Now().UTC()
 	headSHA, _ := repo.HeadSHA(ctx)
-	surv, sErr := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, survivalDays, 50)
+	surv, sErr := analytics.ComputeCodeSurvivalCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, survivalDays, 50, g)
 	if sErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: code survival: %v\n", sErr)
 	}
@@ -208,8 +208,8 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 	runM := analytics.AggregateRuns(events, customIDs, now)
 	trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
 	gain := analytics.BuildGainSummaryWithTrace(events, trace, runWindowDays)
-	hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
-	knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
+	hotspots := analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
+	knowledge := analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
 
 	rep := &analytics.FullReport{
 		RepoName:   filepath.Base(repo.TopLevel),

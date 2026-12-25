@@ -110,7 +110,7 @@ func TestV3Block2ReviewWalkthroughDeltasSplitSARIFAndGitHub(t *testing.T) {
 		map[string][]byte{"internal/a/proc.go": headSrc},
 		map[string]map[int]bool{"internal/a/proc.go": {50: true}}, // Finding is on L4 -> outside hunk L50±3!
 	)
-	if len(ghScoped.Comments) != 0 || !strings.Contains(ghScoped.Body, "Cross-File / Impacted Findings") {
+	if len(ghScoped.Comments) != 0 || !strings.Contains(ghScoped.Body, "Cross-File / Overflow Blockers") {
 		t.Fatalf("out-of-hunk finding must move to Body instead of Comments[] (prevents HTTP 422), got: %+v", ghScoped)
 	}
 

@@ -64,10 +64,10 @@ function treemapTileColor(n, colorMode){
     if (r >= 0.15) return cssVar("--changed");
     return cssVar("--ok");
   }
-  if (colorMode === "complexity") {
-    const c = n.max_complexity || 0;
-    if (c >= 25) return cssVar("--danger");
-    if (c >= 15) return cssVar("--changed");
+  if (colorMode === "clones") {
+    const cl = n.clone_count || 0;
+    if (cl >= 3) return cssVar("--danger");
+    if (cl >= 1) return cssVar("--changed");
     return cssVar("--ok");
   }
   if (colorMode === "bus_factor") {
@@ -77,26 +77,21 @@ function treemapTileColor(n, colorMode){
     if (bf >= 3) return cssVar("--ok");
     return cssVar("--hop2");
   }
-  // Default: CodeHealth (1.0 .. 10.0)
-  const h = n.code_health !== undefined ? n.code_health : 10;
-  if (h < 5.0 || (n.toxic_files && n.toxic_files.length)) return cssVar("--danger");
-  if (h < 8.0) return cssVar("--changed");
+  // Default: Hotspot (Churn90d x CC), falling back to objective MaxComplexity when git metrics not refreshed
+  const hs = n.hotspot_score || 0;
+  if (hs >= 20 || (n.max_complexity || 0) >= 25) return cssVar("--danger");
+  if (hs >= 8 || (n.max_complexity || 0) >= 15) return cssVar("--changed");
   return cssVar("--ok");
 }
 
 function treemapFileColor(f, dom, colorMode){
-  if (colorMode === "complexity") {
-    const c = f.complexity || 0;
-    if (c >= 25) return cssVar("--danger");
-    if (c >= 15) return cssVar("--changed");
-    return cssVar("--ok");
-  }
-  if (colorMode === "rework" || colorMode === "bus_factor") {
+  if (colorMode === "rework" || colorMode === "bus_factor" || colorMode === "clones") {
     return treemapTileColor(dom, colorMode);
   }
-  const h = f.code_health !== undefined ? f.code_health : 10;
-  if (h < 5.0 || f.oversized) return cssVar("--danger");
-  if (h < 8.0) return cssVar("--changed");
+  const hs = f.hotspot_score || 0;
+  const c = f.complexity || 0;
+  if (hs >= 20 || c >= 25) return cssVar("--danger");
+  if (hs >= 8 || c >= 15) return cssVar("--changed");
   return cssVar("--ok");
 }
 
@@ -119,8 +114,9 @@ function renderTreemap(){
   svg.appendChild(vp);
 
   const areaMode = state.tmArea || "loc";
-  const colorMode = state.tmColor || "health";
-  const items = allNodes.map(n => ({
+  const colorMode = state.tmColor || "hotspot";
+  const visNodes = allNodes.filter(n => !(state.hideFoundations && n.role === "shared_foundation") && !(state.diffOnly && IR.has_diff && !n.diff_status));
+  const items = visNodes.map(n => ({
     node: n,
     val: Math.max(1, areaMode === "files" ? (n.file_count || 1) : (n.total_loc || 10))
   }));
@@ -191,7 +187,7 @@ function renderTreemap(){
             "font-size": "9.5", "font-family": "ui-monospace,monospace"
           }, trunc(fname, Math.max(4, Math.floor((sw - 8) / 5.8)))));
         }
-        fg.appendChild(svgEl("title", null, f.path + " | " + f.loc + " LOC | health " + (f.code_health !== undefined ? f.code_health.toFixed(1) : "10.0") + " | CC " + (f.complexity || 0)));
+        fg.appendChild(svgEl("title", null, f.path + " | " + f.loc + " LOC | hotspot " + (f.hotspot_score || 0).toFixed(1) + " | churn90d " + (f.churn_90d || 0) + " | CC " + (f.complexity || 0)));
         fg.addEventListener("click", ev => {
           ev.stopPropagation();
           state.selectedEdge = null;
@@ -203,16 +199,16 @@ function renderTreemap(){
         g.appendChild(fg);
       });
     } else if (rw >= 90 && rh >= 48) {
-      let metricTxt = "health " + (n.code_health !== undefined ? n.code_health.toFixed(1) : "10.0");
+      let metricTxt = "hot " + (n.hotspot_score || 0).toFixed(1) + " | CC " + (n.max_complexity || 0);
       if (colorMode === "rework") metricTxt = "rework " + Math.round((n.rework_rate || 0) * 100) + "%";
-      else if (colorMode === "complexity") metricTxt = "max CC " + (n.max_complexity || 0);
+      else if (colorMode === "clones") metricTxt = "clones " + (n.clone_count || 0);
       else if (colorMode === "bus_factor") metricTxt = "bus " + (n.bus_factor || "n/a");
       g.appendChild(svgEl("text", {
         x: ox + 7, y: oy + 36, fill: cssVar("--muted"), "font-size": "10"
       }, n.total_loc + " LOC | " + metricTxt));
     }
 
-    g.appendChild(svgEl("title", null, n.id + " (" + n.file_count + " files, " + n.total_loc + " LOC, health " + (n.code_health || 10) + ")"));
+    g.appendChild(svgEl("title", null, n.id + " (" + n.file_count + " files, " + n.total_loc + " LOC, hotspot " + (n.hotspot_score || 0).toFixed(1) + ", clones " + (n.clone_count || 0) + ")"));
     g.addEventListener("mouseenter", () => setHoverDomain(n.id));
     g.addEventListener("mouseleave", () => setHoverDomain(null));
     g.addEventListener("click", ev => {

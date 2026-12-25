@@ -176,7 +176,7 @@ func buildDocsEnrichment(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	}
 
 	headSHA, _ := repo.HeadSHA(ctx)
-	surv, _ := analytics.ComputeCodeSurvivalCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 104, 50)
+	surv, _ := analytics.ComputeCodeSurvivalCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 104, 50, g)
 	ent, _ := analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
 
 	if surv != nil && !surv.InsufficientHistory {
@@ -200,8 +200,8 @@ func buildDocsEnrichment(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 		runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
 		trace := analytics.LoadHookTrace(sharedRunsDir(repo), time.Time{})
 		gain := analytics.BuildGainSummaryWithTrace(events, trace, 0)
-		hotspots := analytics.ComputeHotspotsCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files)
-		knowledge := analytics.ComputeKnowledgeDistributionCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots)
+		hotspots := analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
+		knowledge := analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
 		fullRep := &analytics.FullReport{
 			RepoName:  filepath.Base(repo.TopLevel),
 			Survival:  surv,
@@ -412,7 +412,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 			cleanT := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(t)), "./"), "/")
 			matchedExact := false
 			for _, f := range files {
-				if f != nil && (f.Path == cleanT || strings.HasPrefix(f.Path, cleanT+"/") || graph.InferDomain(f.Path) == cleanT) {
+				if f != nil && (f.Path == cleanT || strings.HasPrefix(f.Path, cleanT+"/") || g.FileDomain(f.Path) == cleanT) {
 					matchedExact = true
 					break
 				}

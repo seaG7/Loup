@@ -78,6 +78,11 @@ type lineChange struct {
 // via StdoutPipe + bufio.Reader (ZERO `git blame` calls, ZERO full-log RAM buffering / OOM, ZERO 4MB line cap!)
 // to compute honest 14-day line survival / rework rates per module.
 func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, minCommits int) (*SurvivalReport, error) {
+	return ComputeCodeSurvivalWithGraph(ctx, repoRoot, lookbackDays, minCommits, nil)
+}
+
+// ComputeCodeSurvivalWithGraph uses `g.FileDomain` (preserving Unity `.asmdef` & monorepo domains) when `g != nil`.
+func ComputeCodeSurvivalWithGraph(ctx context.Context, repoRoot string, lookbackDays, minCommits int, g *graph.Graph) (*SurvivalReport, error) {
 	lookbackDays = cmp.Or(lookbackDays, 104)
 
 	cmd := exec.CommandContext(ctx, "git",
@@ -111,19 +116,24 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 	if waitErr != nil {
 		lowErr := strings.ToLower(stderr.String())
 		if strings.Contains(lowErr, "does not have any commits yet") || strings.Contains(lowErr, "ambiguous argument") {
-			return EvaluateSurvivalFromCommits(nil, minCommits, lookbackDays), nil
+			return EvaluateSurvivalFromCommitsWithGraph(nil, minCommits, lookbackDays, g), nil
 		}
 		return nil, fmt.Errorf("git log survival pass: %w (%s)", waitErr, strings.TrimSpace(stderr.String()))
 	}
 	if parseErr != nil {
 		return nil, fmt.Errorf("parse git log survival pass: %w", parseErr)
 	}
-	return EvaluateSurvivalFromCommits(commits, minCommits, lookbackDays), nil
+	return EvaluateSurvivalFromCommitsWithGraph(commits, minCommits, lookbackDays, g), nil
 }
 
 // EvaluateSurvivalFromCommits computes 14-day rework deterministically from parsed chronological commits,
 // tracking line coordinate shifts across insertions/deletions, file deletions, and renames.
 func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays int) *SurvivalReport {
+	return EvaluateSurvivalFromCommitsWithGraph(commits, minCommits, lookbackDays, nil)
+}
+
+// EvaluateSurvivalFromCommitsWithGraph uses `g.FileDomain` when `g != nil`.
+func EvaluateSurvivalFromCommitsWithGraph(commits []hunkCommit, minCommits, lookbackDays int, g *graph.Graph) *SurvivalReport {
 	rep := &SurvivalReport{WindowDays: lookbackDays}
 
 	type lineBirth struct {
@@ -194,6 +204,9 @@ func EvaluateSurvivalFromCommits(commits []hunkCommit, minCommits, lookbackDays 
 				continue
 			}
 			dom := graph.InferDomain(file)
+			if g != nil {
+				dom = g.FileDomain(file)
+			}
 			if !seenDom[dom] {
 				seenDom[dom] = true
 				modCommits[dom]++

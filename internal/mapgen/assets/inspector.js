@@ -48,7 +48,7 @@ function renderInspector(){
       const head = el("div", "sec");
       head.appendChild(el("h3", null, "File Inspector"));
       head.appendChild(el("div", "mono", fc.path));
-      [["Language", fc.lang], ["LOC", fc.loc], ["Code Health", (fc.code_health || 10).toFixed(1) + " / 10"], ["Exports", fc.exports], ["Dependents", fc.dependents || 0], ["Max CC / Nesting", (fc.complexity || 0) + " / " + (fc.nesting || 0)]].forEach(([k, v]) => {
+      [["Language", fc.lang], ["LOC", fc.loc], ["Hotspot Score", (fc.hotspot_score || 0).toFixed(1)], ["90d Churn", fc.churn_90d || 0], ["Exports", fc.exports], ["Dependents", fc.dependents || 0], ["Max CC / Nesting", (fc.complexity || 0) + " / " + (fc.nesting || 0)]].forEach(([k, v]) => {
         const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); head.appendChild(r);
       });
       const btnRow = el("div", "btn-row");
@@ -144,7 +144,7 @@ function renderInspector(){
   head.appendChild(el("div", "mono", n.id));
   if (n.summary) head.appendChild(el("p", null, n.summary));
   if (n.owner) { const r = el("div", "kv"); r.appendChild(el("span", "muted", "Owner")); r.appendChild(el("span", "mono", n.owner)); head.appendChild(r); }
-  [["Code Health", (n.code_health !== undefined ? n.code_health.toFixed(1) : "10.0") + " / 10"], ["Files", n.file_count + (n.test_count ? " (+" + n.test_count + " tests)" : "")], ["Total LOC", n.total_loc], ["Max CC / Nesting", (n.max_complexity || 0) + " / " + (n.max_nesting || 0)], ["Fan-In / Out", n.in_degree + " / " + n.out_degree], ["14d Rework", ((n.rework_rate || 0)*100).toFixed(1) + "%"]].forEach(([k, v]) => {
+  [["Hotspot Score", (n.hotspot_score || 0).toFixed(1)], ["90d Churn", n.churn_90d || 0], ["14d Rework", ((n.rework_rate || 0)*100).toFixed(1) + "%"], ["AST Clones", n.clone_count || 0], ["Bus Factor", n.bus_factor || "n/a"], ["Files", n.file_count + (n.test_count ? " (+" + n.test_count + " tests)" : "")], ["Total LOC", n.total_loc], ["Max CC / Nesting", (n.max_complexity || 0) + " / " + (n.max_nesting || 0)], ["Fan-In / Out", n.in_degree + " / " + n.out_degree]].forEach(([k, v]) => {
     const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); head.appendChild(r);
   });
   const btnRow = el("div", "btn-row");

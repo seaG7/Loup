@@ -286,8 +286,8 @@ func cmdCI(ctx context.Context, args []string) int {
 	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCfg, changes, diffBase, headRef, *adaptersFlag)
 	extFindings = append(extFindings, adapterFindings...)
 
-	// Load cached hotspot scores (0 extra git log cost!) for verify + review!
-	hotspotByFile := loadCachedHotspotScores(repo.CacheDir(), headSHA)
+	// Load cached-first hotspot scores using the exact same helper as `loup review` for 100% HumanReviewTier parity!
+	hotspotByFile := loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 
 	// 3. Single-pass verification engine (reusing trustedCfg + workingFiles!)
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{

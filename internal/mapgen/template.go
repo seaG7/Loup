@@ -102,8 +102,8 @@ __LOUP_STYLE_CSS__
     <div class="tabs">
       <button id="lens-arch" class="active">Architecture</button>
       <button id="lens-diff">Diff &amp; Blast</button>
-      <button id="lens-health">Health &amp; Hotspots</button>
-      <button id="lens-metrics">Metrics &amp; Tuning</button>
+      <button id="lens-health">Hotspots &amp; Debt</button>
+      <button id="lens-metrics">Metrics &amp; Rules</button>
     </div>
     <select id="flowSelect" title="Trace execution flow"><option value="">Flow Tracer: All</option></select>
     <input id="searchBox" type="search" placeholder="Filter graph...">
@@ -120,6 +120,13 @@ __LOUP_STYLE_CSS__
   <div id="subbar">
     <div id="breadcrumbs"></div>
     <div class="spacer"></div>
+    <button id="toggleFoundations" title="Hide shared foundation domains and their edges">Hide Foundations</button>
+    <select id="minWeight" title="Minimum edge weight filter">
+      <option value="1">Edges: 1+</option>
+      <option value="2">Edges: 2+</option>
+      <option value="5">Edges: 5+</option>
+    </select>
+    <button id="toggleDiffOnly" title="Hide untouched domains (Diff Only)">Diff Only</button>
     <span class="muted">Focus:</span>
     <div class="seg">
       <button id="focus-all" class="active">All</button>
@@ -141,9 +148,9 @@ __LOUP_STYLE_CSS__
         <option value="files">Area: Files</option>
       </select>
       <select id="tmColor" title="Treemap tile color">
-        <option value="health">Color: Code Health</option>
+        <option value="hotspot">Color: Hotspot (Churn x CC)</option>
         <option value="rework">Color: 14d Rework</option>
-        <option value="complexity">Color: Complexity</option>
+        <option value="clones">Color: AST Clones</option>
         <option value="bus_factor">Color: Bus Factor</option>
       </select>
     </div>
