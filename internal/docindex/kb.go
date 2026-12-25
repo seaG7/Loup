@@ -291,6 +291,54 @@ func ComputeBacklinks(notes []model.KBNote) {
 	}
 }
 
+// DeduplicateMirroredNotes collapses byte-identical mirrored rule/KB notes (such as
+// `.claude/rules/*.md` <-> `.agents/rules/*.md`) before backlink calculation and ctx ranking,
+// always preferring canonical KB paths and `.claude/rules/` over `.agents/rules/` mirrors.
+func DeduplicateMirroredNotes(notes []model.KBNote) []model.KBNote {
+	if len(notes) <= 1 {
+		return notes
+	}
+	sorted := slices.Clone(notes)
+	slices.SortFunc(sorted, func(a, b model.KBNote) int {
+		aLower := strings.ToLower(filepath.ToSlash(a.File))
+		bLower := strings.ToLower(filepath.ToSlash(b.File))
+		aMirror := strings.HasPrefix(aLower, ".agents/rules/")
+		bMirror := strings.HasPrefix(bLower, ".agents/rules/")
+		if aMirror != bMirror {
+			if !aMirror {
+				return -1
+			}
+			return 1
+		}
+		aRule := strings.HasPrefix(aLower, ".claude/rules/") || strings.HasPrefix(aLower, ".cursor/rules/") || strings.HasPrefix(aLower, ".windsurf/rules/")
+		bRule := strings.HasPrefix(bLower, ".claude/rules/") || strings.HasPrefix(bLower, ".cursor/rules/") || strings.HasPrefix(bLower, ".windsurf/rules/")
+		if aRule != bRule {
+			if !aRule {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.File, b.File)
+	})
+	seen := make(map[[32]byte]bool, len(sorted))
+	out := make([]model.KBNote, 0, len(sorted))
+	for _, n := range sorted {
+		body := strings.TrimSpace(strings.ReplaceAll(n.Body, "\r\n", "\n"))
+		if body == "" {
+			out = append(out, n)
+			continue
+		}
+		sig := strings.TrimSpace(n.Title) + "\x00" + strings.TrimSpace(n.Summary) + "\x00" + body
+		h := sha256.Sum256([]byte(sig))
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, n)
+	}
+	return out
+}
+
 // RenderKBTemplate generates a concise, ready-to-edit KB note with optional applies_to anchors.
 func RenderKBTemplate(slug, title string, targets []string) string {
 	var paths, syms, routes []string

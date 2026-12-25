@@ -123,6 +123,7 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 		_ = cache.Save(repo.CacheDir())
 	}
 
+	notes = docindex.DeduplicateMirroredNotes(notes)
 	docindex.ComputeBacklinks(notes)
 	return notes, sections
 }
@@ -165,6 +166,7 @@ func indexDocsAtRef(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, 
 			notes = append(notes, n)
 		}
 	}
+	notes = docindex.DeduplicateMirroredNotes(notes)
 	docindex.ComputeBacklinks(notes)
 	return notes, sections
 }

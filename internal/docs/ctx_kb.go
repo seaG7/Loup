@@ -85,6 +85,7 @@ func loadDocsOnDemand(repoRoot string, workingFiles, kbDirs []string) ([]model.K
 }
 
 func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []string, matchedFiles []*astcore.FileFacts, matchedPaths []string, bm25Hits []docindex.BM25Hit) []model.KBNote {
+	notes = docindex.DeduplicateMirroredNotes(notes)
 	if len(notes) == 0 {
 		return nil
 	}
