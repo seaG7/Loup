@@ -47,7 +47,4 @@ summary = "Clustered LogDx-CI repair brief, source snippets, and SARIF/JUnit/Bio
 summary = "Universal sub-20ms agent native hook bridge across 8 harnesses (Claude, Codex, Cursor, OpenCode, Gemini, Antigravity, Windsurf, Grok)"
 
 [domains."internal/analytics"]
-summary = "Local brutal analytics (14-day code survival, hidden co-change, runs.jsonl, HTML dashboard, METRICS.md)"
-
-[domains."internal/tune"]
-summary = "Evidence-gated zero-rule self-tuning proposals and rule backtesting"
+summary = "Local brutal analytics (14-day code survival, hidden co-change, runs.jsonl, 3-pillar ROI, auto-demote)"
