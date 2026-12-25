@@ -103,6 +103,9 @@ func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []strin
 				}
 			}
 			for _, ap := range n.AppliesPaths {
+				if kbScopeLiteralSegments(ap) == 0 && !isSpecificKBScope(ap) {
+					continue
+				}
 				if pathMatchesScope(t, ap) || strings.HasPrefix(ap, t+"/") {
 					s += 6.0
 				}
@@ -242,8 +245,10 @@ func kbScopeSpecificityWeight(scope, matchedPath string) float64 {
 		return 5.0
 	case segs == 2:
 		return 3.5
-	default:
+	case segs == 1:
 		return 1.0
+	default:
+		return 0
 	}
 }
 

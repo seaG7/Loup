@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -332,12 +333,7 @@ func TestBattleHarness(t *testing.T) {
 	includeGlobs := cfg.Git.IncludePaths
 
 	tCold := time.Now()
-	var facts []*astcore.FileFacts
-	totalLOC := 0
-	cache := &graph.FactsCache{
-		SchemaVersion: model.CacheSchemaVersion,
-		ByContentKey:  make(map[string]*astcore.FileFacts),
-	}
+	supported := make([]string, 0, len(paths))
 	for _, rel := range paths {
 		if len(excludeGlobs) > 0 && rules.MatchAnyGlob(excludeGlobs, rel) {
 			continue
@@ -351,15 +347,59 @@ func TestBattleHarness(t *testing.T) {
 		if _, ok := parser.Supports(rel); !ok {
 			continue
 		}
-		raw, rErr := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(rel)))
-		if rErr != nil || len(raw) > 2*1024*1024 {
+		supported = append(supported, rel)
+	}
+
+	type parseRes struct {
+		facts *astcore.FileFacts
+		key   string
+		loc   int
+	}
+	parsed := make([]parseRes, len(supported))
+	if len(supported) > 0 {
+		workers := max(1, min(runtime.GOMAXPROCS(0), len(supported)))
+		jobsCh := make(chan int, len(supported))
+		for i := range supported {
+			jobsCh <- i
+		}
+		close(jobsCh)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobsCh {
+					rel := supported[idx]
+					raw, rErr := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(rel)))
+					if rErr != nil || len(raw) > 2*1024*1024 {
+						continue
+					}
+					if f, pErr := parser.ParseFile(rel, raw); pErr == nil && f != nil {
+						parsed[idx] = parseRes{
+							facts: f,
+							key:   graph.CacheKey(rel, raw),
+							loc:   bytes.Count(raw, []byte("\n")) + 1,
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	facts := make([]*astcore.FileFacts, 0, len(supported))
+	totalLOC := 0
+	cache := &graph.FactsCache{
+		SchemaVersion: model.CacheSchemaVersion,
+		ByContentKey:  make(map[string]*astcore.FileFacts, len(supported)),
+	}
+	for _, pr := range parsed {
+		if pr.facts == nil {
 			continue
 		}
-		if f, pErr := parser.ParseFile(rel, raw); pErr == nil && f != nil {
-			facts = append(facts, f)
-			totalLOC += bytes.Count(raw, []byte("\n")) + 1
-			cache.ByContentKey[graph.CacheKey(rel, raw)] = f
-		}
+		facts = append(facts, pr.facts)
+		totalLOC += pr.loc
+		cache.ByContentKey[pr.key] = pr.facts
 	}
 	g := graph.Build(repo.TopLevel, facts)
 	rep.IndexMap.ColdIndexMs = time.Since(tCold).Milliseconds()

@@ -72,6 +72,21 @@ func (g *Graph) AttachDocs(sections []model.DocSection, notes []model.KBNote) {
 		}
 		prefix := strings.TrimSuffix(pat, "/")
 		hasGlob := strings.ContainsAny(pat, "*?[")
+		if hasGlob {
+			// Skip zero-literal-segment repo-wide catchall globs (`*`, `**`, `**/*`, `*.go`)
+			// so catchall notes don't attach EdgeDocuments to every file and pollute `loup ctx --task`.
+			litSegs := 0
+			for part := range strings.SplitSeq(strings.Trim(pat, "/"), "/") {
+				if part != "" && part != "." && !strings.ContainsAny(part, "*?[") {
+					litSegs++
+				}
+			}
+			if litSegs == 0 {
+				return
+			}
+		} else if prefix == "" || prefix == "." {
+			return
+		}
 		for _, fp := range fileList {
 			if (!hasGlob && (fp == prefix || strings.HasPrefix(fp, prefix+"/"))) || (hasGlob && MatchGlobPath(pat, fp)) {
 				addDocEdge(docID, g.byFile[fp], conf)
