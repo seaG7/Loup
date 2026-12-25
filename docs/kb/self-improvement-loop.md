@@ -29,3 +29,14 @@ Any false positive, noisy advisory, cry-wolf review triage, slow hook, or wasted
 ## Commit & Release Discipline
 - Never include Loup version numbers in git commit messages before an explicit release.
 - Keep agent hooks, local overrides, and session telemetry strictly untracked (`.git/info/exclude` / `.git/loup/`).
+
+## 60-Day Kill Switch Schedule (`T0` -> `T0 + 60d`)
+- **Window start (`T0`):** `2026-12-25` (pre-cycle telemetry archived under `.git/loup/archive-pre-wave7/`; fresh local `runs.jsonl` and `hook-trace.tsv` measurement started).
+- **Mandatory review date (`T0 + 60d`):** `2027-02-23`.
+- Any subsystem below that fails its survival criterion strictly on recorded local telemetry (`runs.jsonl`, `hook-trace.tsv`, and field repos) is deleted in the next commit:
+  1. **`loup mcp`** (`cmd/loup/cmd_mcp*.go`): keep only if MCP calls are `>= 5%` of total `loup ctx` + `loup check` invocations.
+  2. **`eval_ui_slop.go` + `design_jit.go`**: keep only if `>= 3` confirmed UI defects fixed on real UI repos with `fix_rate >= 20%` and `0` `PreToolUse` SLA violations.
+  3. **`taint_go.go` + `taint_cst.go`**: keep only if `>= 1` real injection caught on live repos (not caught by external `--ingest` adapters) at `EFPR < 1%`.
+  4. **`mutate_ast.go` + `mutate_cst.go`**: keep only if `loup ci --mutate` is used regularly in `>= 1` active repo with proven weak-test catches.
+  5. **Go structural interface matcher**: keep only if `FP <= 10%` on real Go `CallersOfSymbol` / `SymbolBlastRadius` queries and `<= 120 LOC`.
+  6. **Compatibility shims**: remove the 8 hidden CLI aliases (`baseline`, `rule`, `search`, `changed`, `digest`, `view`, `remember`, `docs`) and legacy Tier-2 `strip*` uninstall shims once the compatibility window closes.

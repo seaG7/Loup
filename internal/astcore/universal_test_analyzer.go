@@ -88,10 +88,34 @@ func tryExtractUniversalTest(node *gts.Node, kind string, startLine, endLine int
 	return TestCaseAST{}, false
 }
 
+// hasCSharpCombinedIgnoreAttr detects NUnit/MSTest comma-separated attribute lists like `[Test, Ignore("wip")]`.
+func hasCSharpCombinedIgnoreAttr(header string) bool {
+	s := header
+	for {
+		open := strings.IndexByte(s, '[')
+		if open < 0 {
+			return false
+		}
+		closeIdx := strings.IndexByte(s[open+1:], ']')
+		if closeIdx < 0 {
+			return false
+		}
+		inside := s[open+1 : open+1+closeIdx]
+		for part := range strings.SplitSeq(inside, ",") {
+			p := strings.TrimSpace(part)
+			if p == "Ignore" || strings.HasPrefix(p, "Ignore(") || strings.HasPrefix(p, "IgnoreAttribute") {
+				return true
+			}
+		}
+		s = s[open+1+closeIdx+1:]
+	}
+}
+
 func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
 	lh := strings.ToLower(header)
 	uncondSkip := strings.Contains(header, "@Disabled") || strings.Contains(header, "@Ignore") ||
-		strings.Contains(header, "[Ignore") || strings.Contains(header, "Skip =") || strings.Contains(header, "Skip=") ||
+		strings.Contains(header, "[Ignore") || hasCSharpCombinedIgnoreAttr(header) ||
+		strings.Contains(header, "Skip =") || strings.Contains(header, "Skip=") ||
 		strings.HasPrefix(name, "DISABLED_") || strings.Contains(name, "DISABLED_") ||
 		strings.HasPrefix(lh, "xit") || strings.Contains(header, "skip:")
 

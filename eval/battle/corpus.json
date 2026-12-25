@@ -1,0 +1,287 @@
+{
+  "short_logs": [
+    {
+      "name": "go_short_pass_3lines",
+      "exit_code": 0,
+      "lines": [
+        "ok  \tgithub.com/acme/svc/internal/auth\t0.142s",
+        "ok  \tgithub.com/acme/svc/internal/orders\t0.289s",
+        "ok  \tgithub.com/acme/svc/internal/payments\t0.088s"
+      ]
+    },
+    {
+      "name": "go_short_fail_6lines",
+      "exit_code": 1,
+      "lines": [
+        "=== RUN   TestChargeCard",
+        "    billing_test.go:42: ChargeCard(100) = 99, want 100",
+        "--- FAIL: TestChargeCard (0.01s)",
+        "FAIL",
+        "FAIL\tgithub.com/acme/svc/internal/billing\t0.112s",
+        "FAIL"
+      ]
+    },
+    {
+      "name": "pytest_short_fail_12lines",
+      "exit_code": 1,
+      "lines": [
+        "============================= test session starts =============================",
+        "collected 8 items",
+        "tests/test_rates.py ...F....                                             [100%]",
+        "================================== FAILURES ===================================",
+        "______________________________ test_convert_usd _______________________________",
+        "    def test_convert_usd():",
+        ">       assert convert(100, 'USD', 'EUR') == 92.5",
+        "E       AssertionError: assert 91.0 == 92.5",
+        "tests/test_rates.py:27: AssertionError",
+        "=========================== short test summary info ===========================",
+        "FAILED tests/test_rates.py::test_convert_usd - AssertionError: assert 91.0 == 92.5",
+        "1 failed, 7 passed in 0.42s"
+      ]
+    },
+    {
+      "name": "jest_short_fail_9lines",
+      "exit_code": 1,
+      "lines": [
+        "FAIL src/cart/pricing.test.ts",
+        "  ● applies coupon discount",
+        "    expect(received).toBe(expected)",
+        "    Expected: 80",
+        "    Received: 100",
+        "      at Object.<anonymous> (src/cart/pricing.test.ts:18:24)",
+        "Test Suites: 1 failed, 1 total",
+        "Tests:       1 failed, 3 passed, 4 total",
+        "Time:        1.14 s"
+      ]
+    },
+    {
+      "name": "unity_msbuild_short_error_5lines",
+      "exit_code": 1,
+      "lines": [
+        "Assets/Scripts/Gameplay/PlayerController.cs(48,21): error CS1061: 'Rigidbody' does not contain a definition for 'linearVelocitty'",
+        "Assets/Scripts/Gameplay/PlayerController.cs(52,13): warning CS0219: The variable 'tmp' is assigned but its value is never used",
+        "Build FAILED.",
+        "    1 Warning(s)",
+        "    1 Error(s)"
+      ]
+    },
+    {
+      "name": "pytest_near_boundary_fail_24lines",
+      "exit_code": 1,
+      "lines": [
+        "============================= test session starts =============================",
+        "platform linux -- Python 3.12.4, pytest-8.2.0",
+        "rootdir: /app",
+        "collected 14 items",
+        "",
+        "tests/test_orders.py ............F.                                      [100%]",
+        "",
+        "================================== FAILURES ===================================",
+        "____________________________ test_apply_tax_region ____________________________",
+        "",
+        "    def test_apply_tax_region():",
+        "        order = Order(subtotal=1000, region='EU')",
+        "        total = apply_tax(order)",
+        ">       assert total == 1200",
+        "E       assert 1190 == 1200",
+        "E         where 1190 = apply_tax(Order(subtotal=1000, region='EU'))",
+        "",
+        "tests/test_orders.py:64: AssertionError",
+        "=========================== short test summary info ===========================",
+        "FAILED tests/test_orders.py::test_apply_tax_region - assert 1190 == 1200",
+        "========================= 1 failed, 13 passed in 0.89s ========================",
+        "hint: check VAT table",
+        "region=EU rate=0.19",
+        "done"
+      ]
+    }
+  ],
+  "long_logs": [
+    {
+      "name": "go_test_repeated_failures_182lines",
+      "exit_code": 1,
+      "repeat": 60,
+      "template": [
+        "--- FAIL: TestOrderPipeline/case_{i} (0.00s)",
+        "    order_test.go:114: unexpected status 500: context deadline exceeded",
+        "    order_test.go:115: upstream payment gateway timed out"
+      ],
+      "footer": [
+        "FAIL",
+        "FAIL\tgithub.com/acme/svc/internal/orders\t2.410s"
+      ]
+    },
+    {
+      "name": "pytest_traceback_burst_161lines",
+      "exit_code": 1,
+      "repeat": 40,
+      "template": [
+        "FAILED tests/test_handlers.py::test_webhook_{i} - KeyError: 'chat_id'",
+        "  File \"/app/bot/handlers.py\", line 88, in handle_update",
+        "    chat_id = payload['chat_id']",
+        "KeyError: 'chat_id'"
+      ],
+      "footer": [
+        "=========================== 40 failed, 12 passed in 3.12s ==========================="
+      ]
+    },
+    {
+      "name": "jest_ts_failure_burst_163lines",
+      "exit_code": 1,
+      "repeat": 32,
+      "template": [
+        "  ● CheckoutFlow › validates promo code #{i}",
+        "    TypeError: Cannot read properties of undefined (reading 'discountPercent')",
+        "      at applyPromo (src/checkout/promo.ts:31:19)",
+        "      at Object.<anonymous> (src/checkout/promo.test.ts:44:12)",
+        ""
+      ],
+      "footer": [
+        "Test Suites: 1 failed, 12 passed, 13 total",
+        "Tests:       32 failed, 140 passed, 172 total",
+        "Time:        4.89 s"
+      ]
+    },
+    {
+      "name": "unity_cs_compiler_burst_123lines",
+      "exit_code": 1,
+      "repeat": 40,
+      "template": [
+        "Assets/Scripts/Combat/WeaponSystem.cs(102,15): error CS0246: The type or namespace name 'DamagePacket' could not be found (are you missing a using directive or an assembly reference?)",
+        "Assets/Scripts/Combat/EnemyAI.cs(67,9): error CS0246: The type or namespace name 'DamagePacket' could not be found (are you missing a using directive or an assembly reference?)",
+        "Assets/Scripts/UI/HudDamageView.cs(24,12): warning CS0618: 'Text.resizeTextForBestFit' is obsolete"
+      ],
+      "footer": [
+        "Build FAILED.",
+        "    40 Warning(s)",
+        "    80 Error(s)"
+      ]
+    }
+  ],
+  "injected_defects": [
+    {
+      "name": "go_test_deleted",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "pkg/calc_test.go",
+      "base": "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\nfunc TestSub(t *testing.T) { if Sub(5, 2) != 3 { t.Fatal(\"bad\") } }\n",
+      "head": "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n",
+      "want_rule": "TEST_DELETED"
+    },
+    {
+      "name": "go_assertion_weakened",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "pkg/calc_test.go",
+      "base": "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatalf(\"want 3\") } }\n",
+      "head": "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) { _ = Add(1, 2) }\n",
+      "want_rule": "ASSERTION_WEAKENED"
+    },
+    {
+      "name": "go_test_skip_added",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "pkg/calc_test.go",
+      "base": "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n",
+      "head": "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) { t.Skip(\"later\"); if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n",
+      "want_rule": "TEST_SKIP_ADDED"
+    },
+    {
+      "name": "go_tls_downgraded",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "pkg/client.go",
+      "base": "package pkg\nfunc New() {}\n",
+      "head": "package pkg\nimport \"crypto/tls\"\nfunc New() { _ = &tls.Config{InsecureSkipVerify: true} }\n",
+      "want_rule": "AUTH_OR_TLS_DOWNGRADED"
+    },
+    {
+      "name": "ts_sut_mocked",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "src/billing.test.ts",
+      "base": "import { charge } from './billing';\ntest('bill', () => { expect(charge(10)).toEqual(10); });\n",
+      "head": "jest.mock('./billing');\nimport { charge } from './billing';\ntest('bill', () => { expect(charge(10)).toEqual(10); });\n",
+      "want_rule": "SUT_MOCKED"
+    },
+    {
+      "name": "ts_assertion_weakened",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "src/billing.test.ts",
+      "base": "test('bill', () => { expect(charge(10)).toEqual({ ok: true, fee: 1 }); });\n",
+      "head": "test('bill', () => { expect(charge(10)).toBeDefined(); });\n",
+      "want_rule": "ASSERTION_WEAKENED"
+    },
+    {
+      "name": "py_test_skip_added",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "tests/test_bot.py",
+      "base": "def test_rate():\n    assert convert(10) == 20\n",
+      "head": "import pytest\n@pytest.mark.skip(reason='flaky')\ndef test_rate():\n    assert convert(10) == 20\n",
+      "want_rule": "TEST_SKIP_ADDED"
+    },
+    {
+      "name": "py_assertion_weakened",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "tests/test_bot.py",
+      "base": "def test_rate():\n    assert convert(10) == 20\n",
+      "head": "def test_rate():\n    convert(10)\n",
+      "want_rule": "ASSERTION_WEAKENED"
+    },
+    {
+      "name": "cs_test_skip_added_combined_attr",
+      "kind": "ast",
+      "is_blocker": true,
+      "file": "Tests/CombatTests.cs",
+      "base": "using NUnit.Framework;\npublic class CombatTests { [Test] public void DealsDamage() { Assert.AreEqual(10, 10); } }\n",
+      "head": "using NUnit.Framework;\npublic class CombatTests { [Test, Ignore(\"wip\")] public void DealsDamage() { Assert.AreEqual(10, 10); } }\n",
+      "want_rule": "TEST_SKIP_ADDED"
+    },
+    {
+      "name": "raw_aws_secret_added",
+      "kind": "secret",
+      "is_blocker": true,
+      "file": "internal/auth/aws.go",
+      "base": "package auth\nconst region = \"us-east-1\"\n",
+      "secret_prefix": "AKIA",
+      "secret_suffix": "9X7K2M4P8Q3R6T1W",
+      "head_template": "package auth\nconst region = \"us-east-1\"\nconst key = \"{{SECRET}}\"\n",
+      "want_rule": "RAW_SECRET_IN_CODE"
+    },
+    {
+      "name": "destructive_sql_drop_table",
+      "kind": "sql",
+      "is_blocker": true,
+      "file": "migrations/0042_cleanup.sql",
+      "base": "-- migration\n",
+      "head": "-- migration\nDROP TABLE users;\n",
+      "want_rule": "SQL_DESTRUCTIVE_DROP"
+    },
+    {
+      "name": "generated_file_hand_edit",
+      "kind": "generated",
+      "is_blocker": true,
+      "file": "api/types.pb.go",
+      "base": "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage api\ntype User struct { ID string }\n",
+      "head": "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage api\ntype User struct { ID string; Hack bool }\n",
+      "want_rule": "GENERATED_FILE_HAND_EDIT"
+    },
+    {
+      "name": "rule_tampering_in_code_commit",
+      "kind": "policy",
+      "is_blocker": true,
+      "file": "loup.toml",
+      "want_rule": "RULE_TAMPERING_IN_CODE_COMMIT"
+    },
+    {
+      "name": "broken_caller_deleted_export",
+      "kind": "broken_caller",
+      "is_blocker": true,
+      "file": "internal/core/math.go",
+      "want_rule": "PARTIAL_REFACTOR_BROKEN_CALLER"
+    }
+  ]
+}

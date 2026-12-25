@@ -97,8 +97,12 @@ func resolvePath(base, p string) string {
 	return filepath.Clean(filepath.Join(base, p))
 }
 
-// CacheDir returns the worktree-isolated Loup cache directory (<git-dir>/loup).
+// CacheDir returns the worktree-isolated Loup cache directory (<git-dir>/loup),
+// or LOUP_CACHE_DIR when explicitly overridden (e.g. read-only CI / battle harnesses).
 func (r *Repo) CacheDir() string {
+	if override := strings.TrimSpace(os.Getenv("LOUP_CACHE_DIR")); override != "" {
+		return filepath.Clean(override)
+	}
 	return filepath.Join(r.GitDir, "loup")
 }
 

@@ -91,7 +91,7 @@ func failureFingerprint(f FailureItem) string {
 		t := strings.TrimSpace(line)
 		lt := strings.ToLower(t)
 		if t == "" || strings.HasPrefix(t, "--- FAIL:") || strings.HasPrefix(t, "=== RUN") ||
-			strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ") ||
+			strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ") || strings.HasPrefix(t, "FAILED ") ||
 			strings.HasPrefix(t, "● ") || strings.HasPrefix(t, "× ") || strings.HasPrefix(t, "____") ||
 			strings.HasPrefix(t, "---- ") || strings.HasPrefix(t, "[... framework") ||
 			lt == "- expected" || lt == "+ received" || lt == "object {" || lt == "array [" ||

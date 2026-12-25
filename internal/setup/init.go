@@ -155,15 +155,17 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	return plan, nil
 }
 
-// Uninstall cleanly removes Loup artifacts recorded in .loup/.manifest.json, including .gitattributes lines!
-// Without purge: preserves user rules, loup.toml, and local metrics (<git-dir>/loup/runs.jsonl).
+// Uninstall cleanly removes Loup artifacts recorded in .loup/.manifest.json (team) or <cacheDir>/manifest.json (local).
+// Without purge: preserves user rules, loup.toml, team-committed tracked files during local uninstall, and local metrics (<git-dir>/loup/runs.jsonl).
 func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	var removed []string
 	mPath := filepath.Join(repoRoot, filepath.FromSlash(manifestRelPath))
+	hasTeamManifest := false
+	var teamManifest installManifest
 	if raw, err := os.ReadFile(mPath); err == nil {
-		var m installManifest
-		if json.Unmarshal(raw, &m) == nil {
-			for _, rel := range m.CreatedFiles {
+		if json.Unmarshal(raw, &teamManifest) == nil {
+			hasTeamManifest = true
+			for _, rel := range teamManifest.CreatedFiles {
 				if !purge && rel == config.DefaultFileName {
 					continue
 				}
@@ -178,56 +180,63 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 			}
 		}
 	}
+	// Strip tracked team files (AGENTS.md, CLAUDE.md, .gitattributes) ONLY on team uninstall or explicit --purge
+	// so `--local` uninstall (even if run twice!) never mutates committed repository files.
+	stripTracked := purge || hasTeamManifest
 
-	for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
-		if ok, err := stripMarkedBlock(filepath.Join(repoRoot, doc), agentsMarkStart, agentsMarkEnd); err != nil {
-			return removed, err
-		} else if ok {
-			removed = append(removed, doc+" (loup block)")
-		}
-	}
-	for _, line := range []string{gitAttrLoupLine, gitAttrContextLine} {
-		if ok, err := stripLineFromFile(filepath.Join(repoRoot, ".gitattributes"), line); err != nil {
-			return removed, err
-		} else if ok {
-			removed = append(removed, ".gitattributes (loup line)")
-		}
-	}
-
-	for _, f := range []string{
-		"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
-		"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json",
-		"dashboard.html", "map.html",
-		"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
-		"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",
-		"head-config.json", "head-langs.json", "cache-prune.stamp",
-		"local.toml", "manifest.json", "jit-index.json", "session-state.jsonl",
-	} {
-		if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
-			removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
-		}
-	}
-	if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+	if stripTracked {
+		for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
+			if ok, err := stripMarkedBlock(filepath.Join(repoRoot, doc), agentsMarkStart, agentsMarkEnd); err != nil {
+				return removed, err
+			} else if ok {
+				removed = append(removed, doc+" (loup block)")
 			}
-			n := e.Name()
-			if strings.HasPrefix(n, "hook-") || strings.HasPrefix(n, "compact-") ||
-				strings.HasPrefix(n, "head-config-") || strings.HasPrefix(n, "design-profile-") ||
-				strings.HasPrefix(n, "wrap-thrash-") || strings.HasPrefix(n, "stop-clean") ||
-				strings.HasPrefix(n, "session-edits-") || strings.HasPrefix(n, "filters-head-") {
-				if os.Remove(filepath.Join(cacheDir, n)) == nil {
-					removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, n)))
+		}
+		for _, line := range []string{gitAttrLoupLine, gitAttrContextLine} {
+			if ok, err := stripLineFromFile(filepath.Join(repoRoot, ".gitattributes"), line); err != nil {
+				return removed, err
+			} else if ok {
+				removed = append(removed, ".gitattributes (loup line)")
+			}
+		}
+	}
+
+	if cacheDir != "" {
+		for _, f := range []string{
+			"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
+			"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json",
+			"dashboard.html", "map.html",
+			"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
+			"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",
+			"head-config.json", "head-langs.json", "cache-prune.stamp",
+			"local.toml", "manifest.json", "jit-index.json", "session-state.jsonl",
+		} {
+			if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
+				removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
+			}
+		}
+		if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				n := e.Name()
+				if strings.HasPrefix(n, "hook-") || strings.HasPrefix(n, "compact-") ||
+					strings.HasPrefix(n, "head-config-") || strings.HasPrefix(n, "design-profile-") ||
+					strings.HasPrefix(n, "wrap-thrash-") || strings.HasPrefix(n, "stop-clean") ||
+					strings.HasPrefix(n, "session-edits-") || strings.HasPrefix(n, "filters-head-") {
+					if os.Remove(filepath.Join(cacheDir, n)) == nil {
+						removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, n)))
+					}
 				}
 			}
 		}
-	}
-	for _, sub := range []string{"docs", "head-blobs", "wrap-logs"} {
-		subDir := filepath.Join(cacheDir, sub)
-		if info, sErr := os.Stat(subDir); sErr == nil && info.IsDir() {
-			if os.RemoveAll(subDir) == nil {
-				removed = append(removed, filepath.ToSlash(subDir))
+		for _, sub := range []string{"docs", "head-blobs", "wrap-logs"} {
+			subDir := filepath.Join(cacheDir, sub)
+			if info, sErr := os.Stat(subDir); sErr == nil && info.IsDir() {
+				if os.RemoveAll(subDir) == nil {
+					removed = append(removed, filepath.ToSlash(subDir))
+				}
 			}
 		}
 	}
@@ -243,10 +252,14 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 				}
 			}
 		}
-		_ = os.RemoveAll(cacheDir)
+		if cacheDir != "" {
+			_ = os.RemoveAll(cacheDir)
+		}
 	} else {
 		_ = os.Remove(mPath)
-		_ = os.Remove(cacheDir) // removes cacheDir ONLY if completely empty (preserves runs.jsonl)
+		if cacheDir != "" {
+			_ = os.Remove(cacheDir) // removes cacheDir ONLY if completely empty (preserves runs.jsonl)
+		}
 	}
 	return removed, nil
 }

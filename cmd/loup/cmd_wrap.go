@@ -51,6 +51,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 
 	var brief *digest.Brief
 	var rawBytes int
+	var rawStdin []byte
 	switch {
 	case *fromGH != "":
 		ownerRepo, runID, ok := strings.Cut(*fromGH, ":")
@@ -119,6 +120,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 				return model.ExitRuntimeError
 			}
 			rawBytes += len(raw)
+			rawStdin = raw
 			brief = digest.ParseRawLog(raw)
 		}
 	}
@@ -192,6 +194,10 @@ func cmdDigest(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 	rendered := brief.FormatTextWithBudget(*budget)
+	// Enforce zero-inflation contract on raw text stdin logs (never inflate <=30-line or short raw logs!).
+	if len(rawStdin) > 0 && len(brief.ToolFindings) == 0 && (brief.RawLines <= 30 || len(rendered) >= len(rawStdin)) {
+		rendered = string(rawStdin)
+	}
 	if *record && !*noRecord {
 		recordDigestEvent(ctx, "digest", "", "", brief, rawBytes, rendered, explicitRecord, false)
 	}

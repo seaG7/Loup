@@ -309,9 +309,26 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 			}
 		}
 
+		// Detect Python module-to-package decomposition (`foo/bar.py` -> `foo/bar/__init__.py`):
+		// when a deleted `.py` module is replaced by a package directory with the exact same import path,
+		// symbols moved into `foo/bar/` or re-exported by `foo/bar/__init__.py` remain importable at the same path!
+		pyDecomposedPkg := ""
+		if p.Base.Lang == astcore.LangPython && p.Head == nil && strings.HasSuffix(p.Path, ".py") && !strings.HasSuffix(p.Path, "/__init__.py") {
+			candPkg := strings.TrimSuffix(filepath.ToSlash(p.Path), ".py")
+			for _, hf := range headFiles {
+				if hf != nil && filepath.ToSlash(hf.Path) == candPkg+"/__init__.py" {
+					pyDecomposedPkg = candPkg
+					break
+				}
+			}
+		}
+
 		for name, bSym := range baseTopFuncs {
 			hSym, existsInFile := headTopFuncs[name]
 			if !existsInFile {
+				if pyDecomposedPkg != "" && pyPackageStillProvidesSymbol(pyDecomposedPkg, name, pkgFuncCounts, headFiles) {
+					continue
+				}
 				if pkgFuncCounts[dir][name] == 0 {
 					deletedFuncs = append(deletedFuncs, deletedFunc{
 						pkgDir:  dir,
@@ -695,4 +712,44 @@ func checkComplexityDelta(pairs []FilePair) []model.Finding {
 		}
 	}
 	return findings
+}
+
+// pyPackageStillProvidesSymbol checks whether a Python package's `__init__.py` (created by decomposing
+// `pkgDir.py` -> `pkgDir/__init__.py`) still defines or re-exports `symName` at the package root.
+func pyPackageStillProvidesSymbol(pkgDir, symName string, _ map[string]map[string]int, headFiles []*astcore.FileFacts) bool {
+	initPath := pkgDir + "/__init__.py"
+	for _, hf := range headFiles {
+		if hf == nil || filepath.ToSlash(hf.Path) != initPath {
+			continue
+		}
+		for _, imp := range hf.Imports {
+			for _, b := range imp.Bindings {
+				if b.LocalName == symName || b.ImportedName == "*" {
+					return true
+				}
+			}
+			if _, afterImport, ok := strings.Cut(imp.Target, " import "); ok {
+				for part := range strings.SplitSeq(afterImport, ",") {
+					tok := strings.TrimSpace(part)
+					if tok == "*" {
+						return true
+					}
+					if _, alias, hasAs := strings.Cut(tok, " as "); hasAs {
+						if strings.TrimSpace(alias) == symName {
+							return true
+						}
+					} else if tok == symName {
+						return true
+					}
+				}
+			}
+		}
+		for _, sym := range hf.Symbols {
+			if sym.Name == symName {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }

@@ -61,6 +61,8 @@ func buildSymbolEdges(
 	byGoPkgSym := make(map[string]map[string][]symDefTarget)
 	byGoPkgMethodLeaf := make(map[string]map[string][]symDefTarget)
 	globalByName := make(map[string][]symDefTarget)
+	allSymsByName := make(map[string][]symDefTarget)
+	allMethodLeafByName := make(map[string][]symDefTarget)
 	fileByID := make(map[uint32]*astcore.FileFacts, len(sorted))
 
 	for _, f := range sorted {
@@ -135,6 +137,24 @@ func buildSymbolEdges(
 				if hasDot && methodLeaf != "" {
 					globalByName[methodLeaf] = append(globalByName[methodLeaf], tgt)
 				}
+			}
+		}
+	}
+
+	// Build inverted symbol indexes across all files so O(N*M) namespace lookups (e.g. Unity C# with 1000+ imported files)
+	// resolve in O(1) instead of scanning importedFiles per ref!
+	for _, f := range sorted {
+		if f == nil {
+			continue
+		}
+		if sm := byFileSym[f.Path]; sm != nil {
+			for k, tgt := range sm {
+				allSymsByName[k] = append(allSymsByName[k], tgt)
+			}
+		}
+		if ml := byFileMethodLeaf[f.Path]; ml != nil {
+			for k, list := range ml {
+				allMethodLeafByName[k] = append(allMethodLeafByName[k], list...)
 			}
 		}
 	}
@@ -288,7 +308,7 @@ func buildSymbolEdges(
 		}
 		bindsByLocal := make(map[string][]resolvedBind)
 		var importedFiles []string
-		importedFileSeen := make(map[string]bool)
+		importedFileRank := make(map[string]int) // 1-based precedence rank (explicit imports -> global usings -> same/parent ns)
 		for _, imp := range f.Imports {
 			tIDs, _ := resolver.resolve(f.Path, f.Lang, imp.Target)
 			if len(tIDs) == 0 {
@@ -298,9 +318,9 @@ func buildSymbolEdges(
 			for _, tid := range tIDs {
 				tf := g.Nodes[tid].File
 				tFiles = append(tFiles, tf)
-				if !importedFileSeen[tf] {
-					importedFileSeen[tf] = true
+				if importedFileRank[tf] == 0 {
 					importedFiles = append(importedFiles, tf)
+					importedFileRank[tf] = len(importedFiles)
 				}
 			}
 			for _, b := range imp.Bindings {
@@ -323,9 +343,9 @@ func buildSymbolEdges(
 				if tIDs, _ := resolver.resolve(f.Path, f.Lang, gTarget); len(tIDs) > 0 {
 					for _, tid := range tIDs {
 						tf := g.Nodes[tid].File
-						if !importedFileSeen[tf] && g.domRes.asmReachable(f.Path, tf) {
-							importedFileSeen[tf] = true
+						if importedFileRank[tf] == 0 && g.domRes.asmReachable(f.Path, tf) {
 							importedFiles = append(importedFiles, tf)
+							importedFileRank[tf] = len(importedFiles)
 						}
 					}
 				}
@@ -333,9 +353,9 @@ func buildSymbolEdges(
 			// Same-namespace & parent-namespace implicit visibility (`Game.Gameplay.Actions` sees `Game.Gameplay` without `using`!)
 			for ns := strings.ToLower(strings.TrimSpace(f.Package)); ns != ""; {
 				for _, tf := range byCSharpNS[ns] {
-					if tf != f.Path && !importedFileSeen[tf] && g.domRes.asmReachable(f.Path, tf) {
-						importedFileSeen[tf] = true
+					if tf != f.Path && importedFileRank[tf] == 0 && g.domRes.asmReachable(f.Path, tf) {
 						importedFiles = append(importedFiles, tf)
+						importedFileRank[tf] = len(importedFiles)
 					}
 				}
 				if dot := strings.LastIndexByte(ns, '.'); dot > 0 {
@@ -358,6 +378,14 @@ func buildSymbolEdges(
 		csAllow := func(tgtFile string) bool {
 			return f.Lang != "c_sharp" || g.domRes.asmReachable(f.Path, tgtFile)
 		}
+		importedHasBarrel := false
+		for _, tf := range importedFiles {
+			if tid, ok := g.byFile[tf]; ok && g.barrelFiles[tid] {
+				importedHasBarrel = true
+				break
+			}
+		}
+		useInvertedImportLookup := !importedHasBarrel && len(importedFiles) > 16
 
 		for _, ref := range f.Refs {
 			var target symDefTarget
@@ -442,24 +470,50 @@ func buildSymbolEdges(
 			if !found && ref.Qualifier != "" && ref.Kind == "call" {
 				// First try exact `Type.Method` resolved via intra-file `varTypes` across imported files (including through barrels!)
 				qualSym := ref.Qualifier + "." + ref.Name
-				for _, tf := range importedFiles {
-					if tf == f.Path {
-						continue
+				if useInvertedImportLookup {
+					bestRank := 0
+					for _, cand := range allSymsByName[qualSym] {
+						if cand.file == f.Path {
+							continue
+						}
+						if rank := importedFileRank[cand.file]; rank > 0 && (bestRank == 0 || rank < bestRank) {
+							bestRank = rank
+							target = cand
+							conf = model.ConfAST
+							found = true
+						}
 					}
-					if tgt, ok := resolveThroughBarrel(tf, qualSym, 0, make(map[string]bool)); ok {
-						target = tgt
-						conf = model.ConfAST
-						found = true
-						break
+				} else {
+					for _, tf := range importedFiles {
+						if tf == f.Path {
+							continue
+						}
+						if tgt, ok := resolveThroughBarrel(tf, qualSym, 0, make(map[string]bool)); ok {
+							target = tgt
+							conf = model.ConfAST
+							found = true
+							break
+						}
 					}
 				}
 				if !found {
 					var cands []symDefTarget
-					for _, tf := range importedFiles {
-						if m := byFileMethodLeaf[tf]; m != nil {
-							for _, cand := range m[ref.Name] {
-								if cand.file != f.Path {
-									cands = append(cands, cand)
+					if useInvertedImportLookup {
+						for _, cand := range allMethodLeafByName[ref.Name] {
+							if cand.file != f.Path && importedFileRank[cand.file] > 0 {
+								cands = append(cands, cand)
+								if len(cands) > 1 {
+									break
+								}
+							}
+						}
+					} else {
+						for _, tf := range importedFiles {
+							if m := byFileMethodLeaf[tf]; m != nil {
+								for _, cand := range m[ref.Name] {
+									if cand.file != f.Path {
+										cands = append(cands, cand)
+									}
 								}
 							}
 						}
@@ -498,28 +552,62 @@ func buildSymbolEdges(
 				var cands []symDefTarget
 				if ref.Qualifier != "" {
 					qualFull := ref.Qualifier + "." + ref.Name
-					for _, tf := range importedFiles {
-						if tf == f.Path || !csAllow(tf) {
-							continue
+					if useInvertedImportLookup {
+						matchedFile := ""
+						for _, cand := range allSymsByName[qualFull] {
+							if cand.file != f.Path && importedFileRank[cand.file] > 0 && csAllow(cand.file) {
+								matchedFile = cand.file
+								cands = append(cands, cand)
+								if len(cands) > 1 {
+									break
+								}
+							}
 						}
-						if m := byFileSym[tf]; m != nil {
-							if tgt, ok := m[qualFull]; ok {
-								cands = append(cands, tgt)
-							} else if tgt, ok := m[ref.Qualifier]; ok {
-								cands = append(cands, tgt)
+						if len(cands) <= 1 {
+							for _, cand := range allSymsByName[ref.Qualifier] {
+								if cand.file != f.Path && cand.file != matchedFile && importedFileRank[cand.file] > 0 && csAllow(cand.file) {
+									cands = append(cands, cand)
+									if len(cands) > 1 {
+										break
+									}
+								}
+							}
+						}
+					} else {
+						for _, tf := range importedFiles {
+							if tf == f.Path || !csAllow(tf) {
+								continue
+							}
+							if m := byFileSym[tf]; m != nil {
+								if tgt, ok := m[qualFull]; ok {
+									cands = append(cands, tgt)
+								} else if tgt, ok := m[ref.Qualifier]; ok {
+									cands = append(cands, tgt)
+								}
 							}
 						}
 					}
 				} else if ref.Name != "" && !isGenericSymName(ref.Name) {
-					for _, tf := range importedFiles {
-						if tf == f.Path || !csAllow(tf) {
-							continue
+					if useInvertedImportLookup {
+						for _, cand := range allSymsByName[ref.Name] {
+							if cand.file != f.Path && importedFileRank[cand.file] > 0 && csAllow(cand.file) && (cand.name == ref.Name || f.Lang != "c_sharp") {
+								cands = append(cands, cand)
+								if len(cands) > 1 {
+									break
+								}
+							}
 						}
-						if m := byFileSym[tf]; m != nil {
-							// For unqualified refs in namespace languages, match top-level symbols only (`!strings.Contains(tgt.name, ".")`)
-							// so sibling instance methods (`Play`, `Tick`, `Refresh`) never false-match!
-							if tgt, ok := m[ref.Name]; ok && (tgt.name == ref.Name || f.Lang != "c_sharp") {
-								cands = append(cands, tgt)
+					} else {
+						for _, tf := range importedFiles {
+							if tf == f.Path || !csAllow(tf) {
+								continue
+							}
+							if m := byFileSym[tf]; m != nil {
+								// For unqualified refs in namespace languages, match top-level symbols only (`!strings.Contains(tgt.name, ".")`)
+								// so sibling instance methods (`Play`, `Tick`, `Refresh`) never false-match!
+								if tgt, ok := m[ref.Name]; ok && (tgt.name == ref.Name || f.Lang != "c_sharp") {
+									cands = append(cands, tgt)
+								}
 							}
 						}
 					}

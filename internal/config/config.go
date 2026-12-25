@@ -284,7 +284,8 @@ func (c Config) Validate() error {
 	}
 	for _, pk := range c.Verify.Packs {
 		switch strings.ToLower(strings.TrimSpace(pk)) {
-		case "ui-slop", "code-slop-strict":
+		case "ui-slop", "code-slop-strict", "copy-slop":
+			// Note: "copy-slop" was retired in Wave 2; accepted as a no-op for backward compatibility with existing loup.toml files.
 		default:
 			return fmt.Errorf("invalid verify.packs entry %q (expected ui-slop | code-slop-strict)", pk)
 		}

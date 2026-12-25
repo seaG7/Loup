@@ -10,8 +10,11 @@ import (
 )
 
 // SharedCacheDir returns the worktree-shared Loup cache directory (<git-common-dir>/loup),
-// used for cross-worktree leases (`leases.json`) and shared metadata.
+// or LOUP_CACHE_DIR when explicitly overridden (matching CacheDir for strict read-only isolation).
 func (r *Repo) SharedCacheDir() string {
+	if override := strings.TrimSpace(os.Getenv("LOUP_CACHE_DIR")); override != "" {
+		return filepath.Clean(override)
+	}
 	if r == nil {
 		return ""
 	}

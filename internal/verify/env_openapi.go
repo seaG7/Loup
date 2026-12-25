@@ -32,6 +32,22 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 	if repo == nil || len(pairs) == 0 {
 		return nil
 	}
+	// Fast path: skip expensive full-tree `git ls-tree` (100k+ files on Unity/monorepos) when
+	// no non-test changed file touches any env key or HTTP route!
+	hasEnvOrRoute := false
+	for _, p := range pairs {
+		if astcore.IsTestFile(p.Path) || astcore.IsTestHelperFile(p.Path) {
+			continue
+		}
+		if (p.Base != nil && len(p.Base.EnvKeys) > 0) ||
+			(p.Head != nil && (len(p.Head.EnvKeys) > 0 || len(p.Head.Routes) > 0)) {
+			hasEnvOrRoute = true
+			break
+		}
+	}
+	if !hasEnvOrRoute {
+		return nil
+	}
 	var findings []model.Finding
 
 	// Pre-list HeadRef tree once in --ci mode to avoid redundant negative `git show` subprocesses!

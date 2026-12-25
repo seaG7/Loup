@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -167,7 +168,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		if prof != "minimal" && !hooks.IsReadOnlySubagentStop(repo, ev, true) {
 			budgetMs := cfg.Hooks.StopTimeoutMs
 			if budgetMs <= 0 {
-				budgetMs = 250
+				budgetMs = defaultStopTimeoutMs(false)
 			}
 			subCtx, subCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
 			dec = hooks.HandleSubagentStopLazy(subCtx, repo, cfg, func() astcore.Parser {
@@ -180,15 +181,15 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 && !hooks.IsReadOnlySubagentStop(repo, ev, false) {
 			budgetMs := cfg.Hooks.StopTimeoutMs
 			if budgetMs <= 0 {
-				budgetMs = 250
+				budgetMs = defaultStopTimeoutMs(false)
 			}
 			stopCtx, stopCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
 			changes, cErr := repo.DiffWorkingTreeFast(stopCtx)
 			if cErr == nil && len(changes) > 0 {
-				// Adaptive total wall-clock headroom (450ms from startTime, never additive 250+450ms!) for larger diffs.
+				// Adaptive total wall-clock headroom (never additive) for larger diffs.
 				if len(changes) > 15 && cfg.Hooks.StopTimeoutMs <= 0 {
 					stopCancel()
-					stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(450*time.Millisecond))
+					stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(true))*time.Millisecond))
 				}
 				stopFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, changes)
 				if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
@@ -437,4 +438,19 @@ func syncLocalHookProfile(cacheDir, scope, profile string) {
 		}
 	}
 	_ = os.WriteFile(localPath, []byte(strings.Join(lines, "\n")), 0o644)
+}
+
+// defaultStopTimeoutMs returns the platform-aware cooperative timeout budget for diff-only Stop hooks.
+// Windows git.exe process creation + Defender adds ~100-200ms per fork even when Go diff checks take <1ms.
+func defaultStopTimeoutMs(large bool) int {
+	if runtime.GOOS == "windows" {
+		if large {
+			return 1800
+		}
+		return 1200
+	}
+	if large {
+		return 450
+	}
+	return 250
 }

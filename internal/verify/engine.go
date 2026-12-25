@@ -145,37 +145,69 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Findings = append(rep.Findings, CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, policyCfg.Verify.BaselinePath)...)
 
 	// Filter by trusted include/exclude paths, while STILL running RULES_FILE_BACKDOOR on excluded text files!
+	// Skip binary/media/Unity serialized assets BEFORE git show / LCS so 1,000-file asset commits finish in <100ms!
 	filtered := make([]gitrepo.FileChange, 0, len(changes))
 	changedPaths := make([]string, 0, len(changes))
+	var excludedTextChanges []gitrepo.FileChange
 	for _, ch := range changes {
+		if isNonCodeBinaryOrAssetPath(ch.Path) && (ch.OldPath == "" || isNonCodeBinaryOrAssetPath(ch.OldPath)) {
+			continue
+		}
 		excluded := (len(policyCfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(policyCfg.Git.IncludePaths, ch.Path)) ||
 			(len(policyCfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(policyCfg.Git.ExcludePaths, ch.Path))
 		if excluded {
-			// SECURITY P0 FIX: Unicode backdoor & Lockfile integrity NEVER get bypassed by exclude_paths!
 			if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
-				var hb, bb []byte
-				if opts.HeadRef == "" {
-					hb, _ = repo.ReadWorkingFile(ch.Path)
-				} else {
-					hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
-				}
-				if len(hb) > 0 && !isBinary(hb) {
-					if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
-						rep.Findings = append(rep.Findings, f)
-					}
-					if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" && repo != nil {
-						bb, _ = repo.ShowFile(ctx, opts.BaseRef, cmp.Or(ch.OldPath, ch.Path))
-					}
-					rep.Findings = append(rep.Findings, CheckSecretsOnly(ch.Path, bb, hb)...)
-					if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
-						rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, bb, hb)...)
-					}
-				}
+				excludedTextChanges = append(excludedTextChanges, ch)
 			}
 			continue
 		}
 		filtered = append(filtered, ch)
 		changedPaths = append(changedPaths, ch.Path)
+	}
+	// SECURITY P0 FIX: Unicode backdoor, secrets & Lockfile integrity NEVER get bypassed by exclude_paths,
+	// batched in a single `git cat-file --batch` instead of N sequential `git show` forks!
+	if len(excludedTextChanges) > 0 && repo != nil {
+		var exSpecs []string
+		for _, ch := range excludedTextChanges {
+			if opts.HeadRef != "" {
+				exSpecs = append(exSpecs, opts.HeadRef+":"+filepath.ToSlash(ch.Path))
+			}
+			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
+				exSpecs = append(exSpecs, opts.BaseRef+":"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
+			}
+		}
+		var exBlobs map[string][]byte
+		if len(exSpecs) > 0 {
+			exBlobs, _ = repo.BatchShowFiles(ctx, exSpecs)
+		}
+		for _, ch := range excludedTextChanges {
+			var hb, bb []byte
+			if opts.HeadRef == "" {
+				hb, _ = repo.ReadWorkingFile(ch.Path)
+			} else if exBlobs != nil {
+				hb = exBlobs[opts.HeadRef+":"+filepath.ToSlash(ch.Path)]
+			} else {
+				hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
+			}
+			if len(hb) == 0 || isBinary(hb) {
+				continue
+			}
+			if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
+				rep.Findings = append(rep.Findings, f)
+			}
+			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
+				refPath := filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path))
+				if exBlobs != nil {
+					bb = exBlobs[opts.BaseRef+":"+refPath]
+				} else {
+					bb, _ = repo.ShowFile(ctx, opts.BaseRef, refPath)
+				}
+			}
+			rep.Findings = append(rep.Findings, CheckSecretsOnly(ch.Path, bb, hb)...)
+			if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
+				rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, bb, hb)...)
+			}
+		}
 	}
 	rep.FilesChecked = len(filtered)
 
@@ -774,7 +806,7 @@ func applyDemotedAdvisories(repo *gitrepo.Repo, ciMode bool, explicit []string, 
 	}
 	if len(demoted) == 0 && !ciMode && repo != nil {
 		for _, dir := range []string{
-			filepath.Join(repo.CommonDir, "loup"),
+			repo.SharedCacheDir(),
 			repo.CacheDir(),
 		} {
 			if dir == "" || dir == "loup" {
@@ -841,6 +873,28 @@ func hasActiveSASTCoverageForPath(relPath string, superseded map[string][]string
 		if efNorm == relNorm || (relExt != "" && strings.EqualFold(filepath.Ext(efNorm), relExt)) {
 			return true
 		}
+	}
+	return false
+}
+
+// isNonCodeBinaryOrAssetPath returns true for binary media, compiled artifacts, and Unity serialized
+// asset files (.meta, .prefab, .unity, .asset, .mat, etc.) that cannot contain source code, SQL, or lockfiles.
+// Skipping them before git show / LCS prevents multi-minute stalls on 1,000-file Unity scene/asset commits.
+func isNonCodeBinaryOrAssetPath(relPath string) bool {
+	ext := strings.ToLower(filepath.Ext(relPath))
+	switch ext {
+	case ".meta", ".prefab", ".unity", ".asset", ".mat", ".anim", ".controller", ".overridecontroller",
+		".rendertexture", ".lighting", ".cubemap", ".physicmaterial", ".physicsmaterial2d", ".flare",
+		".fontsettings", ".guiskin", ".mixer", ".terrainlayer", ".brush", ".mask", ".playable",
+		".signal", ".spriteatlas", ".shadervariants", ".mesh",
+		".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".psd", ".tif", ".tiff", ".webp", ".ico", ".exr", ".hdr",
+		".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".mp4", ".mov", ".avi", ".webm",
+		".fbx", ".obj", ".blend", ".dae", ".3ds", ".glb", ".gltf",
+		".ttf", ".otf", ".woff", ".woff2", ".eot",
+		".zip", ".gz", ".tar", ".tgz", ".7z", ".rar", ".bz2", ".xz", ".pdf",
+		".dll", ".so", ".dylib", ".exe", ".a", ".lib", ".bin", ".dat", ".pak", ".bundle", ".pyc", ".pyo", ".class", ".jar", ".wasm",
+		".sqlite", ".sqlite3", ".db", ".parquet", ".arrow", ".npy", ".npz", ".pkl", ".pt", ".onnx":
+		return true
 	}
 	return false
 }

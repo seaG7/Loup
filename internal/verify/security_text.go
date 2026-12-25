@@ -13,7 +13,8 @@ import (
 var (
 	clientSecretEnvRe = model.NewLazyRegexp(`\b(NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_)[A-Z0-9_]*(SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|DATABASE_URL|DB_PASS|_KEY|_JWT|_TOKEN)[A-Z0-9_]*\b`)
 	// Case-sensitive on macOS `/Users/` so lowercase REST routes `/users/profile/...` never FP; case-insensitive on Windows drive paths!
-	homePathRe     = model.NewLazyRegexp(`(/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/|/root/[a-zA-Z0-9._-]+/|[A-Za-z]:[/\\](?i:Users)[/\\][a-zA-Z0-9._-]+[/\\])`)
+	// Excludes `/root/` which is a standard Linux server/systemd/container path rather than a personal developer laptop path.
+	homePathRe     = model.NewLazyRegexp(`(/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/|[A-Za-z]:[/\\](?i:Users)[/\\][a-zA-Z0-9._-]+[/\\])`)
 	snapshotAutoRe = model.NewLazyRegexp(`(--updateSnapshot|--update-snapshots|--snapshot-update|UPDATE_SNAPS=1|INSTA_UPDATE=always|go\s+test\b[^\n]*\s-update\b|\b(jest|vitest)\b[^\n]*\s-u(\s|$))`)
 	unsafeShellRe  = model.NewLazyRegexp(`(curl\s+[^|\n]+\|\s*(sh|bash)|wget\s+[^|\n]+\|\s*(sh|bash)|\b(bash|sh)\s+-c\s|\b(node|python3?)\s+-[ec]\s|\bpowershell\b[^\n]*\s-c\b)`)
 	mcpSecretRe    = model.NewLazyRegexp(`"(?:API_KEY|TOKEN|SECRET|PASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)"\s*:\s*"(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9_/-]{20,})"`)
@@ -493,12 +494,12 @@ func isHomePathInURL(line, match string) bool {
 func isExemptFromHomePath(p string) bool {
 	l := strings.ToLower(filepath.ToSlash(p))
 	base := filepath.Base(l)
-	if strings.HasSuffix(l, ".md") || astcore.IsTestFile(l) ||
+	if strings.HasSuffix(l, ".md") || strings.HasSuffix(l, ".service") || astcore.IsTestFile(l) ||
 		strings.HasPrefix(base, "dockerfile") || strings.HasPrefix(base, "containerfile") ||
 		strings.HasPrefix(base, "docker-compose") || strings.HasPrefix(base, "compose.") {
 		return true
 	}
-	for _, seg := range []string{"tests/", "fixtures/", "testdata/", "eval/"} {
+	for _, seg := range []string{"tests/", "fixtures/", "testdata/", "eval/", "deploy/"} {
 		if strings.HasPrefix(l, seg) || strings.Contains(l, "/"+seg) {
 			return true
 		}

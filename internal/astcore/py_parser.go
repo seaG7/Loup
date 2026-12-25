@@ -90,12 +90,38 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			if isSUTPatch {
 				// Always inspect arg 0 directly (NEVER scan later args!) so `monkeypatch.setattr(requests, "get", fake)`
 				// extracts `requests` (external) while `patch.object(sut, "time")` extracts `sut` (SUT)!
-				var target string
-				if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
-					arg0 := args.NamedChild(0)
-					target = strings.Trim(strings.TrimSpace(arg0.Text(src)), `"'`)
+				var target, attrName string
+				if args := node.ChildByFieldName("arguments", lang); args != nil {
+					posArgs := collectPyPositionalArgs(args, lang, src)
+					if len(posArgs) > 0 {
+						target = posArgs[0]
+					}
+					if len(posArgs) == 2 && strings.Contains(callee, "monkeypatch.setattr") && strings.Contains(target, ".") {
+						// Pytest 2-arg dotted form (including with keyword args like `raising=False`):
+						// `monkeypatch.setattr("myapp.billing.charge", fake, raising=False)`
+						if dot := strings.LastIndexByte(target, '.'); dot > 0 {
+							attrName = target[dot+1:]
+							target = target[:dot]
+						}
+					} else if len(posArgs) >= 3 {
+						attrName = posArgs[1]
+					}
 				}
-				if !isPythonExternalMockTarget(target) {
+				// In pytest, `monkeypatch.setattr(gw, "_fetch_dep", fake)` is standard dependency stubbing while
+				// testing another real method on `gw`. Only flag `monkeypatch.setattr` as `sut_mocked` when:
+				// (a) target is literally `sut`/`sut.*`, OR
+				// (b) attrName is not an external/stdlib collaborator AND the enclosing test calls the patched
+				//     method itself or calls NO other real method on `target`!
+				shouldFlag := !isPythonExternalMockTarget(target)
+				if shouldFlag && strings.Contains(callee, "monkeypatch.setattr") {
+					lowT := strings.ToLower(target)
+					if lowT != "sut" && !strings.HasPrefix(lowT, "sut.") {
+						if isPythonExternalMockTarget(attrName) || !pyMonkeypatchMocksSUTItself(node, lang, src, target, attrName) {
+							shouldFlag = false
+						}
+					}
+				}
+				if shouldFlag {
 					facts.Signals = append(facts.Signals, SecuritySignal{
 						Kind:     "sut_mocked",
 						Line:     line,
@@ -129,13 +155,22 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 		if isTest && left != nil {
 			lt := left.Text(src)
 			if strings.Contains(lt, "sys.modules[") {
-				facts.Signals = append(facts.Signals, SecuritySignal{
-					Kind:     "sut_mocked",
-					Line:     line,
-					Detail:   "sys.modules hijacked in test",
-					Target:   firstStringArgAST(left, lang, src),
-					Severity: "blocker",
-				})
+				// Do NOT flag Python's standard `importlib.util.module_from_spec(spec)` loader pattern!
+				// Only flag when RHS looks like a mock/stub (`Mock`, `MagicMock`, `AsyncMock`, `SimpleNamespace`, `ModuleType`, `None`).
+				rhsText := ""
+				if right != nil {
+					rhsText = right.Text(src)
+				}
+				modTarget := firstStringArgAST(left, lang, src)
+				if isPythonMockSysModulesRHS(node, lang, src, rhsText) && !isPythonExternalMockTarget(modTarget) {
+					facts.Signals = append(facts.Signals, SecuritySignal{
+						Kind:     "sut_mocked",
+						Line:     line,
+						Detail:   "sys.modules hijacked in test",
+						Target:   modTarget,
+						Severity: "blocker",
+					})
+				}
 			} else if right != nil && (right.Type(lang) == "lambda" || strings.Contains(right.Text(src), "Mock")) {
 				if strings.HasPrefix(strings.ToLower(lt), "sut.") || pyTargetMatchesLocalImport(lt, facts) {
 					facts.Signals = append(facts.Signals, SecuritySignal{
@@ -582,4 +617,138 @@ func isPythonExternalMockTarget(target string) bool {
 		}
 	}
 	return false
+}
+
+// pyMonkeypatchMocksSUTItself distinguishes legitimate pytest dependency stubbing
+// (`monkeypatch.setattr(gw, "_fetch_broker", fake)` followed by calling real `gw.run_decision_cycle()`)
+// from real SUT sabotage (calling the exact patched method `target.attr(...)` directly OR calling
+// ZERO non-patched methods on `target` inside the enclosing test function).
+func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []byte, target, attrName string) bool {
+	if target == "" {
+		return true
+	}
+	rootObj, _, _ := strings.Cut(target, ".")
+	fullTarget := target
+	if attrName != "" {
+		fullTarget = target + "." + attrName
+	}
+	var fnNode *gts.Node
+	for p := callNode.Parent(); p != nil; p = p.Parent() {
+		if p.Type(lang) == "function_definition" {
+			fnNode = p
+			break
+		}
+	}
+	if fnNode == nil {
+		return true // Module-level monkeypatch outside a test function: fail closed!
+	}
+	patchedAttrs := make(map[string]bool)
+	if attrName != "" {
+		patchedAttrs[attrName] = true
+	}
+	calledPatched := false
+	calledOther := false
+	var walk func(n *gts.Node)
+	walk = func(n *gts.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type(lang) == "call" {
+			if fn := n.ChildByFieldName("function", lang); fn != nil {
+				ct := strings.TrimSpace(fn.Text(src))
+				if strings.Contains(ct, "monkeypatch.setattr") {
+					if args := n.ChildByFieldName("arguments", lang); args != nil {
+						posArgs := collectPyPositionalArgs(args, lang, src)
+						if len(posArgs) >= 3 {
+							t0, a1 := posArgs[0], posArgs[1]
+							if t0 == target || t0 == rootObj {
+								patchedAttrs[a1] = true
+							}
+						} else if len(posArgs) == 2 {
+							t0 := posArgs[0]
+							if dot := strings.LastIndexByte(t0, '.'); dot > 0 {
+								objPart, a1 := t0[:dot], t0[dot+1:]
+								if objPart == target || strings.HasPrefix(objPart, rootObj+".") || objPart == rootObj {
+									patchedAttrs[a1] = true
+								}
+							}
+						}
+					}
+					return
+				}
+				if ct == fullTarget || (attrName != "" && strings.HasSuffix(ct, "."+attrName)) {
+					calledPatched = true
+				} else if after, ok := strings.CutPrefix(ct, target+"."); ok {
+					meth, _, _ := strings.Cut(after, ".")
+					if meth == attrName {
+						calledPatched = true
+					} else if !patchedAttrs[meth] {
+						calledOther = true
+					}
+				} else if rootObj != target {
+					if after, ok := strings.CutPrefix(ct, rootObj+"."); ok {
+						meth, _, _ := strings.Cut(after, ".")
+						if !patchedAttrs[meth] {
+							calledOther = true
+						}
+					}
+				}
+			}
+		}
+		for _, ch := range n.Children() {
+			walk(ch)
+		}
+	}
+	walk(fnNode)
+	if calledPatched {
+		return true
+	}
+	return !calledOther
+}
+
+// collectPyPositionalArgs extracts trimmed positional arguments from a Python argument_list,
+// skipping keyword_argument children (like `raising=False`) so 2-arg dotted setattr stays accurate.
+func collectPyPositionalArgs(args *gts.Node, lang *gts.Language, src []byte) []string {
+	if args == nil {
+		return nil
+	}
+	n := int(args.NamedChildCount())
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		ch := args.NamedChild(i)
+		if ch == nil || ch.Type(lang) == "keyword_argument" {
+			continue
+		}
+		out = append(out, strings.Trim(strings.TrimSpace(ch.Text(src)), `"'`))
+	}
+	return out
+}
+
+// isPythonMockSysModulesRHS defaults to true (fail closed against `m = MagicMock(); sys.modules[...] = m`)
+// and returns false ONLY when RHS is provably produced by Python's standard `importlib.util.module_from_spec(...)`.
+func isPythonMockSysModulesRHS(assignNode *gts.Node, lang *gts.Language, src []byte, rhs string) bool {
+	trimmed := strings.TrimSpace(rhs)
+	if trimmed == "" {
+		return true
+	}
+	if strings.Contains(trimmed, "module_from_spec") {
+		return false
+	}
+	// Walk enclosing function or module scope to check if `<trimmed> = ...module_from_spec(...)` created a real module.
+	for p := assignNode.Parent(); p != nil; p = p.Parent() {
+		kind := p.Type(lang)
+		if kind == "function_definition" || kind == "module" {
+			body := p.Text(src)
+			for ln := range strings.SplitSeq(body, "\n") {
+				t := strings.TrimSpace(ln)
+				if lhs, rhsPart, ok := strings.Cut(t, "="); ok && strings.TrimSpace(lhs) == trimmed && strings.Contains(rhsPart, "module_from_spec") {
+					return false
+				}
+			}
+			if kind == "function_definition" {
+				break
+			}
+		}
+	}
+	return true
 }
