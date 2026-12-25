@@ -28,7 +28,7 @@ var (
 		"как ии-модель",
 	})
 	prodStubRe  = model.NewLazyRegexp(`(?i)\b(?:todo!\s*\(|unimplemented!\s*\(|raise\s+NotImplementedError\b|throw\s+new\s+Error\s*\(\s*["']not\s+implemented|panic\s*\(\s*["']not\s+implemented)`)
-	debugHardRe = model.NewLazyRegexp(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry)\b`)
+	debugHardRe = model.NewLazyRegexp(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry\b)`)
 	debugSoftRe = model.NewLazyRegexp(`\b(?:console\.log\s*\(|console\.debug\s*\(|fmt\.Println\s*\(\s*"DEBUG|print\s*\(\s*["']debug)`)
 	placeholderPersonaAC = rules.NewAhoCorasick([]string{
 		"sarah chen",
@@ -177,14 +177,22 @@ func CheckCodeSlop(
 				if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
 					continue
 				}
-				isHard := debugHardRe.MatchString(trimmed)
-				isSoft := !isHard && debugSoftRe.MatchString(trimmed)
+				isHard := false
+				if loc := debugHardRe.FindStringIndex(trimmed); loc != nil && !isByteInsideQuotesOrComment(trimmed, loc[0]) {
+					isHard = true
+				}
+				isSoft := false
+				if !isHard {
+					if loc := debugSoftRe.FindStringIndex(trimmed); loc != nil && !isByteInsideQuotesOrComment(trimmed, loc[0]) {
+						isSoft = true
+					}
+				}
 				if !isHard && !isSoft {
 					continue
 				}
 				sev := model.SevAdvisory
 				advOnly := isSoft && !strictPreset
-				if strictPreset {
+				if isHard || strictPreset {
 					sev = model.SevBlocker
 					advOnly = false
 				}
@@ -261,21 +269,153 @@ func isDebugExemptPath(rel string) bool {
 	return strings.HasPrefix(base, "logger.") || strings.HasPrefix(base, "main.") || strings.HasPrefix(base, "server.")
 }
 
-// isSafeSingleLineDebugRemoval guarantees TextEdit autofix NEVER corrupts multi-line calls
-// or leaves a Python `if cond:` block with an empty body!
+// isByteInsideQuotesOrComment reports whether byte index target in line lies inside a string literal
+// or trailing comment so `"breakpoint("` / `"debugger;"` in strings never FP as PROD_DEBUG_LEFTOVER.
+func isByteInsideQuotesOrComment(line string, target int) bool {
+	if target < 0 || target >= len(line) {
+		return false
+	}
+	var quote byte
+	escaped := false
+	for i := 0; i < target; i++ {
+		c := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && quote != '`' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			continue
+		}
+		if (c == '/' && i+1 < len(line) && line[i+1] == '/') || c == '#' {
+			return true
+		}
+	}
+	return quote != 0
+}
+
+// hasTrailingCodeAfterCall returns true when a line has executable statements after its primary call/keyword
+// (e.g. `console.log(x); saveOrder(order);`, `debugger; return x`, `t.Skip("x"); assert(...)`),
+// excluding the single canonical Python idiom `import pdb; pdb.set_trace()`.
+func hasTrailingCodeAfterCall(trimmed string) bool {
+	s := trimmed
+	if strings.HasPrefix(s, "import pdb;") {
+		s = strings.TrimSpace(strings.TrimPrefix(s, "import pdb;"))
+	}
+	var quote byte
+	escaped := false
+	depth := 0
+	seenParen := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && quote != '`' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			continue
+		}
+		if c == '(' {
+			depth++
+			seenParen = true
+			continue
+		}
+		if c == ')' {
+			if depth > 0 {
+				depth--
+			}
+			if depth == 0 && seenParen {
+				rest := strings.TrimSpace(s[i+1:])
+				rest = strings.TrimPrefix(rest, ";")
+				rest = strings.TrimSpace(rest)
+				if rest == "" || strings.HasPrefix(rest, "//") || strings.HasPrefix(rest, "#") || strings.HasPrefix(rest, "/*") {
+					return false
+				}
+				return true
+			}
+			continue
+		}
+		if depth == 0 && c == ';' {
+			rest := strings.TrimSpace(s[i+1:])
+			if rest != "" && !strings.HasPrefix(rest, "//") && !strings.HasPrefix(rest, "#") && !strings.HasPrefix(rest, "/*") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isSolePythonBlockBody returns true when lineNum is the only executable statement inside a preceding Python
+// block header (`if/else/for/try/def/with:`), even across intervening blank or `#` comment lines.
+func isSolePythonBlockBody(lines []string, lineNum int) bool {
+	if lineNum < 2 || lineNum > len(lines) {
+		return false
+	}
+	curIndent := len(lines[lineNum-1]) - len(strings.TrimLeft(lines[lineNum-1], " \t"))
+	prevCode := ""
+	prevIndent := -1
+	for i := lineNum - 2; i >= 0; i-- {
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		prevIndent = len(raw) - len(strings.TrimLeft(raw, " \t"))
+		// Strip trailing `#` comment outside quotes
+		prevCode = strings.TrimSpace(stripLineCommentsPreservingStrings(trimmed, true, false))
+		break
+	}
+	if prevCode == "" || !strings.HasSuffix(prevCode, ":") || curIndent <= prevIndent {
+		return false
+	}
+	for j := lineNum; j < len(lines); j++ {
+		nt := strings.TrimSpace(lines[j])
+		if nt == "" || strings.HasPrefix(nt, "#") {
+			continue
+		}
+		nextIndent := len(lines[j]) - len(strings.TrimLeft(lines[j], " \t"))
+		return nextIndent < curIndent
+	}
+	return true
+}
+
+// isSafeSingleLineDebugRemoval guarantees TextEdit autofix NEVER corrupts multi-line calls,
+// deletes trailing executable statements on the same line, or leaves a Python `if cond:` block empty!
 func isSafeSingleLineDebugRemoval(relPath string, lines []string, lineNum int, cst *astcore.ParsedCST) bool {
 	if lineNum <= 0 || lineNum > len(lines) {
 		return false
 	}
 	trimmed := strings.TrimSpace(lines[lineNum-1])
-	// Must be a complete standalone single-line call (balanced parens on that line)
-	if strings.Count(trimmed, "(") != strings.Count(trimmed, ")") {
+	// Must be a complete standalone single-line call (balanced parens, no trailing executable code!)
+	if strings.Count(trimmed, "(") != strings.Count(trimmed, ")") || hasTrailingCodeAfterCall(trimmed) {
 		return false
 	}
 	if !(strings.HasPrefix(trimmed, "debugger") ||
 		strings.HasPrefix(trimmed, "console.log(") ||
 		strings.HasPrefix(trimmed, "console.debug(") ||
 		strings.HasPrefix(trimmed, "pdb.set_trace(") ||
+		strings.HasPrefix(trimmed, "import pdb; pdb.set_trace(") ||
 		strings.HasPrefix(trimmed, "breakpoint(") ||
 		strings.HasPrefix(trimmed, "binding.pry") ||
 		strings.HasPrefix(trimmed, "fmt.Println(") ||
@@ -283,10 +423,8 @@ func isSafeSingleLineDebugRemoval(relPath string, lines []string, lineNum int, c
 		return false
 	}
 	// Python safety: never remove the sole indented statement under `if/else/for/try/def:`
-	if strings.HasSuffix(strings.ToLower(relPath), ".py") {
-		if lineNum >= 2 && strings.HasSuffix(strings.TrimSpace(lines[lineNum-2]), ":") {
-			return false
-		}
+	if strings.HasSuffix(strings.ToLower(relPath), ".py") && isSolePythonBlockBody(lines, lineNum) {
+		return false
 	}
 	// If CST is present, double-check no syntax error around this line
 	if cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil {

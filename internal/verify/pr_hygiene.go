@@ -29,31 +29,20 @@ func CheckPRHygiene(
 	var out []model.Finding
 	isDraftOrLocal := stage == StageLocal || stage == StageDraftPR
 
-	// 1. PR_BLOAT_EXCEEDED
+	// 1. PR_BLOAT_EXCEEDED: opt-in only (verify.max_behavioral_loc > 0) and strictly non-local (StagePR+).
 	bloatLimit := cfg.Verify.MaxBehavioralLOC
-	if bloatLimit >= 0 {
-		explicitBlocker := bloatLimit > 0
-		if bloatLimit == 0 {
-			bloatLimit = 600
-		}
+	if bloatLimit > 0 && !isDraftOrLocal {
 		if risk.BehavioralLOC > bloatLimit {
-			sev := model.SevAdvisory
-			advOnly := true
-			if explicitBlocker && !isDraftOrLocal {
-				sev = model.SevBlocker
-				advOnly = false
-			}
 			topFile := firstLargestChangedFile(pairs, numStatByFile)
 			splitHint := buildBloatSplitHint(pairs, numStatByFile)
 			out = append(out, model.Finding{
-				RuleID:       "PR_BLOAT_EXCEEDED",
-				Category:     "pr-hygiene",
-				Severity:     sev,
-				AdvisoryOnly: advOnly,
-				File:         cmp.Or(topFile, "loup.toml"),
-				Line:         1,
-				Message:      fmt.Sprintf("PR behavioral size is %d LOC (limit %d LOC); large AI diffs raise review blindspots and rework", risk.BehavioralLOC, bloatLimit),
-				FixHint:      splitHint,
+				RuleID:   "PR_BLOAT_EXCEEDED",
+				Category: "pr-hygiene",
+				Severity: model.SevBlocker,
+				File:     cmp.Or(topFile, "loup.toml"),
+				Line:     1,
+				Message:  fmt.Sprintf("PR behavioral size is %d LOC (limit %d LOC); large AI diffs raise review blindspots and rework", risk.BehavioralLOC, bloatLimit),
+				FixHint:  splitHint,
 			})
 		}
 	}
@@ -113,15 +102,11 @@ func CheckPRHygiene(
 				continue
 			}
 			for ln, text := range lines {
-				masked := maskStringLiteralsForDirective(text)
-				if m := textLineAllowRe.FindStringSubmatch(masked); len(m) >= 6 {
-					reason := strings.TrimSpace(cmp.Or(m[2], m[3], m[4], m[5]))
-					if reason != "" {
-						newWaivers++
-						if firstFile == "" || rel < firstFile || (rel == firstFile && ln < firstLine) {
-							firstFile = rel
-							firstLine = ln
-						}
+				if _, _, ok := parseInlineAllowLine(text); ok {
+					newWaivers++
+					if firstFile == "" || rel < firstFile || (rel == firstFile && ln < firstLine) {
+						firstFile = rel
+						firstLine = ln
 					}
 				}
 			}
@@ -163,56 +148,6 @@ func isWaiverBudgetExemptFile(rel string) bool {
 		}
 	}
 	return false
-}
-
-// maskStringLiteralsForDirective blanks out quoted string bodies outside `reason="..."`
-// so test strings or regex literals mentioning `// loup:allow` inside code do not count as real waivers.
-func maskStringLiteralsForDirective(line string) string {
-	// If the line starts with a real comment token, preserve it intact so `reason="..."` parses cleanly.
-	trimmed := strings.TrimSpace(line)
-	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "--") {
-		return line
-	}
-	var b strings.Builder
-	b.Grow(len(line))
-	var quote byte
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if quote != 0 {
-			if escaped {
-				escaped = false
-				b.WriteByte(' ')
-				continue
-			}
-			if c == '\\' && quote != '`' {
-				escaped = true
-				b.WriteByte(' ')
-				continue
-			}
-			if c == quote {
-				quote = 0
-				b.WriteByte(c)
-				continue
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		if c == '"' || c == '\'' || c == '`' {
-			quote = c
-			b.WriteByte(c)
-			continue
-		}
-		// Once we hit an unquoted comment marker, keep the remainder of the line verbatim!
-		if (c == '/' && i+1 < len(line) && line[i+1] == '/') ||
-			c == '#' ||
-			(c == '-' && i+1 < len(line) && line[i+1] == '-') {
-			b.WriteString(line[i:])
-			break
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
 }
 
 func countUndirectedComponents(g *graph.Graph, files []string) int {

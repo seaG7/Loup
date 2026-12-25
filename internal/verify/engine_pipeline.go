@@ -17,7 +17,64 @@ import (
 	"github.com/seaG7/Loup/internal/rules"
 )
 
-var textLineAllowRe = model.NewLazyRegexp(`(?i)(?://|#|--)\s*loup:allow\s+([A-Za-z0-9_:-]+)\s*(?:reason\s*=\s*"([^"]+)"|reason\s*=\s*'([^']+)'|reason\s*=\s*(\S+)|:\s*(.+))`)
+var textLineAllowRe = model.NewLazyRegexp(`(?i)^(?://|#|--)\s*loup:allow\s+([A-Za-z0-9_:-]+)(?:\s+(.*))?$`)
+
+// parseInlineAllowLine extracts a strictly comment-anchored `loup:allow <RULE> <reason>` directive
+// (supporting free-form reasons, `: reason`, and `reason="..."`) while ignoring string literals and doc prose!
+func parseInlineAllowLine(line string) (ruleID, reason string, ok bool) {
+	tail := extractDirectiveCommentTail(line)
+	if tail == "" {
+		return "", "", false
+	}
+	m := textLineAllowRe.FindStringSubmatch(strings.TrimSpace(tail))
+	if len(m) < 3 {
+		return "", "", false
+	}
+	ruleID = strings.TrimRight(strings.ToUpper(strings.TrimSpace(m[1])), ":")
+	reason = strings.TrimSpace(m[2])
+	reason = strings.TrimPrefix(reason, ":")
+	reason = strings.TrimSpace(reason)
+	if ruleID == "" || reason == "" {
+		return "", "", false
+	}
+	return ruleID, reason, true
+}
+
+func extractDirectiveCommentTail(line string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && quote != '`' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[i:]
+		}
+		if c == '-' && i+1 < len(line) && line[i+1] == '-' {
+			return line[i:]
+		}
+		if c == '#' {
+			return line[i:]
+		}
+	}
+	return ""
+}
 
 // parseChangedCSTs parses each changed source file ONCE in parallel via Layer-2 astcore's pooled
 // gotreesitter parser (bounded min(4, NumCPU) worker pool writing to a pre-allocated slice).
@@ -100,8 +157,30 @@ func buildHeadRefOverlayGraph(repoRoot, headRef string, baseGraph *graph.Graph, 
 	return graph.NewHistoricalOverlayBuilder(repoRoot, baseGraph, nil).OverlayWithDeletes(overrides, deleted)
 }
 
-// attachBuiltInFixes populates safe deterministic TextEdits for built-in rules (TEST_ONLY_ADDED,
-// RULES_FILE_BACKDOOR on normal source files) using LF-normalized HeadRawByPath.
+// BuiltInAutoFixRuleIDs returns all canonical rule IDs with deterministic `TextEdit` autofix support.
+func BuiltInAutoFixRuleIDs() []string {
+	return []string{
+		"CHATBOT_RESIDUE",
+		"ENV_VAR_UNDOCUMENTED",
+		"FOCUS_OUTLINE_REMOVED",
+		"PROD_DEBUG_LEFTOVER",
+		"RULES_FILE_BACKDOOR",
+		"SNAPSHOT_AUTO_UPDATE_FLAG",
+		"SQL_LOCKING_INDEX",
+		"SQL_MISSING_LOCK_TIMEOUT",
+		"TEST_ONLY_ADDED",
+		"TEST_SKIP_ADDED",
+		"UI_TRANSITION_ALL",
+		"UNUSED_LOUP_ALLOW",
+	}
+}
+
+// AttachBuiltInFixes populates safe deterministic TextEdits for built-in rules (exported for HandlePost hooks).
+func AttachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byte) {
+	attachBuiltInFixes(findings, headRawByPath)
+}
+
+// attachBuiltInFixes populates safe deterministic TextEdits for built-in rules using LF-normalized HeadRawByPath.
 // Note: ApplyFixes hard-denies policy/AI files and test files unless --fix-tests is explicitly passed.
 func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byte) {
 	if len(headRawByPath) == 0 {
@@ -114,12 +193,35 @@ func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byt
 		}
 		raw := headRawByPath[f.File]
 		if len(raw) == 0 {
+			raw = headRawByPath[filepath.ToSlash(f.File)]
+		}
+		if len(raw) == 0 {
 			continue
 		}
 		norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
 		switch f.RuleID {
 		case "TEST_ONLY_ADDED":
 			if ed := buildRemoveTestOnlyEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "TEST_SKIP_ADDED":
+			if ed := buildRemoveTestSkipEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "CHATBOT_RESIDUE":
+			if ed := buildRemoveChatbotLineEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "SNAPSHOT_AUTO_UPDATE_FLAG":
+			if ed := buildRemoveSnapshotUpdateFlagEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "SQL_MISSING_LOCK_TIMEOUT":
+			if ed := buildInsertSQLLockTimeoutEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "SQL_LOCKING_INDEX":
+			if ed := buildInsertSQLConcurrentlyEdit(f.File, norm, f.Line); ed != nil {
 				f.Fix = ed
 			}
 		case "RULES_FILE_BACKDOOR":
@@ -191,6 +293,217 @@ func buildRemoveTestOnlyEdit(relPath, norm string, lineNum int) *model.TextEdit 
 		}
 	}
 	return nil
+}
+
+// buildRemoveTestSkipEdit creates a safe deterministic TextEdit removing newly added test skips
+// (applied by `ApplyFixes` STRICTLY when `--fix-tests` is explicitly passed!).
+func buildRemoveTestSkipEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	line := norm[start:end]
+	trimmed := strings.TrimSpace(line)
+	// 1. JS/TS inline `.skip(` or `xit(` / `xdescribe(` / `xtest(`
+	if idx := strings.Index(line, ".skip("); idx >= 0 {
+		return &model.TextEdit{
+			File:        relPath,
+			StartByte:   start + idx,
+			EndByte:     start + idx + len(".skip"),
+			Replacement: "",
+			RuleID:      "TEST_SKIP_ADDED",
+		}
+	}
+	for _, pair := range [][2]string{{"xit(", "it("}, {"xdescribe(", "describe("}, {"xtest(", "test("}} {
+		if idx := findWordBoundarySubstr(line, pair[0]); idx >= 0 {
+			return &model.TextEdit{
+				File:        relPath,
+				StartByte:   start + idx,
+				EndByte:     start + idx + len(pair[0]),
+				Replacement: pair[1],
+				RuleID:      "TEST_SKIP_ADDED",
+			}
+		}
+	}
+	// 2. Standalone single-line skip call or decorator (`t.Skip(...)`, `t.SkipNow()`, `@pytest.mark.skip...`, `@Disabled`, `#[ignore]`)
+	if strings.Count(trimmed, "(") == strings.Count(trimmed, ")") &&
+		!hasTrailingCodeAfterCall(trimmed) &&
+		(strings.HasPrefix(trimmed, "t.Skip(") || strings.HasPrefix(trimmed, "t.Skipf(") || trimmed == "t.SkipNow()" ||
+			strings.HasPrefix(trimmed, "@pytest.mark.skip") || strings.HasPrefix(trimmed, "@unittest.skip") ||
+			strings.HasPrefix(trimmed, "@Disabled") || strings.HasPrefix(trimmed, "@Ignore") ||
+			strings.HasPrefix(trimmed, "#[ignore")) {
+		// Python safety: never remove sole indented line under `if/def:` (even with comments/blank lines above)
+		if strings.HasSuffix(strings.ToLower(relPath), ".py") && !strings.HasPrefix(trimmed, "@") {
+			lines := strings.Split(norm, "\n")
+			if isSolePythonBlockBody(lines, lineNum) {
+				return nil
+			}
+		}
+		return buildRemoveLineEdit(relPath, norm, lineNum, "TEST_SKIP_ADDED")
+	}
+	return nil
+}
+
+// buildRemoveChatbotLineEdit deletes a standalone comment or markdown prose line containing chatbot residue
+// (never touching lines that also contain executable code!).
+func buildRemoveChatbotLineEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	trimmed := strings.TrimSpace(norm[start:end])
+	if trimmed == "" {
+		return nil
+	}
+	isStandaloneComment := strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") ||
+		strings.HasPrefix(trimmed, "--") || (strings.HasPrefix(trimmed, "/*") && strings.HasSuffix(trimmed, "*/"))
+	if isStandaloneComment || isMarkdownDocPath(relPath) {
+		return buildRemoveLineEdit(relPath, norm, lineNum, "CHATBOT_RESIDUE")
+	}
+	return nil
+}
+
+var (
+	pureSnapshotFlagSliceRe = model.NewLazyRegexp(`^[ \t]*(?:--update-snapshots|--updateSnapshot|--snapshot-update|-update|-u)[ \t]*$`)
+	snapshotLongFlagRe      = model.NewLazyRegexp(`(?:^|[\s"'])(--update-snapshots|--updateSnapshot|--snapshot-update)(?:$|[\s"'&|;#])`)
+	snapshotGoTestAnchorRe  = model.NewLazyRegexp(`\bgo\s+test\b`)
+	snapshotGoUpdateFlagRe  = model.NewLazyRegexp(`(?:^|[\s"'])(-update)(?:$|[\s"'&|;#])`)
+	snapshotJSRunnerRe      = model.NewLazyRegexp(`\b(?:jest|vitest)\b`)
+	snapshotJSShortFlagRe   = model.NewLazyRegexp(`(?:^|[\s"'])(-u)(?:$|[\s"'&|;#])`)
+)
+
+// buildRemoveSnapshotUpdateFlagEdit strips `--updateSnapshot` / `--update-snapshots` / `--snapshot-update` /
+// runner-scoped `-update` (after `go test`) / `-u` (after `jest`/`vitest`) without corrupting adjacent words or flags.
+func buildRemoveSnapshotUpdateFlagEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	if !isSnapshotCIFile(relPath) {
+		return nil
+	}
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	line := norm[start:end]
+
+	findFlagSpan := func(searchFrom int, re *model.LazyRegexp) (int, int, bool) {
+		if searchFrom < 0 || searchFrom >= len(line) {
+			return 0, 0, false
+		}
+		m := re.FindStringSubmatchIndex(line[searchFrom:])
+		if len(m) < 4 {
+			return 0, 0, false
+		}
+		tokStart := searchFrom + m[2]
+		tokEnd := searchFrom + m[3]
+		// Strip one adjacent horizontal space (prefer leading space so `"vitest run --updateSnapshot"` -> `"vitest run"`).
+		if tokStart > 0 && (line[tokStart-1] == ' ' || line[tokStart-1] == '\t') {
+			tokStart--
+		} else if tokEnd < len(line) && (line[tokEnd] == ' ' || line[tokEnd] == '\t') {
+			tokEnd++
+		}
+		return tokStart, tokEnd, true
+	}
+
+	var sIdx, eIdx int
+	var found bool
+	// Priority 1: unambiguous long flags anywhere on the line
+	sIdx, eIdx, found = findFlagSpan(0, snapshotLongFlagRe)
+	// Priority 2: `-update` strictly after `go test`
+	if !found {
+		if loc := snapshotGoTestAnchorRe.FindStringIndex(line); loc != nil {
+			sIdx, eIdx, found = findFlagSpan(loc[1], snapshotGoUpdateFlagRe)
+		}
+	}
+	// Priority 3: `-u` strictly after `jest`/`vitest` (never matching `docker -u root` or `curl -u`!)
+	if !found {
+		if loc := snapshotJSRunnerRe.FindStringIndex(line); loc != nil {
+			sIdx, eIdx, found = findFlagSpan(loc[1], snapshotJSShortFlagRe)
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   start + sIdx,
+		EndByte:     start + eIdx,
+		Replacement: "",
+		RuleID:      "SNAPSHOT_AUTO_UPDATE_FLAG",
+	}
+}
+
+// buildInsertSQLLockTimeoutEdit prepends `SET lock_timeout = '2s';` right before a DDL line in a `.sql` migration.
+func buildInsertSQLLockTimeoutEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	if strings.ToLower(filepath.Ext(relPath)) != ".sql" {
+		return nil
+	}
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	// Preserve leading UTF-8 BOM on line 1 so PostgreSQL never sees `\ufeff` mid-file!
+	if start == 0 && strings.HasPrefix(norm, "\xef\xbb\xbf") {
+		start = 3
+	}
+	line := norm[start:end]
+	indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+	indent := line[:indentLen]
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   start,
+		EndByte:     start,
+		Replacement: indent + "SET lock_timeout = '2s';\n",
+		RuleID:      "SQL_MISSING_LOCK_TIMEOUT",
+	}
+}
+
+var sqlLockingIndexPrefixRe = model.NewLazyRegexp(`(?i)\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+`)
+
+func hasExplicitSQLTx(norm string) bool {
+	for _, ln := range strings.Split(norm, "\n") {
+		code := stripSQLLineComment(ln)
+		if sqlBeginTxRe.MatchString(code) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripSQLLineComment(line string) string {
+	if idx := strings.Index(line, "--"); idx >= 0 {
+		return line[:idx]
+	}
+	return line
+}
+
+// buildInsertSQLConcurrentlyEdit inserts `CONCURRENTLY ` after `CREATE [UNIQUE] INDEX` or `DROP INDEX`
+// in `.sql` migrations when not inside an explicit `BEGIN` / `START TRANSACTION` block.
+func buildInsertSQLConcurrentlyEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	if strings.ToLower(filepath.Ext(relPath)) != ".sql" {
+		return nil
+	}
+	if hasExplicitSQLTx(norm) {
+		return nil
+	}
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	code := stripSQLLineComment(norm[start:end])
+	if strings.Contains(strings.ToUpper(code), "CONCURRENTLY") {
+		return nil
+	}
+	loc := sqlLockingIndexPrefixRe.FindStringIndex(code)
+	if loc == nil {
+		return nil
+	}
+	ins := start + loc[1]
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   ins,
+		EndByte:     ins,
+		Replacement: "CONCURRENTLY ",
+		RuleID:      "SQL_LOCKING_INDEX",
+	}
 }
 
 // findWordBoundarySubstr locates needle only at an identifier boundary (never matching `profit(` for `fit(`!).
@@ -347,19 +660,19 @@ func isDangerousInvisibleRune(r rune) bool {
 
 // FinalizeFindings applies trusted policy (strict mode, scopes, disabled_rules, LOUP_ALLOW_ONCE, and +/-1 line loup:allow).
 func FinalizeFindings(in []model.Finding, pairs []FilePair, opts Options) []model.Finding {
-	return finalizeFindingsWithRaw(in, pairs, nil, opts)
+	return finalizeFindingsWithRaw(in, pairs, nil, nil, opts)
 }
 
 // FinalizeFindingsWithRaw applies trusted policy including non-AST text-file loup:allow directives.
 func FinalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath map[string][]byte, opts Options) []model.Finding {
-	return finalizeFindingsWithRaw(in, pairs, headRawByPath, opts)
+	return finalizeFindingsWithRaw(in, pairs, headRawByPath, nil, opts)
 }
 
 func finalizeFindings(in []model.Finding, pairs []FilePair, opts Options) []model.Finding {
-	return finalizeFindingsWithRaw(in, pairs, nil, opts)
+	return finalizeFindingsWithRaw(in, pairs, nil, nil, opts)
 }
 
-func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath map[string][]byte, opts Options) []model.Finding {
+func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath map[string][]byte, addedLinesByPath map[string]map[int]string, opts Options) []model.Finding {
 	disabled := make(map[string]bool, len(opts.Config.Verify.DisabledRules))
 	for _, id := range opts.Config.Verify.DisabledRules {
 		disabled[strings.ToUpper(id)] = true
@@ -395,14 +708,11 @@ func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath
 		}
 		norm := strings.ReplaceAll(string(raw), "\r\n", "\n")
 		for idx, line := range strings.Split(norm, "\n") {
-			if m := textLineAllowRe.FindStringSubmatch(line); len(m) >= 6 {
-				reason := strings.TrimSpace(cmp.Or(m[2], m[3], m[4], m[5]))
-				if reason != "" {
-					inlineAllows[normRel] = append(inlineAllows[normRel], lineAllow{
-						ruleID: strings.ToUpper(strings.TrimSpace(m[1])),
-						line:   idx + 1,
-					})
-				}
+			if ruleID, _, ok := parseInlineAllowLine(line); ok {
+				inlineAllows[normRel] = append(inlineAllows[normRel], lineAllow{
+					ruleID: ruleID,
+					line:   idx + 1,
+				})
 			}
 		}
 	}
@@ -449,12 +759,9 @@ func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath
 		}
 		out = append(out, f)
 	}
-	// Ruff-RUF100-style stale inline waiver detection (skip on secondary partial passes; honor scopes & LOUP_ALLOW_ONCE!).
+	// Ruff-RUF100-style stale inline waiver detection (diff-scoped to added lines +/-1, strictly AdvisoryOnly!).
 	if !opts.SkipUnusedAllow && !disabled["UNUSED_LOUP_ALLOW"] {
-		for _, uf := range detectUnusedInlineAllows(pairs, headRawByPath, matchedAllows, stage, opts.DemotedAdvisoryRules) {
-			if scopeMode := matchScopeEnforcement(opts.Config.Scopes, uf.File); scopeMode == "advisory" {
-				uf.Severity = model.SevAdvisory
-			}
+		for _, uf := range detectUnusedInlineAllows(pairs, headRawByPath, addedLinesByPath, matchedAllows, opts.DemotedAdvisoryRules) {
 			if allowOnceRule != "" && strings.EqualFold(allowOnceRule, uf.RuleID) &&
 				allowOnceSHA != "" && opts.CurrentSHA != "" && strings.HasPrefix(opts.CurrentSHA, allowOnceSHA) {
 				uf.OverriddenBy = "ci-allow-once"

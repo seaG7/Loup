@@ -59,7 +59,7 @@ func runMCPVerify(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessio
 	}
 	changes, diffBase, headRef, headSHA, code := resolveDiffChanges(ctx, repo, cfg, args.Base, false)
 	if code != -1 || len(changes) == 0 {
-		return `{"schema_version":1,"verdict":"pass","blocker_count":0,"advisory_count":0,"items":[]}`, nil
+		return marshalBoundedMCPVerifyPacket(nil), nil
 	}
 	trustedRef := cmp.Or(diffBase, "HEAD")
 	cfg = verify.LoadTrustedPolicyConfig(ctx, repo, trustedRef, cfg)

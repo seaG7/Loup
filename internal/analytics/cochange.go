@@ -109,8 +109,11 @@ func computeASTEntropyOnly(files []*astcore.FileFacts, g *graph.Graph) *EntropyR
 			rep.ToxicFiles = append(rep.ToxicFiles, fmt.Sprintf("%s (%d LOC, fan-in %d)", f.Path, f.LineCount, fanIn))
 		}
 		for _, s := range f.Symbols {
+			if !isCloneCountableKind(s.Kind) {
+				continue
+			}
 			if s.LineCount >= 10 && s.HasBodySig && s.BodySig != nil {
-				funcs = append(funcs, lshFuncEntry{file: f.Path, name: s.Name, sig: *s.BodySig})
+				funcs = append(funcs, lshFuncEntry{file: f.Path, name: s.Name, loc: s.LineCount, sig: *s.BodySig})
 			}
 		}
 	}
@@ -149,17 +152,34 @@ func computeASTEntropyOnly(files []*astcore.FileFacts, g *graph.Graph) *EntropyR
 	return rep
 }
 
+func isCloneCountableKind(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "", "func", "method", "function", "const":
+		return true
+	}
+	return false
+}
+
 type lshFuncEntry struct {
 	file string
 	name string
+	loc  int
 	sig  astcore.MinHashSig
+}
+
+func cloneLOCRatioOK(locA, locB int) bool {
+	if locA <= 0 || locB <= 0 {
+		return true
+	}
+	lo, hi := min(locA, locB), max(locA, locB)
+	return lo*100 >= hi*60
 }
 
 func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 	if len(funcs) < 2 {
 		return 0, nil
 	}
-	// Group identical 16-lane signatures first so exact duplicates resolve in O(1).
+	// Group identical 64-lane signatures first so exact duplicates resolve in O(M log M).
 	type sigGroup struct {
 		sig     astcore.MinHashSig
 		members []int
@@ -174,14 +194,22 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 			groups = append(groups, sigGroup{sig: fn.sig, members: []int{i}})
 		}
 	}
+	for gid := range groups {
+		slices.SortFunc(groups[gid].members, func(a, b int) int {
+			if c := cmp.Compare(funcs[a].loc, funcs[b].loc); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(funcs[a].file, funcs[b].file); c != 0 {
+				return c
+			}
+			return cmp.Compare(funcs[a].name, funcs[b].name)
+		})
+	}
 
 	cloned := make([]bool, len(funcs))
-	var topPairs []string
+	var allPairs []string
 	seenPair := make(map[string]bool)
 	recordPair := func(a, b lshFuncEntry, sim float64) {
-		if len(topPairs) >= 5 {
-			return
-		}
 		la := a.file + "#" + a.name
 		lb := b.file + "#" + b.name
 		if la == lb {
@@ -193,26 +221,33 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 		key := la + "<->" + lb
 		if !seenPair[key] {
 			seenPair[key] = true
-			topPairs = append(topPairs, fmt.Sprintf("%s <-> %s (%.0f%%)", la, lb, sim*100))
+			allPairs = append(allPairs, fmt.Sprintf("%s <-> %s (%.0f%%)", la, lb, sim*100))
 		}
 	}
-	// Any signature group containing >=2 distinct (file, name) entries is an immediate clone!
+
+	// Exact-signature groups: sorted by LOC, so each member only needs to check its nearest distinct neighbor
+	// in O(M) total time (avoids O(M^2) blowup on large boilerplate groups!).
 	for _, gr := range groups {
 		if len(gr.members) < 2 {
 			continue
 		}
-		first := funcs[gr.members[0]]
-		hasDistinct := false
-		for _, idx := range gr.members[1:] {
-			if funcs[idx].file != first.file || funcs[idx].name != first.name {
-				hasDistinct = true
-				recordPair(first, funcs[idx], 1.0)
-				break
-			}
-		}
-		if hasDistinct {
-			for _, idx := range gr.members {
-				cloned[idx] = true
+		for i := 0; i < len(gr.members)-1; i++ {
+			aIdx := gr.members[i]
+			a := funcs[aIdx]
+			for j := i + 1; j < len(gr.members); j++ {
+				bIdx := gr.members[j]
+				b := funcs[bIdx]
+				if !cloneLOCRatioOK(a.loc, b.loc) {
+					break // Sorted ascending by LOC -> all further j have even larger LOC ratio gap!
+				}
+				if a.file != b.file || a.name != b.name {
+					if len(allPairs) < 32 {
+						recordPair(a, b, 1.0)
+					}
+					cloned[aIdx] = true
+					cloned[bIdx] = true
+					break
+				}
 			}
 		}
 	}
@@ -246,17 +281,39 @@ func countClonedFunctionsLSH(funcs []lshFuncEntry) (int, []string) {
 					}
 					checked[pair] = true
 					if sim := astcore.Jaccard(&groups[gA].sig, &groups[gB].sig); sim >= 0.80 {
-						recordPair(funcs[groups[gA].members[0]], funcs[groups[gB].members[0]], sim)
-						for _, idx := range groups[gA].members {
-							cloned[idx] = true
-						}
-						for _, idx := range groups[gB].members {
-							cloned[idx] = true
+						// Two-pointer sweep over LOC-sorted members in O(|gA| + |gB|)!
+						mA, mB := groups[gA].members, groups[gB].members
+						jLo := 0
+						for _, idxA := range mA {
+							a := funcs[idxA]
+							for jLo < len(mB) && funcs[mB[jLo]].loc > 0 && a.loc > 0 && funcs[mB[jLo]].loc*100 < a.loc*60 {
+								jLo++
+							}
+							for k := jLo; k < len(mB); k++ {
+								idxB := mB[k]
+								b := funcs[idxB]
+								if b.loc > 0 && a.loc > 0 && a.loc*100 < b.loc*60 {
+									break
+								}
+								if a.file != b.file || a.name != b.name {
+									if len(allPairs) < 32 {
+										recordPair(a, b, sim)
+									}
+									cloned[idxA] = true
+									cloned[idxB] = true
+								}
+							}
 						}
 					}
 				}
 			}
 		}
+	}
+
+	slices.Sort(allPairs)
+	topPairs := allPairs
+	if len(topPairs) > 5 {
+		topPairs = topPairs[:5]
 	}
 
 	count := 0

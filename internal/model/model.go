@@ -12,7 +12,7 @@ const (
 
 // CacheSchemaVersion bumps whenever the on-disk CBOR facts cache format changes.
 // Older caches are silently rebuilt rather than failing.
-const CacheSchemaVersion = 11
+const CacheSchemaVersion = 12
 
 // SearchCacheSchemaVersion bumps whenever the on-disk BM25F+Trigram search index format changes.
 const SearchCacheSchemaVersion = 3
@@ -368,33 +368,38 @@ type TextEdit struct {
 
 // AgentFixPacket is a compact, machine-actionable CI/check diagnostic payload built for 1-shot agent repair.
 type AgentFixPacket struct {
-	SchemaVersion int            `json:"schema_version"` // 1
-	BaseRef       string         `json:"base_ref"`
-	HeadRef       string         `json:"head_ref"`
-	Stage         string         `json:"stage"`
-	Verdict       string         `json:"verdict"` // pass | block
-	BlockerCount  int            `json:"blocker_count"`
-	AdvisoryCount int            `json:"advisory_count"`
-	RiskScore     int            `json:"risk_score"`
-	RiskTier      string         `json:"risk_tier"`
-	Items         []AgentFixItem `json:"items"`
-	Truncated     int            `json:"truncated,omitzero"`
-	ReproCmd      string         `json:"repro_cmd"`
+	SchemaVersion    int            `json:"schema_version"` // 2
+	BaseRef          string         `json:"base_ref"`
+	HeadRef          string         `json:"head_ref"`
+	Stage            string         `json:"stage"`
+	Verdict          string         `json:"verdict"` // pass | block
+	BlockerCount     int            `json:"blocker_count"`
+	AdvisoryCount    int            `json:"advisory_count"`
+	AutofixableCount int            `json:"autofixable_count,omitzero"`
+	AutoFixCmd       string         `json:"auto_fix_cmd,omitzero"`
+	RiskScore        int            `json:"risk_score"`
+	RiskTier         string         `json:"risk_tier"`
+	Items            []AgentFixItem `json:"items"`
+	Truncated        int            `json:"truncated,omitzero"`
+	ReproCmd         string         `json:"repro_cmd"`
 }
 
-// AgentFixItem represents one actionable diagnostic entry inside an AgentFixPacket.
+// AgentFixItem represents one actionable blocker entry inside an AgentFixPacket v2.
 type AgentFixItem struct {
-	RuleID     string    `json:"rule_id"`
-	Category   string    `json:"category"`
-	Severity   Severity  `json:"severity"`
-	File       string    `json:"file"`
-	Line       int       `json:"line"`
-	EndLine    int       `json:"end_line,omitzero"`
-	Message    string    `json:"message"`
-	FixHint    string    `json:"fix_hint,omitzero"`
-	HasAutoFix bool      `json:"has_autofix,omitzero"`
-	Fix        *TextEdit `json:"fix,omitzero"`
-	NoWaiver   bool      `json:"no_waiver,omitzero"`
+	RuleID        string    `json:"rule_id"`
+	Category      string    `json:"category"`
+	Severity      Severity  `json:"severity"`
+	File          string    `json:"file"`
+	Line          int       `json:"line"`
+	EndLine       int       `json:"end_line,omitzero"`
+	Message       string    `json:"message"`
+	FixHint       string    `json:"fix_hint,omitzero"`
+	RecipeStep    string    `json:"recipe_step,omitzero"`
+	CodeSnippet   string    `json:"code_snippet,omitzero"`
+	HasAutoFix    bool      `json:"has_autofix,omitzero"`
+	Fix           *TextEdit `json:"fix,omitzero"`
+	NoWaiver      bool      `json:"no_waiver,omitzero"`
+	BypassBlocked bool      `json:"bypass_blocked,omitzero"`
 }
 
 // VerificationReceipt is a canonical attestation emitted by `loup ci --receipt-out`.

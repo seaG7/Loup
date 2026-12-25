@@ -354,13 +354,16 @@ type inlineAllowKey struct {
 }
 
 // detectUnusedInlineAllows emits Ruff-RUF100-style `UNUSED_LOUP_ALLOW` findings for stale
-// `// loup:allow <RULE>` directives in changed files that did not match any finding,
+// `// loup:allow <RULE>` directives in diff-added lines (+/-1 line) that did not match any finding,
 // attaching a safe deterministic line-removal TextEdit when the directive occupies its own line.
-func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte, matched map[inlineAllowKey]bool, stage ExecutionStage, demotedRules []string) []model.Finding {
-	sev := model.SevAdvisory
-	if stage == StageMergeQueue || stage == StageRelease {
-		sev = model.SevBlocker
-	}
+// Strictly SevAdvisory / AdvisoryOnly (never escalates to Blocker on merge_queue or release).
+func detectUnusedInlineAllows(
+	pairs []FilePair,
+	headRawByPath map[string][]byte,
+	addedLinesByPath map[string]map[int]string,
+	matched map[inlineAllowKey]bool,
+	demotedRules []string,
+) []model.Finding {
 	demoted := make(map[string]bool, len(demotedRules))
 	for _, id := range demotedRules {
 		if id != "" {
@@ -372,13 +375,31 @@ func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte,
 		if p.Head == nil {
 			continue
 		}
+		normPath := filepath.ToSlash(p.Path)
+		var added map[int]string
+		if addedLinesByPath != nil {
+			added = addedLinesByPath[normPath]
+			if added == nil {
+				added = addedLinesByPath[p.Path]
+			}
+		}
 		normSrc := ""
-		if raw := headRawByPath[p.Path]; len(raw) > 0 {
+		if raw := headRawByPath[normPath]; len(raw) > 0 {
+			normSrc = strings.ReplaceAll(string(raw), "\r\n", "\n")
+		} else if raw := headRawByPath[p.Path]; len(raw) > 0 {
 			normSrc = strings.ReplaceAll(string(raw), "\r\n", "\n")
 		}
 		for _, d := range p.Head.Directives {
 			if d.Kind != "allow" || d.Reason == "" {
 				continue
+			}
+			// A waiver at line L applies ONLY to line L or L+1 (never L-1!).
+			if addedLinesByPath != nil {
+				_, okSame := added[d.Line]
+				_, okNext := added[d.Line+1]
+				if !okSame && !okNext {
+					continue
+				}
 			}
 			upperRule := strings.ToUpper(d.RuleID)
 			if demoted[upperRule] {
@@ -389,8 +410,8 @@ func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte,
 				out = append(out, model.Finding{
 					RuleID:       "UNUSED_LOUP_ALLOW",
 					Category:     "code-health",
-					Severity:     sev,
-					AdvisoryOnly: stage == StageLocal || stage == StageDraftPR || stage == StagePR,
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
 					File:         p.Path,
 					Line:         d.Line,
 					Message:      fmt.Sprintf("Unused inline directive `// loup:allow %s` (no matching finding on line %d or %d)", d.RuleID, d.Line, d.Line+1),

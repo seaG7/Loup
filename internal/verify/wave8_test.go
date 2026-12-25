@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -102,16 +101,14 @@ func TestWave8CircularDepCallGraphOrphanAndComplexity(t *testing.T) {
 	if f, ok := byRule["PARTIAL_REFACTOR_BROKEN_CALLER"]; !ok || f.Severity != model.SevBlocker {
 		t.Fatalf("expected Blocker PARTIAL_REFACTOR_BROKEN_CALLER on deleted a.Helper, got %+v", fs)
 	}
-	if f, ok := byRule["ORPHANED_NEW_SYMBOL"]; !ok || !f.AdvisoryOnly || !strings.Contains(f.Message, "deadPrivate") {
-		t.Fatalf("expected AdvisoryOnly ORPHANED_NEW_SYMBOL for deadPrivate (NOT exported NewFn), got %+v", fs)
-	}
+	// Wave 3A: Noisy orphan & complexity heuristics are silenced from default CheckAlgorithmicReviewV2
 	for _, f := range fs {
-		if f.RuleID == "ORPHANED_NEW_SYMBOL" && strings.Contains(f.Message, "NewFn") {
-			t.Fatalf("exported symbol NewFn must NEVER trigger ORPHANED_NEW_SYMBOL!")
+		if f.RuleID == "ORPHANED_NEW_SYMBOL" || f.RuleID == "DEEP_NESTING_ADDED" || f.RuleID == "COGNITIVE_COMPLEXITY_SPIKE" {
+			t.Fatalf("Wave 3A must NOT emit noisy advisory %s from CheckAlgorithmicReviewV2: %+v", f.RuleID, f)
 		}
 	}
 
-	// Deeply nested complex function -> AdvisoryOnly (NEVER promoted to Blocker under strict mode!)
+	// Deeply nested complex function -> 0 default check advisories in Wave 3A (metrics kept for loup map/stats)
 	complexSrc := []byte(`package c
 func Complex(a, b, c, d, e bool) int {
 	if a {
@@ -130,20 +127,8 @@ func Complex(a, b, c, d, e bool) int {
 `)
 	cf, _ := p.ParseFile("internal/c/c.go", complexSrc)
 	compFindings := CheckAlgorithmicReviewV2(dir, []FilePair{{Path: "internal/c/c.go", Head: cf}}, []*astcore.FileFacts{cf}, nil)
-	strictCfg := config.Default()
-	strictCfg.Verify.Blockers = "strict"
-	final := FinalizeFindings(compFindings, nil, Options{Config: strictCfg})
-	foundNest := false
-	for _, f := range final {
-		if f.RuleID == "DEEP_NESTING_ADDED" {
-			foundNest = true
-			if f.Severity != model.SevAdvisory {
-				t.Fatalf("DEEP_NESTING_ADDED was promoted to %s under strict mode!", f.Severity)
-			}
-		}
-	}
-	if !foundNest {
-		t.Fatalf("expected DEEP_NESTING_ADDED finding, got %+v", compFindings)
+	if len(compFindings) != 0 {
+		t.Fatalf("expected 0 complexity advisories from CheckAlgorithmicReviewV2 in Wave 3A, got %+v", compFindings)
 	}
 }
 

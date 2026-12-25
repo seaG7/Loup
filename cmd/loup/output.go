@@ -110,14 +110,20 @@ func renderReportWithOpts(rep *verify.Report, format string, expandAdvisories bo
 		}
 		fmt.Printf("loup check: %d blocker(s), %d advisory (%d file(s) checked)%s\n", rep.BlockerCount, rep.AdvisoryCount, rep.FilesChecked, meta)
 		const maxBlockers = 25
+		hasNoBypass := false
 		for _, f := range blockers[:min(len(blockers), maxBlockers)] {
-			fmt.Printf("  [BLOCKER] %s  %s:%d\n    %s\n", f.RuleID, f.File, f.Line, f.Message)
-			if f.FixHint != "" {
-				fmt.Printf("    hint: %s\n", f.FixHint)
+			if f.HardBlocker || f.NoInlineWaiver {
+				hasNoBypass = true
 			}
+			fmt.Printf("  [BLOCKER] %s  %s:%d\n    %s\n", f.RuleID, f.File, f.Line, f.Message)
+			action := verify.FormatBlockerAction(f.RuleID, f.FixHint, false)
+			fmt.Printf("    hint: %s\n", action)
 		}
 		if len(blockers) > maxBlockers {
 			fmt.Printf("  ... and %d more blocker(s) (use --format json for full report)\n", len(blockers)-maxBlockers)
+		}
+		if hasNoBypass {
+			fmt.Printf("  note: %s\n", verify.DefaultNoBypassNote)
 		}
 		if len(advisories) > 0 {
 			if expandAdvisories || (len(blockers) == 0 && len(advisories) <= 5) {
@@ -163,20 +169,24 @@ func renderAgentReport(rep *verify.Report) error {
 	}
 	fmt.Printf("FAIL (%d blockers, %d advisories, %d files)\n", rep.BlockerCount, rep.AdvisoryCount, rep.FilesChecked)
 	shown := 0
+	hasNoBypass := false
 	for _, f := range rep.Findings {
 		if f.OverriddenBy != "" || f.Severity != model.SevBlocker {
 			continue
+		}
+		if f.HardBlocker || f.NoInlineWaiver {
+			hasNoBypass = true
 		}
 		if shown >= 15 {
 			fmt.Printf("... +%d more blockers\n", rep.BlockerCount-shown)
 			break
 		}
 		shown++
-		if f.FixHint != "" {
-			fmt.Printf("BLOCKER %s %s:%d | %s | FIX: %s\n", f.RuleID, f.File, f.Line, f.Message, f.FixHint)
-		} else {
-			fmt.Printf("BLOCKER %s %s:%d | %s\n", f.RuleID, f.File, f.Line, f.Message)
-		}
+		action := verify.FormatBlockerAction(f.RuleID, f.FixHint, false)
+		fmt.Printf("BLOCKER %s %s:%d | %s | FIX: %s\n", f.RuleID, f.File, f.Line, f.Message, action)
+	}
+	if hasNoBypass {
+		fmt.Printf("NOTE: %s\n", verify.DefaultNoBypassNote)
 	}
 	return nil
 }

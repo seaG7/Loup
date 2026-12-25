@@ -68,7 +68,7 @@ func TestSpec11StageDraftPRStrictIsolationAndPrecedence(t *testing.T) {
 	cfg := config.Default()
 	cfg.Verify.Mode = "strict"
 	staged := applyStageAndRiskPolicy(in, StageDraftPR, "strict", ProfileProduct, model.RiskSummary{Score: 80, Tier: "high"})
-	final := finalizeFindingsWithRaw(staged, nil, nil, Options{Stage: string(StageDraftPR), Mode: "strict", Config: cfg, SkipUnusedAllow: true})
+	final := finalizeFindingsWithRaw(staged, nil, nil, nil, Options{Stage: string(StageDraftPR), Mode: "strict", Config: cfg, SkipUnusedAllow: true})
 
 	byID := make(map[string]model.Finding)
 	for _, f := range final {
@@ -171,8 +171,8 @@ func TestSpec11AgentFixPacketAndReceiptDeterministicHash(t *testing.T) {
 		},
 	}
 	pkt := BuildAgentFixPacket(rep, "loup check --format agent")
-	if pkt.Verdict != "block" || len(pkt.Items) != 2 || !pkt.Items[0].NoWaiver || pkt.Items[0].FixHint != "restore" {
-		t.Fatalf("unexpected AgentFixPacket: %+v", pkt)
+	if pkt.SchemaVersion != 2 || pkt.Verdict != "block" || len(pkt.Items) != 1 || pkt.AdvisoryCount != 1 || !pkt.Items[0].NoWaiver || !pkt.Items[0].BypassBlocked || pkt.Items[0].FixHint != "restore" || pkt.Items[0].RecipeStep == "" {
+		t.Fatalf("unexpected AgentFixPacket v2: %+v", pkt)
 	}
 	h1 := ComputePolicyTreeSHA256(context.Background(), (*gitrepo.Repo)(nil), "", config.Default())
 	h2 := ComputePolicyTreeSHA256(context.Background(), (*gitrepo.Repo)(nil), "", config.Default())

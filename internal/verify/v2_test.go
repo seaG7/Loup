@@ -12,48 +12,27 @@ import (
 )
 
 func TestV2FrontierSlopAndRustUnwrap(t *testing.T) {
-	// 1. TS console + fallback return -> BROAD_ERROR_SWALLOW_FALLBACK (AdvisoryOnly: true)
-	tsBad := []byte("export function load() {\n  try {\n    return fetchData();\n  } catch (e) {\n    console.error(e);\n    return null;\n  }\n}\n")
-	fs := CheckSilentFallbacks("src/load.ts", nil, tsBad)
-	if len(fs) != 1 || fs[0].RuleID != "BROAD_ERROR_SWALLOW_FALLBACK" || !fs[0].AdvisoryOnly {
-		t.Fatalf("expected 1 AdvisoryOnly BROAD_ERROR_SWALLOW_FALLBACK for TS, got: %+v", fs)
+	// Wave 3A: Noisy advisory heuristics BROAD_ERROR_SWALLOW_FALLBACK and RUST_UNWRAP_IN_PROD
+	// were moved out of default `loup check`, while high-precision SILENT_ERROR_FALLBACK stays active!
+	tsFallback := []byte("export function load() {\n  try {\n    return fetchData();\n  } catch (e) {\n    console.error(e);\n    return null;\n  }\n}\n")
+	if fs := CheckSilentFallbacks("src/load.ts", nil, tsFallback); len(fs) != 0 {
+		t.Fatalf("expected 0 BROAD_ERROR_SWALLOW_FALLBACK findings in Wave 3A, got: %+v", fs)
 	}
-	// TS catch with rethrow -> 0 findings
-	tsGood := []byte("export function load() {\n  try {\n    return fetchData();\n  } catch (e) {\n    console.error(e);\n    throw e;\n  }\n}\n")
-	if fs := CheckSilentFallbacks("src/load.ts", nil, tsGood); len(fs) != 0 {
-		t.Fatalf("TS catch with rethrow should not trigger: %+v", fs)
+	tsEmpty := []byte("export function load() {\n  try {\n    return fetchData();\n  } catch (e) {}\n}\n")
+	if fs := CheckSilentFallbacks("src/load.ts", nil, tsEmpty); len(fs) != 1 || fs[0].RuleID != "SILENT_ERROR_FALLBACK" {
+		t.Fatalf("expected SILENT_ERROR_FALLBACK on empty catch, got: %+v", fs)
 	}
-
-	// 2. Go high-risk `_ = db.Exec(...)` vs benign `_ = json.Unmarshal(...)`
-	goBad := []byte("package store\nfunc Save() {\n\t_ = db.Exec(\"DELETE FROM t WHERE id = 1\")\n}\n")
-	fs = CheckSilentFallbacks("internal/store/save.go", nil, goBad)
-	if len(fs) != 1 || fs[0].RuleID != "BROAD_ERROR_SWALLOW_FALLBACK" || !fs[0].AdvisoryOnly {
-		t.Fatalf("expected BROAD_ERROR_SWALLOW_FALLBACK on `_ = db.Exec`, got: %+v", fs)
+	goDiscard := []byte("package store\nfunc Save() {\n\t_ = db.Exec(\"DELETE FROM t WHERE id = 1\")\n}\n")
+	if fs := CheckSilentFallbacks("internal/store/save.go", nil, goDiscard); len(fs) != 0 {
+		t.Fatalf("expected 0 BROAD_ERROR_SWALLOW_FALLBACK on `_ = db.Exec` in Wave 3A, got: %+v", fs)
 	}
-	goBenign := []byte("package store\nfunc Parse(b []byte) {\n\t_ = json.Unmarshal(b, &v)\n}\n")
-	if fs := CheckSilentFallbacks("internal/store/parse.go", nil, goBenign); len(fs) != 0 {
-		t.Fatalf("benign `_ = json.Unmarshal` must not trigger: %+v", fs)
+	pyFallback := []byte("def fetch():\n    try:\n        return call()\n    except Exception as e:\n        print(e)\n        return None\n")
+	if fs := CheckSilentFallbacks("app/client.py", nil, pyFallback); len(fs) != 0 {
+		t.Fatalf("expected 0 BROAD_ERROR_SWALLOW_FALLBACK on Python except in Wave 3A, got: %+v", fs)
 	}
-
-	// 3. Python bare except returning None
-	pyBad := []byte("def fetch():\n    try:\n        return call()\n    except Exception as e:\n        print(e)\n        return None\n")
-	fs = CheckSilentFallbacks("app/client.py", nil, pyBad)
-	if len(fs) != 1 || fs[0].RuleID != "BROAD_ERROR_SWALLOW_FALLBACK" || !fs[0].AdvisoryOnly {
-		t.Fatalf("expected BROAD_ERROR_SWALLOW_FALLBACK on Python broad except, got: %+v", fs)
-	}
-
-	// 4. Rust `.unwrap()` in prod vs exempt contexts (lock, LazyLock, main.rs, #[cfg(test)])
-	rsBad := []byte("pub fn parse_port(s: &str) -> u16 {\n    s.parse::<u16>().unwrap()\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let _ = \"1\".parse::<u16>().unwrap(); }\n}\n")
-	fs = CheckSilentFallbacks("src/config.rs", nil, rsBad)
-	if len(fs) != 1 || fs[0].RuleID != "RUST_UNWRAP_IN_PROD" || !fs[0].AdvisoryOnly || fs[0].Line != 2 {
-		t.Fatalf("expected 1 AdvisoryOnly RUST_UNWRAP_IN_PROD on line 2 (skipping #[cfg(test)]), got: %+v", fs)
-	}
-	rsExempt := []byte("static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(\"a\").unwrap());\npub fn lock_it(m: &Mutex<i32>) { let _g = m.lock().unwrap(); }\n")
-	if fs := CheckSilentFallbacks("src/sync.rs", nil, rsExempt); len(fs) != 0 {
-		t.Fatalf("exempt Rust LazyLock / .lock().unwrap() must not trigger: %+v", fs)
-	}
-	if fs := CheckSilentFallbacks("src/main.rs", nil, rsBad); len(fs) != 0 {
-		t.Fatalf("src/main.rs must be exempt from RUST_UNWRAP_IN_PROD: %+v", fs)
+	rsUnwrap := []byte("pub fn parse_port(s: &str) -> u16 {\n    s.parse::<u16>().unwrap()\n}\n")
+	if fs := CheckSilentFallbacks("src/config.rs", nil, rsUnwrap); len(fs) != 0 {
+		t.Fatalf("expected 0 RUST_UNWRAP_IN_PROD in Wave 3A, got: %+v", fs)
 	}
 }
 
@@ -111,34 +90,13 @@ func Run() int {
 	allFiles := []*astcore.FileFacts{fa, fb}
 	g := graph.Build(dir, allFiles)
 
+	// Wave 3A: CheckAlgorithmicReviewV2 no longer emits noisy ORPHANED_NEW_SYMBOL / ORPHANED_EXPORT_INTERNAL
+	// by default (0 false-positive churn), while keeping helper functions clean for direct evaluation if needed.
 	fs := CheckAlgorithmicReviewV2(dir, []FilePair{{Path: "internal/foo/a.go", Base: nil, Head: fa}}, allFiles, g)
-	foundPriv := false
-	foundDeadExp := false
-	foundUsedExp := false
 	for _, f := range fs {
-		if f.RuleID == "ORPHANED_NEW_SYMBOL" && f.File == "internal/foo/a.go" {
-			foundPriv = true
+		if f.RuleID == "ORPHANED_NEW_SYMBOL" || f.RuleID == "ORPHANED_EXPORT_INTERNAL" {
+			t.Fatalf("Wave 3A must NOT emit noisy orphan advisory %s from CheckAlgorithmicReviewV2: %+v", f.RuleID, f)
 		}
-		if f.RuleID == "ORPHANED_EXPORT_INTERNAL" {
-			if !f.AdvisoryOnly {
-				t.Fatalf("ORPHANED_EXPORT_INTERNAL must be AdvisoryOnly: %+v", f)
-			}
-			if containsWholeWord(f.Message, "DeadInternalExport") {
-				foundDeadExp = true
-			}
-			if containsWholeWord(f.Message, "UsedInternalExport") {
-				foundUsedExp = true
-			}
-		}
-	}
-	if !foundPriv {
-		t.Fatalf("comment mention `// TODO: remove unusedHelper` masked ORPHANED_NEW_SYMBOL! findings=%+v", fs)
-	}
-	if !foundDeadExp {
-		t.Fatalf("expected ORPHANED_EXPORT_INTERNAL for DeadInternalExport, findings=%+v", fs)
-	}
-	if foundUsedExp {
-		t.Fatalf("UsedInternalExport is called by direct dependent internal/bar/b.go and must NOT trigger: %+v", fs)
 	}
 }
 

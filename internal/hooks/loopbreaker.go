@@ -50,10 +50,17 @@ func isMidEditDeferredRule(ruleID string) bool {
 }
 
 // applyHookLoopBreaker records consecutive identical hook blocks for a session keyed stably on
-// (session, target, sorted_rule_ids) — independent of shifting line numbers — and appends human
-// escalation guidance at strike >= 3 (setting LoopBroken=true for runs.jsonl telemetry).
-// SECURITY (P0-1): NEVER flips PreToolUse, Tier-A HardBlocker, Tier-B NoInlineWaiver, or Core Integrity blocks to Blocked=false!
+// (session, target, sorted_rule_ids) and appends `[ESCALATE TO USER]` guidance at strike >= 3
+// (setting LoopBroken=true for runs.jsonl telemetry).
+// SECURITY (P0-1): NEVER flips PreToolUse, PostToolUse, or Stop blocks from exit 2 to exit 0!
 func applyHookLoopBreaker(cacheDir, sessionKey, target string, dec Decision) Decision {
+	return applyHookLoopBreakerWithHash(cacheDir, sessionKey, target, "", dec)
+}
+
+// applyHookLoopBreakerWithHash tracks consecutive identical (rule_id, file) blocks with optional offending-line
+// content hash so genuine edits to offending lines reset the strike counter while unchanged retries trigger
+// `[ESCALATE TO USER]` on strike >= 3 (strictly preserving Blocked=true / exit 2!).
+func applyHookLoopBreakerWithHash(cacheDir, sessionKey, target, contentHash string, dec Decision) Decision {
 	if !dec.Blocked || cacheDir == "" || len(dec.RuleIDs) == 0 {
 		return dec
 	}
@@ -61,16 +68,16 @@ func applyHookLoopBreaker(cacheDir, sessionKey, target string, dec Decision) Dec
 	slices.Sort(sortedIDs)
 	sortedIDs = slices.Compact(sortedIDs)
 	ruleKey := strings.Join(sortedIDs, ",")
-	count := recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey, time.Now().UTC())
+	count := recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey, contentHash, time.Now().UTC())
 	dec.LoopCount = count
 	if count >= hookLoopLimit {
 		dec.LoopBroken = true
-		dec.Message += fmt.Sprintf("\nLoop breaker (%d/%d repeated blocks on %s): pause and ask the user for guidance or a scoped fix instead of retrying the same edit.", count, hookLoopLimit, sortedIDs[0])
+		dec.Message += fmt.Sprintf("\n[ESCALATE TO USER] Loop breaker (%d/%d repeated unchanged blocks on %s): stop retrying and ask the user for guidance or an explicit decision.", count, hookLoopLimit, ruleKey)
 	}
 	return dec
 }
 
-func recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey string, now time.Time) int {
+func recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey, contentHash string, now time.Time) int {
 	if cacheDir == "" {
 		return 1
 	}
@@ -90,14 +97,19 @@ func recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey string, now time.
 	}
 	key := shortSHA256(target + "\x00" + ruleKey)
 	prev := state.Entries[key]
-	if prev.RuleID == ruleKey && now.Sub(prev.UpdatedAt) <= hookLoopTTL {
+	sameContent := contentHash == "" || prev.ContentHash == "" || prev.ContentHash == contentHash
+	if prev.RuleID == ruleKey && sameContent && now.Sub(prev.UpdatedAt) <= hookLoopTTL {
 		prev.Count++
 	} else {
 		prev = hookLoopEntry{
-			Target: target,
-			RuleID: ruleKey,
-			Count:  1,
+			Target:      target,
+			RuleID:      ruleKey,
+			ContentHash: contentHash,
+			Count:       1,
 		}
+	}
+	if contentHash != "" {
+		prev.ContentHash = contentHash
 	}
 	prev.UpdatedAt = now
 	state.Entries[key] = prev

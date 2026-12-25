@@ -54,10 +54,10 @@ func TestWave12ThreeTierOverrideAndUnusedAllow(t *testing.T) {
 	if _, exists := byRule["SILENT_ERROR_FALLBACK"]; exists {
 		t.Fatalf("Tier C should honor disabled_rules, got %+v", byRule["SILENT_ERROR_FALLBACK"])
 	}
-	// Stale inline allow on line 30 MUST emit UNUSED_LOUP_ALLOW (Blocker on merge_queue)!
+	// Wave 3A: Stale inline allow on line 30 emits UNUSED_LOUP_ALLOW strictly as SevAdvisory (NEVER escalated to Blocker on merge_queue/release)!
 	unused, ok := byRule["UNUSED_LOUP_ALLOW"]
-	if !ok || unused.Severity != model.SevBlocker || unused.Line != 30 {
-		t.Fatalf("expected UNUSED_LOUP_ALLOW blocker on line 30 at merge_queue, got %+v", unused)
+	if !ok || unused.Severity != model.SevAdvisory || !unused.AdvisoryOnly || unused.Line != 30 {
+		t.Fatalf("expected AdvisoryOnly UNUSED_LOUP_ALLOW on line 30 at merge_queue, got %+v", unused)
 	}
 
 	// 2. Without disabled_rules: Tier B TEST_SKIP_ADDED MUST resist inline `// loup:allow`!

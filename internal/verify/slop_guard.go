@@ -22,19 +22,8 @@ var (
 	pyExceptSingleRe     = model.NewLazyRegexp(`^\s*except(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$`)
 	pyExceptHeaderRe     = model.NewLazyRegexp(`^\s*except(?:\s+[^:]+)?\s*:\s*(?:#.*)?$`)
 	pyPassOnlyRe         = model.NewLazyRegexp(`^\s*(?:pass|\.\.\.)\s*(?:#.*)?$`)
-	rustEmptyErrArmRe    = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*(?:\{\s*\}|\(\s*\))`)
-	rustEmptyErrOpenRe   = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*\{\s*$`)
-
-	// Wave 14 (B7) frontier AI-slop patterns — STRICTLY AdvisoryOnly: true (never auto-promoted to Blocker!).
-	tsCatchLineRe       = model.NewLazyRegexp(`\bcatch\s*(?:\([^)]*\))?\s*\{`)
-	tsConsoleLogRe      = model.NewLazyRegexp(`\bconsole\.(?:log|warn|error)\s*\(`)
-	tsFallbackRetRe     = model.NewLazyRegexp(`\breturn\s+(?:null|undefined|\[\s*\]|\{\s*\}|false)\s*;?`)
-	goHighRiskDiscardRe = model.NewLazyRegexp(`(?:^|[;{\s])_(?:\s*,\s*_)*\s*=\s*(?:[A-Za-z_]\w*\.(?:Exec|ExecContext|Commit)\s*\(|os\.WriteFile\s*\(|http\.ListenAndServe(?:TLS)?\s*\(|(?:bcrypt|jwt|tls)\.[A-Za-z_]\w*\s*\()`)
-	pyBroadExceptRe     = model.NewLazyRegexp(`^\s*except(?:\s+Exception(?:\s+as\s+[A-Za-z_]\w*)?)?\s*:\s*(?:#.*)?$`)
-	pyLogStmtRe         = model.NewLazyRegexp(`^(?:print|logging\.\w+|log(?:ger)?\.\w+)\s*\(`)
-	pyFallbackRetRe     = model.NewLazyRegexp(`^return\s+(?:None|\[\s*\]|\{\s*\}|False)\s*$`)
-	rustUnwrapRe        = model.NewLazyRegexp(`\.unwrap\s*\(\s*\)`)
-	rustSafeLockUnwrap  = model.NewLazyRegexp(`\.(?:lock|read|write|try_lock)\s*\(\s*\)\.unwrap\s*\(\s*\)`)
+	rustEmptyErrArmRe  = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*(?:\{\s*\}|\(\s*\))`)
+	rustEmptyErrOpenRe = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*\{\s*$`)
 )
 
 // CheckCloneReuseHints compares newly added/rewritten production functions (>=12 LOC)
@@ -202,15 +191,6 @@ func checkSilentFallbacksWithContext(path, headStr string, added map[int]string,
 	}
 
 	lines := strings.Split(headStr, "\n")
-	ext := strings.ToLower(filepath.Ext(path))
-	isJS := ext == ".js" || ext == ".jsx" || ext == ".ts" || ext == ".tsx" || ext == ".mjs" || ext == ".cjs" || ext == ".mts" || ext == ".cts"
-	isGo := ext == ".go"
-	isPy := ext == ".py"
-	isRust := ext == ".rs"
-	rustTestStart := 0
-	if isRust {
-		rustTestStart = findRustCfgTestStartLine(lines)
-	}
 
 	var findings []model.Finding
 	seenLine := make(map[int]bool)
@@ -240,22 +220,6 @@ func checkSilentFallbacksWithContext(path, headStr string, added map[int]string,
 			Line:     lineNum,
 			Message:  msg,
 			FixHint:  "Log, handle, or propagate the error explicitly instead of silently swallowing it (or document with `// loup:allow SILENT_ERROR_FALLBACK <reason>`).",
-		})
-	}
-	addAdvisory := func(ruleID string, lineNum int, msg, hint string) {
-		if seenLine[lineNum] {
-			return
-		}
-		seenLine[lineNum] = true
-		findings = append(findings, model.Finding{
-			RuleID:       ruleID,
-			Category:     "prod-integrity",
-			Severity:     model.SevAdvisory,
-			AdvisoryOnly: true, // Strictly non-promotable advisory (never FP-bombs strict/main gates!).
-			File:         path,
-			Line:         lineNum,
-			Message:      msg,
-			FixHint:      hint,
 		})
 	}
 
@@ -291,27 +255,6 @@ func checkSilentFallbacksWithContext(path, headStr string, added map[int]string,
 		}
 		if seenLine[lineNum] {
 			continue
-		}
-
-		// Wave 14 (B7): Frontier AI-slop error-swallowing guards (strictly AdvisoryOnly: true!).
-		if isJS && tsCatchLineRe.MatchString(code) && isTSConsoleFallbackCatch(lines, lineNum) {
-			addAdvisory("BROAD_ERROR_SWALLOW_FALLBACK", lineNum,
-				"Catch block only logs via console and returns an empty/false fallback without rethrowing",
-				"Propagate or handle the error explicitly instead of masking failures with a silent fallback return.")
-		} else if isGo && goHighRiskDiscardRe.MatchString(code) {
-			addAdvisory("BROAD_ERROR_SWALLOW_FALLBACK", lineNum,
-				"High-risk mutation/security call discards its error via `_ = ...` in production code",
-				"Check and handle or return the error explicitly instead of discarding it with `_ =`.")
-		} else if isPy && pyBroadExceptRe.MatchString(rawLine) && isPyBroadFallbackExcept(lines, lineNum) {
-			addAdvisory("BROAD_ERROR_SWALLOW_FALLBACK", lineNum,
-				"Broad Python `except` block swallows exceptions and returns an empty/None/False fallback",
-				"Catch a specific exception type or re-raise instead of silently falling back on broad exceptions.")
-		} else if isRust && !isRustExemptPath(path) && (rustTestStart == 0 || lineNum < rustTestStart) {
-			if isRustProdUnwrap(code) {
-				addAdvisory("RUST_UNWRAP_IN_PROD", lineNum,
-					"Production Rust code calls `.unwrap()`, which panics on Err/None at runtime",
-					"Propagate errors with `?` or handle Err/None explicitly instead of panicking with `.unwrap()`.")
-			}
 		}
 	}
 	return findings
@@ -637,155 +580,4 @@ func leadingIndent(s string) int {
 		}
 	}
 	return n
-}
-
-// isTSConsoleFallbackCatch matches `catch (e) { console.(log|warn|error)(...); return null|undefined|[]|{}|false; }`
-// strictly when no `throw` appears in the catch block.
-func isTSConsoleFallbackCatch(lines []string, lineNum int) bool {
-	if lineNum < 1 || lineNum > len(lines) {
-		return false
-	}
-	// Collect lines from the catch `{` up to its matching `}` (max 10 lines).
-	first := maskStringLiterals(stripSimpleTrailingComment(lines[lineNum-1]))
-	openIdx := strings.IndexByte(first, '{')
-	if openIdx < 0 {
-		return false
-	}
-	var bodyParts []string
-	depth := 0
-	closed := false
-	for i := lineNum - 1; i < len(lines) && i < lineNum+10; i++ {
-		seg := maskStringLiterals(stripSimpleTrailingComment(lines[i]))
-		if i == lineNum-1 {
-			seg = seg[openIdx:]
-		}
-		for j := 0; j < len(seg); j++ {
-			switch seg[j] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					bodyParts = append(bodyParts, seg[:j])
-					closed = true
-				}
-			}
-			if closed {
-				break
-			}
-		}
-		if closed {
-			break
-		}
-		if i == lineNum-1 {
-			bodyParts = append(bodyParts, seg[1:])
-		} else {
-			bodyParts = append(bodyParts, seg)
-		}
-	}
-	if !closed {
-		return false
-	}
-	body := strings.TrimSpace(strings.TrimPrefix(strings.Join(bodyParts, "\n"), "{"))
-	if body == "" || strings.Contains(body, "throw ") || strings.Contains(body, "throw(") || strings.Contains(body, "Promise.reject") {
-		return false
-	}
-	return tsConsoleLogRe.MatchString(body) && tsFallbackRetRe.MatchString(body)
-}
-
-func isPyBroadFallbackExcept(lines []string, lineNum int) bool {
-	if lineNum < 1 || lineNum >= len(lines) {
-		return false
-	}
-	headerIndent := leadingIndent(lines[lineNum-1])
-	sawFallbackRet := false
-	for i := lineNum; i < len(lines) && i < lineNum+8; i++ {
-		t := strings.TrimSpace(lines[i])
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if leadingIndent(lines[i]) <= headerIndent {
-			break
-		}
-		// Strip trailing `#` comment safely
-		stmt := strings.TrimSpace(stripPythonHashComment(t))
-		if strings.HasPrefix(stmt, "raise") {
-			return false
-		}
-		if pyFallbackRetRe.MatchString(stmt) {
-			sawFallbackRet = true
-			continue
-		}
-		if pyLogStmtRe.MatchString(stmt) || stmt == "pass" || stmt == "..." {
-			continue
-		}
-		// Non-trivial recovery logic present -> not a blind fallback swallow!
-		return false
-	}
-	return sawFallbackRet
-}
-
-func stripPythonHashComment(line string) string {
-	inQuote := byte(0)
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if inQuote != 0 {
-			if c == '\\' && i+1 < len(line) {
-				i++
-				continue
-			}
-			if c == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			inQuote = c
-			continue
-		}
-		if c == '#' {
-			return line[:i]
-		}
-	}
-	return line
-}
-
-func isRustExemptPath(relPath string) bool {
-	l := strings.ToLower(strings.ReplaceAll(relPath, `\`, "/"))
-	base := filepath.Base(l)
-	if base == "main.rs" || base == "build.rs" {
-		return true
-	}
-	for _, seg := range []string{"/bin/", "/examples/", "/benches/"} {
-		if strings.Contains("/"+l, seg) {
-			return true
-		}
-	}
-	return false
-}
-
-func findRustCfgTestStartLine(lines []string) int {
-	for i, ln := range lines {
-		t := strings.TrimSpace(ln)
-		if strings.HasPrefix(t, "#[cfg(test)]") {
-			return i + 1
-		}
-	}
-	return 0
-}
-
-func isRustProdUnwrap(code string) bool {
-	if !rustUnwrapRe.MatchString(code) {
-		return false
-	}
-	t := strings.TrimSpace(code)
-	if strings.HasPrefix(t, "const ") || strings.HasPrefix(t, "static ") ||
-		strings.Contains(t, " const ") || strings.Contains(t, " static ") ||
-		strings.Contains(code, "LazyLock") || strings.Contains(code, "OnceLock") ||
-		strings.Contains(code, "lazy_static") {
-		return false
-	}
-	// Strip safe mutex/rwlock `.lock().unwrap()` / `.read().unwrap()` / `.write().unwrap()` first, then check if any `.unwrap()` remains!
-	cleaned := rustSafeLockUnwrap.ReplaceAllString(code, "")
-	return rustUnwrapRe.MatchString(cleaned)
 }

@@ -236,11 +236,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 	effStage := verify.DetectStage(verify.Options{CI: *ciFlag, Stage: *stageFlag, Config: trustedCheckCfg})
 	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
 	var hotspotByFile map[string]float64
-	effMode := strings.ToLower(strings.TrimSpace(cmp.Or(*modeFlag, trustedCheckCfg.Verify.Mode)))
-	if effMode != "fast" {
-		// Load warm cached hotspot scores at 0ms; only spawn cold `git log` ComputeHotspots when --review is requested!
+	if *reviewFlag {
 		hotspotByFile = analytics.LoadCachedHotspotScores(repo.CacheDir(), headSHA)
-		if hotspotByFile == nil && *reviewFlag {
+		if hotspotByFile == nil {
 			if hs := analytics.ComputeHotspots(ctx, repo.TopLevel, files); hs != nil {
 				hotspotByFile = hs.HotspotScoreByFile
 				analytics.SaveCachedHotspotScores(repo.CacheDir(), headSHA, hotspotByFile)

@@ -14,7 +14,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-var allowDirectiveRe = model.NewLazyRegexp(`(?i)\bloup:allow\s+([A-Z0-9_:-]+)(?:\s+(.*))?$`)
+var allowDirectiveRe = model.NewLazyRegexp(`(?i)^(?://|#|--)\s*loup:allow\s+([A-Z0-9_:-]+)(?:\s+(.*))?$`)
 
 // parseGoFile parses Go source strictly with stdlib go/parser + go/ast.
 func parseGoFile(path string, src []byte) (*FileFacts, error) {
@@ -91,10 +91,15 @@ func extractDirectivesFromComments(fset *token.FileSet, groups []*ast.CommentGro
 	for _, g := range groups {
 		for _, c := range g.List {
 			if m := allowDirectiveRe.FindStringSubmatch(c.Text); m != nil {
+				ruleID := strings.TrimRight(strings.ToUpper(m[1]), ":")
+				if ruleID == "" {
+					continue
+				}
+				reason := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m[2]), ":"))
 				facts.Directives = append(facts.Directives, Directive{
 					Kind:   "allow",
-					RuleID: strings.ToUpper(m[1]),
-					Reason: strings.TrimSpace(m[2]),
+					RuleID: ruleID,
+					Reason: reason,
 					Line:   fset.Position(c.Pos()).Line,
 				})
 			}
@@ -160,12 +165,16 @@ func extractGoFuncDecl(fset *token.FileSet, src []byte, fn *ast.FuncDecl, isTest
 		name = recvTypeName(fn.Recv.List[0].Type) + "." + fn.Name.Name
 	}
 
-	var bodyStr string
+	var bodyStr, declStr string
 	if fn.Body != nil {
 		sOff := fset.Position(fn.Body.Pos()).Offset
 		eOff := fset.Position(fn.Body.End()).Offset
 		if sOff >= 0 && eOff <= len(src) && sOff < eOff {
 			bodyStr = string(src[sOff:eOff])
+		}
+		dStart := fset.Position(fn.Pos()).Offset
+		if dStart >= 0 && eOff <= len(src) && dStart < eOff {
+			declStr = string(src[dStart:eOff])
 		}
 	}
 
@@ -182,7 +191,11 @@ func extractGoFuncDecl(fset *token.FileSet, src []byte, fn *ast.FuncDecl, isTest
 		if isTest || isHelper {
 			sym.BodySig, sym.HasBodySig = ComputeMinHash(bodyStr)
 		} else {
-			sym.BodySig, sym.HasBodySig = ComputeProdMinHash(bodyStr)
+			if declStr != "" {
+				sym.BodySig, sym.HasBodySig = ComputeProdMinHash(declStr)
+			} else {
+				sym.BodySig, sym.HasBodySig = ComputeProdMinHash(bodyStr)
+			}
 		}
 	}
 

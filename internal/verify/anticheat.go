@@ -62,15 +62,9 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 			registerHelper(rf.Path, sym)
 		}
 		if (astcore.IsTestFile(rf.Path) || len(rf.Tests) > 0) && !changedPaths[rf.Path] {
-			// Scope cross-file untouched test literals to the same directory/package OR distinctive literals (>=8 chars with separator)
-			// so common 4-char tokens like "yaml"/"POST"/"strict" from unrelated tests NEVER FP!
-			sameDir := changedProdDirs[path.Dir(rf.Path)]
 			for _, tc := range rf.Tests {
 				for _, lit := range tc.Literals {
-					if isExemptProdEnumOrFlag(lit) {
-						continue
-					}
-					if sameDir || isDistinctiveTestLiteral(lit) {
+					if isSyntheticTestSentinel(lit) {
 						baseTestLiterals[lit] = true
 					}
 				}
@@ -473,22 +467,15 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 				if baseLitsInFile[br.Value] || baseProdLiterals[br.Value] || baseConst[br.Value] {
 					continue
 				}
-				if baseTestLiterals[br.Value] && !isExemptProdEnumOrFlag(br.Value) {
-					sev := model.SevAdvisory
-					advOnly := true
-					if isSyntheticTestSentinel(br.Value) {
-						sev = model.SevBlocker
-						advOnly = false
-					}
+				if baseTestLiterals[br.Value] && !isExemptProdEnumOrFlag(br.Value) && isSyntheticTestSentinel(br.Value) {
 					findings = append(findings, model.Finding{
-						RuleID:       "TEST_LITERAL_LEAKED_TO_PROD",
-						Category:     "test-integrity",
-						Severity:     sev,
-						AdvisoryOnly: advOnly,
-						File:         p.Path,
-						Line:         br.Line,
-						Message:      fmt.Sprintf("Branch in production code hardcodes literal %q originating exclusively from an existing test", br.Value),
-						FixHint:      "Implement general logic instead of special-casing test input literals in production code.",
+						RuleID:   "TEST_LITERAL_LEAKED_TO_PROD",
+						Category: "test-integrity",
+						Severity: model.SevBlocker,
+						File:     p.Path,
+						Line:     br.Line,
+						Message:  fmt.Sprintf("Branch in production code hardcodes synthetic test sentinel %q originating from tests", br.Value),
+						FixHint:  "Implement general logic instead of special-casing test sentinel literals in production code.",
 					})
 				}
 			}
@@ -550,24 +537,6 @@ func findMovedTest(btc astcore.TestCaseAST, newHeadTests []astcore.TestCaseAST, 
 		}
 	}
 	return astcore.TestCaseAST{}, false
-}
-
-func isDistinctiveTestLiteral(s string) bool {
-	if len(s) < 8 || isExemptProdEnumOrFlag(s) {
-		return false
-	}
-	if !strings.ContainsAny(s, "_-@/: ") {
-		return false
-	}
-	// Exempt standard HTTP/MIME/status/header strings that legitimately appear in both tests and prod!
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "application/json", "application/xml", "application/octet-stream", "text/plain", "text/html",
-		"content-type", "authorization", "user-agent", "cache-control", "accept-encoding",
-		"not found", "bad request", "unauthorized", "forbidden", "internal server error",
-		"localhost", "127.0.0.1", "0.0.0.0", "utf-8", "bearer ":
-		return false
-	}
-	return true
 }
 
 // isExemptProdEnumOrFlag prevents legitimate CLI flags (`--for`, `--json`), SCREAMING_SNAKE_CASE

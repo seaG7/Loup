@@ -51,19 +51,25 @@ func diffSecuritySignalsMultiset(path string, base, head *astcore.FileFacts, sig
 	return out
 }
 
+var syntheticIDSentinelRe = model.NewLazyRegexp(`(?i)\b(?:user|order|account|customer|client|tenant|item|product|invoice|session)[_-]\d{3,}\b`)
+
 func isSyntheticTestSentinel(s string) bool {
 	l := strings.ToLower(strings.TrimSpace(s))
+	if l == "" {
+		return false
+	}
 	for _, tok := range []string{
 		"test_user", "test-user", "testuser", "fake_", "fake-", "mock_", "mock-",
-		"dummy_", "dummy-", "fixture_", "fixture-",
-		"@test.example", "@example.com", "alice@", "bob@",
+		"dummy_", "dummy-", "fixture_", "fixture-", "stub_", "stub-",
+		"sk_test_", "pk_test_", "rk_test_",
+		"@test.example", "@example.com", "@example.org", "alice@", "bob@",
 		"test_token", "test-token", "test_key", "test-key",
 	} {
 		if strings.Contains(l, tok) {
 			return true
 		}
 	}
-	return false
+	return syntheticIDSentinelRe.MatchString(l)
 }
 
 func diffEnvTestSignals(path string, base, head *astcore.FileFacts) []model.Finding {

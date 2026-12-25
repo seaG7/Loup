@@ -347,7 +347,7 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 				if !createdTables[tbl] && !strings.Contains(lowStmt, "concurrently") {
 					var fixEdit *model.TextEdit
 					if !inTx {
-						fixEdit = buildSQLConcurrentIndexFix(headNorm, st.startLine)
+						fixEdit = buildSQLConcurrentIndexFix(relPath, headNorm, st.startLine)
 					}
 					findings = append(findings, model.Finding{
 						RuleID:   "SQL_LOCKING_INDEX",
@@ -368,7 +368,7 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 
 // buildSQLConcurrentIndexFix computes a safe byte-insertion edit turning `CREATE [UNIQUE] INDEX `
 // into `CREATE [UNIQUE] INDEX CONCURRENTLY ` on `startLine`.
-func buildSQLConcurrentIndexFix(headNorm string, startLine int) *model.TextEdit {
+func buildSQLConcurrentIndexFix(relPath, headNorm string, startLine int) *model.TextEdit {
 	if startLine <= 0 {
 		return nil
 	}
@@ -386,16 +386,21 @@ func buildSQLConcurrentIndexFix(headNorm string, startLine int) *model.TextEdit 
 	if nl := strings.IndexByte(headNorm[lineStart:], '\n'); nl >= 0 {
 		lineEnd = lineStart + nl
 	}
-	lineText := headNorm[lineStart:lineEnd]
-	loc := sqlCreateIdxPosRe.FindStringIndex(lineText)
+	lineCode := stripSQLLineComment(headNorm[lineStart:lineEnd])
+	if strings.Contains(strings.ToUpper(lineCode), "CONCURRENTLY") {
+		return nil
+	}
+	loc := sqlCreateIdxPosRe.FindStringIndex(lineCode)
 	if loc == nil {
 		return nil
 	}
 	insAt := lineStart + loc[1]
 	return &model.TextEdit{
+		File:        relPath,
 		StartByte:   insAt,
 		EndByte:     insAt,
 		Replacement: "CONCURRENTLY ",
+		RuleID:      "SQL_LOCKING_INDEX",
 	}
 }
 

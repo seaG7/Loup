@@ -43,14 +43,8 @@ func CheckAlgorithmicReviewV2AtRef(ctx context.Context, repo *gitrepo.Repo, repo
 	findings = append(findings, checkDeletedExportedTypes(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
 	findings = append(findings, checkDeletedTypeMethods(pairs, headFiles, headGraph)...)
 
-	// 3. ORPHANED_NEW_SYMBOL, ORPHANED_EXPORT_INTERNAL, ORPHANED_NEW_FILE & DEPRECATED_SYMBOL_USED (strictly AdvisoryOnly)
-	findings = append(findings, checkOrphanedNewPrivateSymbols(ctx, repo, repoRoot, headRef, pairs, headFiles)...)
-	findings = append(findings, checkOrphanedInternalExports(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
-	findings = append(findings, checkOrphanedNewFiles(pairs, headFiles, headGraph)...)
+	// 3. DEPRECATED_SYMBOL_USED (strictly AdvisoryOnly; noisy orphan/complexity heuristics moved out of default `loup check` in Wave 3)
 	findings = append(findings, checkDeprecatedSymbolUsage(pairs, headFiles, headGraph)...)
-
-	// 4. Diff-delta Cognitive Complexity, Deep Nesting & God Function Growth (strictly AdvisoryOnly, polyglot!)
-	findings = append(findings, checkComplexityDelta(pairs)...)
 
 	return findings
 }

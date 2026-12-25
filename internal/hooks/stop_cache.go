@@ -213,7 +213,7 @@ func buildBlockerSnippet(repo *gitrepo.Repo, relPath string, lineNum int) string
 	for ln := start; ln <= end; ln++ {
 		text := strings.TrimRight(lines[ln-1], " \t\r")
 		if len(text) > 100 {
-			text = text[:97] + "..."
+			text = truncateHookUTF8(text, 97) + "..."
 		}
 		mark := " "
 		if ln == lineNum {

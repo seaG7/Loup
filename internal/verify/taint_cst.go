@@ -12,9 +12,10 @@ import (
 )
 
 var (
-	cstDirectHTTPSourceRe = model.NewLazyRegexp(`\b(?:req\.(?:query|body|params|headers)|request\.(?:args|form|values|json|get_json|GET|POST|data|getParameter|getHeader|Query|Form)|ctx\.query|c\.query|searchParams\.get|HttpContext\.Request)\b`)
+	cstDirectHTTPSourceRe = model.NewLazyRegexp(`\b(?:req\.(?:query|body|params|headers)|request\.(?:args|form|values|json|get_json|GET|POST|data|getParameter|getHeader|Query|Form|Headers)|Request\.(?:Query|Form|Headers)|ctx\.query|c\.query|searchParams\.get|HttpContext\.Request)\b`)
 	// Only TRUE type-conversion/escaping/sanitizing primitives clear taint (NO `"validate"` substring bypass!)
-	cstTrueSanitizerRe = model.NewLazyRegexp(`\b(?:parseInt|Number|Boolean|encodeURIComponent|escapeHtml|shlex\.quote|html\.escape|filepath\.Base|path\.basename|os\.path\.basename|Path\.GetFileName|UUID\.fromString|int|float)\s*\(`)
+	cstTrueSanitizerRe = model.NewLazyRegexp(`\b(?:parseInt|Number|Boolean|encodeURIComponent|escapeHtml|shlex\.quote|html\.escape|filepath\.Base|path\.basename|os\.path\.basename|Path\.GetFileName|UUID\.fromString|Guid\.Parse|(?:int|Int16|Int32|Int64|uint|UInt32|UInt64|long|short|byte|decimal|double|float|bool|Boolean)\.Parse|Convert\.To(?:Int16|Int32|Int64|UInt32|UInt64|Decimal|Double|Single|Boolean)|int|float)\s*\(`)
+	cstNumericCastRe   = model.NewLazyRegexp(`^\(\s*(?:int|long|short|byte|uint|ulong|float|double|decimal|bool|Int32|Int64|Boolean)\s*\)`)
 )
 
 // checkCSTIntrafileTaint performs intraprocedural reaching-definitions taint analysis on the shared
@@ -137,6 +138,23 @@ func trackCSTAssignmentTaint(node *gts.Node, lang *gts.Language, src []byte, tai
 	if rhs == nil {
 		rhs = node.ChildByFieldName("right", lang)
 	}
+	// C# `variable_declarator` stores name as positional `identifier` child and RHS either directly or inside `equals_value_clause`!
+	if node.Type(lang) == "variable_declarator" && (lhs == nil || rhs == nil) {
+		for i := range node.NamedChildCount() {
+			ch := node.NamedChild(i)
+			if ch == nil {
+				continue
+			}
+			if lhs == nil && (ch.Type(lang) == "identifier" || ch.Type(lang) == "tuple_pattern") {
+				lhs = ch
+			} else if lhs != nil && ch != lhs && rhs == nil {
+				rhs = ch
+			}
+		}
+	}
+	if rhs != nil && rhs.Type(lang) == "equals_value_clause" && rhs.NamedChildCount() > 0 {
+		rhs = rhs.NamedChild(0)
+	}
 	if lhs == nil || rhs == nil {
 		return
 	}
@@ -221,7 +239,7 @@ func evalCSTExprTaint(expr *gts.Node, lang *gts.Language, src []byte, tainted ma
 			return gts.WalkSkipChildren
 		}
 		// Check direct HTTP source expressions on leaf/member/call/subscript nodes only (not whole outer concat!)
-		if nk == "member_expression" || nk == "attribute" || nk == "subscript_expression" || nk == "subscript" || nk == "call_expression" || nk == "call" || nk == "field_expression" {
+		if nk == "member_expression" || nk == "member_access_expression" || nk == "element_access_expression" || nk == "attribute" || nk == "subscript_expression" || nk == "subscript" || nk == "call_expression" || nk == "call" || nk == "field_expression" {
 			nt := n.Text(src)
 			if cstDirectHTTPSourceRe.MatchString(nt) && !strings.ContainsAny(nt, "+") {
 				found = taintInfo{source: "http", direct: true, builtStr: dyn}
@@ -233,8 +251,8 @@ func evalCSTExprTaint(expr *gts.Node, lang *gts.Language, src []byte, tainted ma
 			// Skip property field names (e.g. `obj.id` shouldn't match tainted var `id` unless `obj` is tainted)
 			if p := n.Parent(); p != nil {
 				pk := p.Type(lang)
-				if (pk == "member_expression" || pk == "attribute" || pk == "field_expression") &&
-					(p.ChildByFieldName("property", lang) == n || p.ChildByFieldName("attribute", lang) == n || p.ChildByFieldName("field", lang) == n) {
+				if (pk == "member_expression" || pk == "member_access_expression" || pk == "attribute" || pk == "field_expression") &&
+					(p.ChildByFieldName("property", lang) == n || p.ChildByFieldName("name", lang) == n || p.ChildByFieldName("attribute", lang) == n || p.ChildByFieldName("field", lang) == n) {
 					return gts.WalkContinue
 				}
 			}
@@ -276,7 +294,8 @@ func isCSTOuterSanitizer(n *gts.Node, lang *gts.Language, src []byte) bool {
 			return cstTrueSanitizerRe.MatchString(callee)
 		}
 	case "type_cast_expression", "cast_expression":
-		return cstTrueSanitizerRe.MatchString(n.Text(src))
+		txt := strings.TrimSpace(n.Text(src))
+		return cstTrueSanitizerRe.MatchString(txt) || cstNumericCastRe.MatchString(txt)
 	}
 	return false
 }

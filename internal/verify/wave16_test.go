@@ -127,7 +127,7 @@ func TestWave16AntiCheatEnumAndFlagExemptions(t *testing.T) {
 	}
 	fs := CheckASTIntegrity(pairs)
 	for _, f := range fs {
-		if f.RuleID == "TEST_DATA_LEAKED_TO_PROD" {
+		if f.RuleID == "TEST_LITERAL_LEAKED_TO_PROD" {
 			t.Fatalf("unexpected FP on CLI flag / SCREAMING_SNAKE_CASE constant: %+v", f)
 		}
 	}

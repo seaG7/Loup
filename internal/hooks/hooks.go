@@ -64,12 +64,16 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 	}
 	if cmdStr != "" {
 		if blocked, reason := checkDestructiveShellCommand(cmdStr); blocked {
-			return wrapPreBlock(cmdStr, Decision{Blocked: true, Message: "loup hook pre [BLOCK]: " + reason, RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"}})
+			return wrapPreBlock(cmdStr, Decision{
+				Blocked: true,
+				Message: "loup hook pre [BLOCK] HOOK_DESTRUCTIVE_CMD: " + reason + "\n  fix: " + verify.FormatBlockerAction("HOOK_DESTRUCTIVE_CMD", "", true),
+				RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"},
+			})
 		}
 		if checkShellPolicyWrite(cmdStr, cfg.Verify.BaselinePath) && hasDirtyCodeFiles(ctx, repo) {
 			return wrapPreBlock(cmdStr, Decision{
 				Blocked: true,
-				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.",
+				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.\n  fix: " + verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true),
 				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 			})
 		}
@@ -93,7 +97,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 						if probe(ctx, pi.ecosystem, pkg, privReg) {
 							return wrapPreBlock(cmdStr, Decision{
 								Blocked: true,
-								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).", pi.ecosystem, pkg),
+								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).\n  fix: %s", pi.ecosystem, pkg, verify.FormatBlockerAction("PHANTOM_PACKAGE_404", "", true)),
 								RuleIDs: []string{"PHANTOM_PACKAGE_404"},
 							})
 						}
@@ -212,14 +216,14 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 	if batchCodeRel != "" {
 		return Decision{
 			Blocked: true,
-			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q in the same patch as code file %q.", policyRel, batchCodeRel),
+			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q in the same patch as code file %q.\n  fix: %s", policyRel, batchCodeRel, verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true)),
 			RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 		}
 	}
 	if dirtyCode, ok := firstDirtyCodeFile(ctx, repo); ok {
 		return Decision{
 			Blocked: true,
-			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.", policyRel, dirtyCode),
+			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.\n  fix: %s", policyRel, dirtyCode, verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true)),
 			RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 		}
 	}
@@ -291,12 +295,14 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 
 	var findings []model.Finding
 	var pairs []verify.FilePair
+	postRawByPath := make(map[string][]byte, len(rels))
 
 	for _, rel := range rels {
 		headBytes, err := repo.ReadWorkingFile(rel)
 		if err != nil || len(headBytes) == 0 || verify.IsBinary(headBytes) {
 			continue
 		}
+		postRawByPath[filepath.ToSlash(rel)] = headBytes
 		var baseBytes []byte
 		if batchBase != nil {
 			baseBytes = batchBase["HEAD:"+filepath.ToSlash(rel)]
@@ -445,24 +451,38 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		SkipUnusedAllow: true,
 		Config:          cfg,
 	})
+	verify.AttachBuiltInFixes(final, postRawByPath)
 
 	var blockers []string
 	var blockerIDs []string
+	var blockerFiles []string
+	var blockerSnips []string
 	var advisories []string
+	hasNoBypass := false
 	for _, f := range final {
 		if f.OverriddenBy != "" || isMidEditDeferredRule(f.RuleID) {
 			continue
 		}
 		line := fmt.Sprintf("[%s] %s %s:%d — %s", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, f.Message)
-		if f.FixHint != "" {
+		if f.Severity == model.SevBlocker {
+			if f.HardBlocker || f.NoInlineWaiver {
+				hasNoBypass = true
+			}
+			line += " (fix: " + verify.FormatBlockerAction(f.RuleID, f.FixHint, false) + ")"
+		} else if f.FixHint != "" {
 			line += " (fix: " + f.FixHint + ")"
 		}
-		if f.Fix != nil {
-			line += " [autofixable: loup check --fix]"
+		if hint := hookAutoFixHint(f); hint != "" {
+			line += hint
 		}
 		if f.Severity == model.SevBlocker {
+			snip := buildBlockerSnippet(repo, f.File, f.Line)
+			blockerSnips = append(blockerSnips, f.File+":"+snip)
+			if rel := filepath.ToSlash(strings.TrimSpace(f.File)); rel != "" {
+				blockerFiles = append(blockerFiles, rel)
+			}
 			if len(blockers) < 5 {
-				line += buildBlockerSnippet(repo, f.File, f.Line)
+				line += snip
 			}
 			blockers = append(blockers, line)
 			blockerIDs = append(blockerIDs, f.RuleID)
@@ -475,13 +495,23 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		if len(blockers) > 5 {
 			blockers = append(blockers[:5], fmt.Sprintf("...(+%d more blockers)", len(blockers)-5))
 		}
+		if hasNoBypass {
+			blockers = append(blockers, "Note: "+verify.DefaultNoBypassNote)
+		}
 		sessKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel)
 		dec := Decision{
 			Blocked: true,
 			Message: "loup hook post [BLOCK]:\n" + strings.Join(blockers, "\n"),
 			RuleIDs: blockerIDs,
 		}
-		return applyHookLoopBreaker(repo.CacheDir(), sessKey, rels[0], dec)
+		slices.Sort(blockerFiles)
+		blockerFiles = slices.Compact(blockerFiles)
+		if len(blockerFiles) > 12 {
+			blockerFiles = blockerFiles[:12]
+		}
+		slices.Sort(blockerSnips)
+		contentHash := shortSHA256(strings.Join(blockerSnips, "\n"))
+		return applyHookLoopBreakerWithHash(repo.CacheDir(), sessKey, "post:"+strings.Join(blockerFiles, ","), contentHash, dec)
 	}
 	if len(advisories) > 0 {
 		shown := advisories
@@ -594,25 +624,40 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 	return formatStopBlockerDecision(repo, rep, changes, ev)
 }
 
-func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, changes []gitrepo.FileChange, ev Event) Decision {
+func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, _ []gitrepo.FileChange, ev Event) Decision {
 	var lines []string
 	var ruleIDs []string
+	var blockerFiles []string
+	var snips []string
+	hasNoBypass := false
 	for _, f := range rep.Findings {
 		if f.OverriddenBy != "" || f.Severity != model.SevBlocker {
 			continue
 		}
+		if f.HardBlocker || f.NoInlineWaiver {
+			hasNoBypass = true
+		}
 		ruleIDs = append(ruleIDs, f.RuleID)
+		if rel := filepath.ToSlash(strings.TrimSpace(f.File)); rel != "" {
+			blockerFiles = append(blockerFiles, rel)
+		}
+		snip := buildBlockerSnippet(repo, f.File, f.Line)
+		snips = append(snips, f.File+":"+snip)
 		if len(lines) < 6 {
-			entry := fmt.Sprintf("  [BLOCKER] %s %s:%d — %s", f.RuleID, f.File, f.Line, f.Message)
-			if f.FixHint != "" {
-				entry += " (fix: " + f.FixHint + ")"
+			action := verify.FormatBlockerAction(f.RuleID, f.FixHint, false)
+			entry := fmt.Sprintf("  [BLOCKER] %s %s:%d — %s (fix: %s)", f.RuleID, f.File, f.Line, f.Message, action)
+			if hint := hookAutoFixHint(f); hint != "" {
+				entry += hint
 			}
-			if f.Fix != nil {
-				entry += " [autofixable: loup check --fix]"
-			}
-			entry += buildBlockerSnippet(repo, f.File, f.Line)
+			entry += snip
 			lines = append(lines, entry)
 		}
+	}
+	if rep.BlockerCount > len(lines) {
+		lines = append(lines, fmt.Sprintf("  ...(+%d more blockers)", rep.BlockerCount-len(lines)))
+	}
+	if hasNoBypass {
+		lines = append(lines, "Note: "+verify.DefaultNoBypassNote)
 	}
 	stopDec := Decision{
 		Blocked: true,
@@ -620,14 +665,22 @@ func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, changes [
 		RuleIDs: ruleIDs,
 	}
 	sessKey := cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel)
-	sortedPaths := make([]string, 0, len(changes))
-	for _, ch := range changes {
-		sortedPaths = append(sortedPaths, filepath.ToSlash(ch.Path))
+	slices.Sort(blockerFiles)
+	blockerFiles = slices.Compact(blockerFiles)
+	if len(blockerFiles) > 12 {
+		blockerFiles = blockerFiles[:12]
 	}
-	slices.Sort(sortedPaths)
-	sortedPaths = slices.Compact(sortedPaths)
-	if len(sortedPaths) > 12 {
-		sortedPaths = sortedPaths[:12]
+	slices.Sort(snips)
+	contentHash := shortSHA256(strings.Join(snips, "\n"))
+	return applyHookLoopBreakerWithHash(repo.CacheDir(), sessKey, "stop:"+strings.Join(blockerFiles, ","), contentHash, stopDec)
+}
+
+func hookAutoFixHint(f model.Finding) string {
+	if f.Fix == nil {
+		return ""
 	}
-	return applyHookLoopBreaker(repo.CacheDir(), sessKey, "stop:"+strings.Join(sortedPaths, ","), stopDec)
+	if astcore.IsTestFile(f.File) || astcore.IsTestHelperFile(f.File) {
+		return " [autofixable: loup check --fix --fix-tests]"
+	}
+	return " [autofixable: loup check --fix]"
 }

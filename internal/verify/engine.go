@@ -438,9 +438,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// Commit-wide AST Integrity, New-Test Quality Gate & Prod Reward-Hacking
 	rep.Findings = append(rep.Findings, CheckASTIntegrity(astPairs, opts.RepoFiles...)...)
-	// Wave 4: Clone reuse hints (prints exact existing helper path:line when MinHash >= 0.80!)
-	rep.Findings = append(rep.Findings, CheckCloneReuseHints(astPairs, opts.RepoFiles)...)
-	// Wave 8: Algorithmic review v2 (CIRCULAR_DEP_INTRODUCED, PARTIAL_REFACTOR_BROKEN_CALLER, ORPHANED_NEW_SYMBOL, complexity/nesting, env & OpenAPI drift)
+	// Wave 8: Algorithmic review v2 (CIRCULAR_DEP_INTRODUCED, PARTIAL_REFACTOR_BROKEN_CALLER, DEPRECATED_SYMBOL_USED, env & OpenAPI drift)
 	rep.ASTPairs = astPairs
 	rep.BaseRawByPath = baseRawByPath
 	rep.HeadRawByPath = headRawByPath
@@ -552,7 +550,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		})...)
 	}
 
-	rep.Findings = append(rep.Findings, checkCodeHealthRegression(astPairs, opts.HotspotScoreByFile)...)
 	// Spec 10 A5: Diff-scoped AST-anchored memory staleness check (loads .loup/memory.jsonl from HeadRef in --ci!)
 	rep.Findings = append(rep.Findings, CheckMemoryAnchorStaleness(ctx, repo, opts.HeadRef, changedPaths, opts.RepoFiles, astPairs)...)
 	// Spec 10 C2: Diff-aware toolchain/CI config anti-tampering runs on RAW `changes` (never bypassed by exclude_paths!)
@@ -719,7 +716,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 
 	opts.Stage = string(stage)
-	rep.Findings = finalizeFindingsWithRaw(rep.Findings, astPairs, headRawByPath, opts)
+	rep.Findings = finalizeFindingsWithRaw(rep.Findings, astPairs, headRawByPath, addedLinesByPath, opts)
 	attachBuiltInFixes(rep.Findings, headRawByPath)
 
 	slices.SortFunc(rep.Findings, func(a, b model.Finding) int {

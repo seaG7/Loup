@@ -209,10 +209,15 @@ func extractLineDirectives(src string, facts *FileFacts) {
 			continue
 		}
 		if m := allowDirectiveRe.FindStringSubmatch(commentText); m != nil {
+			ruleID := strings.TrimRight(strings.ToUpper(m[1]), ":")
+			if ruleID == "" {
+				continue
+			}
+			reason := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m[2]), ":"))
 			facts.Directives = append(facts.Directives, Directive{
 				Kind:   "allow",
-				RuleID: strings.ToUpper(m[1]),
-				Reason: strings.TrimSpace(m[2]),
+				RuleID: ruleID,
+				Reason: reason,
 				Line:   lineNum,
 			})
 		}

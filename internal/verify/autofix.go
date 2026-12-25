@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,13 +70,24 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: fix targets file outside allowed scope", rel))
 			continue
 		}
-		if reason := autofixDenyReason(rel, opts.FixTests); reason != "" {
-			res.SkippedEdits++
-			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: %s", rel, reason))
-			continue
+		lowRel := strings.ToLower(rel)
+		allowPureSnapshotFlagStrip := !f.External &&
+			f.RuleID == "SNAPSHOT_AUTO_UPDATE_FLAG" &&
+			f.Fix.Replacement == "" &&
+			!strings.HasPrefix(lowRel, ".git/") &&
+			isSnapshotCIFile(rel) &&
+			!IsPolicyFile(rel) &&
+			!isAIInstructionFile(lowRel)
+		if !allowPureSnapshotFlagStrip {
+			if reason := autofixDenyReason(rel, opts.FixTests); reason != "" {
+				res.SkippedEdits++
+				res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: %s", rel, reason))
+				continue
+			}
 		}
 		ed := *f.Fix
 		ed.File = rel
+		ed.RuleID = cmp.Or(ed.RuleID, f.RuleID)
 		byFile[rel] = append(byFile[rel], ed)
 	}
 	if len(byFile) == 0 {
@@ -166,6 +178,21 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: overlapping or out-of-bounds fix spans", rel))
 			continue
 		}
+		// Security validation for SNAPSHOT_AUTO_UPDATE_FLAG: deleted bytes MUST be strictly a snapshot flag token!
+		unsafeSnapshotEdit := false
+		for _, ed := range edits {
+			if ed.RuleID == "SNAPSHOT_AUTO_UPDATE_FLAG" {
+				if ed.Replacement != "" || !pureSnapshotFlagSliceRe.MatchString(string(normOrig[ed.StartByte:ed.EndByte])) {
+					unsafeSnapshotEdit = true
+					break
+				}
+			}
+		}
+		if unsafeSnapshotEdit {
+			res.SkippedEdits += len(edits)
+			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: snapshot autofix span failed token validation", rel))
+			continue
+		}
 
 		// Apply edits in descending byte order using remapped raw disk offsets and matching line endings!
 		patched := slices.Clone(origRaw)
@@ -205,6 +232,11 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			}
 		}
 
+		if strings.HasSuffix(strings.ToLower(rel), ".json") && !json.Valid(patched) {
+			res.SkippedEdits += len(edits)
+			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: autofix produced invalid JSON (aborted)", rel))
+			continue
+		}
 		if opts.DryRun {
 			res.AppliedFiles = append(res.AppliedFiles, rel)
 			res.AppliedEdits += len(edits)

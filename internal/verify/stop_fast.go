@@ -253,7 +253,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	opts.Stage = string(StageLocal)
 	opts.Config = policyCfg
 	opts.SkipUnusedAllow = true
-	rep.Findings = finalizeFindingsWithRaw(rep.Findings, astPairs, headRawByPath, opts)
+	rep.Findings = finalizeFindingsWithRaw(rep.Findings, astPairs, headRawByPath, nil, opts)
 	attachBuiltInFixes(rep.Findings, headRawByPath)
 
 	for _, f := range rep.Findings {
