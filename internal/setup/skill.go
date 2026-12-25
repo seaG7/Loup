@@ -354,7 +354,7 @@ func hasLoupMCPConfig(repoRoot string) bool {
 }
 
 func claudeSkillMD(hasMCP, hasCLITests bool) string {
-	testTrigger := "- **Branch resume:** `loup ctx --diff`\n"
+	testTrigger := ""
 	if hasCLITests {
 		testTrigger = "- **Noisy tests/builds:** `loup test` or `loup wrap -- <cmd>`\n"
 	}
@@ -364,7 +364,7 @@ name: loup
 description: On-demand blast radius, diff context, scoped invariants, and commit checks.
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
-- **Before API refactors:** ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + `
+- **Before API refactors:** ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
 ` + testTrigger + `- **Scoped invariants / PR check:** ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup_verify`" + `
 `
 	}
@@ -379,7 +379,7 @@ Use native file read/grep for routine lookups. Use Loup only when needed:
 }
 
 func cursorRuleMDC(hasMCP, hasCLITests bool) string {
-	testTrigger := "- Branch resume: `loup ctx --diff`\n"
+	testTrigger := ""
 	if hasCLITests {
 		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
 	}
@@ -389,7 +389,7 @@ description: On-demand Loup impact, test compression, scoped invariants, and int
 alwaysApply: false
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
-- Before API refactors: ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + `
+- Before API refactors: ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
 ` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path>`" + ` | ` + "`loup_verify`" + `
 `
 	}
@@ -398,7 +398,7 @@ description: On-demand Loup impact, test compression, scoped invariants, and int
 alwaysApply: false
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
-- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + `
+- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
 ` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path>`" + ` | ` + "`loup check --format agent`" + `
 `
 }

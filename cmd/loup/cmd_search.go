@@ -103,7 +103,7 @@ func cmdSearch(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, _, workingFiles := indexRepo(ctx, repo, parser)
+	files, _, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true})
 	lim := min(max(*limit, 1), 25)
 	if strings.TrimSpace(*astPattern) != "" {
 		fmt.Print(runStructuralASTSearch(repo.TopLevel, *astPattern, *langFlag, lim, files))

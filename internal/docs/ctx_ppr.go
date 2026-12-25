@@ -128,6 +128,10 @@ func renderPPRNeighborContracts(
 				break
 			}
 			sig := cmp.Or(s.Signature, s.Kind+" "+s.Name)
+			if s.Name != "" && (strings.HasPrefix(sig, "interface{") || strings.HasPrefix(sig, "interface {") ||
+				strings.HasPrefix(sig, "struct{") || strings.HasPrefix(sig, "struct {")) {
+				sig = "type " + s.Name + " " + sig
+			}
 			if len(sig) > 100 {
 				sig = truncateUTF8Doc(sig, 97) + "..."
 			}

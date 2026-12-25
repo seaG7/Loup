@@ -245,6 +245,9 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			strings.HasSuffix(l, ".spec.js"), strings.HasSuffix(l, ".spec.jsx"),
 			(strings.Contains(l, "/__tests__/") || strings.HasPrefix(l, "__tests__/")) &&
 				(strings.HasSuffix(l, ".ts") || strings.HasSuffix(l, ".tsx") || strings.HasSuffix(l, ".js") || strings.HasSuffix(l, ".jsx")):
+			if isJSE2ETestFile(l) {
+				continue // Exclude Playwright/Cypress E2E specs from Vitest/Jest unit test invocations!
+			}
 			tsTests = append(tsTests, tf)
 		case strings.HasSuffix(l, ".py"):
 			pyTests = append(pyTests, tf)
@@ -343,7 +346,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			}
 			bin, baseArgs := detectJSTestRunnerSpec(effRoot, repoRoot)
 			args := slices.Clone(baseArgs)
-			if len(tests) <= 8 {
+			if len(tests) <= 24 {
 				args = append(args, tests...)
 			}
 			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
@@ -377,7 +380,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			}
 			bin, baseArgs := detectPythonTestRunnerSpec(effRoot, repoRoot)
 			args := slices.Clone(baseArgs)
-			if len(tests) <= 8 {
+			if len(tests) <= 24 {
 				args = append(args, tests...)
 			}
 			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
@@ -419,7 +422,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		slices.Sort(jvmTestClasses)
 		cmds = append(cmds, inferJVMTestCommandSpec(repoRoot, jvmTestClasses))
 	}
-	if len(dotnetTestClasses) > 0 && topo.Kind != config.ArchetypeUnity {
+	if len(dotnetTestClasses) > 0 {
 		// Group .NET tests by nearest `.csproj` / `.sln` directory so mixed monorepos pass the right `Dir`!
 		byDotnetDir := make(map[string][]string)
 		for i, cls := range dotnetTestClasses {
@@ -553,18 +556,22 @@ func detectJSTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 	}
 	hasBun := fileExistsSimple(filepath.Join(pkgRoot, "bun.lock")) || fileExistsSimple(filepath.Join(pkgRoot, "bun.lockb")) ||
 		(repoRoot != "" && (fileExistsSimple(filepath.Join(repoRoot, "bun.lock")) || fileExistsSimple(filepath.Join(repoRoot, "bun.lockb"))))
-	hasVitestCfg := fileExistsSimple(filepath.Join(pkgRoot, "vitest.config.ts")) ||
-		fileExistsSimple(filepath.Join(pkgRoot, "vitest.config.mts")) ||
-		fileExistsSimple(filepath.Join(pkgRoot, "vitest.config.js"))
+	hasPkgVitestCfg := hasVitestConfigInDir(pkgRoot)
+	hasPkgJestCfg := fileExistsSimple(filepath.Join(pkgRoot, "jest.config.ts")) ||
+		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.js")) ||
+		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.mjs")) ||
+		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.cjs"))
 	pkgStr := ""
 	if raw, err := os.ReadFile(filepath.Join(pkgRoot, "package.json")); err == nil {
 		pkgStr = strings.ToLower(string(raw))
 	}
+	pkgPrefersJest := hasPkgJestCfg || (strings.Contains(pkgStr, `"jest"`) && !strings.Contains(pkgStr, `"vitest"`))
+	hasVitestCfg := hasPkgVitestCfg || (!pkgPrefersJest && repoRoot != "" && repoRoot != pkgRoot && hasVitestConfigInDir(repoRoot))
 	if hasBun && !hasVitestCfg && !strings.Contains(pkgStr, `"vitest"`) && !strings.Contains(pkgStr, `"jest"`) {
 		return "bun", []string{"test"}
 	}
 	isVitest := hasVitestCfg || strings.Contains(pkgStr, `"vitest"`)
-	if !isVitest && repoRoot != "" && repoRoot != pkgRoot {
+	if !isVitest && !pkgPrefersJest && repoRoot != "" && repoRoot != pkgRoot {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil && strings.Contains(strings.ToLower(string(raw)), `"vitest"`) {
 			isVitest = true
 		}
@@ -583,6 +590,29 @@ func detectJSTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 	return runner, append(execPrefix, "jest")
 }
 
+func hasVitestConfigInDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, name := range []string{"vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cjs"} {
+		if fileExistsSimple(filepath.Join(dir, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isJSE2ETestFile(lowerPath string) bool {
+	p := "/" + lowerPath
+	for _, seg := range []string{"/e2e/", "/playwright/", "/cypress/"} {
+		if strings.Contains(p, seg) {
+			return true
+		}
+	}
+	base := path.Base(lowerPath)
+	return strings.Contains(base, ".e2e.") || strings.Contains(base, ".playwright.") || strings.Contains(base, ".cy.")
+}
+
 func detectPythonTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 	if pkgRoot != "" {
 		if fileExistsSimple(filepath.Join(pkgRoot, "uv.lock")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "uv.lock"))) {
@@ -592,6 +622,8 @@ func detectPythonTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 			return "poetry", []string{"run", "pytest"}
 		}
 	}
+	// Keep TestCommand portable (never leak absolute host `.venv` paths into ctx/review/ci/runs.jsonl!);
+	// `cmd_test_runner.go` safely resolves untracked local `.venv/pytest` at execution time.
 	return "pytest", nil
 }
 

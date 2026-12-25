@@ -284,6 +284,67 @@ func cmdCtx(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
+
+	// Fast-path surgical reads (`file#Symbol`, `file#L10-L40`, `file:line`) BEFORE full-repo indexRepo()!
+	// Parses ONLY the 1..N requested files directly via os.OpenRoot (<30ms warm vs 5.8s full-repo graph build).
+	if !*impactFlag && !*refsFlag && !*traceFlag && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
+		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
+			allHaveFile := true
+			relPaths := make([]string, 0, len(symTargets))
+			for _, st := range symTargets {
+				if st.RelFile == "" {
+					allHaveFile = false
+					break
+				}
+				relPaths = append(relPaths, st.RelFile)
+			}
+			if allHaveFile {
+				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, relPaths)
+				out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, localFiles, symTargets, *offsetFlag, *maxLinesFlag, true, false)
+				if sErr != nil {
+					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
+					return model.ExitRuntimeError
+				}
+				fmt.Print(out)
+				if cfg.Analytics.Enabled {
+					headSHA, _ := repo.HeadSHA(ctx)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
+				}
+				return model.ExitOK
+			}
+		}
+		if len(posArgs) == 1 {
+			if lr, ok := parseLineRangeTarget(repo.TopLevel, posArgs[0]); ok {
+				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, []string{lr.RelFile})
+				out, rawBytes, rawLines, outLines, rErr := renderLineRangeRead(repo.TopLevel, localFiles, lr, *maxLinesFlag)
+				if rErr != nil {
+					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", rErr)
+					return model.ExitRuntimeError
+				}
+				fmt.Print(out)
+				if cfg.Analytics.Enabled {
+					headSHA, _ := repo.HeadSHA(ctx)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_range", rawBytes, rawLines, out, outLines, lr.StartLine)
+				}
+				return model.ExitOK
+			}
+			if fl, ok := parseFileLineTarget(repo.TopLevel, posArgs[0]); ok {
+				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, []string{fl.RelFile})
+				out, rawBytes, rawLines, outLines, fErr := renderFileLineTarget(repo.TopLevel, localFiles, fl, *maxLinesFlag)
+				if fErr != nil {
+					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", fErr)
+					return model.ExitRuntimeError
+				}
+				fmt.Print(out)
+				if cfg.Analytics.Enabled {
+					headSHA, _ := repo.HeadSHA(ctx)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_line", rawBytes, rawLines, out, outLines, fl.Line)
+				}
+				return model.ExitOK
+			}
+		}
+	}
+
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
@@ -313,8 +374,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 		hooks.MarkFilesCtxSeen(repo.CacheDir(), bareTargets)
 		if cfg.Analytics.Enabled {
 			headSHA, _ := repo.HeadSHA(ctx)
-			estRaw := max(len(out)*4, 4096)
-			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_impact", estRaw, max(1, estRaw/40), out, strings.Count(out, "\n"), 0)
+			rawBytes, rawLines := sumRepoFileStats(repo.TopLevel, bareTargets)
+			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_impact", rawBytes, rawLines, out, strings.Count(out, "\n"), 0)
 		}
 		return model.ExitOK
 	}
@@ -338,8 +399,11 @@ func cmdCtx(ctx context.Context, args []string) int {
 		fmt.Print(out)
 		if cfg.Analytics.Enabled {
 			headSHA, _ := repo.HeadSHA(ctx)
-			estRaw := max(len(out)*4, 2048)
-			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", cls, estRaw, max(1, estRaw/40), out, strings.Count(out, "\n"), 0)
+			var rawBytes, rawLines int
+			if st.RelFile != "" {
+				rawBytes, rawLines = sumRepoFileStats(repo.TopLevel, []string{st.RelFile})
+			}
+			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", cls, rawBytes, rawLines, out, strings.Count(out, "\n"), 0)
 		}
 		return model.ExitOK
 	}
@@ -356,34 +420,6 @@ func cmdCtx(ctx context.Context, args []string) int {
 				recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
 			}
 			return model.ExitOK
-		}
-		if len(posArgs) == 1 {
-			if lr, ok := parseLineRangeTarget(repo.TopLevel, posArgs[0]); ok {
-				out, rawBytes, rawLines, outLines, rErr := renderLineRangeRead(repo.TopLevel, files, lr, *maxLinesFlag)
-				if rErr != nil {
-					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", rErr)
-					return model.ExitRuntimeError
-				}
-				fmt.Print(out)
-				if cfg.Analytics.Enabled {
-					headSHA, _ := repo.HeadSHA(ctx)
-					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_range", rawBytes, rawLines, out, outLines, lr.StartLine)
-				}
-				return model.ExitOK
-			}
-			if fl, ok := parseFileLineTarget(repo.TopLevel, posArgs[0]); ok {
-				out, rawBytes, rawLines, outLines, fErr := renderFileLineTarget(repo.TopLevel, files, fl, *maxLinesFlag)
-				if fErr != nil {
-					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", fErr)
-					return model.ExitRuntimeError
-				}
-				fmt.Print(out)
-				if cfg.Analytics.Enabled {
-					headSHA, _ := repo.HeadSHA(ctx)
-					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_line", rawBytes, rawLines, out, outLines, fl.Line)
-				}
-				return model.ExitOK
-			}
 		}
 	}
 
@@ -524,6 +560,16 @@ func buildDiffContextBundle(
 	// Build concise 1-shot [Branch Handoff] lines (zero extra LLM round-trips when resuming work in a fresh chat!)
 	branch := cmp.Or(repo.CurrentBranch(ctx), "HEAD")
 	handoff = append(handoff, fmt.Sprintf("Branch `%s` vs `%s` (%d changed file(s))", branch, cmp.Or(baseRef, "HEAD"), len(changes)))
+	if len(changes) > 0 {
+		manifest := make([]string, 0, min(len(changes), 8))
+		for _, ch := range changes[:min(len(changes), 8)] {
+			manifest = append(manifest, ch.Path)
+		}
+		if len(changes) > 8 {
+			manifest = append(manifest, fmt.Sprintf("+%d more", len(changes)-8))
+		}
+		handoff = append(handoff, "Changed: "+strings.Join(manifest, ", "))
+	}
 	if commits := repo.RecentCommitSubjects(ctx, baseRef, 5); len(commits) > 0 {
 		for i, c := range commits {
 			if runes := []rune(c); len(runes) > 72 {
@@ -675,6 +721,66 @@ func isBulkSkippedPath(rel string) bool {
 	return strings.HasSuffix(l, ".pb.go") || strings.HasSuffix(l, ".gen.go") || strings.HasSuffix(l, ".min.js")
 }
 
+func parseLocalFilesForSurgicalRead(repoRoot string, parser astcore.Parser, relPaths []string) []*astcore.FileFacts {
+	if repoRoot == "" || parser == nil || len(relPaths) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	seen := make(map[string]bool, len(relPaths))
+	out := make([]*astcore.FileFacts, 0, len(relPaths))
+	for _, rel := range relPaths {
+		norm := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(rel), "./"))
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		if _, ok := parser.Supports(norm); !ok {
+			continue
+		}
+		raw, rErr := root.ReadFile(filepath.FromSlash(norm))
+		if rErr != nil || len(raw) == 0 || len(raw) > 4*1024*1024 {
+			continue
+		}
+		if ff, pErr := parser.ParseFile(norm, gitrepo.NormalizeLF(raw)); pErr == nil && ff != nil {
+			out = append(out, ff)
+		}
+	}
+	return out
+}
+
+func sumRepoFileStats(repoRoot string, paths []string) (rawBytes, rawLines int) {
+	if repoRoot == "" || len(paths) == 0 {
+		return 0, 0
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return 0, 0
+	}
+	defer root.Close()
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		rel := gitrepo.ToRepoRel(repoRoot, p)
+		if rel == "" {
+			rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(p)), "./")
+		}
+		if rel == "" || seen[rel] || !filepath.IsLocal(filepath.FromSlash(rel)) {
+			continue
+		}
+		seen[rel] = true
+		raw, rErr := root.ReadFile(filepath.FromSlash(rel))
+		if rErr != nil || len(raw) == 0 {
+			continue
+		}
+		rawBytes += len(raw)
+		rawLines += strings.Count(string(raw), "\n") + 1
+	}
+	return rawBytes, rawLines
+}
+
 func renderImpactReport(
 	repoRoot string,
 	g *graph.Graph,
@@ -701,33 +807,135 @@ func renderImpactReport(
 	if len(rels) == 0 {
 		return "", fmt.Errorf("no valid repository-local paths provided")
 	}
-	blast1 := g.RankedBlastRadius(rels, 1)
+
+	filesByPath := buildFilesByPathMap(files)
+	sortProdFirst := func(items []string) []string {
+		cp := slices.Clone(items)
+		slices.SortStableFunc(cp, func(a, b string) int {
+			aTest := astcore.IsTestFile(a)
+			bTest := astcore.IsTestFile(b)
+			if aTest != bTest {
+				if !aTest {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+		return cp
+	}
+
+	blast1 := sortProdFirst(g.RankedBlastRadius(rels, 1))
 	blast2 := g.RankedBlastRadius(rels, 2)
-	paired := graph.FindPairedTests(g, files, workingFiles, rels)
-	cmds := graph.InferTestCommands(repoRoot, paired)
+	allTargetsHaveSym := len(symTargets) > 0 && len(symTargets) == len(rels)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP IMPACT (%d target(s)) ===\n", len(rels))
 	fmt.Fprintf(&b, "Targets: %s\n", strings.Join(rels, ", "))
+
+	var symCallerFiles []string
+	seenSymCaller := make(map[string]bool)
 	for _, st := range symTargets {
-		callers := g.CallersOfSymbol(st[0], st[1])
+		if ff := filesByPath[st[0]]; ff != nil {
+			var matchedSym *astcore.SymbolDecl
+			for i := range ff.Symbols {
+				s := &ff.Symbols[i]
+				if s.Name == st[1] || (s.ParentSym != "" && s.ParentSym+"."+s.Name == st[1]) {
+					matchedSym = s
+					break
+				}
+			}
+			if matchedSym == nil {
+				for i := range ff.Symbols {
+					s := &ff.Symbols[i]
+					if strings.HasSuffix(s.Name, "."+st[1]) {
+						matchedSym = s
+						break
+					}
+				}
+			}
+			if matchedSym != nil {
+				sig := cmp.Or(matchedSym.Signature, matchedSym.Kind+" "+matchedSym.Name)
+				if rs := []rune(sig); len(rs) > 140 {
+					sig = string(rs[:137]) + "..."
+				}
+				fmt.Fprintf(&b, "Target Signature (%s#%s L%d-%d): %s\n", st[0], st[1], matchedSym.StartLine, matchedSym.EndLine, sig)
+			}
+		}
+		callers := slices.Clone(g.CallersOfSymbol(st[0], st[1]))
+		slices.SortStableFunc(callers, func(a, b graph.SymbolCaller) int {
+			aTest := astcore.IsTestFile(a.CallerFile)
+			bTest := astcore.IsTestFile(b.CallerFile)
+			if aTest != bTest {
+				if !aTest {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+		for _, c := range callers {
+			if !seenSymCaller[c.CallerFile] {
+				seenSymCaller[c.CallerFile] = true
+				symCallerFiles = append(symCallerFiles, c.CallerFile)
+			}
+		}
 		fmt.Fprintf(&b, "Symbol Callers (%s#%s, %d):", st[0], st[1], len(callers))
-		for i, c := range callers[:min(8, len(callers))] {
+		shownN := min(8, len(callers))
+		for i, c := range callers[:shownN] {
 			if i > 0 {
 				b.WriteString(",")
 			}
 			fmt.Fprintf(&b, " %s:%d", c.CallerFile, c.Line)
 		}
+		if len(callers) > shownN {
+			fmt.Fprintf(&b, " (+%d more)", len(callers)-shownN)
+		}
 		b.WriteByte('\n')
 	}
+
+	pairedSeeds := rels
+	if allTargetsHaveSym && len(symCallerFiles) > 0 {
+		// Scope paired tests tightly to target file(s) + resolved symbol callers (prod callers + direct test callers)!
+		pairedSeeds = append(slices.Clone(rels), symCallerFiles...)
+	}
+	paired := graph.FindPairedTests(g, files, workingFiles, pairedSeeds)
+	if allTargetsHaveSym && len(symCallerFiles) > 0 {
+		// Put test files that directly call the target symbol FIRST!
+		var directTestCallers, otherTests []string
+		for _, tf := range paired {
+			if seenSymCaller[tf] {
+				directTestCallers = append(directTestCallers, tf)
+			} else {
+				otherTests = append(otherTests, tf)
+			}
+		}
+		paired = append(directTestCallers, otherTests...)
+	}
+	pairedForCmd := paired
+	if len(pairedForCmd) > 10 {
+		pairedForCmd = pairedForCmd[:10]
+	}
+	cmds := graph.InferTestCommands(repoRoot, pairedForCmd)
+
 	if len(blast1) > 0 {
-		fmt.Fprintf(&b, "Direct Callers (1-hop, %d): %s\n", len(blast1), strings.Join(blast1[:min(12, len(blast1))], ", "))
+		shown := blast1[:min(12, len(blast1))]
+		extra := ""
+		if len(blast1) > len(shown) {
+			extra = fmt.Sprintf(" (+%d more)", len(blast1)-len(shown))
+		}
+		fmt.Fprintf(&b, "Direct Callers (1-hop, %d): %s%s\n", len(blast1), strings.Join(shown, ", "), extra)
 	}
 	if len(blast2) > len(blast1) {
 		fmt.Fprintf(&b, "2-Hop Blast Radius: %d file(s)\n", len(blast2))
 	}
 	if len(paired) > 0 {
-		fmt.Fprintf(&b, "Paired Tests: %s\n", strings.Join(paired[:min(8, len(paired))], ", "))
+		shown := paired[:min(8, len(paired))]
+		extra := ""
+		if len(paired) > len(shown) {
+			extra = fmt.Sprintf(" (+%d more)", len(paired)-len(shown))
+		}
+		fmt.Fprintf(&b, "Paired Tests: %s%s\n", strings.Join(shown, ", "), extra)
 	}
 	if len(cmds) > 0 {
 		fmt.Fprintf(&b, "Run Commands: %s\n", strings.Join(cmds, " ; "))
@@ -759,6 +967,9 @@ func renderImpactReport(
 		}
 	}
 	for _, m := range docindex.SortMemoriesBySpecificity(memRecords) {
+		if docindex.MemoryScopeSpecificity(m.Scope) == 0 {
+			continue // Hide global `*` memories from targeted --impact reports!
+		}
 		for _, rp := range rels {
 			if docindex.MemoryScopeMatchesPath(rp, m.Scope) {
 				fmt.Fprintf(&b, "Memory [%s:%s]: %s\n", m.Kind, m.Scope, m.Text)

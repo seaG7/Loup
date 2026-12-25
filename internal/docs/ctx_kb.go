@@ -67,17 +67,21 @@ func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []strin
 		return model.KBNote{}, false
 	}
 	if g != nil && len(matchedPaths) > 0 {
+		seenDirectNote := make(map[string]bool)
 		for _, mp := range matchedPaths {
 			for _, docRef := range g.DocsForFile(mp) {
-				if n, ok := lookupDocNote(docRef); ok && n.Status != "deprecated" && n.Status != "superseded" {
+				if n, ok := lookupDocNote(docRef); ok && n.Status != "deprecated" && n.Status != "superseded" && !seenDirectNote[n.File] {
+					seenDirectNote[n.File] = true
 					scores[n.File] += 4.0
 				}
 			}
 		}
+		seenDepNote := make(map[string]bool)
 		for _, dep := range collectUniqueDeps(g, matchedPaths) {
 			for _, docRef := range g.DocsForFile(dep) {
-				if n, ok := lookupDocNote(docRef); ok && n.Status == "active" {
-					scores[n.File] += 2.0 // 1-hop imported contract invariant!
+				if n, ok := lookupDocNote(docRef); ok && n.Status == "active" && !seenDepNote[n.File] {
+					seenDepNote[n.File] = true
+					scores[n.File] += 1.5 // 1-hop imported contract invariant (capped once per note!)
 				}
 			}
 		}
@@ -131,12 +135,7 @@ func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []strin
 		for _, mp := range matchedPaths {
 			for _, ap := range n.AppliesPaths {
 				if pathMatchesScope(mp, ap) {
-					w := 5.0
-					if strings.Contains(ap, "**") {
-						w = 3.5
-					} else if ap == mp {
-						w = 7.0
-					}
+					w := kbScopeSpecificityWeight(ap, mp)
 					if w > bestPathScore {
 						bestPathScore = w
 					}
@@ -199,6 +198,53 @@ func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []strin
 		return cmp.Compare(a.File, b.File)
 	})
 	return out
+}
+
+func kbScopeLiteralSegments(scope string) int {
+	sc := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(scope)), `\`, "/"), "./")
+	sc = strings.Trim(sc, "/")
+	if sc == "" || sc == "." || sc == "*" || sc == "**" {
+		return 0
+	}
+	segs := 0
+	for part := range strings.SplitSeq(sc, "/") {
+		if part == "" || part == "." || strings.ContainsAny(part, "*?[") {
+			continue
+		}
+		segs++
+	}
+	return segs
+}
+
+// isSpecificKBScope returns true when an `applies_to` scope is an exact wildcard-free file path
+// (including root files like `main.go` or `loup.toml`) OR has at least 2 literal path segments
+// (rejecting broad globs like `*`, `**`, `./internal/**`, `src/**`).
+func isSpecificKBScope(scope string) bool {
+	sc := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(scope)), `\`, "/"), "./")
+	sc = strings.Trim(sc, "/")
+	if sc == "" || sc == "." {
+		return false
+	}
+	if !strings.ContainsAny(sc, "*?[") && strings.ContainsRune(sc, '.') {
+		return true
+	}
+	return kbScopeLiteralSegments(sc) >= 2
+}
+
+func kbScopeSpecificityWeight(scope, matchedPath string) float64 {
+	sc := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(scope)), `\`, "/"), "./")
+	if sc == matchedPath {
+		return 7.0
+	}
+	segs := kbScopeLiteralSegments(sc)
+	switch {
+	case segs >= 3:
+		return 5.0
+	case segs == 2:
+		return 3.5
+	default:
+		return 1.0
+	}
 }
 
 func fileMatchesKBAnchors(f *astcore.FileFacts, n model.KBNote) bool {

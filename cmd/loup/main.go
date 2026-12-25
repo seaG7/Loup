@@ -289,7 +289,8 @@ func invalidateRepoSnapshot() {
 }
 
 type indexOpts struct {
-	SkipSave bool
+	SkipSave  bool
+	SkipGraph bool
 }
 
 func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
@@ -465,15 +466,22 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 			_ = cache.Save(repo.CacheDir())
 		}
 	}
+	if opts.SkipGraph {
+		return files, nil, paths
+	}
 	g := graph.Build(repo.TopLevel, files)
 	if dirty && !opts.SkipSave {
 		_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
 	}
 	if !opts.SkipSave && ctx.Err() == nil {
-		hooks.WarmHeadDesignProfile(ctx, repo, paths)
 		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
 			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
-			hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)
+			if hooks.IsHeadDesignProfileStale(repo.CacheDir(), fastSHA, headCfg.Verify.DesignSystemPath, paths) {
+				hooks.WarmHeadDesignProfile(ctx, repo, paths)
+			}
+			if hooks.IsHeadJITCacheStale(repo.CacheDir(), fastSHA, headCfg.Docs.KBDirs) {
+				hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)
+			}
 			hooks.PruneCacheDir(repo.CacheDir(), fastSHA)
 		}
 	}

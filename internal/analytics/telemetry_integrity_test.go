@@ -247,9 +247,18 @@ func TestHookWallTimeAndHonestROIVerdict(t *testing.T) {
 		t.Fatalf("expected ROI Verdict & wall time in Markdown output:\n%s", md)
 	}
 
-	// 2. Net positive tokens -> NET POSITIVE
-	pos := BuildGainSummaryWithTrace([]model.CommitRunEvent{
+	// 2. Multi-turn JIT overhead exceeding compression savings with 0 catches -> OVERHEAD WARNING
+	warnMT := BuildGainSummaryWithTrace([]model.CommitRunEvent{
 		{Source: "wrap", CmdClass: "test:go", TokensSavedEst: 2500, DigestRawLines: 200, DigestOutLines: 10},
+		{Source: "hook", TokensInjectedEst: 300},
+	}, trace, 7)
+	if !strings.Contains(warnMT.ROIVerdict, "OVERHEAD WARNING") {
+		t.Fatalf("expected OVERHEAD WARNING when JITMultiTurnCostEst (3000) > NetCompressionTokens (2500) with 0 catches, got %q", warnMT.ROIVerdict)
+	}
+
+	// 3. Net positive tokens exceeding multi-turn JIT cost -> NET POSITIVE
+	pos := BuildGainSummaryWithTrace([]model.CommitRunEvent{
+		{Source: "wrap", CmdClass: "test:go", TokensSavedEst: 5000, DigestRawLines: 200, DigestOutLines: 10},
 		{Source: "hook", TokensInjectedEst: 300},
 	}, trace, 7)
 	if pos.ROIVerdict != "NET POSITIVE" {

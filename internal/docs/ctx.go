@@ -160,11 +160,24 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 					continue
 				}
 				for _, ap := range hit.Note.AppliesPaths {
+					if !isSpecificKBScope(ap) {
+						continue // Skip broad globs (`*`, `**`, `internal/**`) so --task doesn't flood with unrelated files!
+					}
+					var globMatches []*astcore.FileFacts
 					for _, f := range files {
 						if f != nil && !astcore.IsTestFile(f.Path) && !matchedSeen[f.Path] && pathMatchesScope(f.Path, ap) {
-							matchedSeen[f.Path] = true
-							matchedFiles = append(matchedFiles, f)
+							globMatches = append(globMatches, f)
+							if len(globMatches) > 12 {
+								break
+							}
 						}
+					}
+					if len(globMatches) > 12 {
+						continue // Broad glob matches too many files to be a crisp concept anchor
+					}
+					for _, f := range globMatches {
+						matchedSeen[f.Path] = true
+						matchedFiles = append(matchedFiles, f)
 					}
 				}
 				for _, as := range hit.Note.AppliesSyms {
@@ -229,11 +242,17 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	}
 
 	// Query-Personalized PageRank (Aider-weighted symbol-ref PPR) + Reciprocal Rank Fusion (RRF, k=60)!
+	// On --task / concept queries with BM25F code hits, seed PPR from top-8 BM25F hits and give BM25F 2x weight
+	// so broad KB anchors never drown out exact code matches!
 	var ppr map[string]float64
 	if g != nil {
 		seeds := make([]string, 0, len(matchedFiles)+len(opts.Seeds))
-		for _, f := range matchedFiles {
-			seeds = append(seeds, f.Path)
+		if opts.TaskQuery != "" && len(bm25List) > 0 {
+			seeds = append(seeds, bm25List...)
+		} else {
+			for _, f := range matchedFiles {
+				seeds = append(seeds, f.Path)
+			}
 		}
 		seeds = append(seeds, opts.Seeds...)
 		ppr = g.PersonalizedCentrality(seeds)
@@ -248,7 +267,12 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		}
 		return cmp.Compare(a, b)
 	})
-	rrfScores := docindex.ReciprocalRankFusion(60.0, bm25List, pprRanked)
+	var rrfScores map[string]float64
+	if opts.TaskQuery != "" && len(bm25List) > 0 {
+		rrfScores = docindex.ReciprocalRankFusion(60.0, bm25List, bm25List, pprRanked)
+	} else {
+		rrfScores = docindex.ReciprocalRankFusion(60.0, bm25List, pprRanked)
+	}
 
 	slices.SortFunc(matchedFiles, func(a, b *astcore.FileFacts) int {
 		aExact := exactSet[a.Path]
@@ -297,19 +321,23 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	constraintsCap := min(b.Len()+max(budgetChars*25/100, 260), preFileCeiling)
 	renderConstraintsSections(&b, constraintsCap, g, files, focusFiles, focusPaths, opts)
 
-	// 2. Top 1-2 inline active KB notes (<=22% budget) BEFORE file contracts so architectural constraints are read first.
+	// 2. Top 1-2 inline active KB notes (<=15% on --task, <=22% on file targets) BEFORE file contracts.
 	matchedNotes := selectRelevantKBNotes(g, notes, targets, focusFiles, focusPaths, bm25Hits)
 	inlinedNoteFiles := make(map[string]bool)
 	var remainingNotes []model.KBNote
 	if len(matchedNotes) > 0 {
 		kbInlineCap := budgetChars * 22 / 100
+		if opts.TaskQuery != "" {
+			kbInlineCap = budgetChars * 15 / 100
+		}
 		if len(matchedFiles) == 0 {
 			kbInlineCap = budgetChars * 60 / 100
 		}
 		inlineUsed := 0
 		inlinedCount := 0
 		for _, n := range matchedNotes {
-			if !opts.NoInlineKB && inlinedCount < 2 && inlineUsed < kbInlineCap && b.Len() < preFileCeiling-100 {
+			remTotal := min(kbInlineCap-inlineUsed, preFileCeiling-b.Len()-60)
+			if !opts.NoInlineKB && inlinedCount < 2 && remTotal >= 180 {
 				tag := ""
 				if n.Status == "archival" || docindex.IsArchivalKBPath(n.File) {
 					tag = " [ADR]"
@@ -334,17 +362,14 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 					}
 				}
 				noteStr := noteBuf.String()
-				remTotal := min(kbInlineCap-inlineUsed, preFileCeiling-b.Len()-60)
-				if remTotal > 0 {
-					if len(noteStr) > remTotal {
-						noteStr = truncateUTF8Doc(noteStr, max(0, remTotal-4)) + "...\n"
-					}
-					b.WriteString(noteStr)
-					inlineUsed += len(noteStr)
-					inlinedCount++
-					inlinedNoteFiles[n.File] = true
-					continue
+				if len(noteStr) > remTotal {
+					noteStr = truncateUTF8Doc(noteStr, max(0, remTotal-4)) + "...\n"
 				}
+				b.WriteString(noteStr)
+				inlineUsed += len(noteStr)
+				inlinedCount++
+				inlinedNoteFiles[n.File] = true
+				continue
 			}
 			remainingNotes = append(remainingNotes, n)
 		}

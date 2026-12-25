@@ -307,11 +307,43 @@ func buildSymbolEdges(
 			isDefault    bool
 		}
 		bindsByLocal := make(map[string][]resolvedBind)
+		externalPkgQuals := make(map[string]bool)
 		var importedFiles []string
 		importedFileRank := make(map[string]int) // 1-based precedence rank (explicit imports -> global usings -> same/parent ns)
 		for _, imp := range f.Imports {
 			tIDs, _ := resolver.resolve(f.Path, f.Lang, imp.Target)
 			if len(tIDs) == 0 {
+				// Track ONLY actually-bound unresolved stdlib / external package qualifiers (e.g. `strings`, `os`, `fmt`,
+				// `cbor` from `github.com/fxamacker/cbor/v2`) while skipping Go blank/dot imports (`_`, `.`) and
+				// never poisoning unbound `path.Base` names when named bindings exist (e.g. `import { x } from "@supabase/client"`).
+				if imp.Alias == "_" || imp.Alias == "." {
+					continue
+				}
+				if len(imp.Bindings) > 0 {
+					for _, b := range imp.Bindings {
+						if !b.IsReExport && b.LocalName != "" {
+							externalPkgQuals[b.LocalName] = true
+						}
+					}
+					continue
+				}
+				if imp.Alias != "" {
+					externalPkgQuals[imp.Alias] = true
+				} else if t := strings.Trim(strings.TrimSpace(imp.Target), `"'`); t != "" {
+					if fields := strings.Fields(t); len(fields) > 0 {
+						pNorm := strings.ReplaceAll(fields[0], `\`, "/")
+						base := path.Base(pNorm)
+						// Go major-version suffix (`github.com/fxamacker/cbor/v2` -> `cbor`).
+						if len(base) >= 2 && base[0] == 'v' && isAllDigits(base[1:]) {
+							if parent := path.Base(path.Dir(pNorm)); parent != "" && parent != "." && parent != "/" {
+								base = parent
+							}
+						}
+						if base != "" && base != "." && base != "/" {
+							externalPkgQuals[base] = true
+						}
+					}
+				}
 				continue
 			}
 			tFiles := make([]string, 0, len(tIDs))
@@ -334,6 +366,9 @@ func buildSymbolEdges(
 					isDefault:    b.IsDefault,
 				})
 			}
+		}
+		for localName := range bindsByLocal {
+			delete(externalPkgQuals, localName)
 		}
 
 		// For C# files: also include global usings from same assembly + same/parent namespace files (filtered by .asmdef reachability!)
@@ -467,7 +502,7 @@ func buildSymbolEdges(
 			}
 
 			// Priority 1b: Receiver method calls (`svc.Charge(...)` / typed `BillingService.charge_card(...)`) against imported files
-			if !found && ref.Qualifier != "" && ref.Kind == "call" {
+			if !found && ref.Qualifier != "" && ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
 				// First try exact `Type.Method` resolved via intra-file `varTypes` across imported files (including through barrels!)
 				qualSym := ref.Qualifier + "." + ref.Name
 				if useInvertedImportLookup {
@@ -496,7 +531,7 @@ func buildSymbolEdges(
 						}
 					}
 				}
-				if !found {
+				if !found && !isGenericStdlibMethodName(ref.Name) {
 					var cands []symDefTarget
 					if useInvertedImportLookup {
 						for _, cand := range allMethodLeafByName[ref.Name] {
@@ -657,7 +692,7 @@ func buildSymbolEdges(
 							}
 						}
 					}
-				} else if ref.Kind == "call" {
+				} else if ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
 					// First try exact same-package `Type.Method` (from varTypes), then unique method leaf!
 					if pkgMap := byGoPkgSym[nsDir]; pkgMap != nil {
 						for _, c := range pkgMap[ref.Qualifier+"."+ref.Name] {
@@ -669,7 +704,7 @@ func buildSymbolEdges(
 							}
 						}
 					}
-					if !found {
+					if !found && !isGenericStdlibMethodName(ref.Name) {
 						if mMap := byGoPkgMethodLeaf[nsDir]; mMap != nil {
 							var cands []symDefTarget
 							for _, c := range mMap[ref.Name] {
@@ -695,26 +730,31 @@ func buildSymbolEdges(
 						conf = model.ConfExact
 						found = true
 					}
-				} else if ref.Kind == "call" {
+				} else if ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
 					if tgt, ok := byFileSym[f.Path][ref.Qualifier+"."+ref.Name]; ok {
 						target = tgt
 						conf = model.ConfAST
 						found = true
-					} else if cands := byFileMethodLeaf[f.Path][ref.Name]; len(cands) == 1 {
-						target = cands[0]
-						conf = model.ConfAST
-						found = true
+					} else if !isGenericStdlibMethodName(ref.Name) {
+						if cands := byFileMethodLeaf[f.Path][ref.Name]; len(cands) == 1 {
+							target = cands[0]
+							conf = model.ConfAST
+							found = true
+						}
 					}
 				}
 			}
 
 			// Priority 4: Unambiguous single-definition repo-wide symbol fallback (heuristic, respecting C# .asmdef reachability!)
-			if !found && len(ref.Name) >= 5 && !isGenericSymName(ref.Name) {
+			if !found && len(ref.Name) >= 5 && !isGenericStdlibMethodName(ref.Name) && (ref.Qualifier == "" || !externalPkgQuals[ref.Qualifier]) {
 				if defs := globalByName[ref.Name]; len(defs) > 0 {
 					var reach []symDefTarget
 					for _, d := range defs {
 						if d.file != f.Path && csAllow(d.file) {
 							reach = append(reach, d)
+							if len(reach) > 1 {
+								break
+							}
 						}
 					}
 					if len(reach) == 1 {

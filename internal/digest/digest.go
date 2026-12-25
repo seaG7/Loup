@@ -84,6 +84,7 @@ func ParseRawLog(raw []byte) *Brief {
 	blankStreak := 0
 	sawPytestDetail := false
 	inPytestSummary := false
+	pytestReproByTest := make(map[string]string)
 	goBlockStartIdx := 0
 
 	flushBlock := func() {
@@ -207,6 +208,13 @@ func ParseRawLog(raw []byte) *Brief {
 		}
 		if inPytestSummary && sawPytestDetail {
 			if strings.HasPrefix(trimmed, "FAILED ") || strings.HasPrefix(trimmed, "ERROR ") {
+				fields := strings.Fields(trimmed)
+				if len(fields) >= 2 && strings.Contains(fields[1], "::") && strings.Contains(fields[1], ".py") {
+					nodeID := fields[1]
+					if _, testLeaf, ok := strings.Cut(nodeID, "::"); ok && testLeaf != "" {
+						pytestReproByTest[testLeaf] = nodeID
+					}
+				}
 				continue
 			}
 		}
@@ -335,8 +343,114 @@ func ParseRawLog(raw []byte) *Brief {
 			brief.OutLines += len(tail)
 		}
 	}
+	brief.dedupGoSubtestParents()
+	brief.synthesizeSingleTestRepros(pytestReproByTest)
 	brief.ClusterFailures()
 	return brief
+}
+
+// dedupGoSubtestParents removes redundant bare parent `--- FAIL: TestFoo` (and intermediate `TestFoo/group`)
+// summaries when at least one failing child subtest `TestFoo/...` is already captured in the same package.
+func (b *Brief) dedupGoSubtestParents() {
+	if len(b.Failures) < 2 {
+		return
+	}
+	hasSubtest := make(map[string]bool)
+	extractGoName := func(title string) (pkg, name string, ok bool) {
+		if p, t, hasSep := strings.Cut(title, "::"); hasSep && strings.HasPrefix(t, "Test") {
+			return p, t, true
+		}
+		if rest, isDash := strings.CutPrefix(strings.TrimSpace(title), "--- FAIL:"); isDash {
+			fields := strings.Fields(rest)
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "Test") {
+				return "", fields[0], true
+			}
+		}
+		return "", "", false
+	}
+	for _, f := range b.Failures {
+		if pkg, name, ok := extractGoName(f.Title); ok {
+			for cur := name; ; {
+				slash := strings.LastIndexByte(cur, '/')
+				if slash <= 0 {
+					break
+				}
+				cur = cur[:slash]
+				hasSubtest[pkg+"\x00"+cur] = true
+			}
+		}
+	}
+	if len(hasSubtest) == 0 {
+		return
+	}
+	kept := make([]FailureItem, 0, len(b.Failures))
+	for _, f := range b.Failures {
+		if pkg, name, ok := extractGoName(f.Title); ok {
+			if hasSubtest[pkg+"\x00"+name] && strings.Count(strings.TrimSpace(f.Details), "\n") == 0 {
+				if b.FailureClasses[f.FailureClass] > 0 {
+					b.FailureClasses[f.FailureClass]--
+					if b.FailureClasses[f.FailureClass] == 0 {
+						delete(b.FailureClasses, f.FailureClass)
+					}
+				}
+				continue
+			}
+		}
+		kept = append(kept, f)
+	}
+	b.Failures = kept
+}
+
+// synthesizeSingleTestRepros populates crisp, shell-safe single-test repro commands when ReproCmd is empty,
+// so agents can immediately re-run the exact failing test without running the whole suite.
+func (b *Brief) synthesizeSingleTestRepros(pytestReproByTest map[string]string) {
+	for i := range b.Failures {
+		f := &b.Failures[i]
+		if f.ReproCmd != "" {
+			continue
+		}
+		// Go: `github.com/org/repo/pkg::TestFoo/sub` (skip `command-line-arguments`)
+		if pkg, testName, ok := strings.Cut(f.Title, "::"); ok && pkg != "command-line-arguments" && strings.HasPrefix(testName, "Test") &&
+			!strings.ContainsAny(pkg, " \t\r\n'\"$;|&`<>()\\") && !strings.ContainsAny(testName, " \t\r\n'") {
+			parts := strings.Split(testName, "/")
+			for j, pt := range parts {
+				parts[j] = "^" + regexp.QuoteMeta(pt) + "$"
+			}
+			f.ReproCmd = fmt.Sprintf("go test %s -run '%s'", pkg, strings.Join(parts, "/"))
+			continue
+		}
+		// Pytest `FAILED tests/test_x.py::test_foo ...`
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(f.Title), "FAILED "); ok {
+			fields := strings.Fields(rest)
+			if len(fields) > 0 && strings.Contains(fields[0], "::") && strings.Contains(fields[0], ".py") && !strings.ContainsAny(fields[0], "\r\n") {
+				f.ReproCmd = "pytest " + quoteReproArg(fields[0])
+				continue
+			}
+		}
+		// Pytest full failure header `____ test_foo ____` backfilled from short test summary info!
+		if len(pytestReproByTest) > 0 && strings.HasPrefix(f.Title, "____") && strings.HasSuffix(f.Title, "____") {
+			leaf := strings.TrimSpace(strings.Trim(f.Title, "_ "))
+			if nodeID := pytestReproByTest[leaf]; nodeID != "" && !strings.ContainsAny(nodeID, "\r\n") {
+				f.ReproCmd = "pytest " + quoteReproArg(nodeID)
+			}
+		}
+	}
+}
+
+func quoteReproArg(s string) string {
+	safe := s != ""
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '/' || c == ':' || c == '-' || c == '+') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func looksLikeUnstructuredFailure(s string) bool {

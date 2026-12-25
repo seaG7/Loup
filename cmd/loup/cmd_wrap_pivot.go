@@ -77,16 +77,18 @@ func buildStrike1MiniBrief(repoRoot, cacheDir string, brief *digest.Brief) strin
 	if len(failFiles) == 0 {
 		return ""
 	}
+	jitCallers, sutFiles := hooks.LookupJITCallersAndSUTs(cacheDir, failFiles)
+	matchPaths := append(slices.Clone(failFiles), sutFiles...)
 	var memHit string
 	if repoRoot != "" {
-		for _, r := range docindex.LoadMemoryRecords(repoRoot) {
+		for _, r := range docindex.SortMemoriesBySpecificity(docindex.LoadMemoryRecords(repoRoot)) {
 			if r.Status == "superseded" || r.Status == "decayed" {
 				continue
 			}
-			if matchFailureFileToMemory(failFiles, r) {
+			if matchFailureFileToMemory(matchPaths, r) {
 				txt := strings.TrimSpace(r.Text)
-				if len(txt) > 120 {
-					txt = txt[:117] + "..."
+				if rs := []rune(txt); len(rs) > 120 {
+					txt = string(rs[:117]) + "..."
 				}
 				memHit = fmt.Sprintf("[%s] %s", r.Kind, txt)
 				break
@@ -97,19 +99,8 @@ func buildStrike1MiniBrief(repoRoot, cacheDir string, brief *digest.Brief) strin
 		return ""
 	}
 	var callers []string
-	if deepFailure && cacheDir != "" {
-		seen := make(map[string]bool)
-		for _, ff := range failFiles {
-			if ent, ok := hooks.LookupJITIndex(cacheDir, ff); ok {
-				for _, dep := range ent.Dependents {
-					if !seen[dep] {
-						seen[dep] = true
-						callers = append(callers, dep)
-					}
-				}
-			}
-		}
-		slices.Sort(callers)
+	if deepFailure && len(jitCallers) > 0 {
+		callers = jitCallers
 		if len(callers) > 2 {
 			callers = callers[:2]
 		}
@@ -137,30 +128,49 @@ func buildStrike1MiniBrief(repoRoot, cacheDir string, brief *digest.Brief) strin
 }
 
 func extractFailureFiles(brief *digest.Brief, limit int) []string {
-	var failFiles []string
+	var rawFiles []string
 	seen := make(map[string]bool)
 	for _, f := range brief.Failures {
-		blob := f.Title + "\n" + f.Details
-		for _, rel := range digest.ExtractFailureFiles(blob, limit) {
+		// Scan Snippet first so resolved repo-relative paths precede bare Go basenames in Details!
+		blob := f.Snippet + "\n" + f.Title + "\n" + f.Details
+		for _, rel := range digest.ExtractFailureFiles(blob, limit*2) {
 			if !seen[rel] {
 				seen[rel] = true
-				failFiles = append(failFiles, rel)
-				if len(failFiles) >= limit {
-					return failFiles
-				}
+				rawFiles = append(rawFiles, rel)
 			}
 		}
 	}
-	return failFiles
+	// Drop any bare basename `b` when a full path ending in `/b` is already present!
+	hasFullForBase := make(map[string]bool)
+	for _, rel := range rawFiles {
+		if idx := strings.LastIndexByte(rel, '/'); idx >= 0 {
+			hasFullForBase[rel[idx+1:]] = true
+		}
+	}
+	out := make([]string, 0, min(limit, len(rawFiles)))
+	for _, rel := range rawFiles {
+		if !strings.ContainsRune(rel, '/') && hasFullForBase[rel] {
+			continue
+		}
+		out = append(out, rel)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func matchFailureFileToMemory(failFiles []string, r model.MemoryRecord) bool {
+	if docindex.MemoryScopeSpecificity(r.Scope) == 0 && len(r.Anchors) == 0 {
+		return false
+	}
 	for _, ff := range failFiles {
-		if r.Scope != "" && (strings.HasPrefix(ff, strings.TrimSuffix(r.Scope, "/")) || strings.Contains(ff, r.Scope)) {
+		if r.Scope != "" && docindex.MemoryScopeSpecificity(r.Scope) > 0 && docindex.MemoryScopeMatchesPath(ff, r.Scope) {
 			return true
 		}
 		for _, anc := range r.Anchors {
-			if strings.HasPrefix(anc, ff) {
+			filePart, _, _ := strings.Cut(anc, "#")
+			if filePart == ff || strings.HasSuffix(filePart, "/"+ff) || strings.HasSuffix(ff, "/"+filePart) {
 				return true
 			}
 		}
@@ -169,8 +179,8 @@ func matchFailureFileToMemory(failFiles []string, r model.MemoryRecord) bool {
 }
 
 // buildStrike3PivotBrief produces a fast (<5ms, fail-open) Layer-8 diagnostic brief on strike >= 3
-// combining 1-hop callers from precomputed `jit-index.json` and matching institutional memory records
-// so the agent can pivot immediately without blind retry edits or violating Layer 5 DAG isolation!
+// combining 1-hop callers from precomputed `jit-index.json` (including test->SUT resolution)
+// and matching institutional memory records so the agent can pivot immediately without blind retry edits!
 func buildStrike3PivotBrief(repoRoot, cacheDir string, brief *digest.Brief) string {
 	if brief == nil || len(brief.Failures) == 0 {
 		return ""
@@ -180,52 +190,23 @@ func buildStrike3PivotBrief(repoRoot, cacheDir string, brief *digest.Brief) stri
 		return ""
 	}
 
-	var callers []string
-	seenCaller := make(map[string]bool)
-	if cacheDir != "" {
-		for _, ff := range failFiles {
-			if ent, ok := hooks.LookupJITIndex(cacheDir, ff); ok {
-				for _, dep := range ent.Dependents {
-					if !seenCaller[dep] {
-						seenCaller[dep] = true
-						callers = append(callers, dep)
-					}
-				}
-			}
-		}
-	}
-	slices.Sort(callers)
+	callers, sutFiles := hooks.LookupJITCallersAndSUTs(cacheDir, failFiles)
 	if len(callers) > 6 {
 		callers = callers[:6]
 	}
+	matchPaths := append(slices.Clone(failFiles), sutFiles...)
 
 	var memHits []string
 	if repoRoot != "" {
-		recs := docindex.LoadMemoryRecords(repoRoot)
+		recs := docindex.SortMemoriesBySpecificity(docindex.LoadMemoryRecords(repoRoot))
 		for _, r := range recs {
 			if r.Status == "superseded" || r.Status == "decayed" {
 				continue
 			}
-			matched := false
-			for _, ff := range failFiles {
-				if r.Scope != "" && (strings.HasPrefix(ff, strings.TrimSuffix(r.Scope, "/")) || strings.Contains(ff, r.Scope)) {
-					matched = true
-					break
-				}
-				for _, anc := range r.Anchors {
-					if strings.HasPrefix(anc, ff) {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					break
-				}
-			}
-			if matched {
+			if matchFailureFileToMemory(matchPaths, r) {
 				txt := strings.TrimSpace(r.Text)
-				if len(txt) > 120 {
-					txt = txt[:117] + "..."
+				if rs := []rune(txt); len(rs) > 120 {
+					txt = string(rs[:117]) + "..."
 				}
 				memHits = append(memHits, fmt.Sprintf("[%s] %s", r.Kind, txt))
 				if len(memHits) >= 3 {

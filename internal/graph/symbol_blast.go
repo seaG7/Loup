@@ -253,6 +253,35 @@ func isGenericSymName(name string) bool {
 	return false
 }
 
+// isGenericStdlibMethodName suppresses bare method-leaf fallback (`b.String()`, `s.Split()`, `f.Close()`,
+// `r.Read()`, `w.Write()`) when receiver type was NOT resolved to an imported repo type.
+func isGenericStdlibMethodName(name string) bool {
+	if isGenericSymName(name) {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "split", "join", "trim", "trimspace", "trimsuffix", "trimprefix",
+		"contains", "hasprefix", "hassuffix", "index", "replace", "replaceall",
+		"bytes", "append", "clone", "copy", "equal", "compare", "sort",
+		"keys", "values", "items", "push", "pop", "shift", "unshift", "slice", "map", "filter", "reduce",
+		"next", "prev", "flush", "sync", "seek", "stat", "lock", "unlock", "wait", "done", "cancel", "err":
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func isSameDirNamespaceLang(lang astcore.Language) bool {
 	switch lang {
 	case astcore.LangGo, "c_sharp", "java", "kotlin", "swift":

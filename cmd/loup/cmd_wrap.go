@@ -478,7 +478,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 			}
 		}
 		if logID != "" {
-			rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
+			rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
 		}
 	}
 	rendered, _ = applyZeroInflationFailure(cleanRaw, cleanLines, rendered, loopBroken)

@@ -129,7 +129,7 @@ func mergeAntigravityHooks(filePath, binCmd, profile string, dryRun bool) error 
 	loupEntry := map[string]any{
 		"PreToolUse": []any{
 			map[string]any{
-				"matcher": "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content",
+				"matcher": "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file",
 				"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent antigravity", "timeout": 15}},
 			},
 		},
@@ -140,7 +140,7 @@ func mergeAntigravityHooks(filePath, binCmd, profile string, dryRun bool) error 
 	if profile == "standard" || profile == "full" {
 		loupEntry["PostToolUse"] = []any{
 			map[string]any{
-				"matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+				"matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file",
 				"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook post --agent antigravity", "timeout": 15}},
 			},
 		}

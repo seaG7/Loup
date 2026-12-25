@@ -267,7 +267,7 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 		}
 		return cmd1 == "jest" || cmd1 == "tsc" || cmd1 == "eslint" || cmd1 == "biome"
 	case "bun":
-		return cmd1 == "test" || (cmd1 == "run" && (cmd2 == "test" || cmd2 == "build" || cmd2 == "lint" || cmd2 == "typecheck"))
+		return cmd1 == "test" || (cmd1 == "run" && isAllowlistedScriptName(cmd2))
 	case "dotnet":
 		return cmd1 == "test" || cmd1 == "build"
 	case "msbuild", "ctest", "ninja", "phpunit":
@@ -285,7 +285,7 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 	case "mix":
 		return cmd1 == "test" || cmd1 == "compile"
 	case "npm":
-		return cmd1 == "test" || (cmd1 == "run" && (cmd2 == "test" || cmd2 == "build" || cmd2 == "lint" || cmd2 == "typecheck"))
+		return cmd1 == "test" || (cmd1 == "run" && isAllowlistedScriptName(cmd2))
 	case "pnpm":
 		if cmd1 == "exec" {
 			if cmd2 == "vitest" {
@@ -293,9 +293,15 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 			}
 			return cmd2 == "jest" || cmd2 == "tsc" || cmd2 == "eslint" || cmd2 == "biome"
 		}
-		return cmd1 == "test" || cmd1 == "build" || cmd1 == "lint" || cmd1 == "typecheck"
+		if cmd1 == "run" {
+			return isAllowlistedScriptName(cmd2)
+		}
+		return isAllowlistedScriptName(cmd1)
 	case "yarn":
-		return cmd1 == "test" || cmd1 == "build" || cmd1 == "lint" || cmd1 == "typecheck"
+		if cmd1 == "run" {
+			return isAllowlistedScriptName(cmd2)
+		}
+		return isAllowlistedScriptName(cmd1)
 	case "cargo":
 		return cmd1 == "test" || cmd1 == "clippy" || cmd1 == "check" || cmd1 == "build"
 	case "mvn", "gradle":
@@ -312,6 +318,37 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 		return isSafeCompactKubectlCommand(fields[1:])
 	}
 	return false
+}
+
+func isAllowlistedScriptName(name string) bool {
+	switch name {
+	case "test", "build", "lint", "typecheck", "check":
+		return true
+	}
+	colon := strings.IndexByte(name, ':')
+	if colon <= 0 {
+		return false
+	}
+	prefix := name[:colon]
+	if prefix != "test" && prefix != "lint" && prefix != "typecheck" && prefix != "check" {
+		return false
+	}
+	// Tokenize suffix on `:`, `-`, `_`, `.` and reject mutating, watch/interactive, browser/E2E,
+	// coverage/bench/fuzz, or machine-output scripts!
+	for tok := range strings.FieldsFuncSeq(name[colon+1:], func(r rune) bool {
+		return r == ':' || r == '-' || r == '_' || r == '.'
+	}) {
+		switch tok {
+		case "watch", "watchall", "ui", "dev", "serve", "start", "server",
+			"debug", "inspect", "update", "snapshot", "snapshots",
+			"e2e", "playwright", "cypress", "browser", "headed", "open", "interactive",
+			"fix", "autofix", "write", "format", "fmt",
+			"cov", "coverage", "bench", "benchmark", "perf", "fuzz",
+			"json", "junit", "report":
+			return false
+		}
+	}
+	return true
 }
 
 // isSafeCompactGitCommand allows strictly read-only, non-machine-parsed `git status|diff|log|show`

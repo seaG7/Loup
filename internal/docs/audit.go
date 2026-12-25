@@ -126,6 +126,14 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 				skillRel := skillRoot + "/" + e.Name() + "/SKILL.md"
 				if raw, rErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(skillRel))); rErr == nil {
 					toks := max(1, len(raw)/4)
+					dirs := countDirectiveBullets(string(raw))
+					rep.Files = append(rep.Files, AuditFileSummary{
+						File:       skillRel,
+						Tokens:     toks,
+						Directives: dirs,
+					})
+					rep.TotalTokens += toks
+					rep.TotalDirectives += dirs
 					ceiling := 500
 					target := 350
 					if strings.EqualFold(e.Name(), "loup") {

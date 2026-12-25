@@ -524,8 +524,13 @@ func computeGainROIVerdict(s GainSummary) string {
 	if preCalls >= 5 && preP95Ms > 25 {
 		return "LATENCY WARNING (PreToolUse p95 > 25ms — check hook trace)"
 	}
-	if s.NetTokenDelta < 0 && s.PreCICatches == 0 {
-		return "OVERHEAD WARNING (net negative tokens with 0 catches — trim JIT notes or enable auto_wrap)"
+	if s.PreCICatches == 0 {
+		if s.JITTokensInjected > 0 && s.JITMultiTurnCostEst > s.NetCompressionTokens {
+			return "OVERHEAD WARNING (JIT multi-turn token cost exceeds compression savings with 0 catches — trim JIT notes or enable auto_wrap)"
+		}
+		if s.NetTokenDelta < 0 {
+			return "OVERHEAD WARNING (net negative tokens with 0 catches — check wrap recalls or enable auto_wrap)"
+		}
 	}
 	if s.NetTokenDelta > 0 {
 		return "NET POSITIVE"

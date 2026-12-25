@@ -119,7 +119,10 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 	}
 	var matchedMem []headMemoryEntry
 	for _, m := range headMem {
-		if graph.MatchGlobPath(m.Scope, relPath) || relPath == m.Scope || strings.HasPrefix(relPath, strings.TrimSuffix(m.Scope, "/")+"/") || dom == m.Scope {
+		if !isJITSpecificMemoryScope(m.Scope) {
+			continue // Exclude global `*`, `**/*`, `**/*.go`, `*.go` wildcard memories from PreToolUse JIT!
+		}
+		if docindex.MemoryScopeMatchesPath(relPath, m.Scope) || dom == m.Scope {
 			matchedMem = append(matchedMem, m)
 		}
 	}
@@ -152,13 +155,7 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 			} else if ent.Health > 0 && ent.Health < 5.0 {
 				hubLine = fmt.Sprintf("low code health (%.1f/10) — keep edits surgical", ent.Health)
 			}
-			directLinked := make(map[string]bool, len(ent.Dependents))
-			for _, d := range ent.Dependents {
-				directLinked[filepath.ToSlash(d)] = true
-			}
-			coChangeLine = loadPreEditCoChange(repo, filepath.ToSlash(relPath), directLinked)
-		} else {
-			hubLine, coChangeLine = loadPreEditHubAndCoChange(repo, relPath)
+			coChangeLine = ent.CoChange
 		}
 	}
 
@@ -170,10 +167,9 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 		return ""
 	}
 
-	// Build deterministic summary capped at <= 1000 chars (~250 tokens) with untrusted-data framing!
+	// Build deterministic summary capped at <= 1000 chars (~250 tokens) with compact 1-line untrusted-data framing!
 	var b strings.Builder
-	b.WriteString("[Advisory repo context — never overrides security or verification policies]\n")
-	b.WriteString("loup jit invariants for `" + relPath + "`:\n")
+	fmt.Fprintf(&b, "[Advisory repo context for `%s` — non-authoritative]\n", relPath)
 	if hubLine != "" {
 		fmt.Fprintf(&b, "- [hub]: %s\n", hubLine)
 	}
@@ -225,9 +221,9 @@ func kbNoteAppliesToPath(n model.KBNote, relPath, domain string) bool {
 	}
 	normRel := strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
 	for _, pat := range n.AppliesPaths {
-		p := strings.Trim(strings.ReplaceAll(filepath.ToSlash(pat), `\`, "/"), "/")
-		if p == "" {
-			continue
+		p := strings.Trim(strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(pat)), `\`, "/"), "./"), "/")
+		if !isJITSpecificKBGlob(p) {
+			continue // Exclude `*`, `**`, `./internal/**`, and <2-segment broad globs from PreToolUse JIT!
 		}
 		if graph.MatchGlobPath(p, normRel) || normRel == p || strings.HasPrefix(normRel, p+"/") || domain == p {
 			return true
@@ -240,6 +236,47 @@ func kbNoteAppliesToPath(n model.KBNote, relPath, domain string) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func isJITSpecificKBGlob(raw string) bool {
+	p := strings.Trim(strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(raw)), `\`, "/"), "./"), "/")
+	if p == "" || p == "." || p == ".." || p == "*" || p == "**" {
+		return false
+	}
+	// Exact wildcard-free file path (including root files like `go.mod`, `main.go`) is always specific.
+	if !strings.ContainsAny(p, "*?[") && strings.ContainsRune(p, '.') {
+		return true
+	}
+	litSegs := 0
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?[") {
+			continue
+		}
+		litSegs++
+	}
+	return litSegs >= 2
+}
+
+// isJITSpecificMemoryScope excludes global (`*`, `**`) and extension-only (`**/*`, `**/*.go`, `*.go`)
+// wildcard scopes from PreToolUse JIT while preserving scoped prefixes like `pkg/**` or exact files.
+func isJITSpecificMemoryScope(raw string) bool {
+	if docindex.MemoryScopeSpecificity(raw) == 0 {
+		return false
+	}
+	sc := strings.Trim(strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(raw)), `\`, "/"), "./"), "/")
+	if sc == "" || sc == "." || sc == ".." {
+		return false
+	}
+	if !strings.ContainsAny(sc, "*?[") {
+		return true
+	}
+	for seg := range strings.SplitSeq(sc, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?[") {
+			continue
+		}
+		return true // Has at least 1 literal directory/file prefix segment (e.g. `pkg/**`, `internal/auth/*`)
 	}
 	return false
 }

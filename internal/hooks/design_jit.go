@@ -165,6 +165,26 @@ func discoverExplicitDesignMD(ctx context.Context, repo *gitrepo.Repo, designPat
 	return prof, true
 }
 
+// IsHeadDesignProfileStale reports in <0.1ms (0 git.exe spawns) whether `<cacheDir>/design-profile.json`
+// needs warming for (headSHA, designSystemPath) on a repo that actually contains UI/design files.
+func IsHeadDesignProfileStale(cacheDir, headSHA, designPath string, paths []string) bool {
+	if cacheDir == "" || len(headSHA) < 8 || len(paths) == 0 {
+		return false
+	}
+	hasUIOrDesign := false
+	for _, p := range paths {
+		if design.IsDesignCapsuleTarget(p) || design.IsDesignCandidatePath(p, designPath) {
+			hasUIOrDesign = true
+			break
+		}
+	}
+	if !hasUIOrDesign {
+		return false
+	}
+	_, ok := design.LoadCachedProfileForPath(cacheDir, headSHA, designPath)
+	return !ok
+}
+
 // WarmHeadDesignProfile pre-warms `<cacheDir>/design-profile.json` during off-hot-path indexRepo
 // ONLY when the repo has UI/design files and the cache for (HEAD, designSystemPath) is not yet populated.
 func WarmHeadDesignProfile(ctx context.Context, repo *gitrepo.Repo, paths []string) {

@@ -58,14 +58,25 @@ func cmdTest(ctx context.Context, args []string) int {
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
 	changedPaths := make([]string, 0, len(changes))
+	changedSet := make(map[string]bool, len(changes))
 	for _, ch := range changes {
 		changedPaths = append(changedPaths, ch.Path)
+		changedSet[filepath.ToSlash(ch.Path)] = true
 	}
 	impacted := append([]string{}, changedPaths...)
 	if g != nil {
-		impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
+		// Use symbol-precise 1-hop blast radius so `loup test` stays laser-targeted instead of dragging half the repo!
+		impacted = append(impacted, g.SymbolBlastRadius(changedPaths, 1)...)
 	}
-	pairedTests := graph.FindPairedTests(g, files, workingFiles, impacted)
+	rawPaired := graph.FindPairedTests(g, files, workingFiles, impacted)
+	// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
+	pairedTests := make([]string, 0, len(rawPaired))
+	for _, pt := range rawPaired {
+		if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
+			continue
+		}
+		pairedTests = append(pairedTests, pt)
+	}
 	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
 	if len(specs) == 0 {
 		arch := config.DetectArchetype(repo.TopLevel)
@@ -113,6 +124,10 @@ func cmdTest(ctx context.Context, args []string) int {
 		if spec.UsesLocalWrapper {
 			// Resolve explicit path inside workDir to avoid Go's exec.ErrDot on Windows/POSIX!
 			execBin = filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(spec.Bin), "./")))
+		} else if spec.Bin == "pytest" {
+			if venvPytest := resolveUntrackedLocalVenvPytest(ctx, repo, workDir, repo.TopLevel); venvPytest != "" {
+				execBin = venvPytest
+			}
 		}
 
 		start := time.Now()
@@ -194,6 +209,8 @@ func cmdTest(ctx context.Context, args []string) int {
 			for i := range brief.Failures {
 				if brief.Failures[i].ReproCmd == "" {
 					brief.Failures[i].ReproCmd = cmdStr
+				} else if spec.Dir != "" && !strings.HasPrefix(brief.Failures[i].ReproCmd, "cd ") {
+					brief.Failures[i].ReproCmd = "cd " + spec.Dir + " && " + brief.Failures[i].ReproCmd
 				}
 			}
 		}
@@ -226,11 +243,11 @@ func cmdTest(ctx context.Context, args []string) int {
 						rendered += pivot
 					}
 				} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
-					rendered += mini
+					rendered += "\n" + mini
 				}
 			}
 			if logID != "" {
-				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
+				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
 			}
 		}
 		rendered, _ = applyZeroInflationFailure(cleanRaw, cleanLines, rendered, loopBroken)
@@ -245,6 +262,63 @@ func cmdTest(ctx context.Context, args []string) int {
 		return exitCode
 	}
 	return model.ExitOK
+}
+
+func isSlowOrNonUnitTestPath(relPath string) bool {
+	p := "/" + strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	if strings.HasPrefix(p, "/eval/") || strings.HasPrefix(p, "/evals/") {
+		return true
+	}
+	for _, seg := range []string{"/bench/", "/benchmarks/", "/e2e/", "/playwright/", "/cypress/"} {
+		if strings.Contains(p, seg) {
+			return true
+		}
+	}
+	base := path.Base(p)
+	return strings.Contains(base, ".e2e.") || strings.Contains(base, ".playwright.") || strings.Contains(base, ".cy.")
+}
+
+// resolveUntrackedLocalVenvPytest safely resolves a local `.venv`/`venv` pytest executable strictly
+// at execution time when it is a regular non-symlink file AND NOT git-tracked (preventing PR-committed
+// `.venv/bin/pytest` RCE bypasses while letting local developer virtualenvs run cleanly!).
+func resolveUntrackedLocalVenvPytest(ctx context.Context, repo *gitrepo.Repo, workDir, repoRoot string) string {
+	roots := []string{workDir}
+	if repoRoot != "" && repoRoot != workDir {
+		roots = append(roots, repoRoot)
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		for _, venv := range []string{".venv", "venv"} {
+			vDir := filepath.Join(root, venv)
+			vInfo, err := os.Lstat(vDir)
+			if err != nil || !vInfo.IsDir() || vInfo.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			var sub string
+			if runtime.GOOS == "windows" {
+				sub = filepath.Join("Scripts", "pytest.exe")
+			} else {
+				sub = filepath.Join("bin", "pytest")
+			}
+			cand := filepath.Join(vDir, sub)
+			bInfo, bErr := os.Lstat(cand)
+			if bErr != nil || bInfo.IsDir() || bInfo.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			// SECURITY P0: Refuse any git-tracked `.venv`/`venv` pytest binary (PR supply-chain attack vector!).
+			if repo != nil {
+				if rel := gitrepo.ToRepoRel(repo.TopLevel, cand); rel != "" {
+					if out, gErr := exec.CommandContext(ctx, "git", "-C", repo.TopLevel, "ls-files", "--error-unmatch", "--", rel).CombinedOutput(); gErr == nil || len(strings.TrimSpace(string(out))) > 0 {
+						continue
+					}
+				}
+			}
+			return cand
+		}
+	}
+	return ""
 }
 
 // isLocalWrapperCleanAgainstBase (Spec 15B P0-5) verifies that a local repo wrapper (and its
