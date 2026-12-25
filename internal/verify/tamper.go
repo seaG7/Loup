@@ -302,8 +302,8 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 	if err := toml.Unmarshal(headRaw, &hCfg); err != nil {
 		return true
 	}
-	bCap := bCfg.Hooks.JITDesignCapsule == nil || *bCfg.Hooks.JITDesignCapsule
-	hCap := hCfg.Hooks.JITDesignCapsule == nil || *hCfg.Hooks.JITDesignCapsule
+	bCap := bCfg.Hooks.JITDesignCapsule != nil && *bCfg.Hooks.JITDesignCapsule
+	hCap := hCfg.Hooks.JITDesignCapsule != nil && *hCfg.Hooks.JITDesignCapsule
 	if bCfg.Offline != hCfg.Offline ||
 		bCfg.Hooks.AutoWrapAllow != hCfg.Hooks.AutoWrapAllow ||
 		bCfg.Hooks.AutoWrap != hCfg.Hooks.AutoWrap ||

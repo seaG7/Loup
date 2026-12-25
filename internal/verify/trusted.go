@@ -2,6 +2,9 @@ package verify
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -46,6 +49,90 @@ func loadTrustedPolicyConfig(ctx context.Context, repo *gitrepo.Repo, baseRef st
 // share one canonical BaseRef parser loader with zero code duplication!
 func LoadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallback astcore.Parser) astcore.Parser {
 	return loadTrustedParser(ctx, repo, baseRef, fallback)
+}
+
+const headLangsCacheFile = "head-langs.json"
+
+type cachedHeadLangs struct {
+	HeadSHA string            `json:"head_sha"`
+	Toml    map[string][]byte `json:"toml,omitempty"`
+	Scm     map[string][]byte `json:"scm,omitempty"`
+}
+
+// LoadTrustedParserCached loads `.loup/languages/*.{toml,scm}` strictly from HEAD with a
+// single-file negative-cached `<cacheDir>/head-langs.json` keyed by headSHA (ZERO `git ls-tree`
+// spawns on steady-state Stop/PostToolUse/SubagentStop hooks!).
+func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string, fallback astcore.Parser) astcore.Parser {
+	if repo == nil || headSHA == "" {
+		return astcore.NewParser()
+	}
+	cacheDir := repo.CacheDir()
+	cachePath := ""
+	if cacheDir != "" {
+		cachePath = filepath.Join(cacheDir, headLangsCacheFile)
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			var c cachedHeadLangs
+			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
+				if len(c.Toml) == 0 && len(c.Scm) == 0 {
+					return astcore.NewParser()
+				}
+				return astcore.NewParserFromBlobs(c.Toml, c.Scm)
+			}
+		}
+	}
+	treeFiles, err := repo.ListTreeFiles(ctx, "HEAD", astcore.CustomLangsDir)
+	if err != nil || ctx.Err() != nil {
+		return astcore.NewParser()
+	}
+	tomlBlobs := make(map[string][]byte)
+	scmBlobs := make(map[string][]byte)
+	if len(treeFiles) > 0 {
+		var specs []string
+		for _, rel := range treeFiles {
+			l := strings.ToLower(rel)
+			if strings.HasSuffix(l, ".toml") || strings.HasSuffix(l, ".scm") {
+				specs = append(specs, "HEAD:"+rel)
+			}
+		}
+		blobs, bErr := repo.BatchShowFiles(ctx, specs)
+		if ctx.Err() != nil {
+			return astcore.NewParser()
+		}
+		for _, rel := range treeFiles {
+			l := strings.ToLower(rel)
+			if !strings.HasSuffix(l, ".toml") && !strings.HasSuffix(l, ".scm") {
+				continue
+			}
+			var raw []byte
+			if bErr == nil && blobs != nil {
+				raw = blobs["HEAD:"+rel]
+			} else {
+				raw, _ = repo.ShowFile(ctx, "HEAD", rel)
+			}
+			if len(raw) == 0 {
+				continue
+			}
+			if strings.HasSuffix(l, ".toml") {
+				tomlBlobs[rel] = raw
+			} else {
+				scmBlobs[rel] = raw
+			}
+		}
+	}
+	if cachePath != "" && ctx.Err() == nil {
+		_ = os.MkdirAll(cacheDir, 0o700)
+		if enc, mErr := json.Marshal(cachedHeadLangs{
+			HeadSHA: headSHA,
+			Toml:    tomlBlobs,
+			Scm:     scmBlobs,
+		}); mErr == nil {
+			_ = model.AtomicWriteFile(cachePath, enc, 0o600)
+		}
+	}
+	if len(tomlBlobs) == 0 && len(scmBlobs) == 0 {
+		return astcore.NewParser()
+	}
+	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
 }
 
 // loadTrustedParser loads `.loup/languages/*.{toml,scm}` strictly from BaseRef so an AI commit

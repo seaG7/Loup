@@ -127,8 +127,9 @@ func TestSpec13A_MonorepoCandidatePriorityAndCachePruning(t *testing.T) {
 		t.Fatalf("expected DESIGN.md and globals.css at front before MaxCSSFiles cap, got %v", sorted[:4])
 	}
 
-	// Verify SaveCachedProfile prunes stale design-profile-*.json files
+	// Verify SaveCachedProfile uses a single design-profile.json and prunes any legacy design-profile-*.json files
 	cacheDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(cacheDir, "design-profile-aaaaaaaaaaaa.json"), []byte(`{}`), 0o644)
 	SaveCachedProfile(cacheDir, "aaaaaaaaaaaaaaaa", model.DesignProfile{HasSemanticTokens: true})
 	SaveCachedProfile(cacheDir, "bbbbbbbbbbbbbbbb", model.DesignProfile{HasSemanticTokens: true})
 	entries, err := os.ReadDir(cacheDir)
@@ -137,17 +138,80 @@ func TestSpec13A_MonorepoCandidatePriorityAndCachePruning(t *testing.T) {
 	}
 	count := 0
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "design-profile-") && strings.HasSuffix(e.Name(), ".json") {
+		if strings.HasPrefix(e.Name(), "design-profile") && strings.HasSuffix(e.Name(), ".json") {
 			count++
 		}
 	}
 	if count != 1 {
-		t.Fatalf("expected stale design-profile cache pruned to 1 file, got %d", count)
+		t.Fatalf("expected single design-profile.json with legacy pruned, got %d", count)
 	}
 	if _, ok := LoadCachedProfile(cacheDir, "bbbbbbbbbbbbbbbb"); !ok {
 		t.Fatal("expected newest design-profile cache to remain readable")
 	}
+	if _, ok := LoadCachedProfile(cacheDir, "aaaaaaaaaaaaaaaa"); ok {
+		t.Fatal("expected stale headSHA to miss design-profile.json cache")
+	}
 	if _, err := os.Stat(filepath.Join(cacheDir, "design-profile-aaaaaaaaaaaa.json")); !os.IsNotExist(err) {
-		t.Fatal("expected old design-profile-aaaaaaaaaaaa.json to be deleted")
+		t.Fatal("expected legacy design-profile-aaaaaaaaaaaa.json to be deleted")
+	}
+}
+
+func TestUnityUIFileDetectionAndExplicitPrimitives(t *testing.T) {
+	uiPaths := []string{
+		"Assets/Scripts/UI/Overlay/ActionBarView.cs",
+		"Assets/Scripts/UI/Overlay/UiTheme.cs",
+		"Assets/Scripts/UI/Overlay/OverlayLayout.cs",
+		"Assets/Scripts/App/Menu/MenuView.cs",
+		"Assets/Scripts/UI/HUD/DebugOverlay.cs",
+		"Assets/UI/MainMenu.uxml",
+		"Assets/UI/Theme.uss",
+	}
+	for _, p := range uiPaths {
+		if !IsDesignCapsuleTarget(p) {
+			t.Fatalf("expected IsDesignCapsuleTarget(%q) == true", p)
+		}
+		if IsWebUIFile(p) {
+			t.Fatalf("expected Unity file IsWebUIFile(%q) == false (must not run web CSS/Tailwind regexes)", p)
+		}
+	}
+	nonUIPaths := []string{
+		"Assets/Scripts/SampleGame/Nav/GridIndex.cs",
+		"Assets/Scripts/SampleGame/Match/ActorMotionSystem.cs",
+		"Assets/Tests/Editor/OverlayViewTests.cs",
+		"Assets/Scripts/UI/Editor/OverlayEditorTool.cs",
+	}
+	for _, p := range nonUIPaths {
+		if IsDesignCapsuleTarget(p) {
+			t.Fatalf("expected IsDesignCapsuleTarget(%q) == false", p)
+		}
+	}
+
+	files := map[string][]byte{
+		"DESIGN.md": []byte(`---
+strict_tokens: true
+primitives_dir: SampleGame/UnityProject/Assets/Scripts/UI/Overlay
+colors: [UiTheme.PanelBg, UiTheme.Primary, UiTheme.Accent, UiTheme.Positive, UiTheme.Danger]
+fonts: [TMP_Settings.defaultFontAsset]
+anti_patterns:
+  - "No neon purple/cyan SaaS accents outside UiTheme"
+---
+# Game HUD
+`),
+	}
+	tree := []string{
+		"SampleGame/UnityProject/Assets/Scripts/UI/Overlay/UiTheme.cs",
+		"SampleGame/UnityProject/Assets/Scripts/UI/Overlay/ActionBarView.cs",
+		"SampleGame/UnityProject/Assets/Scripts/SampleGame/Core/FactionId.cs",
+	}
+	p := Discover(files, tree, "DESIGN.md")
+	if !p.HasDESIGNMD || !p.HasSemanticTokens {
+		t.Fatalf("expected DESIGN.md semantic profile, got %+v", p)
+	}
+	if len(p.Primitives) != 2 || p.Primitives[0] != "ActionBarView" || p.Primitives[1] != "UiTheme" {
+		t.Fatalf("expected Unity MVC primitives [ActionBarView UiTheme], got %v", p.Primitives)
+	}
+	capText := FormatCapsule(p)
+	if !strings.Contains(capText, "UiTheme.PanelBg") || !strings.Contains(capText, "reuse existing primitives") {
+		t.Fatalf("unexpected Unity capsule:\n%s", capText)
 	}
 }

@@ -145,33 +145,36 @@ func cmdTest(ctx context.Context, args []string) int {
 		if runErr != nil {
 			var ee *exec.ExitError
 			if errors.As(runErr, &ee) {
-				exitCode = ee.ExitCode()
+				if ee.ExitCode() > 0 {
+					exitCode = ee.ExitCode()
+				} else {
+					exitCode = 1
+				}
+			} else if ctx.Err() != nil {
+				exitCode = 130
 			} else {
 				fmt.Fprintf(os.Stderr, "loup test: exec %s: %v\n", spec.Bin, runErr)
 				return model.ExitRuntimeError
 			}
 		}
 
+		cleanRaw, cleanLines := cleanRawWrapOutput(raw)
 		if exitCode == 0 {
 			_, _ = digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, "", true)
 			stats := summarizeWrapPassDiagnostics(raw)
 			rendered := fmt.Sprintf("loup test PASS: %s (%d raw lines%s, %s)\n", cmdStr, rawLines, stats, elapsed.Round(time.Millisecond))
+			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
 			if !*noRecord {
-				brief := &digest.Brief{RawLines: rawLines, FailureClasses: map[model.FailureClass]int{}}
-				recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(raw), rendered, false, false, digest.IsSecretBearingCommand(fullArgs))
+				brief := &digest.Brief{RawLines: rawLines, OutLines: max(1, strings.Count(rendered, "\n")), FailureClasses: map[model.FailureClass]int{}}
+				recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, false, digest.IsSecretBearingCommand(fullArgs))
 			}
 			fmt.Print(rendered)
 			continue
 		}
 
-		logID := ""
-		if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) {
-			logID, _ = digest.SaveWrapLog(cacheDir, fullArgs, raw)
-		}
 		brief := digest.ParseRawLog(raw)
 		if len(brief.Failures) == 0 {
-			cleanRaw := digest.StripANSI(strings.TrimRight(string(raw), "\r\n"))
-			lines := strings.Split(cleanRaw, "\n")
+			lines := strings.Split(strings.TrimRight(cleanRaw, "\n"), "\n")
 			if len(lines) > 40 {
 				lines = lines[len(lines)-40:]
 			}
@@ -191,8 +194,7 @@ func cmdTest(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
-		rendered := brief.FormatTextWithBudget(*budget)
+		shortLog := cleanLines <= wrapShortLogLineThreshold
 		loopBroken := false
 		if cacheDir != "" && len(brief.Failures) > 0 {
 			primarySig := strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
@@ -202,23 +204,39 @@ func cmdTest(ctx context.Context, args []string) int {
 				}
 			}
 			loopBroken, _ = digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, primarySig, false)
-			if loopBroken {
-				rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
-				if pivot := buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief); pivot != "" {
-					rendered += pivot
+		}
+		rendered := cleanRaw
+		if cleanLines == 0 {
+			rendered = fmt.Sprintf("loup test: command exited with code %d: %s\n", exitCode, cmdStr)
+		}
+		if !shortLog {
+			brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
+			rendered = brief.FormatTextWithBudget(*budget)
+			logID := ""
+			if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) && len(rendered)+90 < len(cleanRaw) {
+				logID, _ = digest.SaveWrapLog(cacheDir, fullArgs, raw)
+			}
+			if cacheDir != "" && len(brief.Failures) > 0 {
+				if loopBroken {
+					rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
+					if pivot := buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief); pivot != "" {
+						rendered += pivot
+					}
+				} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
+					rendered += mini
 				}
-			} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
-				rendered += mini
+			}
+			if logID != "" {
+				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
 			}
 		}
-		if logID != "" {
-			rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
-		}
+		rendered, _ = applyZeroInflationFailure(cleanRaw, cleanLines, rendered, loopBroken)
 		if brief.RawLines < rawLines {
 			brief.RawLines = rawLines
 		}
+		brief.OutLines = max(1, strings.Count(rendered, "\n"))
 		if !*noRecord {
-			recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(raw), rendered, false, loopBroken, digest.IsSecretBearingCommand(fullArgs))
+			recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, loopBroken, digest.IsSecretBearingCommand(fullArgs))
 		}
 		fmt.Print(rendered)
 		return exitCode

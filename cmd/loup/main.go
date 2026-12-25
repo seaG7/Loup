@@ -453,6 +453,12 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	}
 	if !opts.SkipSave {
 		hooks.WarmHeadDesignProfile(ctx, repo, paths)
+		hooks.WarmSiblingWorktreeCache(ctx, repo)
+		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
+			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
+			hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)
+			hooks.PruneCacheDir(repo.CacheDir(), fastSHA)
+		}
 	}
 	return files, g, paths
 }

@@ -65,14 +65,23 @@ func ResolveStructLang(langName string) (astcore.Language, *gts.Language) {
 	case "kt", "kotlin":
 		return astcore.Language("kotlin"), grammars.KotlinLanguage()
 	case "php":
-		return astcore.Language("php"), grammars.PhpLanguage()
+		return astcore.Language("php"), detectCompiledGrammar("file.php")
 	case "rb", "ruby":
-		return astcore.Language("ruby"), grammars.RubyLanguage()
+		return astcore.Language("ruby"), detectCompiledGrammar("file.rb")
 	case "swift":
-		return astcore.Language("swift"), grammars.SwiftLanguage()
+		return astcore.Language("swift"), detectCompiledGrammar("file.swift")
 	default:
 		return "", nil
 	}
+}
+
+// detectCompiledGrammar looks up an optional Tier-3 grammar via the active registry so
+// slim builds (`grammar_subset`) never panic on excluded grammars while full builds retain them.
+func detectCompiledGrammar(fakeFile string) *gts.Language {
+	if entry := grammars.DetectLanguage(fakeFile); entry != nil && entry.Language != nil {
+		return entry.Language()
+	}
+	return nil
 }
 
 func resolveStructLangForFile(relPath, ruleLang string) (astcore.Language, *gts.Language) {
@@ -110,11 +119,11 @@ func resolveStructLangForFile(relPath, ruleLang string) (astcore.Language, *gts.
 	case ".kt", ".kts":
 		return astcore.Language("kotlin"), grammars.KotlinLanguage()
 	case ".php":
-		return astcore.Language("php"), grammars.PhpLanguage()
+		return astcore.Language("php"), detectCompiledGrammar("file.php")
 	case ".rb":
-		return astcore.Language("ruby"), grammars.RubyLanguage()
+		return astcore.Language("ruby"), detectCompiledGrammar("file.rb")
 	case ".swift":
-		return astcore.Language("swift"), grammars.SwiftLanguage()
+		return astcore.Language("swift"), detectCompiledGrammar("file.swift")
 	}
 	return "", nil
 }
@@ -157,6 +166,9 @@ func CompileStructuralPattern(langName, pattern string) (*CompiledPattern, error
 	}
 	astLang, tsLang := ResolveStructLang(langName)
 	if tsLang == nil {
+		if astLang != "" {
+			return nil, fmt.Errorf("language %q is not embedded in slim build (rebuild with -tags gotreesitter_no_copyleft)", langName)
+		}
 		return nil, fmt.Errorf("unsupported structural rule language %q", langName)
 	}
 

@@ -335,6 +335,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 	}
 	isSecretCmd := digest.IsSecretBearingCommand(childArgs)
+	cleanRaw, cleanLines := cleanRawWrapOutput(raw)
 
 	if err == nil {
 		// Exit 0: Dual-Mode -> Compact-Stream for info/filter-matched commands, Gate 1-line PASS for test/build/lint!
@@ -342,28 +343,31 @@ func cmdWrap(ctx context.Context, args []string) int {
 		var logID string
 		if compact, used := digest.CompactStream(childArgs, raw, *budget, wrapFilters); used {
 			outLines := strings.Count(compact, "\n")
-			if cacheDir != "" && rawLines > outLines+5 {
-				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
-			}
 			rendered = compact
 			if rawLines > outLines {
 				footer := fmt.Sprintf("[loup wrap: %s | %d -> %d lines | %s", cmdClass, rawLines, outLines, elapsed)
+				if cacheDir != "" && rawLines > outLines+5 && len(rendered)+len(footer)+40 < len(cleanRaw) {
+					logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+				}
 				if logID != "" {
 					footer += " | recall: loup wrap recall " + logID
 				}
 				footer += "]\n"
 				rendered += footer
 			}
+			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, true)
 		} else {
-			if cacheDir != "" && rawLines > 20 {
+			diagHint := summarizeWrapPassDiagnostics(raw)
+			baseLine := fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", cmdStr, rawLines, elapsed, diagHint)
+			if cacheDir != "" && rawLines > 20 && len(baseLine)+40 < len(cleanRaw) {
 				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
 			}
 			recallHint := ""
 			if logID != "" {
 				recallHint = " | recall: loup wrap recall " + logID
 			}
-			diagHint := summarizeWrapPassDiagnostics(raw)
 			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
+			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
 		}
 		if cacheDir != "" {
 			digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, "", true)
@@ -373,7 +377,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 				RawLines:       max(rawLines, 1),
 				OutLines:       max(1, strings.Count(rendered, "\n")),
 				FailureClasses: map[model.FailureClass]int{},
-			}, len(raw), rendered, explicitRecord, false, isSecretCmd)
+			}, len(cleanRaw), rendered, explicitRecord, false, isSecretCmd)
 		}
 		fmt.Print(rendered)
 		return model.ExitOK
@@ -393,15 +397,10 @@ func cmdWrap(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
-	// HARD INVARIANT: Non-zero exit ALWAYS falls back to Gate Mode & preserves exact exit code!
-	logID := ""
-	if cacheDir != "" && len(raw) > 0 {
-		logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
-	}
+	// HARD INVARIANT: Non-zero exit preserves exact exit code AND obeys Zero-Inflation Contract!
 	brief := digest.ParseRawLog(raw)
 	if len(brief.Failures) == 0 {
-		cleanRaw := digest.StripANSI(strings.TrimRight(string(raw), "\r\n"))
-		lines := strings.Split(cleanRaw, "\n")
+		lines := strings.Split(strings.TrimRight(cleanRaw, "\n"), "\n")
 		if len(lines) > 40 {
 			lines = lines[len(lines)-40:]
 		}
@@ -422,39 +421,64 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 	}
 
-	brief.EnrichWithSourceSnippetsDirs(workCWD, repoTop)
-
-	rendered := brief.FormatTextWithBudget(*budget)
+	// Short-log / silent-exit Zero-Inflation fast path (cleanLines <= 30): do NOT save .log.zst or build Repair Brief framing!
+	shortLog := cleanLines <= wrapShortLogLineThreshold
+	rendered := cleanRaw
+	if cleanLines == 0 {
+		rendered = fmt.Sprintf("loup wrap: command exited with code %d: %s\n", exitCode, cmdStr)
+	}
 	loopBroken := false
-	if cacheDir != "" && len(brief.Failures) > 0 {
-		primarySig := strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
+	primarySig := ""
+	if len(brief.Failures) > 0 {
+		primarySig = strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
 		if brief.Failures[0].Source == "wrap-exit" && brief.Failures[0].Details != "" {
 			if errLine := firstMeaningfulErrorLine(brief.Failures[0].Details); errLine != "" {
 				primarySig += " | " + errLine
 			}
 		}
+	}
+
+	logID := ""
+	if !shortLog {
+		brief.EnrichWithSourceSnippetsDirs(workCWD, repoTop)
+		rendered = brief.FormatTextWithBudget(*budget)
+	}
+	if cacheDir != "" && primarySig != "" {
 		reproForThrash := cmdStr
 		if isSecretCmd {
 			reproForThrash = ""
 		}
+		// Only persist `.log.zst` if the Repair Brief actually compressed cleanRaw (zero orphan logs on fallback!)
+		if !shortLog && len(raw) > 0 && len(rendered)+90 < len(cleanRaw) {
+			logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+		}
 		loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
-		if loopBroken {
-			rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
-			if pivot := buildStrike3PivotBrief(repoTop, cacheDir, brief); pivot != "" {
-				rendered += pivot
+	} else if !shortLog && cacheDir != "" && len(raw) > 0 && len(rendered)+90 < len(cleanRaw) {
+		logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+	}
+
+	if !shortLog {
+		if cacheDir != "" && len(brief.Failures) > 0 {
+			if loopBroken {
+				rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
+				if pivot := buildStrike3PivotBrief(repoTop, cacheDir, brief); pivot != "" {
+					rendered += pivot
+				}
+			} else if hint := buildStrike1MiniBrief(repoTop, cacheDir, brief); hint != "" {
+				rendered += "\n" + hint
 			}
-		} else if hint := buildStrike1MiniBrief(repoTop, cacheDir, brief); hint != "" {
-			rendered += "\n" + hint
+		}
+		if logID != "" {
+			rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
 		}
 	}
-	if logID != "" {
-		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --lines 1:80` or `--grep <pattern>`]\n", logID)
-	}
+	rendered, _ = applyZeroInflationFailure(cleanRaw, cleanLines, rendered, loopBroken)
 	if brief.RawLines < rawLines {
 		brief.RawLines = rawLines
 	}
+	brief.OutLines = max(1, strings.Count(rendered, "\n"))
 	if *record && !*noRecord {
-		recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, brief, len(raw), rendered, explicitRecord, loopBroken, isSecretCmd)
+		recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, brief, len(cleanRaw), rendered, explicitRecord, loopBroken, isSecretCmd)
 	}
 	fmt.Print(rendered)
 	return exitCode
@@ -739,27 +763,32 @@ func firstMeaningfulErrorLine(details string) string {
 	return ""
 }
 
-// loadHeadWrapFiltersCached reads HEAD:.loup/filters.toml once per HEAD SHA (caching negative
-// absence too so 99.9% of `loup wrap` runs spawn 0 extra git subprocesses!).
+// loadHeadWrapFiltersCached reads HEAD:.loup/filters.toml once per HEAD SHA using a single overwritten
+// `<cacheDir>/filters-head.cache` file (zero `filters-head-<sha>.cache` clutter across commits!).
 func loadHeadWrapFiltersCached(ctx context.Context, repo *gitrepo.Repo, cacheDir, headSHA string) []byte {
 	if repo == nil {
 		return nil
 	}
 	if cacheDir != "" && len(headSHA) >= 8 {
-		cachePath := filepath.Join(cacheDir, "filters-head-"+headSHA[:12]+".cache")
-		if raw, err := os.ReadFile(cachePath); err == nil {
-			if string(raw) == "__LOUP_NONE__" {
+		cachePath := filepath.Join(cacheDir, "filters-head.cache")
+		header := "#head:" + headSHA + "\n"
+		if raw, err := os.ReadFile(cachePath); err == nil && strings.HasPrefix(string(raw), header) {
+			body := raw[len(header):]
+			if string(body) == "__LOUP_NONE__" {
 				return nil
 			}
-			return raw
+			return body
 		}
-		data, err := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml")
-		_ = os.MkdirAll(cacheDir, 0o700)
-		if err != nil || len(data) == 0 {
-			_ = os.WriteFile(cachePath, []byte("__LOUP_NONE__"), 0o600)
+		data, err := repo.ShowFile(ctx, headSHA, ".loup/filters.toml")
+		if ctx.Err() != nil {
 			return nil
 		}
-		_ = os.WriteFile(cachePath, data, 0o600)
+		_ = os.MkdirAll(cacheDir, 0o700)
+		if err != nil || len(data) == 0 {
+			_ = model.AtomicWriteFile(cachePath, []byte(header+"__LOUP_NONE__"), 0o600)
+			return nil
+		}
+		_ = model.AtomicWriteFile(cachePath, append([]byte(header), data...), 0o600)
 		return data
 	}
 	data, _ := repo.ShowFile(ctx, "HEAD", ".loup/filters.toml")

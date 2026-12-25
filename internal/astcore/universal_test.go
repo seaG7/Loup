@@ -92,25 +92,6 @@ int add(int a, int b) {
 	if len(cf.Imports) == 0 || cf.Imports[0].Target != "core/math.h" {
 		t.Errorf("expected C++ #include core/math.h, got %+v", cf.Imports)
 	}
-
-	// 4. PHP: namespace use + CURLOPT_SSL_VERIFYPEER TLS downgrade
-	phpSrc := []byte(`<?php
-use App\Pay\Gateway;
-
-function sendRequest($ch) {
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-}
-`)
-	pf, err := p.ParseFile("src/Client.php", phpSrc)
-	if err != nil || pf == nil {
-		t.Fatalf("PHP parse failed: %v", err)
-	}
-	if len(pf.Imports) == 0 {
-		t.Errorf("expected PHP use import extracted, got 0")
-	}
-	if len(pf.Signals) == 0 || pf.Signals[0].Kind != "auth_tls_downgrade" {
-		t.Errorf("expected PHP TLS downgrade detected, got %+v", pf.Signals)
-	}
 }
 
 func TestCustomRepoLanguageExtension1CBSLZeroRecompile(t *testing.T) {

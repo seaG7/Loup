@@ -38,6 +38,36 @@ var (
 	}
 )
 
+// loadHeadBlobCachedReadOnly reads a pre-cached HEAD blob from `<cacheDir>/head-blobs/`
+// with ZERO `git.exe` subprocesses and ZERO disk writes (for PreToolUse hot path).
+func loadHeadBlobCachedReadOnly(repo *gitrepo.Repo, headSHA, rel string) []byte {
+	if repo == nil || rel == "" || repo.CacheDir() == "" {
+		return nil
+	}
+	if len(headSHA) < 12 {
+		if _, fastSHA, err := gitrepo.OpenFast(context.Background(), repo.TopLevel); err == nil && len(fastSHA) >= 12 {
+			headSHA = fastSHA
+		} else {
+			return nil
+		}
+	}
+	normRel := filepath.ToSlash(rel)
+	key := headSHA[:12] + "-" + shortSHA256(normRel)
+	dataPath := filepath.Join(repo.CacheDir(), headBlobsDirName, key+".zst")
+	comp, err := os.ReadFile(dataPath)
+	if err != nil || len(comp) == 0 {
+		return nil
+	}
+	if dec, ok := blobZstdDecPool.Get().(*zstd.Decoder); ok && dec != nil {
+		raw, decErr := dec.DecodeAll(comp, nil)
+		blobZstdDecPool.Put(dec)
+		if decErr == nil {
+			return raw
+		}
+	}
+	return nil
+}
+
 // loadHeadBlobCached returns committed `HEAD:<rel>` bytes using `<cacheDir>/head-blobs/<headSHA[:12]>-<pathHash>.zst`.
 // First edit of a file per commit pays 1 `git show`; every subsequent edit on the same HEAD hits disk in <3ms
 // with zero git subprocess forks and pooled zstd codecs!

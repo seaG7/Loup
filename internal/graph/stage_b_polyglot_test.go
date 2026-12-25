@@ -25,37 +25,11 @@ func TestStageB_PolyglotImportsTestRunnersAndMixedStackArchetype(t *testing.T) {
 		t.Fatalf("expected app/payments domain, got %q", dom)
 	}
 
-	// 3. Polyglot AST imports: Zig @import, Elixir alias, PHP grouped use, C# global using
+	// 3. Tier-1/2 AST imports: C# global using (Tier-3 Zig/Elixir covered under !grammar_subset)
 	p := astcore.NewParser()
-	zigFF, err := p.ParseFile("src/main.zig", []byte("const std = @import(\"std\");\nconst math = @import(\"math.zig\");\ntest \"adds\" { _ = math; }\n"))
-	if err != nil || zigFF == nil {
-		t.Fatalf("zig parse failed: %v", err)
-	}
-	foundMath := false
-	for _, imp := range zigFF.Imports {
-		if imp.Target == "math.zig" {
-			foundMath = true
-		}
-	}
-	if !foundMath {
-		t.Fatalf("expected Zig @import(\"math.zig\") extracted, got %+v", zigFF.Imports)
-	}
-	if len(zigFF.Tests) == 0 {
-		t.Fatalf("expected Zig inline test block extracted")
-	}
-
-	exFF, err := p.ParseFile("lib/my_app/service.ex", []byte("defmodule MyApp.Service do\n  alias MyApp.OrderItem\n  def run, do: OrderItem.new()\nend\n"))
-	if err != nil || exFF == nil {
-		t.Fatalf("elixir parse failed: %v", err)
-	}
-	foundEx := false
-	for _, imp := range exFF.Imports {
-		if imp.Target == "MyApp.OrderItem" {
-			foundEx = true
-		}
-	}
-	if !foundEx {
-		t.Fatalf("expected Elixir alias MyApp.OrderItem extracted, got %+v", exFF.Imports)
+	csFF, err := p.ParseFile("src/Global.cs", []byte("global using System.Text;\npublic class Svc {}\n"))
+	if err != nil || csFF == nil {
+		t.Fatalf("C# parse failed: %v", err)
 	}
 
 	// 4. Polyglot test command inference: Flutter, Elixir, Zig, Ruby Minitest vs RSpec, Android Gradle

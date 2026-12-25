@@ -213,6 +213,7 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 
 	// 1. Safe test/build/lint commands MUST auto-wrap for claude & opencode when AutoWrap=true, preserving sibling fields!
 	// Wave 12: Claude defaults to permissionDecision="ask" (preserving human approval!); "allow" requires AutoWrapAllow=true!
+	t.Setenv("LOUP_IN_WRAP", "")
 	for _, agent := range []string{"claude", "opencode"} {
 		for _, cmd := range []string{"go test ./...", "pytest tests/", "npx vitest run", "cargo test --workspace", "eslint src/", "ruff check .", "golangci-lint run", "bun test", "dotnet test"} {
 			dec := HandlePreWithLookPath(ctx, repo, cfg, Event{
@@ -468,6 +469,7 @@ message = "Core must never import app."
 		"internal/app/main.go",
 	}
 	_, _ = buildGraphAndCache(repoFiles)
+	WarmHeadJITCache(ctx, repo, "", cfg.Docs.KBDirs)
 
 	// 1. PreToolUse JIT Context: fires once in session s1, dedupes on 2nd edit in s1, fires again in s2!
 	ev1 := Event{
@@ -574,6 +576,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 	}
 	cfg := config.Default()
 	parser := astcore.NewParser()
+	WarmHeadJITCache(ctx, repo, "", cfg.Docs.KBDirs)
 
 	// 1. Pre-edit JIT surfaces active YAML-anchored KBNote & EXCLUDES deprecated KBNote!
 	decKB := HandlePre(ctx, repo, cfg, Event{

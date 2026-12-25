@@ -144,7 +144,13 @@ func TestOSSBenchmarkHarness(t *testing.T) {
 		binName += ".exe"
 	}
 	binPath := filepath.Join(t.TempDir(), binName)
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-tags", "gotreesitter_no_copyleft", "-o", binPath, "./cmd/loup")
+	buildTags := "gotreesitter_no_copyleft"
+	if rawTags, rErr := os.ReadFile(filepath.Join(repo.TopLevel, "scripts", "build-tags.txt")); rErr == nil {
+		if trimmed := strings.TrimSpace(string(rawTags)); trimmed != "" {
+			buildTags = trimmed
+		}
+	}
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-tags", buildTags, "-o", binPath, "./cmd/loup")
 	buildCmd.Dir = repo.TopLevel
 	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	var subPreP50, subPostP50, subStopP50 time.Duration

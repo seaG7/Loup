@@ -13,7 +13,7 @@ Loup develops and verifies itself in an isolated local dev contour (`.git/loup/l
 
 ## Mandatory Self-Audit Loop
 After every meaningful change to Loup:
-1. **Rebuild the local binary** (`CGO_ENABLED=0`, `-tags gotreesitter_no_copyleft`, `-trimpath -ldflags="-s -w -buildid="`) into `%LOCALAPPDATA%\loup\bin\loup.exe`.
+1. **Rebuild the local slim binary** via `powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1` (`CGO_ENABLED=0`, tags from `scripts/build-tags.txt`, `-trimpath -ldflags="-s -w -buildid="`, `<= 27 MB` size gate) into `%LOCALAPPDATA%\loup\bin\loup.exe`.
 2. **Run Loup against its own live diff before committing:**
    - `loup doctor` — 5/5 PASS, `0` source files `> 800 LOC`.
    - `loup rule test` — all 8 DAG architectural rules PASS.

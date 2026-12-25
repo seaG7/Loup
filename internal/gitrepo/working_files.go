@@ -134,6 +134,88 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 	}, nil
 }
 
+// DiffWorkingTreeFast returns all modified, staged, deleted, and untracked working-tree files
+// relative to HEAD in a SINGLE `git status --porcelain=v1` subprocess (cutting 2 git spawns to 1
+// for hot Stop / PreToolUse policy-guard paths). Falls back to DiffWorkingTree if status fails.
+func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
+	rawStatus, err := r.gitBytes(
+		ctx,
+		"--no-optional-locks",
+		"-c", "core.quotepath=false",
+		"status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty", "-z",
+	)
+	if err != nil {
+		return r.DiffWorkingTree(ctx, "HEAD")
+	}
+	if len(rawStatus) == 0 {
+		return nil, nil
+	}
+	tokens := bytes.Split(rawStatus, []byte{0})
+	seen := make(map[string]bool)
+	var out []FileChange
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 || tok[2] != ' ' {
+			continue
+		}
+		x, y := tok[0], tok[1]
+		if x == '!' && y == '!' {
+			continue
+		}
+		p := strings.ReplaceAll(filepath.ToSlash(string(tok[3:])), `\`, "/")
+		if p == "" {
+			continue
+		}
+		orig := ""
+		if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(tokens) {
+			i++
+			orig = strings.ReplaceAll(filepath.ToSlash(string(tokens[i])), `\`, "/")
+		}
+		if seen[p] {
+			continue
+		}
+		// Staged-then-deleted (`AD`): file exists in neither HEAD nor working tree -> net diff vs HEAD is empty!
+		if x == 'A' && y == 'D' {
+			continue
+		}
+		if x == '?' && y == '?' {
+			info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(p)))
+			if lErr != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+				continue
+			}
+			seen[p] = true
+			out = append(out, FileChange{Path: p, Kind: ChangeAdded, Untracked: true})
+			continue
+		}
+		kind := ChangeModified
+		switch {
+		case x == 'R' || y == 'R':
+			kind = ChangeRenamed
+		case x == 'D' || y == 'D':
+			info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(p)))
+			if lErr != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+				kind = ChangeDeleted
+			}
+		case x == 'A':
+			kind = ChangeAdded
+		}
+		if kind != ChangeDeleted {
+			// Skip symlinks and directories (e.g. submodule commit-pointer changes) so downstream
+			// file readers & fingerprint hashes never fail on non-regular files.
+			info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(p)))
+			if lErr != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+				continue
+			}
+		}
+		seen[p] = true
+		out = append(out, FileChange{Path: p, OldPath: orig, Kind: kind})
+	}
+	slices.SortFunc(out, func(a, b FileChange) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out, nil
+}
+
 // parsePorcelainWorkingStatus decodes `git status --porcelain=v1 --untracked-files=all -z` records.
 // In `-z` mode, rename/copy records emit `XY <new>\0<orig>\0` (new path first, orig path second).
 // Merge-conflict entries (`DU`/`UD`/`UU`/`AA`/`AU`/`UA`) and typechanges (`T`) are verified via

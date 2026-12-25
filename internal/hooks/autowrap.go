@@ -44,7 +44,7 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 
-	// Support safe `cd <dir> && <allowlisted>` and PowerShell `cd <dir>; <allowlisted>` RHS wrapping.
+	// Support safe `cd <dir> && <allowlisted>` and PowerShell `$env:K="v"; Set-Location/cd <dir>; <allowlisted>` prefixes.
 	cdPrefix := ""
 	cdDir := ""
 	cdOp := "&&"
@@ -53,14 +53,19 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		var ok bool
 		cdPrefix, cdDir, targetCmd, cdOp, ok = parseSafeCDCompound(trimmed)
 		if !ok {
+			cdPrefix, cdDir, targetCmd, cdOp, ok = parseSafePowerShellPrefix(trimmed)
+		}
+		if !ok {
 			return "", false
 		}
 	}
 
-	// Strip benign trailing `2>&1` stderr-to-stdout redirect (since `loup wrap` already merges stdout+stderr!).
+	// Strip benign trailing `2>&1` or PowerShell `*>&1` redirect (since `loup wrap` already merges stdout+stderr!).
 	cleanTarget := strings.TrimSpace(targetCmd)
-	if strings.HasSuffix(cleanTarget, " 2>&1") {
-		cleanTarget = strings.TrimSpace(strings.TrimSuffix(cleanTarget, " 2>&1"))
+	for _, redir := range []string{" 2>&1", " *>&1"} {
+		if strings.HasSuffix(cleanTarget, redir) {
+			cleanTarget = strings.TrimSpace(strings.TrimSuffix(cleanTarget, redir))
+		}
 	}
 
 	// Never wrap compound shell pipelines, redirects, subshells, expansions ($VAR), or multi-line scripts!

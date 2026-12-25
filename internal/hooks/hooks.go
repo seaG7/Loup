@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -51,20 +52,7 @@ func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Ev
 func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, prober PackageProber, lookPath func(string) (string, error)) Decision {
 	cmdStr := strings.TrimSpace(ev.ExtractCommand())
 	if isReadOnlyTool(ev.ToolName) && cmdStr == "" {
-		if repo != nil && cfg.Hooks.JITContext && AgentSupportsAdditionalContext(ev.Agent) {
-			if fps := ev.ExtractFilePaths(); len(fps) == 1 {
-				if rel := toRepoRel(repo.TopLevel, fps[0]); rel != "" {
-					if symMap := buildLargeFileReadSymbolMap(repo, ev, rel); symMap != "" {
-						return Decision{
-							Blocked:           false,
-							StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", symMap),
-							AdditionalContext: symMap,
-							TokensInjectedEst: max(1, (len(symMap)+3)/4),
-						}
-					}
-				}
-			}
-		}
+		// North Star Law: 0ms and 0 tokens on read-only tools.
 		return Decision{}
 	}
 	wrapPreBlock := func(target string, dec Decision) Decision {
@@ -137,49 +125,62 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				rels = append(rels, rel)
 			}
 		}
-		if len(rels) > 0 && ev.SessionID != "" {
-			RecordSessionEditedPaths(repo.CacheDir(), ev.SessionID, rels)
+		if sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID)); len(rels) > 0 && sessID != "" {
+			RecordSessionEditedPaths(repo.CacheDir(), sessID, rels)
 		}
 		// Shift-Left: parallel worktree dirty-file collision notice + explicit-only HEAD-trusted invariants
-		// + dedicated once-per-session Design Capsule slot (Seam S3 / Spec 12)!
+		// + opt-in Design Capsule, strictly sharing ONE <=250-token (<=960 chars) budget and <=3 injections/session cap.
 		if len(rels) > 0 && cfg.Hooks.JITContext && AgentSupportsAdditionalContext(ev.Agent) {
-			var jitParts []string
-			totalLen := 0
-			for _, rel := range rels {
-				if wtWarn := checkSiblingWorktreeCollision(ctx, repo, rel); wtWarn != "" {
-					jitParts = append(jitParts, wtWarn)
-					totalLen += len(wtWarn)
-				}
-				if len(jitParts) >= 3 || totalLen >= 900 {
-					break
-				}
-				if jit := buildPreEditJITContext(ctx, repo, cfg, ev, rel); jit != "" {
-					jitParts = append(jitParts, jit)
-					totalLen += len(jit)
-				}
-			}
-			// Dedicated once-per-session slot for Design System Capsule (never clipped by KB/rules!).
-			if PreEditDesignCapsuleFunc != nil && (cfg.Hooks.JITDesignCapsule == nil || *cfg.Hooks.JITDesignCapsule) {
+			sessKey := resolveHookSessionKey(repo, ev)
+			if !sessionJITLimitReached(repo.CacheDir(), sessKey) {
+				const maxPreToolJITChars = 960 // <= ~240-250 tokens hard ceiling across ALL JIT sources
+				var jitParts []string
+				totalLen := 0
 				for _, rel := range rels {
-					if capText := PreEditDesignCapsuleFunc(ctx, repo, cfg, ev, rel); capText != "" {
-						// Collapse duplicate advisory banner when JIT invariants already emitted one.
-						if len(jitParts) > 0 {
-							if nl := strings.IndexByte(capText, '\n'); nl > 0 && strings.HasPrefix(capText, "[") {
-								capText = strings.TrimSpace(capText[nl+1:])
-							}
-						}
-						jitParts = append(jitParts, capText)
+					if wtWarn := checkSiblingWorktreeCollision(ctx, repo, rel); wtWarn != "" {
+						jitParts = append(jitParts, wtWarn)
+						totalLen += len(wtWarn)
+					}
+					if len(jitParts) >= 3 || totalLen >= maxPreToolJITChars {
 						break
 					}
+					if jit := buildPreEditJITContext(ctx, repo, cfg, ev, rel); jit != "" {
+						jitParts = append(jitParts, jit)
+						totalLen += len(jit)
+					}
 				}
-			}
-			if len(jitParts) > 0 {
-				combined := strings.Join(jitParts, "\n")
-				return Decision{
-					Blocked:           false,
-					StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", combined),
-					AdditionalContext: combined,
-					TokensInjectedEst: max(1, (len(combined)+3)/4),
+				// Opt-in Design System Capsule (default false): shares the SAME <=250-token ceiling!
+				if PreEditDesignCapsuleFunc != nil && cfg.Hooks.JITDesignCapsule != nil && *cfg.Hooks.JITDesignCapsule && totalLen < maxPreToolJITChars-80 {
+					for _, rel := range rels {
+						if capText := PreEditDesignCapsuleFunc(ctx, repo, cfg, ev, rel); capText != "" {
+							if len(jitParts) > 0 && strings.HasPrefix(jitParts[0], "[") {
+								if nl := strings.IndexByte(capText, '\n'); nl > 0 && strings.HasPrefix(capText, "[") {
+									capText = strings.TrimSpace(capText[nl+1:])
+								}
+							}
+							rem := maxPreToolJITChars - totalLen - 1
+							if rem > 40 {
+								if len(capText) > rem {
+									capText = strings.TrimSpace(truncateHookUTF8(capText, rem-3)) + "..."
+								}
+								jitParts = append(jitParts, capText)
+							}
+							break
+						}
+					}
+				}
+				if len(jitParts) > 0 {
+					combined := strings.Join(jitParts, "\n")
+					if len(combined) > maxPreToolJITChars {
+						combined = strings.TrimSpace(truncateHookUTF8(combined, maxPreToolJITChars-3)) + "..."
+					}
+					recordSessionJITInjection(repo.CacheDir(), sessKey)
+					return Decision{
+						Blocked:           false,
+						StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", combined),
+						AdditionalContext: combined,
+						TokensInjectedEst: max(1, (len(combined)+3)/4),
+					}
 				}
 			}
 		}
@@ -238,8 +239,8 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 	if repo == nil {
 		return "", false
 	}
-	// Use DiffWorkingTree (includes untracked code files too, preventing untracked-file bypass!).
-	if changes, err := repo.DiffWorkingTree(ctx, "HEAD"); err == nil {
+	// Single-call DiffWorkingTreeFast (includes untracked code files too, preventing untracked-file bypass!).
+	if changes, err := repo.DiffWorkingTreeFast(ctx); err == nil {
 		for _, ch := range changes {
 			if !verify.IsPolicyFile(ch.Path) && !verify.IsPolicyDocCompanion(ch.Path) {
 				return ch.Path, true
@@ -526,6 +527,49 @@ func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 	return HandleStopWithKB(ctx, repo, cfg, parser, g, repoFiles, nil, changes, ev)
 }
 
+// HandleStopDiffOnly runs strictly diff-only, O(changed_files), EFPR < 1% verification for `loup hook stop`
+// (North Star §4: zero full-repo indexing, zero CSR graph build, zero heuristic complexity/health/taint/UI-slop).
+func HandleStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, changes []gitrepo.FileChange, ev Event) Decision {
+	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
+		return Decision{}
+	}
+	if IsReadOnlySubagentStop(repo, ev, false) {
+		return Decision{}
+	}
+	rep, err := verify.RunStopDiffOnly(ctx, repo, parser, changes, verify.Options{
+		BaseRef:             "HEAD",
+		CurrentSHA:          ev.HeadSHA,
+		Stage:               string(verify.StageLocal),
+		Config:              cfg,
+		TrustedPolicyLoaded: true,
+		TrustedParserLoaded: true,
+		SkipUnusedAllow:     true,
+	})
+	if err != nil || rep == nil || rep.BlockerCount == 0 {
+		return Decision{}
+	}
+	return formatStopBlockerDecision(repo, rep, changes, ev)
+}
+
+// IsReadOnlyTool reports whether toolName is a non-mutating inspection tool (safe to skip PostToolUse parsing).
+func IsReadOnlyTool(toolName string) bool {
+	return isReadOnlyTool(toolName)
+}
+
+func truncateHookUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
 // HandleStopWithKB runs full verify.Run on the dirty working tree INCLUDING KBNotes integrity checks!
 func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, kbNotes []model.KBNote, changes []gitrepo.FileChange, ev Event) Decision {
 	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
@@ -548,12 +592,13 @@ func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config
 		TrustedPolicyLoaded: true,
 		TrustedParserLoaded: true,
 	})
-	if err != nil || rep == nil {
-		return Decision{}
-	}
-	if rep.BlockerCount == 0 {
+	if err != nil || rep == nil || rep.BlockerCount == 0 {
 		return Decision{} // Strictly silent on clean Stop (zero stderr noise on exit 0!)
 	}
+	return formatStopBlockerDecision(repo, rep, changes, ev)
+}
+
+func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, changes []gitrepo.FileChange, ev Event) Decision {
 	var lines []string
 	var ruleIDs []string
 	for _, f := range rep.Findings {

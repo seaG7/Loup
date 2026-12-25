@@ -16,7 +16,6 @@ import (
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/gitrepo"
-	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/verify"
@@ -108,181 +107,189 @@ func cmdHook(ctx context.Context, args []string) int {
 		return model.ExitOK
 
 	case "pre", "post", "stop", "pre-compact", "session-start", "subagent-stop":
-		fs := flag.NewFlagSet("hook "+args[0], flag.ContinueOnError)
-		agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok")
-		_ = fs.Parse(args[1:])
-
-		startTime := time.Now()
-		raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
-		ev := hooks.ParseEvent(raw)
-		ev.Agent = *agent
-		repo, cfg, headSHA := openRepoTrustedFromHead(ctx)
-		ev.HeadSHA = headSHA
-
-		prof := strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile))
-		var dec hooks.Decision
-		stopTimedOut := false
-		switch args[0] {
-		case "pre":
-			dec = hooks.HandlePre(ctx, repo, cfg, ev, nil)
-		case "post":
-			if prof != "minimal" {
-				parser := loadTrustedHookParser(ctx, repo)
-				dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
-			}
-		case "pre-compact":
-			// Promoted to minimal (default) profile: 0ms on normal calls, fires ONLY on compaction!
-			hints := collectPreCompactHints(ctx, repo)
-			dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
-		case "session-start":
-			// Promoted to minimal (default) profile: restores <=350-tok snapshot ONLY after compaction!
-			dec = hooks.HandleSessionStart(ctx, repo, ev)
-		case "subagent-stop":
-			if prof != "minimal" {
-				parser := loadTrustedHookParser(ctx, repo)
-				dec = hooks.HandleSubagentStop(ctx, repo, cfg, parser, ev)
-			}
-		case "stop":
-			// Build/load warm CSR graph + RepoFiles + KBNotes under a hard fail-open timeout budget
-			// (default 150ms warm; up to 600ms once on cold cache) so Stop hooks NEVER stall the editor!
-			if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 {
-				if changes, cErr := repo.DiffWorkingTree(ctx, "HEAD"); cErr == nil && len(changes) > 0 {
-					stopFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, changes)
-					if hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
-						break
-					}
-					parser := loadTrustedHookParser(ctx, repo)
-					hasCodeChange := false
-					for _, ch := range changes {
-						if _, ok := parser.Supports(ch.Path); ok {
-							hasCodeChange = true
-							break
-						}
-					}
-					budgetMs := cfg.Hooks.StopTimeoutMs
-					if budgetMs <= 0 {
-						budgetMs = 150
-					}
-					budget := time.Duration(budgetMs) * time.Millisecond
-					coldFactsMissing := false
-					if _, sErr := os.Stat(filepath.Join(repo.CacheDir(), "facts.cbor.zst")); sErr != nil {
-						coldFactsMissing = true
-						budget = min(budget*4, 600*time.Millisecond)
-					}
-					idxCtx, idxCancel := context.WithTimeout(ctx, budget)
-					var files []*astcore.FileFacts
-					var g *graph.Graph
-					if hasCodeChange {
-						// Persist cold facts.cbor.zst ONLY when absent so subsequent Stop calls run warm (<150ms)!
-						// Pure doc/mechanical-only diffs skip graph indexing at StageLocal (doc drift is Advisory).
-						files, g, _ = indexRepoWithOpts(idxCtx, repo, parser, indexOpts{SkipSave: !coldFactsMissing})
-					}
-					timedOut := idxCtx.Err() != nil
-					idxCancel()
-
-					if timedOut {
-						stopTimedOut = true
-						// Fresh short context for diff-only core integrity fallback (never reuse expired idxCtx!).
-						fbCtx, fbCancel := context.WithTimeout(ctx, 150*time.Millisecond)
-						dec = hooks.HandleStopWithKB(fbCtx, repo, cfg, parser, nil, nil, nil, changes, ev)
-						fbCancel()
-					} else {
-						dec = hooks.HandleStopWithKB(ctx, repo, cfg, parser, g, files, nil, changes, ev)
-						if !dec.Blocked {
-							hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
-						}
-					}
-				}
-			}
-		}
-
-		// Format agent output FIRST so telemetry measures strictly what was ACTUALLY emitted to the host agent
-		// (never billing discarded AdditionalContext on Antigravity/Windsurf/Grok, and accurately accounting for
-		// compaction restores, PostToolUse notes, and block messages!).
-		exitCode, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, args[0], dec)
-
-		elapsed := time.Since(startTime)
-		elapsedMs := int(elapsed.Milliseconds())
-		elapsedUs := max(1, int(elapsed.Microseconds()))
-
-		actualInjected := 0
-		if dec.Blocked {
-			if msg := cmp.Or(dec.Message, stderrMsg); msg != "" && (stdoutMsg != "" || stderrMsg != "") {
-				actualInjected = max(1, (len(msg)+3)/4)
-			}
-		} else if dec.AdditionalContext != "" && stdoutMsg != "" && stdoutMsg != "{}" && stdoutMsg != `{"decision":"allow"}` {
-			actualInjected = max(1, (len(dec.AdditionalContext)+3)/4)
-		}
-
-		hookOutcome := "noop"
-		switch {
-		case stopTimedOut:
-			hookOutcome = "timeout"
-		case dec.LoopBroken:
-			hookOutcome = "loopbreak"
-		case dec.Blocked:
-			hookOutcome = "block"
-		case args[0] == "session-start" && actualInjected > 0:
-			hookOutcome = "restore"
-		case args[0] == "pre-compact":
-			hookOutcome = "snapshot"
-		case actualInjected > 0:
-			hookOutcome = "jit"
-		case args[0] == "pre" && dec.StdoutJSON != "" && stdoutMsg != "" && stdoutMsg != "{}" && stdoutMsg != `{"decision":"allow"}`:
-			hookOutcome = "autowrap"
-		}
-
-		if repo != nil && cfg.Analytics.Enabled {
-			runsDir := sharedRunsDir(repo)
-			// Ultra-lightweight (<0.15ms, zero-lock, zero-JSON) TSV trace for EVERY hook call (incl. silent no-op & auto-wrap!).
-			analytics.AppendHookTrace(runsDir, args[0], *agent, hookOutcome, elapsedUs)
-
-			// High-signal events go into runs.jsonl (keeping silent no-op hooks 0-JSON-write!).
-			if dec.Blocked || dec.LoopBroken || actualInjected > 0 || stopTimedOut || hookOutcome == "autowrap" {
-				if headSHA == "" {
-					headSHA, _ = repo.HeadSHA(ctx)
-				}
-				evRec := model.CommitRunEvent{
-					SchemaVersion:     1,
-					Timestamp:         time.Now().UTC(),
-					Branch:            readFastBranchName(repo),
-					CommitSHA:         headSHA,
-					Passed:            !dec.Blocked && !dec.LoopBroken,
-					Source:            "hook",
-					CmdClass:          "hook:" + args[0],
-					Agent:             strings.ToLower(strings.TrimSpace(*agent)),
-					TokensInjectedEst: actualInjected,
-					HookDurationMs:    elapsedMs,
-					HookDurationUs:    elapsedUs,
-				}
-				if dec.Blocked || dec.LoopBroken {
-					byRule := make(map[string]int, len(dec.RuleIDs))
-					for _, id := range dec.RuleIDs {
-						byRule[id]++
-					}
-					evRec.HookBlocked = 1
-					if dec.LoopBroken {
-						evRec.LoopBreaks = 1
-					}
-					evRec.FindingsByRule = byRule
-					evRec.FailureClasses = map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))}
-				}
-				_ = analytics.AppendRunEvent(runsDir, evRec)
-			}
-		}
-
-		if stdoutMsg != "" {
-			fmt.Println(stdoutMsg)
-		}
-		if stderrMsg != "" {
-			fmt.Fprintln(os.Stderr, stderrMsg)
-		}
-		return exitCode
+		return runHookPhaseFailOpen(ctx, args[0], args[1:])
 
 	default:
 		fmt.Fprintf(os.Stderr, "loup hook: unknown subcommand %q (expected install|uninstall|pre|post|stop)\n", args[0])
 		return model.ExitRuntimeError
 	}
+}
+
+// runHookPhaseFailOpen executes a hook phase with guaranteed panic recovery (fail-open contract,
+// North Star §3/§7) and strictly diff-only Stop verification (North Star §4: zero full-repo indexing).
+func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) (exitCode int) {
+	fs := flag.NewFlagSet("hook "+phase, flag.ContinueOnError)
+	agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok")
+	_ = fs.Parse(flagArgs)
+
+	startTime := time.Now()
+	var repo *gitrepo.Repo
+	var cfg config.Config
+	var headSHA string
+
+	defer func() {
+		if r := recover(); r != nil {
+			elapsedUs := max(1, int(time.Since(startTime).Microseconds()))
+			if repo != nil && cfg.Analytics.Enabled {
+				analytics.AppendHookTrace(sharedRunsDir(repo), phase, *agent, "error", elapsedUs)
+			}
+			code, outMsg, _ := hooks.FormatAgentOutput(*agent, phase, hooks.Decision{})
+			if outMsg != "" {
+				fmt.Println(outMsg)
+			}
+			exitCode = code
+		}
+	}()
+
+	raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
+	ev := hooks.ParseEvent(raw)
+	ev.Agent = *agent
+	repo, cfg, headSHA = openRepoTrustedFromHead(ctx)
+	ev.HeadSHA = headSHA
+
+	prof := strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile))
+	var dec hooks.Decision
+	stopTimedOut := false
+	switch phase {
+	case "pre":
+		dec = hooks.HandlePre(ctx, repo, cfg, ev, nil)
+	case "post":
+		if prof != "minimal" && !hooks.IsReadOnlyTool(ev.ToolName) {
+			parser := loadTrustedHookParserCached(ctx, repo, headSHA)
+			dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
+		}
+	case "pre-compact":
+		hints := collectPreCompactHints(ctx, repo)
+		dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
+	case "session-start":
+		dec = hooks.HandleSessionStart(ctx, repo, ev)
+	case "subagent-stop":
+		if prof != "minimal" && !hooks.IsReadOnlySubagentStop(repo, ev, true) {
+			budgetMs := cfg.Hooks.StopTimeoutMs
+			if budgetMs <= 0 {
+				budgetMs = 250
+			}
+			subCtx, subCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
+			dec = hooks.HandleSubagentStopLazy(subCtx, repo, cfg, func() astcore.Parser {
+				return loadTrustedHookParserCached(subCtx, repo, headSHA)
+			}, ev)
+			subCancel()
+		}
+	case "stop":
+		// Strictly diff-only Stop contour (North Star §4): ZERO full-repo indexRepoWithOpts, ZERO CSR graph build!
+		if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 && !hooks.IsReadOnlySubagentStop(repo, ev, false) {
+			budgetMs := cfg.Hooks.StopTimeoutMs
+			if budgetMs <= 0 {
+				budgetMs = 250
+			}
+			stopCtx, stopCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
+			changes, cErr := repo.DiffWorkingTreeFast(stopCtx)
+			if cErr == nil && len(changes) > 0 {
+				// Adaptive total wall-clock headroom (450ms from startTime, never additive 250+450ms!) for larger diffs.
+				if len(changes) > 15 && cfg.Hooks.StopTimeoutMs <= 0 {
+					stopCancel()
+					stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(450*time.Millisecond))
+				}
+				stopFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, changes)
+				if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
+					parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
+					dec = hooks.HandleStopDiffOnly(stopCtx, repo, cfg, parser, changes, ev)
+					if stopCtx.Err() != nil {
+						stopTimedOut = true
+					} else if !dec.Blocked {
+						hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
+					}
+				}
+			} else if cErr == nil && len(changes) == 0 && headSHA != "" && cfg.Hooks.JITContext {
+				// Clean tree (e.g. right after `git commit`): opportunistically refresh stale kb-cache.json
+				// inside the remaining Stop budget so PreToolUse JIT never stays silent after commits!
+				if hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
+					hooks.WarmHeadJITCache(stopCtx, repo, headSHA, cfg.Docs.KBDirs)
+				}
+			} else if stopCtx.Err() != nil {
+				stopTimedOut = true
+			}
+			stopCancel()
+		}
+	}
+
+	code, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, phase, dec)
+
+	elapsed := time.Since(startTime)
+	elapsedMs := int(elapsed.Milliseconds())
+	elapsedUs := max(1, int(elapsed.Microseconds()))
+
+	actualInjected := 0
+	if dec.Blocked {
+		if msg := cmp.Or(dec.Message, stderrMsg); msg != "" && (stdoutMsg != "" || stderrMsg != "") {
+			actualInjected = max(1, (len(msg)+3)/4)
+		}
+	} else if dec.AdditionalContext != "" && stdoutMsg != "" && stdoutMsg != "{}" && stdoutMsg != `{"decision":"allow"}` {
+		actualInjected = max(1, (len(dec.AdditionalContext)+3)/4)
+	}
+
+	hookOutcome := "noop"
+	switch {
+	case stopTimedOut:
+		hookOutcome = "timeout"
+	case dec.LoopBroken:
+		hookOutcome = "loopbreak"
+	case dec.Blocked:
+		hookOutcome = "block"
+	case phase == "session-start" && actualInjected > 0:
+		hookOutcome = "restore"
+	case phase == "pre-compact":
+		hookOutcome = "snapshot"
+	case actualInjected > 0:
+		hookOutcome = "jit"
+	case phase == "pre" && dec.StdoutJSON != "" && stdoutMsg != "" && stdoutMsg != "{}" && stdoutMsg != `{"decision":"allow"}`:
+		hookOutcome = "autowrap"
+	}
+
+	if repo != nil && cfg.Analytics.Enabled {
+		runsDir := sharedRunsDir(repo)
+		analytics.AppendHookTrace(runsDir, phase, *agent, hookOutcome, elapsedUs)
+
+		if dec.Blocked || dec.LoopBroken || actualInjected > 0 || stopTimedOut || hookOutcome == "autowrap" {
+			if headSHA == "" {
+				headSHA, _ = repo.HeadSHA(ctx)
+			}
+			evRec := model.CommitRunEvent{
+				SchemaVersion:     1,
+				Timestamp:         time.Now().UTC(),
+				Branch:            readFastBranchName(repo),
+				CommitSHA:         headSHA,
+				Passed:            !dec.Blocked && !dec.LoopBroken,
+				Source:            "hook",
+				CmdClass:          "hook:" + phase,
+				Agent:             strings.ToLower(strings.TrimSpace(*agent)),
+				TokensInjectedEst: actualInjected,
+				HookDurationMs:    elapsedMs,
+				HookDurationUs:    elapsedUs,
+			}
+			if dec.Blocked || dec.LoopBroken {
+				byRule := make(map[string]int, len(dec.RuleIDs))
+				for _, id := range dec.RuleIDs {
+					byRule[id]++
+				}
+				evRec.HookBlocked = 1
+				if dec.LoopBroken {
+					evRec.LoopBreaks = 1
+				}
+				evRec.FindingsByRule = byRule
+				evRec.FailureClasses = map[model.FailureClass]int{model.FailIntegrityBlock: max(1, len(dec.RuleIDs))}
+			}
+			_ = analytics.AppendRunEvent(runsDir, evRec)
+		}
+	}
+
+	if stdoutMsg != "" {
+		fmt.Println(stdoutMsg)
+	}
+	if stderrMsg != "" {
+		fmt.Fprintln(os.Stderr, stderrMsg)
+	}
+	return code
 }
 
 func resolveHookRepoRoot(ctx context.Context) (string, error) {
@@ -312,9 +319,10 @@ func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config,
 	return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA), headSHA
 }
 
-// loadTrustedHookParser loads `.loup/languages/*.{toml,scm}` strictly from HEAD (NEVER untrusted working tree!).
-func loadTrustedHookParser(ctx context.Context, repo *gitrepo.Repo) astcore.Parser {
-	return loadTrustedParserAtRef(ctx, repo, "HEAD")
+// loadTrustedHookParserCached loads `.loup/languages/*.{toml,scm}` strictly from HEAD with a
+// single-file SHA-keyed cache (`head-langs.json`, 0 `git ls-tree` spawns on steady-state hooks!).
+func loadTrustedHookParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string) astcore.Parser {
+	return verify.LoadTrustedParserCached(ctx, repo, headSHA, astcore.NewParser())
 }
 
 func loadTrustedParserAtRef(ctx context.Context, repo *gitrepo.Repo, ref string) astcore.Parser {

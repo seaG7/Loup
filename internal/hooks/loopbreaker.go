@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
@@ -21,7 +22,7 @@ const (
 	hookLoopTTL      = 2 * time.Hour
 	hookLoopLimit    = 3
 	headJitCacheFile = "kb-cache.json"
-	headJitSchemaVer = 2
+	headJitSchemaVer = 3
 )
 
 type hookLoopEntry struct {
@@ -129,25 +130,85 @@ type headMemoryEntry struct {
 }
 
 type headJITCache struct {
-	SchemaVersion int               `json:"schema_version"`
-	HeadSHA       string            `json:"head_sha"`
-	KBDirsKey     string            `json:"kb_dirs_key"`
-	Notes         []model.KBNote    `json:"notes"`
-	Rules         []model.RuleSpec  `json:"rules"`
-	Memory        []headMemoryEntry `json:"memory,omitempty"`
+	SchemaVersion int                 `json:"schema_version"`
+	HeadSHA       string              `json:"head_sha"`
+	KBDirsKey     string              `json:"kb_dirs_key"`
+	Notes         []model.KBNote      `json:"notes"`
+	Rules         []model.RuleSpec    `json:"rules"`
+	Memory        []headMemoryEntry   `json:"memory,omitempty"`
+	Invariants    map[string][]string `json:"invariants,omitempty"`
 }
 
-// loadHeadJITCache loads committed HEAD KB notes, custom rules, and `.loup/memory.md` using a HEAD-SHA-keyed cache
-// in `<git-dir>/loup/kb-cache.json` (STRICTLY HEAD-trusted — zero dirty working-tree prompt injection!).
-func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, kbDirs []string) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry) {
-	if repo == nil {
-		return nil, nil, nil
+// loadHeadJITCacheReadOnly reads committed HEAD KB notes, custom rules, memory, and code invariants strictly
+// from the pre-warmed `<git-dir>/loup/kb-cache.json` with ZERO `git.exe` spawns and ZERO writes.
+// On cache miss or stale headSHA it returns nil so PreToolUse stays <1ms silent.
+func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []string) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string) {
+	if repo == nil || repo.CacheDir() == "" {
+		return nil, nil, nil, nil
 	}
-	headSHA := ""
-	if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
-		headSHA = fastSHA
-	} else {
-		headSHA, _ = repo.HeadSHA(ctx)
+	if headSHA == "" {
+		if _, fastSHA, fErr := gitrepo.OpenFast(context.Background(), repo.TopLevel); fErr == nil && fastSHA != "" {
+			headSHA = fastSHA
+		}
+	}
+	if headSHA == "" {
+		return nil, nil, nil, nil
+	}
+	sortedDirs := slices.Clone(kbDirs)
+	slices.Sort(sortedDirs)
+	dirsKey := strings.Join(sortedDirs, "\x00")
+
+	cachePath := filepath.Join(repo.CacheDir(), headJitCacheFile)
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil, nil, nil, nil
+	}
+	var c headJITCache
+	if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer && c.HeadSHA == headSHA && c.KBDirsKey == dirsKey {
+		return c.Notes, c.Rules, c.Memory, c.Invariants
+	}
+	return nil, nil, nil, nil
+}
+
+// IsHeadJITCacheStale reports whether `<cacheDir>/kb-cache.json` is missing or stale for headSHA.
+func IsHeadJITCacheStale(cacheDir, headSHA string, kbDirs []string) bool {
+	if cacheDir == "" || headSHA == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, headJitCacheFile))
+	if err != nil {
+		return true
+	}
+	sortedDirs := slices.Clone(kbDirs)
+	slices.Sort(sortedDirs)
+	dirsKey := strings.Join(sortedDirs, "\x00")
+	var c headJITCache
+	return json.Unmarshal(raw, &c) != nil || c.SchemaVersion != headJitSchemaVer || c.HeadSHA != headSHA || c.KBDirsKey != dirsKey
+}
+
+// WarmHeadJITCache pre-warms `<git-dir>/loup/kb-cache.json` strictly from committed HEAD off the hot path
+// (called by indexRepo / check / init so PreToolUse hits disk in <0.5ms with zero git subprocesses).
+func WarmHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string) {
+	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, nil)
+}
+
+// WarmHeadJITCacheWithFiles pre-warms `<git-dir>/loup/kb-cache.json` using indexed FileFacts to pinpoint
+// files containing `// loup:invariant:` comments while still loading their bytes strictly from committed HEAD.
+func WarmHeadJITCacheWithFiles(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string, files []*astcore.FileFacts) {
+	_, _, _, _ = loadHeadJITCache(ctx, repo, headSHA, kbDirs, files)
+}
+
+// loadHeadJITCache loads (and warms) committed HEAD KB notes, custom rules, memory, and code invariants in `<git-dir>/loup/kb-cache.json`.
+func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, kbDirs []string, indexedFiles []*astcore.FileFacts) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string) {
+	if repo == nil {
+		return nil, nil, nil, nil
+	}
+	if headSHA == "" {
+		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
+			headSHA = fastSHA
+		} else {
+			headSHA, _ = repo.HeadSHA(ctx)
+		}
 	}
 	sortedDirs := slices.Clone(kbDirs)
 	slices.Sort(sortedDirs)
@@ -159,13 +220,15 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, kbDirs []string) 
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var c headJITCache
 			if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer && c.HeadSHA == headSHA && c.KBDirsKey == dirsKey {
-				return c.Notes, c.Rules, c.Memory
+				return c.Notes, c.Rules, c.Memory, c.Invariants
 			}
 		}
 	}
 
 	var notes []model.KBNote
-	if headFiles, err := repo.ListTreeFiles(ctx, "HEAD", ""); err == nil {
+	var headFiles []string
+	if hfList, err := repo.ListTreeFiles(ctx, "HEAD", ""); err == nil {
+		headFiles = hfList
 		var kbCandidates []string
 		for _, hf := range headFiles {
 			if strings.HasSuffix(strings.ToLower(hf), ".md") && docindex.IsKBPath(hf, kbDirs) {
@@ -198,6 +261,14 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, kbDirs []string) 
 		}
 	}
 
+	if ctx.Err() != nil {
+		return nil, nil, nil, nil
+	}
+	headInvs := collectHeadCodeInvariants(ctx, repo, headFiles, indexedFiles)
+	if ctx.Err() != nil {
+		return nil, nil, nil, nil
+	}
+
 	headRules := loadHeadRules(ctx, repo)
 	var allHeadRecs []model.MemoryRecord
 	if memJSONL, mErr := repo.ShowFile(ctx, "HEAD", docindex.MemoryJSONLRelPath); mErr == nil && len(memJSONL) > 0 && len(memJSONL) <= maxJITDocBytes && !hasUnsafePromptRunes(memJSONL) {
@@ -210,7 +281,8 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, kbDirs []string) 
 	for _, r := range docindex.SortMemoriesBySpecificity(docindex.DeduplicateActiveMemories(allHeadRecs)) {
 		headMem = append(headMem, headMemoryEntry{Scope: r.Scope, Text: r.Text})
 	}
-	if cachePath != "" {
+	// Never persist partial/empty kb-cache.json if ctx expired midway (prevents commit-long JIT blackout!).
+	if cachePath != "" && ctx.Err() == nil {
 		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
 			if encoded, mErr := json.Marshal(headJITCache{
 				SchemaVersion: headJitSchemaVer,
@@ -219,12 +291,77 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, kbDirs []string) 
 				Notes:         notes,
 				Rules:         headRules,
 				Memory:        headMem,
+				Invariants:    headInvs,
 			}); mErr == nil {
 				writeHookFileAtomic(cachePath, encoded)
 			}
 		}
 	}
-	return notes, headRules, headMem
+	return notes, headRules, headMem, headInvs
+}
+
+// collectHeadCodeInvariants extracts committed HEAD `// loup:invariant:` comments into kb-cache.json
+// off the hot path so PreToolUse delivers HEAD-trusted code invariants with 0 git.exe spawns.
+func collectHeadCodeInvariants(ctx context.Context, repo *gitrepo.Repo, headFiles []string, indexedFiles []*astcore.FileFacts) map[string][]string {
+	if repo == nil {
+		return nil
+	}
+	var candPaths []string
+	if len(indexedFiles) > 0 {
+		for _, f := range indexedFiles {
+			if f != nil && len(f.Invariants) > 0 {
+				candPaths = append(candPaths, filepath.ToSlash(f.Path))
+				if len(candPaths) >= maxJITDocFiles {
+					break
+				}
+			}
+		}
+	} else {
+		for _, hf := range headFiles {
+			if len(candPaths) >= maxJITDocFiles {
+				break
+			}
+			ext := strings.ToLower(filepath.Ext(hf))
+			switch ext {
+			case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".cs", ".java", ".kt", ".c", ".cpp", ".h", ".sql":
+				candPaths = append(candPaths, filepath.ToSlash(hf))
+			}
+		}
+	}
+	if len(candPaths) == 0 {
+		return nil
+	}
+	specs := make([]string, len(candPaths))
+	for i, p := range candPaths {
+		specs[i] = "HEAD:" + p
+	}
+	blobs, err := repo.BatchShowFiles(ctx, specs)
+	if err != nil || len(blobs) == 0 {
+		return nil
+	}
+	out := make(map[string][]string)
+	for _, p := range candPaths {
+		raw := blobs["HEAD:"+p]
+		if len(raw) == 0 || len(raw) > maxJITDocBytes || hasUnsafePromptRunes(raw) {
+			continue
+		}
+		var invs []string
+		for _, inv := range astcore.ExtractInvariantsRaw(p, raw) {
+			if len(invs) >= 3 {
+				break
+			}
+			if txt := firstMeaningfulLines(inv.Text, 160); txt != "" {
+				invs = append(invs, txt)
+			}
+		}
+		if len(invs) > 0 {
+			out[p] = invs
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func toRepoRel(repoRoot, rawPath string) string {

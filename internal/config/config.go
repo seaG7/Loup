@@ -105,8 +105,8 @@ type HooksConfig struct {
 	AutoWrapAllow    bool   `toml:"auto_wrap_allow,omitempty"`    // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
 	JITContext       bool   `toml:"jit_context"`                  // Explicit-only PreToolUse additionalContext injection when KB notes/rules/invariants match
 	JITHeuristics    bool   `toml:"jit_heuristics,omitempty"`     // Opt-in (default false): emit [hub]/[health]/[co-change] heuristic hints in PreToolUse
-	StopTimeoutMs    int    `toml:"stop_timeout_ms,omitempty"`    // Fail-open budget for warm Stop hook (0 => 150ms, max 5000ms)
-	JITDesignCapsule *bool  `toml:"jit_design_capsule,omitempty"` // Seam S1 / Spec 12: default true on UI files when repo has semantic design tokens
+	StopTimeoutMs    int    `toml:"stop_timeout_ms,omitempty"`    // Fail-open budget for diff-only Stop hook (0 => 250ms, adaptive 450ms for >15 files, max 5000ms)
+	JITDesignCapsule *bool  `toml:"jit_design_capsule,omitempty"` // Opt-in (default false): inject Design System Capsule on UI edits when pre-warmed cache matches
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 )
@@ -56,37 +55,17 @@ func TestStageA_MultiAgentExcludeMergeAndWindowsPowerShellGuards(t *testing.T) {
 		t.Fatalf("expected PowerShell Remove-Item -Recurse -Force .. to be blocked")
 	}
 
-	// 4. Fast read-symmap.json + ctx seen marker
+	// 4. Read-only tools MUST always stay 0-token silent in PreToolUse, and ctx seen markers work cleanly.
 	cacheDir := t.TempDir()
-	WriteReadSymMapIndex(cacheDir, []*astcore.FileFacts{{
-		Path:      "pkg/big.go",
-		LineCount: 520,
-		Symbols: []astcore.SymbolDecl{
-			{Kind: "func", Name: "Alpha", StartLine: 10, EndLine: 40},
-			{Kind: "func", Name: "Beta", StartLine: 45, EndLine: 90},
-			{Kind: "func", Name: "Gamma", StartLine: 95, EndLine: 150},
-			{Kind: "func", Name: "Delta", StartLine: 160, EndLine: 220},
-		},
-	}})
 	fakeRepo := &gitrepo.Repo{TopLevel: cacheDir, GitDir: cacheDir, CommonDir: cacheDir}
-	// Fake repo CacheDir() = filepath.Join(GitDir, "loup"), so write index there too.
-	WriteReadSymMapIndex(fakeRepo.CacheDir(), []*astcore.FileFacts{{
-		Path:      "pkg/big.go",
-		LineCount: 520,
-		Symbols: []astcore.SymbolDecl{
-			{Kind: "func", Name: "Alpha", StartLine: 10, EndLine: 40},
-			{Kind: "func", Name: "Beta", StartLine: 45, EndLine: 90},
-			{Kind: "func", Name: "Gamma", StartLine: 95, EndLine: 150},
-			{Kind: "func", Name: "Delta", StartLine: 160, EndLine: 220},
-		},
-	}})
-	symOut := buildLargeFileReadSymbolMap(fakeRepo, Event{SessionID: "s1", ToolName: "Read"}, "pkg/big.go")
-	if !strings.Contains(symOut, "func Alpha (L10-L40)") {
-		t.Fatalf("expected read-symmap output for large file, got %q", symOut)
-	}
-	// Second read in same session must be 0-token silent.
-	if again := buildLargeFileReadSymbolMap(fakeRepo, Event{SessionID: "s1", ToolName: "Read"}, "pkg/big.go"); again != "" {
-		t.Fatalf("expected repeat Read in same session to stay silent, got %q", again)
+	readDec := HandlePre(context.Background(), fakeRepo, config.Default(), Event{
+		Agent:     "claude",
+		SessionID: "s1",
+		ToolName:  "Read",
+		ToolInput: map[string]any{"file_path": filepath.Join(cacheDir, "pkg", "big.go")},
+	}, nil)
+	if readDec.Blocked || readDec.AdditionalContext != "" || readDec.TokensInjectedEst != 0 {
+		t.Fatalf("expected Read tool in PreToolUse to stay strictly 0-token silent, got %+v", readDec)
 	}
 	MarkFilesCtxSeen(fakeRepo.CacheDir(), []string{"pkg/big.go"})
 	if !IsFileCtxRecentlySeen(fakeRepo.CacheDir(), "pkg/big.go") {
@@ -178,5 +157,71 @@ func TestPreToolUsePolicyEditAllowsPlainMarkdownNotAIInstructions(t *testing.T) 
 	decAI := HandlePre(ctx, repo, cfg, Event{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(dir, "loup.toml")}}, nil)
 	if !decAI.Blocked || !strings.Contains(decAI.Message, "RULE_TAMPERING_IN_CODE_COMMIT") {
 		t.Fatalf("expected CLAUDE.md + loup.toml edit to block, got: %+v", decAI)
+	}
+}
+
+func TestPreToolUseColdCacheZeroGitNoopAndSessionCap(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	_ = os.MkdirAll(filepath.Join(dir, ".loup"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, "pkg"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, ".loup", "memory.jsonl"), []byte(`{"id":"m-1","kind":"invariant","scope":"pkg/**","text":"Always preserve deterministic ordering in pkg","status":"active"}`+"\n"), 0o644)
+	for _, f := range []string{"a.go", "b.go", "c.go", "d.go"} {
+		_ = os.WriteFile(filepath.Join(dir, "pkg", f), []byte("package pkg\n"), 0o644)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	ctx := context.Background()
+	repo, err := gitrepo.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Hooks.JITContext = true
+
+	// 1. Cold cache: PreToolUse MUST NOT warm kb-cache.json (0 git.exe, 0 writes) and stays silent.
+	coldDec := HandlePre(ctx, repo, cfg, Event{
+		Agent:     "claude",
+		SessionID: "cap-sess-cold",
+		ToolName:  "Edit",
+		ToolInput: map[string]any{"file_path": filepath.Join(dir, "pkg", "a.go")},
+	}, nil)
+	if coldDec.AdditionalContext != "" {
+		t.Fatalf("expected cold-cache PreToolUse noop, got %q", coldDec.AdditionalContext)
+	}
+	if _, err := os.Stat(filepath.Join(repo.CacheDir(), headJitCacheFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected PreToolUse NOT to write kb-cache.json on cold cache")
+	}
+
+	// 2. Pre-warmed cache: enforces <=3 JIT injections per session cap!
+	WarmHeadJITCache(ctx, repo, "", cfg.Docs.KBDirs)
+	injected := 0
+	for _, f := range []string{"a.go", "b.go", "c.go", "d.go"} {
+		dec := HandlePre(ctx, repo, cfg, Event{
+			Agent:     "claude",
+			SessionID: "cap-sess-warm",
+			ToolName:  "Edit",
+			ToolInput: map[string]any{"file_path": filepath.Join(dir, "pkg", f)},
+		}, nil)
+		if dec.AdditionalContext != "" {
+			injected++
+			if len(dec.AdditionalContext) > 960 {
+				t.Fatalf("JIT injection exceeded 960-char (~250 tok) ceiling: %d chars", len(dec.AdditionalContext))
+			}
+		}
+	}
+	if injected != 3 {
+		t.Fatalf("expected strictly <=3 JIT injections in one session (4 files), got %d", injected)
 	}
 }

@@ -476,10 +476,10 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 			fmt.Printf("  Example (loup.toml):\n%s\n", snippet)
 		}
 	}
-	// Spec 14C §3.4: Surface discovered Design System & Anti-AI-Slop packs on UI repos!
+	// Spec 14C §3.4: Surface discovered Design System & Anti-AI-Slop packs on web UI repos!
 	hasUI := false
 	for _, p := range workingFiles {
-		if design.IsUIFile(p) {
+		if design.IsDesignCapsuleTarget(p) {
 			hasUI = true
 			break
 		}
@@ -492,8 +492,12 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 			dp = hooks.LoadHeadDesignProfile(ctx, repo, cfg, workingFiles)
 		}
 		if dp.HasSemanticTokens || dp.HasDESIGNMD {
-			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — PreToolUse Design Capsule active!\n",
-				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD)
+			capStatus := "opt-in (enable `jit_design_capsule = true` under `[hooks]` in loup.toml)"
+			if cfg.Hooks.JITDesignCapsule != nil && *cfg.Hooks.JITDesignCapsule {
+				capStatus = "PreToolUse Design Capsule active"
+			}
+			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — %s\n",
+				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD, capStatus)
 			if len(cfg.Verify.Packs) == 0 {
 				fmt.Println("  Anti-Slop Packs: add `packs = [\"ui-slop\", \"copy-slop\"]` under `[verify]` in loup.toml (or run `loup rule pack list`)")
 			}

@@ -28,8 +28,9 @@ var (
 	normDurationRe = model.NewLazyRegexp(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
 	normFileLineRe      = model.NewLazyRegexp(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
 	normCompileFilePref = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.[a-zA-Z0-9]{1,8}(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*(?:-\s*)?:\s*`)
-	normMSBuildProj     = model.NewLazyRegexp(`\s+\[[^\]]+\.(?:csproj|vbproj|fsproj|vcxproj|sln)\]$`)
-	normDigitsRe    = model.NewLazyRegexp(`\b\d{5,}\b`)
+	normMSBuildProj       = model.NewLazyRegexp(`\s+\[[^\]]+\.(?:csproj|vbproj|fsproj|vcxproj|sln)\]$`)
+	normVolatileCounterRe = model.NewLazyRegexp(`(?i)\b(attempt|retry|iteration|iter|pid|tid|goroutine)(?:\s+|\s*[#:=]\s*)\d+\b`)
+	normDigitsRe          = model.NewLazyRegexp(`\b\d{5,}\b`)
 
 	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Python `File "...", line N`, and `tsc`/`msbuild` `file.cs(line,col)`).
 	fileLineRe = model.NewLazyRegexp(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|hpp|php|rb|swift|dart|ex|exs|scala|zig|sql))(?::(\d+)|\((\d+),\d+\)))`)
@@ -115,6 +116,9 @@ func failureFingerprint(f FailureItem) string {
 	core = normHexRe.ReplaceAllString(core, "<HEX>")
 	core = normDurationRe.ReplaceAllString(core, "<DUR>")
 	core = normFileLineRe.ReplaceAllString(core, "$1:<N>")
+	if f.FailureClass == model.FailInfraFlaky {
+		core = normVolatileCounterRe.ReplaceAllString(core, "$1 <N>")
+	}
 	core = normDigitsRe.ReplaceAllString(core, "<NUM>")
 	core = strings.Join(strings.Fields(strings.ToLower(core)), " ")
 	core = truncateUTF8(core, 200)

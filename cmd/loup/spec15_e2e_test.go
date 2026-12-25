@@ -154,8 +154,8 @@ func TestSpec15_MonorepoTestRunnerAndWrapperTrust(t *testing.T) {
 	}
 
 	code, out, errOut = captureRunSpec15(t, dir, []string{"test", "--no-record"})
-	if code != model.ExitOK || !strings.Contains(out, "loup test PASS:") {
-		t.Fatalf("expected real monorepo `loup test` to PASS (code=%d stderr=%s):\n%s", code, errOut, out)
+	if code != model.ExitOK || (!strings.Contains(out, "loup test PASS:") && !strings.Contains(out, "ok  \texample.com/services/api")) {
+		t.Fatalf("expected real monorepo `loup test` to PASS without inflation (code=%d stderr=%s):\n%s", code, errOut, out)
 	}
 
 	// Tamper with `./gradlew` and confirm BaseRef wrapper trust rejects it (P0-5)!

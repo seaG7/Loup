@@ -1,14 +1,13 @@
 package design
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -27,6 +26,7 @@ var (
 	twColorResetRe  = model.NewLazyRegexp(`--color-\*\s*:\s*initial\b`)
 	twConfigKeyRe   = model.NewLazyRegexp(`['"]?([a-zA-Z][a-zA-Z0-9_-]{1,32})['"]?\s*:\s*(?:['"\x60{]|var\()`)
 	safeIdentRe     = model.NewLazyRegexp(`^[a-zA-Z0-9_:@./ -]{1,48}$`)
+	safePathRe      = model.NewLazyRegexp(`^[a-zA-Z0-9_:@./ -]{1,128}$`)
 	semanticVarKeys = []string{
 		"--background", "--foreground", "--primary", "--secondary", "--muted",
 		"--accent", "--destructive", "--border", "--ring", "--card", "--popover",
@@ -36,13 +36,65 @@ var (
 	statusVarKeys = []string{"--success", "--warning", "--info", "--color-success", "--color-warning", "--color-info"}
 )
 
-// IsUIFile reports whether relPath is a frontend UI/styling source file eligible for
-// Layer 1 Design Capsule injection, Layer 2 UI mechanics, and Layer 3 token-drift checks.
-func IsUIFile(relPath string) bool {
-	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(relPath)))
+// IsWebUIFile reports whether relPath is a web frontend UI/styling source file eligible for
+// web CSS/Tailwind UI mechanics and token-drift checks (strictly excludes Unity .cs/.uxml/.uss).
+func IsWebUIFile(relPath string) bool {
+	p := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/"), "./")
+	ext := filepath.Ext(strings.ToLower(p))
 	switch ext {
 	case ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".css", ".scss", ".html":
 		return true
+	}
+	return false
+}
+
+// IsUIFile is an alias for IsWebUIFile kept for backwards compatibility with web UI verifiers.
+func IsUIFile(relPath string) bool {
+	return IsWebUIFile(relPath)
+}
+
+// IsDesignCapsuleTarget reports whether relPath is eligible for opt-in Design System Capsule
+// injection (web frontend UI files plus Unity UI Toolkit .uxml/.uss and HUD/view scripts).
+func IsDesignCapsuleTarget(relPath string) bool {
+	if IsWebUIFile(relPath) {
+		return true
+	}
+	p := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/"), "./")
+	low := strings.ToLower(p)
+	switch filepath.Ext(low) {
+	case ".uxml", ".uss":
+		return true
+	case ".cs":
+		return isUnityCSharpUIFile(low)
+	}
+	return false
+}
+
+// isUnityCSharpUIFile detects Unity HUD/uGUI/IMGUI view and theme scripts without matching
+// gameplay/ECS simulation files or unit tests.
+func isUnityCSharpUIFile(lowPath string) bool {
+	if strings.Contains("/"+lowPath, "/tests/") || strings.Contains("/"+lowPath, "/editor/") || strings.HasSuffix(lowPath, "tests.cs") || strings.HasSuffix(lowPath, "test.cs") {
+		return false
+	}
+	padded := "/" + lowPath
+	inUIDir := strings.Contains(padded, "/hud/") ||
+		strings.Contains(padded, "/ui/") ||
+		strings.Contains(padded, "/menu/") ||
+		strings.Contains(padded, "/lobby/") ||
+		strings.Contains(padded, "/screens/") ||
+		strings.Contains(padded, "/views/")
+	if !inUIDir {
+		return false
+	}
+	base := filepath.Base(lowPath)
+	for _, suffix := range []string{
+		"hud.cs", "view.cs", "theme.cs", "layout.cs", "draw.cs",
+		"overlay.cs", "panel.cs", "screen.cs", "window.cs",
+		"widget.cs", "button.cs", "bar.cs", "tooltip.cs", "pointerblocker.cs",
+	} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
 	}
 	return false
 }
@@ -61,7 +113,7 @@ func IsDesignCandidatePath(relPath, explicitDesignMD string) bool {
 	if strings.HasPrefix(base, "tailwind.config.") && (strings.HasSuffix(base, ".js") || strings.HasSuffix(base, ".ts") || strings.HasSuffix(base, ".mjs") || strings.HasSuffix(base, ".cjs")) {
 		return true
 	}
-	if strings.HasSuffix(low, ".css") || strings.HasSuffix(low, ".scss") {
+	if strings.HasSuffix(low, ".css") || strings.HasSuffix(low, ".scss") || strings.HasSuffix(low, ".uss") {
 		if strings.Contains("/"+low, "/node_modules/") || strings.Contains("/"+low, "/dist/") || strings.Contains("/"+low, "/build/") || strings.Contains("/"+low, "/.next/") || strings.Contains("/"+low, "/vendor/") {
 			return false
 		}
@@ -157,8 +209,8 @@ func Discover(files map[string][]byte, treePaths []string, explicitDesignMD stri
 			continue
 		}
 
-		// 2. CSS / SCSS / Tailwind v4 @theme
-		if strings.HasSuffix(low, ".css") || strings.HasSuffix(low, ".scss") {
+		// 2. CSS / SCSS / USS / Tailwind v4 @theme
+		if strings.HasSuffix(low, ".css") || strings.HasSuffix(low, ".scss") || strings.HasSuffix(low, ".uss") {
 			if cssCount >= MaxCSSFiles || cssBytes+len(body) > MaxCSSTotalBytes {
 				p.CSSScanTruncated = true
 				continue
@@ -373,11 +425,14 @@ func FormatCapsule(p model.DesignProfile) string {
 	}
 	if len(p.Primitives) > 0 {
 		imp := p.PrimitivesImport
+		note := "reuse existing primitives"
 		if imp == "" {
 			imp = p.PrimitivesDir
+		} else if strings.HasPrefix(imp, "@/") {
+			note = "layout classes only on primitives"
 		}
-		fmt.Fprintf(&b, "- primitives (%s): %s (layout classes only on primitives)\n",
-			imp, strings.Join(p.Primitives[:min(8, len(p.Primitives))], ", "))
+		fmt.Fprintf(&b, "- primitives (%s): %s (%s)\n",
+			imp, strings.Join(p.Primitives[:min(8, len(p.Primitives))], ", "), note)
 	}
 	if len(p.AntiPatterns) > 0 {
 		fmt.Fprintf(&b, "- avoid: %s\n", strings.Join(p.AntiPatterns[:min(3, len(p.AntiPatterns))], "; "))
@@ -387,88 +442,23 @@ func FormatCapsule(p model.DesignProfile) string {
 
 	out := strings.TrimSpace(b.String())
 	if len(out) > MaxCapsuleChars {
-		out = strings.TrimSpace(out[:MaxCapsuleChars-3]) + "..."
+		out = strings.TrimSpace(truncateDesignUTF8(out, MaxCapsuleChars-3)) + "..."
 	}
 	return out
 }
 
-// LoadCachedProfile reads `<cacheDir>/design-profile-<sha[:12]>.json` if present and valid.
-func LoadCachedProfile(cacheDir, headSHA string) (model.DesignProfile, bool) {
-	return LoadCachedProfileForPath(cacheDir, headSHA, "")
-}
-
-// LoadCachedProfileForPath reads `<cacheDir>/design-profile-<sha[:12]>.json` only when its recorded
-// DesignSystemPath matches the requested designPath (preventing cache poisoning from custom DESIGN.md configs!).
-func LoadCachedProfileForPath(cacheDir, headSHA, designPath string) (model.DesignProfile, bool) {
-	if cacheDir == "" || len(headSHA) < 8 {
-		return model.DesignProfile{}, false
+func truncateDesignUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	raw, err := os.ReadFile(cacheFilePath(cacheDir, headSHA))
-	if err != nil || len(raw) == 0 {
-		return model.DesignProfile{}, false
+	if len(s) <= maxBytes {
+		return s
 	}
-	var p model.DesignProfile
-	if json.Unmarshal(raw, &p) != nil {
-		return model.DesignProfile{}, false
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
 	}
-	if strings.TrimSpace(p.DesignSystemPath) != strings.TrimSpace(designPath) {
-		return model.DesignProfile{}, false
-	}
-	if p.CSSVars == nil {
-		p.CSSVars = make(map[string]bool)
-	}
-	return p, true
-}
-
-// SaveCachedProfile writes `<cacheDir>/design-profile-<sha[:12]>.json` atomically.
-func SaveCachedProfile(cacheDir, headSHA string, p model.DesignProfile) {
-	if cacheDir == "" || len(headSHA) < 8 {
-		return
-	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return
-	}
-	raw, err := json.Marshal(p)
-	if err != nil {
-		return
-	}
-	dst := cacheFilePath(cacheDir, headSHA)
-	tmp, err := os.CreateTemp(cacheDir, "design-profile-*.tmp")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return
-	}
-	if tmp.Close() != nil {
-		_ = os.Remove(tmpName)
-		return
-	}
-	if os.Rename(tmpName, dst) != nil {
-		_ = os.Remove(tmpName)
-		return
-	}
-	pruneStaleDesignProfiles(cacheDir, filepath.Base(dst))
-}
-
-func pruneStaleDesignProfiles(cacheDir, keepBase string) {
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "design-profile-") && strings.HasSuffix(e.Name(), ".json") && e.Name() != keepBase {
-			_ = os.Remove(filepath.Join(cacheDir, e.Name()))
-		}
-	}
-}
-
-func cacheFilePath(cacheDir, headSHA string) string {
-	n := min(12, len(headSHA))
-	return filepath.Join(cacheDir, "design-profile-"+headSHA[:n]+".json")
+	return s[:i]
 }
 
 func parseDesignMD(p *model.DesignProfile, body string, colorSeen, fontSeen, radiiSeen, brandSeen map[string]bool) {
@@ -537,8 +527,8 @@ func parseDesignMD(p *model.DesignProfile, body string, colorSeen, fontSeen, rad
 			}
 			curList = ""
 		case "primitives_dir":
-			clean := sanitizeShortText(strings.Trim(val, `"'`), 64)
-			if clean != "" && safeIdentRe.MatchString(clean) {
+			clean := sanitizeShortText(strings.Trim(val, `"'`), 128)
+			if clean != "" && safePathRe.MatchString(clean) {
 				p.PrimitivesDir = strings.Trim(strings.ReplaceAll(clean, `\`, "/"), "/")
 			}
 			curList = ""
@@ -623,61 +613,86 @@ func discoverPrimitivesFromPaths(p *model.DesignProfile, treePaths []string) {
 	for _, raw := range treePaths {
 		rel := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(raw), `\`, "/"), "./")
 		low := strings.ToLower(rel)
-		if !(strings.HasSuffix(low, ".tsx") || strings.HasSuffix(low, ".jsx") || strings.HasSuffix(low, ".vue") || strings.HasSuffix(low, ".svelte")) {
+		isWebPrim := isWebPrimitiveExt(low)
+		isExplicitEnginePrim := p.PrimitivesDir != "" && (strings.HasSuffix(low, ".cs") || strings.HasSuffix(low, ".uxml"))
+		if (!isWebPrim && !isExplicitEnginePrim) || isPrimitiveIgnoredFile(low) {
 			continue
 		}
-		if strings.Contains(low, ".test.") || strings.Contains(low, ".spec.") || strings.Contains(low, ".stories.") {
+		if matchPrimitiveFromPrefixes(p, rel, low, prefixes, isExplicitEnginePrim, seen) {
 			continue
 		}
-		matched := false
-		for _, pref := range prefixes {
-			if strings.HasPrefix(low, strings.ToLower(pref)) {
-				rest := rel[len(pref):]
-				if strings.Contains(rest, "/") {
-					continue
-				}
-				stem := strings.TrimSuffix(rest, filepath.Ext(rest))
-				if strings.EqualFold(stem, "index") || strings.EqualFold(stem, "utils") {
-					continue
-				}
-				compName := kebabToPascal(stem)
-				if compName != "" && !seen[compName] {
-					seen[compName] = true
-					p.Primitives = append(p.Primitives, compName)
-					if p.PrimitivesDir == "" {
-						p.PrimitivesDir = strings.TrimSuffix(pref, "/")
-					}
-					if p.PrimitivesImport == "" {
-						if strings.HasPrefix(p.PrimitivesDir, "src/") {
-							p.PrimitivesImport = "@/" + strings.TrimPrefix(p.PrimitivesDir, "src/") + "/*"
-						} else {
-							p.PrimitivesImport = "@/" + p.PrimitivesDir + "/*"
-						}
-					}
-				}
-				matched = true
-				break
-			}
+		if !isExplicitEnginePrim {
+			matchMonorepoUIPrimitive(p, rel, low, seen)
 		}
-		// Monorepo support: also discover nested `apps/*/src/components/ui/*.tsx` or `packages/*/components/ui/*.tsx`!
-		if !matched {
-			if idx := strings.Index(low, "/components/ui/"); idx > 0 {
-				rest := rel[idx+len("/components/ui/"):]
-				if !strings.Contains(rest, "/") {
-					stem := strings.TrimSuffix(rest, filepath.Ext(rest))
-					if !strings.EqualFold(stem, "index") && !strings.EqualFold(stem, "utils") {
-						compName := kebabToPascal(stem)
-						if compName != "" && !seen[compName] {
-							seen[compName] = true
-							p.Primitives = append(p.Primitives, compName)
-							if p.PrimitivesDir == "" {
-								p.PrimitivesDir = rel[:idx+len("/components/ui")]
-							}
-						}
-					}
-				}
-			}
+	}
+}
+
+func isWebPrimitiveExt(low string) bool {
+	return strings.HasSuffix(low, ".tsx") || strings.HasSuffix(low, ".jsx") || strings.HasSuffix(low, ".vue") || strings.HasSuffix(low, ".svelte")
+}
+
+func isPrimitiveIgnoredFile(low string) bool {
+	return strings.Contains(low, ".test.") || strings.Contains(low, ".spec.") || strings.Contains(low, ".stories.") || strings.HasSuffix(low, "test.cs") || strings.HasSuffix(low, "tests.cs")
+}
+
+func matchPrimitiveFromPrefixes(p *model.DesignProfile, rel, low string, prefixes []string, isExplicitEnginePrim bool, seen map[string]bool) bool {
+	for idxPref, pref := range prefixes {
+		if isExplicitEnginePrim && idxPref > 0 {
+			return false // Engine .cs/.uxml primitives ONLY come from explicit DESIGN.md primitives_dir!
 		}
+		if !strings.HasPrefix(low, strings.ToLower(pref)) {
+			continue
+		}
+		rest := rel[len(pref):]
+		if strings.Contains(rest, "/") {
+			continue
+		}
+		stem := strings.TrimSuffix(rest, filepath.Ext(rest))
+		if strings.EqualFold(stem, "index") || strings.EqualFold(stem, "utils") {
+			return true
+		}
+		registerDiscoveredPrimitive(p, stem, strings.TrimSuffix(pref, "/"), isExplicitEnginePrim, seen)
+		return true
+	}
+	return false
+}
+
+func matchMonorepoUIPrimitive(p *model.DesignProfile, rel, low string, seen map[string]bool) {
+	idx := strings.Index(low, "/components/ui/")
+	if idx <= 0 {
+		return
+	}
+	rest := rel[idx+len("/components/ui/"):]
+	if strings.Contains(rest, "/") {
+		return
+	}
+	stem := strings.TrimSuffix(rest, filepath.Ext(rest))
+	if strings.EqualFold(stem, "index") || strings.EqualFold(stem, "utils") {
+		return
+	}
+	registerDiscoveredPrimitive(p, stem, rel[:idx+len("/components/ui")], false, seen)
+}
+
+func registerDiscoveredPrimitive(p *model.DesignProfile, stem, dir string, isExplicitEnginePrim bool, seen map[string]bool) {
+	compName := kebabToPascal(stem)
+	if compName == "" || seen[compName] {
+		return
+	}
+	seen[compName] = true
+	p.Primitives = append(p.Primitives, compName)
+	if p.PrimitivesDir == "" {
+		p.PrimitivesDir = dir
+	}
+	if p.PrimitivesImport != "" {
+		return
+	}
+	switch {
+	case isExplicitEnginePrim:
+		p.PrimitivesImport = p.PrimitivesDir
+	case strings.HasPrefix(p.PrimitivesDir, "src/"):
+		p.PrimitivesImport = "@/" + strings.TrimPrefix(p.PrimitivesDir, "src/") + "/*"
+	default:
+		p.PrimitivesImport = "@/" + p.PrimitivesDir + "/*"
 	}
 }
 

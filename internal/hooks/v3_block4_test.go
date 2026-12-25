@@ -44,6 +44,7 @@ func TestV3Block4POSIXShellTokenizerAndCDCompoundAutoWrap(t *testing.T) {
 	}
 
 	// 2. Safe `cd <dir> && <allowlisted>` RHS wrapping
+	t.Setenv("LOUP_IN_WRAP", "")
 	okLook := func(string) (string, error) { return "/usr/bin/loup", nil }
 	wrapped, ok := AutoWrapCommand(`cd services/api && go test ./...`, "claude", okLook)
 	if !ok || wrapped != `cd services/api && loup wrap -- go test ./...` {
@@ -84,6 +85,7 @@ func TestV3Block4RedTeamRegressions(t *testing.T) {
 	}
 
 	// 1. Untrusted modified sub/gradlew inside `cd sub && ./gradlew test` MUST NOT auto-wrap!
+	t.Setenv("LOUP_IN_WRAP", "")
 	okLook := func(string) (string, error) { return "/usr/bin/loup", nil }
 	if wrapped, ok := AutoWrapCommandWithRepo(context.Background(), repo, `cd sub && ./gradlew test`, "claude", okLook); !ok || !strings.Contains(wrapped, "loup wrap -- ./gradlew test") {
 		t.Fatalf("expected committed sub/gradlew to auto-wrap, got ok=%v wrapped=%q", ok, wrapped)

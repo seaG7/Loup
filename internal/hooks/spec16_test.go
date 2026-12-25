@@ -15,6 +15,7 @@ import (
 func TestSpec16AutoWrapExtensionsAndNeutralDelegation(t *testing.T) {
 	fakeLookPath := func(name string) (string, error) { return "/usr/local/bin/" + name, nil }
 
+	t.Setenv("LOUP_IN_WRAP", "")
 	for _, tc := range []struct {
 		cmd  string
 		want string

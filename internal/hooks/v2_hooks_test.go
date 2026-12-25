@@ -94,6 +94,7 @@ func TestV2HeadTrustedInvariantsAndMemoryInPreToolUse(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.Hooks.JITContext = true
+	WarmHeadJITCache(context.Background(), repo, "", cfg.Docs.KBDirs)
 
 	ev := Event{
 		ToolName: "Edit",

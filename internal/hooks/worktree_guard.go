@@ -33,18 +33,19 @@ type worktreeGuardCache struct {
 	Siblings  []siblingWorktreeDirty `json:"siblings"`
 }
 
-// checkSiblingWorktreeCollision runs a <1ms lease check + <0.1ms worktree short-circuit
+// checkSiblingWorktreeCollision runs a strictly read-only <0.2ms lease + cached sibling check
 // for dirty file overlap across parallel git worktrees during PreToolUse Edit/Write/apply_patch.
-func checkSiblingWorktreeCollision(ctx context.Context, repo *gitrepo.Repo, relPath string) string {
+// ZERO `git.exe` spawns, ZERO `os.ReadDir`, ZERO disk writes on the PreToolUse hot path (North Star §3).
+func checkSiblingWorktreeCollision(_ context.Context, repo *gitrepo.Repo, relPath string) string {
 	if repo == nil || relPath == "" {
 		return ""
 	}
 	normRel := filepath.ToSlash(relPath)
-	// 1. <1ms soft-lease check against `<git-common-dir>/loup/leases.json` (`loup wt claim`)
+	// 1. <0.1ms soft-lease check against `<git-common-dir>/loup/leases.json` (`loup wt claim`)
 	if leaseWarn := checkWorktreeLease(repo, normRel); leaseWarn != "" {
 		return leaseWarn
 	}
-	siblings := loadSiblingWorktreeDirty(ctx, repo)
+	siblings := loadSiblingWorktreeDirtyReadOnly(repo)
 	if len(siblings) == 0 {
 		return ""
 	}
@@ -119,6 +120,31 @@ func sameWorktreeDir(a, b string) bool {
 		return strings.EqualFold(ra, rb)
 	}
 	return ra == rb
+}
+
+// loadSiblingWorktreeDirtyReadOnly reads the pre-warmed `worktree-cache.json` strictly read-only
+// (0 git spawns, 0 os.ReadDir, 0 disk writes) for the PreToolUse hot path.
+func loadSiblingWorktreeDirtyReadOnly(repo *gitrepo.Repo) []siblingWorktreeDirty {
+	if repo == nil || repo.CacheDir() == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(repo.CacheDir(), worktreeCacheFile))
+	if err != nil {
+		return nil
+	}
+	var c worktreeGuardCache
+	if json.Unmarshal(raw, &c) != nil || time.Since(c.UpdatedAt) > worktreeCacheTTL {
+		return nil
+	}
+	return c.Siblings
+}
+
+// WarmSiblingWorktreeCache refreshes `worktree-cache.json` off the PreToolUse hot path (e.g. `loup wt`/`check`).
+func WarmSiblingWorktreeCache(ctx context.Context, repo *gitrepo.Repo) {
+	if repo == nil {
+		return
+	}
+	_ = loadSiblingWorktreeDirty(ctx, repo)
 }
 
 func loadSiblingWorktreeDirty(ctx context.Context, repo *gitrepo.Repo) []siblingWorktreeDirty {

@@ -13,7 +13,7 @@ import (
 )
 
 // TestEvalWave4PolyglotAndOfflineRegression verifies Wave 2+4 polyglot recall across
-// Rust, Java, C#, PHP, silent fallbacks, lockfile tampering, and strict LOUP_OFFLINE=1 fail-closed.
+// Rust, Java, C#, Python, silent fallbacks, lockfile tampering, and strict LOUP_OFFLINE=1 fail-closed.
 func TestEvalWave4PolyglotAndOfflineRegression(t *testing.T) {
 	p := astcore.NewParser()
 
@@ -46,11 +46,11 @@ func TestEvalWave4PolyglotAndOfflineRegression(t *testing.T) {
 			wantRule: "AUTH_OR_TLS_DOWNGRADED",
 		},
 		{
-			name:     "php_curl_ssl_verify_false",
-			file:     "src/Http.php",
-			base:     "<?php\nfunction fetch($ch) { return curl_exec($ch); }\n",
-			head:     "<?php\nfunction fetch($ch) { curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); return curl_exec($ch); }\n",
-			wantRule: "AUTH_OR_TLS_DOWNGRADED",
+			name:     "python_pytest_skip_decorator",
+			file:     "tests/test_billing.py",
+			base:     "def test_fee():\n    assert calc(5) == 10\n",
+			head:     "import pytest\n@pytest.mark.skip(reason=\"flaky\")\ndef test_fee():\n    assert calc(5) == 10\n",
+			wantRule: "TEST_SKIP_ADDED",
 		},
 	}
 

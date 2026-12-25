@@ -82,7 +82,8 @@ func HandlePreCompactWithHints(ctx context.Context, repo *gitrepo.Repo, ev Event
 	cacheDir := repo.CacheDir()
 	_ = os.MkdirAll(cacheDir, 0o700)
 
-	// 1. Delete `hook-seen-<hash>-*.mark` so post-compaction edits re-receive JIT invariants cleanly!
+	// 1. Delete `hook-seen-<hash>-*.mark` and reset `hook-jit-count-<hash>.cnt` so post-compaction
+	// edits re-receive JIT invariants cleanly with a fresh 3-injection session budget!
 	if entries, err := os.ReadDir(cacheDir); err == nil {
 		pref := "hook-seen-" + hash + "-"
 		for _, e := range entries {
@@ -90,6 +91,9 @@ func HandlePreCompactWithHints(ctx context.Context, repo *gitrepo.Repo, ev Event
 				_ = os.Remove(filepath.Join(cacheDir, e.Name()))
 			}
 		}
+	}
+	if cntPath := sessionJITCountPath(cacheDir, sessKey); cntPath != "" {
+		_ = os.Remove(cntPath)
 	}
 
 	// 2. Capture compact snapshot (branch, HEAD SHA, top 15 dirty files, top 6 HEAD-trusted memory entries, + recent failure hints).
@@ -256,72 +260,105 @@ func HandleSessionStart(ctx context.Context, repo *gitrepo.Repo, ev Event) Decis
 	}
 }
 
-// HandleSubagentStop checks subagent edits while honoring StopHookActive, skipping read-only
-// subagents (0 working-tree edits or 0 session edit markers in a shared worktree) in <1ms!
-func HandleSubagentStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
-	if repo == nil || ev.StopHookActive || ev.LoopCount > 0 {
-		return Decision{}
+// IsReadOnlySubagentStop reports whether a Stop or SubagentStop hook event belongs to a
+// read-only subagent that recorded zero edits while another active session owns the dirty tree.
+// Runs strictly via local file stats/reads (<0.5ms, ZERO `git.exe` spawns).
+func IsReadOnlySubagentStop(repo *gitrepo.Repo, ev Event, isSubagentPhase bool) bool {
+	if repo == nil || repo.CacheDir() == "" {
+		return false
 	}
-	// If this subagent has its own SessionID in a shared worktree and never triggered a PreToolUse edit
-	// marker in its session, it is a read-only subagent — never blame it for the parent's uncommitted edits!
-	if ev.SessionID != "" && !sessionHasAnyEditMarker(repo.CacheDir(), ev.SessionID) && hasAnyOtherSessionEditMarker(repo.CacheDir(), ev.SessionID) {
-		return Decision{}
-	}
-	changes, err := repo.DiffWorkingTree(ctx, "HEAD")
-	if err != nil || len(changes) == 0 {
-		return Decision{} // Read-only subagent with 0 edits -> instant 0-cost allow!
-	}
-	// Scope SubagentStop strictly to files touched by this subagent session in a shared worktree!
-	if ev.SessionID != "" {
-		if edited := LoadSessionEditedPaths(repo.CacheDir(), ev.SessionID); len(edited) > 0 {
-			var scoped []gitrepo.FileChange
-			for _, ch := range changes {
-				if edited[strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")] {
-					scoped = append(scoped, ch)
-				}
-			}
-			if len(scoped) == 0 {
-				return Decision{}
-			}
-			changes = scoped
+	sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID))
+	if sessID != "" {
+		edited := LoadSessionEditedPaths(repo.CacheDir(), sessID)
+		if len(edited) > 0 {
+			return false
 		}
-	}
-	cachedFiles := loadBoundedPostFacts(repo, parser, "")
-	var g *graph.Graph
-	if len(cachedFiles) > 0 {
-		g = graph.Build(repo.TopLevel, cachedFiles)
-	}
-	return HandleStopWithKB(ctx, repo, cfg, parser, g, cachedFiles, nil, changes, ev)
-}
-
-func sessionHasAnyEditMarker(cacheDir, sessionID string) bool {
-	if cacheDir == "" || sessionID == "" {
-		return false
-	}
-	pref := "hook-seen-" + shortSHA256(sessionID)[:12] + "-"
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), pref) {
+		if isSubagentPhase {
 			return true
 		}
+		// In harnesses that fire `Stop` (not `SubagentStop`) for subagents (e.g. Antigravity),
+		// skip if THIS session has 0 edits while ANOTHER session actively edited files in the last 15m!
+		return hasFreshSessionEditsFile(repo.CacheDir(), sessID, 15*time.Minute)
+	}
+	if isSubagentPhase {
+		return hasFreshSessionEditsFile(repo.CacheDir(), "", 10*time.Minute)
 	}
 	return false
 }
 
-func hasAnyOtherSessionEditMarker(cacheDir, sessionID string) bool {
-	if cacheDir == "" || sessionID == "" {
+// HandleSubagentStop checks subagent edits using strictly diff-only verification while guaranteeing
+// <0.5ms instant allow for read-only subagents (checked via `session-edits-*`, NOT JIT `hook-seen-*`!)
+// and fail-open neutrality when SessionID is omitted in a shared active worktree.
+func HandleSubagentStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
+	return HandleSubagentStopLazy(ctx, repo, cfg, func() astcore.Parser { return parser }, ev)
+}
+
+// HandleSubagentStopLazy avoids initializing or loading HEAD custom-language parsers until
+// the subagent is confirmed to have dirty edited files (preserving <0.5ms read-only neutrality).
+func HandleSubagentStopLazy(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, loadParser func() astcore.Parser, ev Event) Decision {
+	if repo == nil || ev.StopHookActive || ev.LoopCount > 0 {
+		return Decision{}
+	}
+	if IsReadOnlySubagentStop(repo, ev, true) {
+		return Decision{}
+	}
+	sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID))
+	if sessID != "" {
+		edited := LoadSessionEditedPaths(repo.CacheDir(), sessID)
+		if len(edited) == 0 {
+			return Decision{}
+		}
+		changes, err := repo.DiffWorkingTreeFast(ctx)
+		if err != nil || len(changes) == 0 {
+			return Decision{}
+		}
+		var scoped []gitrepo.FileChange
+		for _, ch := range changes {
+			if edited[strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")] {
+				scoped = append(scoped, ch)
+			}
+		}
+		if len(scoped) == 0 {
+			return Decision{}
+		}
+		var p astcore.Parser
+		if loadParser != nil {
+			p = loadParser()
+		}
+		return HandleStopDiffOnly(ctx, repo, cfg, p, scoped, ev)
+	}
+	changes, err := repo.DiffWorkingTreeFast(ctx)
+	if err != nil || len(changes) == 0 {
+		return Decision{}
+	}
+	var p astcore.Parser
+	if loadParser != nil {
+		p = loadParser()
+	}
+	return HandleStopDiffOnly(ctx, repo, cfg, p, changes, ev)
+}
+
+func hasFreshSessionEditsFile(cacheDir, excludeSessionID string, maxAge time.Duration) bool {
+	if cacheDir == "" {
 		return false
 	}
-	ownPref := "hook-seen-" + shortSHA256(sessionID)[:12] + "-"
+	ownFile := ""
+	if excludeSessionID != "" {
+		ownFile = "session-edits-" + sessionHashKey(excludeSessionID) + ".txt"
+	}
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
 		return false
 	}
+	now := time.Now()
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "hook-seen-") && !strings.HasPrefix(e.Name(), ownPref) {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "session-edits-") || !strings.HasSuffix(e.Name(), ".txt") {
+			continue
+		}
+		if ownFile != "" && e.Name() == ownFile {
+			continue
+		}
+		if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) <= maxAge {
 			return true
 		}
 	}
@@ -521,7 +558,6 @@ func WriteJITIndex(cacheDir string, g *graph.Graph, files []*astcore.FileFacts, 
 	}
 	_ = os.MkdirAll(cacheDir, 0o755)
 	writeHookTempAtomic(filepath.Join(cacheDir, jitIndexFileName), raw)
-	WriteReadSymMapIndex(cacheDir, files)
 	return nil
 }
 
@@ -559,9 +595,9 @@ func LookupJITIndex(cacheDir, relPath string) (JITIndexEntry, bool) {
 	return ent, ok
 }
 
-// LoadHeadConfigCached loads HEAD-trusted `loup.toml` from `<cacheDir>/head-config-<sha>.json` in <0.5ms,
+// LoadHeadConfigCached loads HEAD-trusted `loup.toml` from single-file `<cacheDir>/head-config.json` in <0.5ms,
 // falling back to `git show HEAD:loup.toml` only when `headSHA` changes (caching absent loup.toml too
-// and pruning older SHA caches), then merges strict UX-only `<cacheDir>/local.toml` overrides!
+// without baking transient env overrides into disk cache), then merges UX-only `<cacheDir>/local.toml`!
 func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA string) config.Config {
 	cfg := config.Default()
 	config.NormalizeAndApplyEnv(&cfg)
@@ -573,19 +609,20 @@ func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA strin
 		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
 		return cfg
 	}
-	shortSHA := headSHA
-	if len(shortSHA) > 12 {
-		shortSHA = shortSHA[:12]
+	type headConfigCache struct {
+		HeadSHA string        `json:"head_sha"`
+		Config  config.Config `json:"config"`
 	}
 	cacheFile := ""
 	if repo.CacheDir() != "" {
-		cacheFile = filepath.Join(repo.CacheDir(), "head-config-"+shortSHA+".json")
+		cacheFile = filepath.Join(repo.CacheDir(), "head-config.json")
 		if raw, err := os.ReadFile(cacheFile); err == nil {
-			cached := config.Default()
-			if json.Unmarshal(raw, &cached) == nil {
-				config.NormalizeAndApplyEnv(&cached)
-				config.ApplyLocalOverrides(&cached, repo.CacheDir())
-				return cached
+			var c headConfigCache
+			c.Config = config.Default()
+			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
+				config.NormalizeAndApplyEnv(&c.Config)
+				config.ApplyLocalOverrides(&c.Config, repo.CacheDir())
+				return c.Config
 			}
 		}
 	}
@@ -597,29 +634,16 @@ func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA strin
 			resolved = headCfg
 		}
 	}
-	config.NormalizeAndApplyEnv(&resolved)
-	if cacheFile != "" {
+	// Cache raw pre-env HEAD config (never baking transient LOUP_OFFLINE=1 into disk cache!) strictly when ctx is alive.
+	if cacheFile != "" && ctx.Err() == nil {
 		_ = os.MkdirAll(repo.CacheDir(), 0o755)
-		pruneStaleHeadConfigs(repo.CacheDir(), filepath.Base(cacheFile))
-		if enc, mErr := json.Marshal(resolved); mErr == nil {
+		if enc, mErr := json.Marshal(headConfigCache{HeadSHA: headSHA, Config: resolved}); mErr == nil {
 			writeHookTempAtomic(cacheFile, enc)
 		}
 	}
+	config.NormalizeAndApplyEnv(&resolved)
 	config.ApplyLocalOverrides(&resolved, repo.CacheDir())
 	return resolved
-}
-
-func pruneStaleHeadConfigs(cacheDir, keepBase string) {
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if !e.IsDir() && name != keepBase && strings.HasPrefix(name, "head-config-") && strings.HasSuffix(name, ".json") {
-			_ = os.Remove(filepath.Join(cacheDir, name))
-		}
-	}
 }
 
 func sanitizeUntrustedContextLine(s string) string {

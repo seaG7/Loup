@@ -198,6 +198,8 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 		"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
 		"dashboard.html", "map.html",
 		"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
+		"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",
+		"head-config.json", "head-langs.json", "cache-prune.stamp",
 		"local.toml", "manifest.json", "jit-index.json", "session-state.jsonl",
 	} {
 		if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {

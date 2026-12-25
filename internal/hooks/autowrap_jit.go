@@ -103,7 +103,8 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 	}
 
 	dom := graph.InferDomain(relPath)
-	headNotes, headRules, headMem := loadHeadJITCache(ctx, repo, cfg.Docs.KBDirs)
+	// Strictly read-only pre-warmed cache lookup (ZERO git.exe spawns on PreToolUse hot path!).
+	headNotes, headRules, headMem, headInvs := loadHeadJITCacheReadOnly(repo, ev.HeadSHA, cfg.Docs.KBDirs)
 
 	var matchedKB []model.KBNote
 	for _, note := range headNotes {
@@ -123,14 +124,16 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 			matchedMem = append(matchedMem, m)
 		}
 	}
-	// Strictly HEAD-trusted code-anchored `// loup:invariant:` comments (cached HEAD blob, zero cold git fork!).
-	var codeInvs []string
-	if headRaw := loadHeadBlobCached(ctx, repo, relPath); len(headRaw) > 0 && len(headRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(headRaw) {
-		for _, inv := range astcore.ExtractInvariantsRaw(relPath, headRaw) {
-			if len(codeInvs) >= 3 {
-				break
+	// Strictly HEAD-trusted code-anchored `// loup:invariant:` comments from pre-warmed kb-cache.json (zero git fork!).
+	codeInvs := headInvs[filepath.ToSlash(relPath)]
+	if len(codeInvs) == 0 {
+		if headRaw := loadHeadBlobCachedReadOnly(repo, ev.HeadSHA, relPath); len(headRaw) > 0 && len(headRaw) <= maxJITDocBytes && !hasUnsafePromptRunes(headRaw) {
+			for _, inv := range astcore.ExtractInvariantsRaw(relPath, headRaw) {
+				if len(codeInvs) >= 3 {
+					break
+				}
+				codeInvs = append(codeInvs, firstMeaningfulLines(inv.Text, 160))
 			}
-			codeInvs = append(codeInvs, firstMeaningfulLines(inv.Text, 160))
 		}
 	}
 
@@ -290,35 +293,60 @@ func isHookSeenFresh(markerPath string, now time.Time) bool {
 	return now.Sub(info.ModTime()) <= hookSeenTTL
 }
 
-// markHookSeenMarker creates an independent per-(session, path) marker file (zero RMW races under parallel Edit hooks!).
-func markHookSeenMarker(cacheDir, markerPath string, now time.Time) {
+// markHookSeenMarker creates an independent per-(session, path) marker file (zero RMW races, zero ReadDir on hot path!).
+func markHookSeenMarker(cacheDir, markerPath string, _ time.Time) {
 	if cacheDir == "" || markerPath == "" {
 		return
 	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return
 	}
-	cleanupStaleHookSeen(cacheDir, now)
 	_ = os.WriteFile(markerPath, []byte("1"), 0o644)
 }
 
-func cleanupStaleHookSeen(cacheDir string, now time.Time) {
-	entries, err := os.ReadDir(cacheDir)
+const maxSessionJITInjections = 3
+
+func sessionJITCountPath(cacheDir, sessionKey string) string {
+	if cacheDir == "" {
+		return ""
+	}
+	return filepath.Join(cacheDir, "hook-jit-count-"+shortSHA256(sessionKey)[:12]+".cnt")
+}
+
+// sessionJITLimitReached enforces the North Star multi-turn cap (<=3 JIT injections per session) in <0.05ms.
+func sessionJITLimitReached(cacheDir, sessionKey string) bool {
+	p := sessionJITCountPath(cacheDir, sessionKey)
+	if p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if time.Since(info.ModTime()) > hookSeenTTL {
+		return false
+	}
+	return info.Size() >= maxSessionJITInjections
+}
+
+// recordSessionJITInjection appends 1 byte lock-free (`O_APPEND`) to track session JIT injection count,
+// truncating stale >hookSeenTTL files so a new 2-hour window cleanly gets its full 3-injection budget.
+func recordSessionJITInjection(cacheDir, sessionKey string) {
+	p := sessionJITCountPath(cacheDir, sessionKey)
+	if p == "" {
+		return
+	}
+	_ = os.MkdirAll(cacheDir, 0o700)
+	flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	if info, err := os.Stat(p); err == nil && time.Since(info.ModTime()) > hookSeenTTL {
+		flags = os.O_CREATE | os.O_TRUNC | os.O_WRONLY
+	}
+	f, err := os.OpenFile(p, flags, 0o600)
 	if err != nil {
 		return
 	}
-	for _, e := range entries {
-		if e.IsDir() || (!strings.HasPrefix(e.Name(), "hook-seen-") && !strings.HasPrefix(e.Name(), "hook-loop-")) {
-			continue
-		}
-		name := e.Name()
-		if !strings.HasSuffix(name, ".mark") && !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".tmp") {
-			continue
-		}
-		if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > hookSeenTTL {
-			_ = os.Remove(filepath.Join(cacheDir, name))
-		}
-	}
+	_, _ = f.Write([]byte{'1'})
+	_ = f.Close()
 }
 
 func shortSHA256(s string) string {

@@ -12,28 +12,46 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 )
 
+const (
+	stopCleanCacheFileName = "stop-clean.json"
+	cachePruneStampFile    = "cache-prune.stamp"
+	maxSessionEditsBytes   = 64 * 1024
+	maxStopFingerprintRead = 4 * 1024 * 1024 // 4 MiB cap so huge untracked binaries never stall 250ms Stop
+)
+
 type stopCleanCacheEntry struct {
+	HeadSHA     string    `json:"head_sha"`
 	Fingerprint string    `json:"fingerprint"`
 	VerifiedAt  time.Time `json:"verified_at"`
 }
 
 // ComputeStopCleanFingerprint builds a deterministic content-and-policy fingerprint over HEAD,
-// trusted policy config, and all dirty working-tree files so repeat Stop hooks (or a Stop
-// right after `loup check` PASS) return in <2ms while invalidating immediately on any edit.
+// trusted policy fields (excluding UX-only local.toml overrides so `loup check` and `loup hook stop`
+// share cache hits!), and all dirty working-tree files so repeat Stop hooks return in <2ms.
 func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.Config, changes []gitrepo.FileChange) string {
 	if repo == nil || headSHA == "" {
 		return ""
 	}
+	type stopPolicyKey struct {
+		Offline bool                       `json:"offline"`
+		Git     config.GitConfig           `json:"git"`
+		Verify  config.VerifyConfig        `json:"verify"`
+		Scopes  map[string]config.ScopeConfig `json:"scopes,omitempty"`
+	}
 	h := sha256.New()
-	h.Write([]byte("v1|"))
+	h.Write([]byte("v2|"))
 	h.Write([]byte(headSHA))
 	h.Write([]byte("|"))
-	if cfgJSON, err := json.Marshal(cfg); err == nil {
+	if cfgJSON, err := json.Marshal(stopPolicyKey{
+		Offline: cfg.Offline,
+		Git:     cfg.Git,
+		Verify:  cfg.Verify,
+		Scopes:  cfg.Scopes,
+	}); err == nil {
 		h.Write(cfgJSON)
 	}
 	h.Write([]byte("|"))
@@ -51,6 +69,11 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 		if ch.Kind == gitrepo.ChangeDeleted {
 			continue
 		}
+		fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(rel))
+		if info, sErr := os.Lstat(fullPath); sErr == nil && info.Size() > maxStopFingerprintRead {
+			fmt.Fprintf(h, "big:%d:%d", info.Size(), info.ModTime().UnixNano())
+			continue
+		}
 		if raw, err := repo.ReadWorkingFile(rel); err == nil {
 			sum := sha256.Sum256(raw)
 			h.Write(sum[:])
@@ -61,15 +84,8 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
-func stopCleanCachePath(cacheDir, headSHA string) string {
-	key := headSHA
-	if len(key) > 12 {
-		key = key[:12]
-	}
-	if key == "" {
-		key = "nohead"
-	}
-	return filepath.Join(cacheDir, "stop-clean-"+key+".json")
+func stopCleanCachePath(cacheDir string) string {
+	return filepath.Join(cacheDir, stopCleanCacheFileName)
 }
 
 // IsStopCleanCached reports whether the exact (HEAD, policy, dirty working tree) fingerprint
@@ -78,7 +94,7 @@ func IsStopCleanCached(cacheDir, headSHA, fingerprint string) bool {
 	if cacheDir == "" || headSHA == "" || fingerprint == "" {
 		return false
 	}
-	raw, err := os.ReadFile(stopCleanCachePath(cacheDir, headSHA))
+	raw, err := os.ReadFile(stopCleanCachePath(cacheDir))
 	if err != nil {
 		return false
 	}
@@ -86,23 +102,25 @@ func IsStopCleanCached(cacheDir, headSHA, fingerprint string) bool {
 	if json.Unmarshal(raw, &ent) != nil {
 		return false
 	}
-	return ent.Fingerprint == fingerprint && time.Since(ent.VerifiedAt) <= 30*time.Minute
+	return ent.HeadSHA == headSHA && ent.Fingerprint == fingerprint && time.Since(ent.VerifiedAt) <= 30*time.Minute
 }
 
-// SaveStopCleanCached records a clean working-tree verification fingerprint for fast repeat Stop hooks.
+// SaveStopCleanCached records a clean working-tree verification fingerprint in a single overwritten
+// `stop-clean.json` file (preventing `stop-clean-<sha>.json` accumulation across commits).
 func SaveStopCleanCached(cacheDir, headSHA, fingerprint string) {
 	if cacheDir == "" || headSHA == "" || fingerprint == "" {
 		return
 	}
 	_ = os.MkdirAll(cacheDir, 0o700)
 	raw, err := json.Marshal(stopCleanCacheEntry{
+		HeadSHA:     headSHA,
 		Fingerprint: fingerprint,
 		VerifiedAt:  time.Now().UTC(),
 	})
 	if err != nil {
 		return
 	}
-	writeHookFilePrivateAtomic(stopCleanCachePath(cacheDir, headSHA), raw)
+	writeHookFilePrivateAtomic(stopCleanCachePath(cacheDir), raw)
 }
 
 // MarkFilesHookSeen stamps session JIT seen-markers for relPaths (used by `loup ctx` and
@@ -124,32 +142,36 @@ func MarkFilesHookSeen(cacheDir, sessKey string, relPaths []string) {
 	}
 }
 
-// RecordSessionEditedPaths appends edited relative file paths to a per-session marker file
-// so HandleSubagentStop checks only files actually touched by that subagent session.
+// RecordSessionEditedPaths appends edited relative file paths lock-free via O_APPEND
+// so concurrent Windows subagents never race on CreateTemp+Rename (`Access Denied`).
+// Deduplication happens on read in LoadSessionEditedPaths.
 func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	if cacheDir == "" || strings.TrimSpace(sessionID) == "" || len(relPaths) == 0 {
 		return
 	}
 	_ = os.MkdirAll(cacheDir, 0o700)
 	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
-	existing := LoadSessionEditedPaths(cacheDir, sessionID)
-	changed := false
-	for _, rel := range relPaths {
-		norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
-		if norm != "" && !existing[norm] {
-			existing[norm] = true
-			changed = true
-		}
-	}
-	if !changed {
+	if info, err := os.Stat(p); err == nil && info.Size() >= maxSessionEditsBytes {
+		now := time.Now()
+		_ = os.Chtimes(p, now, now)
 		return
 	}
-	out := make([]string, 0, len(existing))
-	for k := range existing {
-		out = append(out, k)
+	var b strings.Builder
+	for _, rel := range relPaths {
+		if norm := strings.TrimPrefix(filepath.ToSlash(rel), "./"); norm != "" {
+			b.WriteString(norm)
+			b.WriteByte('\n')
+		}
 	}
-	slices.Sort(out)
-	writeHookFilePrivateAtomic(p, []byte(strings.Join(out, "\n")+"\n"))
+	if b.Len() == 0 {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(b.String())
+	_ = f.Close()
 }
 
 // LoadSessionEditedPaths returns the set of repo-relative paths edited by sessionID.
@@ -231,116 +253,63 @@ func IsFileCtxRecentlySeen(cacheDir, relPath string) bool {
 	return err == nil && time.Since(st.ModTime()) < 10*time.Minute
 }
 
-const (
-	readSymMapFileName  = "read-symmap.json"
-	maxReadSymMapBytes  = 128 * 1024
-)
-
-type readSymMapEntry struct {
-	Lines   int      `json:"l"`
-	Symbols []string `json:"s"`
-}
-
-// WriteReadSymMapIndex writes a tiny (<128 KiB) JSON map of large (>=400 LOC) source files and their
-// top-24 symbol coordinates so PreToolUse on unbounded `Read` runs in <1ms without decompressing CBOR.
-func WriteReadSymMapIndex(cacheDir string, files []*astcore.FileFacts) {
+// PruneCacheDir lazily cleans legacy SHA-keyed files and >24h ephemeral hook markers under `.git/loup/`
+// at most once per 24 hours. Strictly called off-hot-path (check/stats/ctx/init), NEVER on PreToolUse!
+func PruneCacheDir(cacheDir, _ string) {
 	if cacheDir == "" {
 		return
 	}
-	entries := make(map[string]readSymMapEntry)
-	approx := 16
-	for _, f := range files {
-		if f == nil || f.LineCount < 400 || len(f.Symbols) < 4 {
-			continue
-		}
-		var syms []string
-		for _, s := range f.Symbols {
-			if s.Name == "" || s.StartLine <= 0 {
-				continue
-			}
-			var item string
-			if s.EndLine > s.StartLine {
-				item = fmt.Sprintf("%s %s (L%d-L%d)", s.Kind, s.Name, s.StartLine, s.EndLine)
-			} else {
-				item = fmt.Sprintf("%s %s (L%d)", s.Kind, s.Name, s.StartLine)
-			}
-			syms = append(syms, item)
-			approx += len(item) + 4
-			if len(syms) >= 24 {
-				break
-			}
-		}
-		if len(syms) == 0 {
-			continue
-		}
-		rel := filepath.ToSlash(f.Path)
-		approx += len(rel) + 24
-		if approx > maxReadSymMapBytes {
-			break
-		}
-		entries[rel] = readSymMapEntry{Lines: f.LineCount, Symbols: syms}
+	stampPath := filepath.Join(cacheDir, cachePruneStampFile)
+	now := time.Now()
+	if st, err := os.Stat(stampPath); err == nil && now.Sub(st.ModTime()) < 24*time.Hour {
+		return
 	}
-	raw, err := json.Marshal(entries)
+	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(cacheDir, 0o700)
-	writeHookFilePrivateAtomic(filepath.Join(cacheDir, readSymMapFileName), raw)
-}
-
-// buildLargeFileReadSymbolMap emits a compact once-per-session AST symbol map when an agent issues
-// an unbounded full-file Read (no offset/limit) on a large (>=400 LOC) source file via <1ms read-symmap.json.
-func buildLargeFileReadSymbolMap(repo *gitrepo.Repo, ev Event, relPath string) string {
-	if repo == nil || repo.CacheDir() == "" || relPath == "" {
-		return ""
-	}
-	// Only trigger when Read has NO offset and NO limit (unbounded full-file read).
-	if ev.ToolInput != nil {
-		for _, k := range []string{"offset", "limit", "start_line", "end_line", "StartLine", "EndLine"} {
-			if v, ok := ev.ToolInput[k]; ok && v != nil {
-				switch n := v.(type) {
-				case float64:
-					if n > 0 {
-						return ""
-					}
-				case int:
-					if n > 0 {
-						return ""
-					}
-				case string:
-					if strings.TrimSpace(n) != "" {
-						return ""
-					}
-				}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		full := filepath.Join(cacheDir, name)
+		switch {
+		case name == "read-symmap.json":
+			_ = os.Remove(full)
+		case strings.HasPrefix(name, "stop-clean-") && strings.HasSuffix(name, ".json"):
+			_ = os.Remove(full)
+		case strings.HasPrefix(name, "design-profile-") && strings.HasSuffix(name, ".json"):
+			_ = os.Remove(full)
+		case strings.HasPrefix(name, "filters-head-") && strings.HasSuffix(name, ".cache"):
+			_ = os.Remove(full)
+		case strings.HasPrefix(name, "head-config-") && strings.HasSuffix(name, ".json"):
+			_ = os.Remove(full)
+		case strings.HasPrefix(name, "hook-seen-"),
+			strings.HasPrefix(name, "hook-ctx-seen-"),
+			strings.HasPrefix(name, "hook-readmap-"),
+			strings.HasPrefix(name, "hook-sig-"),
+			strings.HasPrefix(name, "hook-loop-"),
+			strings.HasPrefix(name, "hook-jit-count-"),
+			strings.HasPrefix(name, "session-edits-"),
+			strings.HasPrefix(name, "compact-"),
+			strings.HasSuffix(name, ".tmp"):
+			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+				_ = os.Remove(full)
 			}
 		}
 	}
-	sessKey := resolveHookSessionKey(repo, ev)
-	markerPath := filepath.Join(repo.CacheDir(), fmt.Sprintf("hook-readmap-%s-%s.mark", shortSHA256(sessKey)[:12], shortSHA256(relPath)[:12]))
-	if st, err := os.Stat(markerPath); err == nil && time.Since(st.ModTime()) < 2*time.Hour {
-		return ""
-	}
-	raw, err := os.ReadFile(filepath.Join(repo.CacheDir(), readSymMapFileName))
-	if err != nil || len(raw) == 0 || len(raw) > maxReadSymMapBytes+4096 {
-		return ""
-	}
-	var entries map[string]readSymMapEntry
-	if json.Unmarshal(raw, &entries) != nil {
-		return ""
-	}
-	ent, ok := entries[filepath.ToSlash(relPath)]
-	markHookSeenMarker(repo.CacheDir(), markerPath, time.Now())
-	if !ok || ent.Lines < 400 || len(ent.Symbols) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "loup symbol map for `%s` (%d LOC — use `loup ctx %s#<Symbol>` or `offset`/`limit` for surgical follow-ups):\n", relPath, ent.Lines, relPath)
-	for i, s := range ent.Symbols {
-		if b.Len() >= 520 {
-			fmt.Fprintf(&b, "  ...(+%d more symbols)", len(ent.Symbols)-i)
-			break
+	// Prune stale >24h HEAD blob cache files (never cleaned in minimal profile without PostToolUse!).
+	blobDir := filepath.Join(cacheDir, "head-blobs")
+	if bEntries, bErr := os.ReadDir(blobDir); bErr == nil {
+		for _, be := range bEntries {
+			if be.IsDir() {
+				continue
+			}
+			if info, iErr := be.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+				_ = os.Remove(filepath.Join(blobDir, be.Name()))
+			}
 		}
-		fmt.Fprintf(&b, "  %s\n", s)
 	}
-	return strings.TrimSpace(b.String())
+	_ = os.WriteFile(stampPath, []byte(now.UTC().Format(time.RFC3339)+"\n"), 0o600)
 }
