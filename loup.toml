@@ -8,7 +8,7 @@ default_branch = "auto"
 sources = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/**/*.md"]
 kb_dirs = ["docs/kb", "docs/adr"]
 output_mode = "ephemeral"
-startup_token_budget = 600
+startup_token_budget = 150
 
 [verify]
 mode = "auto"
@@ -26,25 +26,61 @@ enabled = true
 storage = "local"
 
 [domains."cmd/loup"]
-summary = "CLI entrypoint, command dispatch, repo indexing, and native agent hook runner"
+summary = "CLI entrypoint (12 canonical commands), command dispatch, repo indexing, and native agent hook runner"
+
+[domains."internal/model"]
+summary = "Layer 0 shared domain types, finding models, exit codes, and pure path utilities"
+
+[domains."internal/config"]
+summary = "Layer 1 TOML configuration schema, adaptive defaults, and repository config loader"
+
+[domains."internal/gitrepo"]
+summary = "Layer 1 Git repository wrapper, fast working-tree diff, commit history, and shallow/0-commit handling"
 
 [domains."internal/astcore"]
-summary = "Unified 202-language pure-Go AST engine + custom .loup/languages/*.{toml,scm} parser"
+summary = "Layer 2 pure-Go AST engine (15 slim tree-sitter grammars, native Go/config parsers, declarative .loup/languages packs)"
+
+[domains."internal/design"]
+summary = "Layer 2 opt-in design-token parser and UI/copy anti-slop rule helpers"
 
 [domains."internal/graph"]
-summary = "Export-only CSR dependency graph, polyglot resolver, PageRank centrality, and CBOR cache"
+summary = "Layer 3 export-only CSR dependency graph, polyglot resolver, Leiden clustering, flow tracing, and CBOR cache"
 
-[domains."internal/verify"]
-summary = "Commit Integrity Gate, polyglot anti-cheat, silent-fallback, lockfile/supply-chain, and diff micro-mutator"
+[domains."internal/layout"]
+summary = "Layer 3 pure-Go layered graph layout, SCC condensation, and edge-crossing minimization"
 
-[domains."internal/docs"]
-summary = "Zero-token living docs (REPO_MAP, OVERVIEW, ARCHITECTURE, DATA) and 1-shot loup ctx --budget"
+[domains."internal/docindex"]
+summary = "Layer 4 knowledge base index, merge-safe .loup/memory.jsonl store, and AST symbol anchor verification"
+
+[domains."internal/rules"]
+summary = "Layer 4 declarative TOML architecture/pattern rules engine, BaseRef loading, and embedded rule unit tests"
 
 [domains."internal/digest"]
-summary = "Clustered LogDx-CI repair brief, source snippets, and SARIF/JUnit/Biome/Squawk/OASDiff/Trufflehog adapters"
+summary = "Layer 5 zero-inflation log compressor, failure clustering, and SARIF/JUnit/scanner ingest adapters"
 
-[domains."internal/hooks"]
-summary = "Universal sub-20ms agent native hook bridge across 8 harnesses (Claude, Codex, Cursor, OpenCode, Gemini, Antigravity, Windsurf, Grok)"
+[domains."internal/docs"]
+summary = "Layer 5 on-demand budgeted context packs (loup ctx) and zero-bloat context-budget audit"
+
+[domains."internal/mapgen"]
+summary = "Layer 5 interactive offline map.html generator, subsystem grouping, and noise-filterable architecture IR"
+
+[domains."internal/review"]
+summary = "Layer 5 30-second behavioral PR review, external surface deltas, reading order, and delivery risk triage"
+
+[domains."internal/verify"]
+summary = "Layer 5 Commit Integrity Gate, polyglot anti-cheat, secret/supply-chain checks, recipes, autofix, and opt-in diff mutator"
+
+[domains."internal/view"]
+summary = "Layer 5 Mermaid/ASCII diff views, architecture slices, and graph query formatters"
+
+[domains."internal/worktree"]
+summary = "Layer 5 cross-branch conflict detection via git worktree inspection"
 
 [domains."internal/analytics"]
-summary = "Local brutal analytics (14-day code survival, hidden co-change, runs.jsonl, 3-pillar ROI, auto-demote)"
+summary = "Layer 6 local telemetry (14d code survival, co-change, runs.jsonl, 3-pillar ROI, objective hotspots, auto-demote)"
+
+[domains."internal/hooks"]
+summary = "Layer 6 sub-25ms in-process native hook bridge across 4 Tier-1 harnesses (Claude, Codex, Cursor, Antigravity)"
+
+[domains."internal/setup"]
+summary = "Layer 6 Day-1 zero-friction init, sterile uninstall, compact <=120-tok skill installer, and doctor checks"

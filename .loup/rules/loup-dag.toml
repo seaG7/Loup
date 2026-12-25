@@ -218,3 +218,200 @@ name = "allows_design_importing_model"
 from_file = "internal/design/design.go"
 imports = ["internal/model/model.go"]
 should_match = false
+
+[[rules]]
+id = "dag-layer1-config-isolation"
+description = "Layer 1 internal/config must not import gitrepo or Layers 2-7"
+kind = "boundary_deny"
+scope = ["internal/config/**"]
+deny_targets = [
+  "internal/gitrepo/**", "internal/astcore/**", "internal/design/**",
+  "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 1 (internal/config) cannot depend on sibling Layer 1 or Layers 2-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_config_importing_graph"
+from_file = "internal/config/config.go"
+imports = ["internal/graph/graph.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_config_stdlib"
+from_file = "internal/config/config.go"
+imports = ["strings"]
+should_match = false
+
+[[rules]]
+id = "dag-layer1-gitrepo-isolation"
+description = "Layer 1 internal/gitrepo must not import config or Layers 2-7"
+kind = "boundary_deny"
+scope = ["internal/gitrepo/**"]
+deny_targets = [
+  "internal/config/**", "internal/astcore/**", "internal/design/**",
+  "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 1 (internal/gitrepo) cannot depend on sibling Layer 1 or Layers 2-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_gitrepo_importing_verify"
+from_file = "internal/gitrepo/gitrepo.go"
+imports = ["internal/verify/engine.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_gitrepo_stdlib"
+from_file = "internal/gitrepo/gitrepo.go"
+imports = ["context"]
+should_match = false
+
+[[rules]]
+id = "dag-astcore-layer2-isolation"
+description = "Layer 2 internal/astcore must not import Layer 1, sibling design, or Layers 3-7"
+kind = "boundary_deny"
+scope = ["internal/astcore/**"]
+deny_targets = [
+  "internal/config/**", "internal/gitrepo/**", "internal/design/**",
+  "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 2 (internal/astcore) cannot depend on Layer 1, sibling design, or Layers 3-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_astcore_importing_graph"
+from_file = "internal/astcore/parser.go"
+imports = ["internal/graph/graph.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_astcore_importing_model"
+from_file = "internal/astcore/parser.go"
+imports = ["internal/model/model.go"]
+should_match = false
+
+[[rules]]
+id = "dag-docindex-layer4-isolation"
+description = "Layer 4 internal/docindex must not import sibling rules or Layers 5-7"
+kind = "boundary_deny"
+scope = ["internal/docindex/**"]
+deny_targets = [
+  "internal/rules/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 4 (internal/docindex) cannot import sibling Layer 4 or Layers 5-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_docindex_importing_rules"
+from_file = "internal/docindex/memory.go"
+imports = ["internal/rules/rules.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_docindex_importing_graph"
+from_file = "internal/docindex/docindex.go"
+imports = ["internal/graph/graph.go"]
+should_match = false
+
+[[rules]]
+id = "dag-rules-layer4-isolation"
+description = "Layer 4 internal/rules must not import sibling docindex or Layers 5-7"
+kind = "boundary_deny"
+scope = ["internal/rules/**"]
+deny_targets = [
+  "internal/docindex/**",
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 4 (internal/rules) cannot import sibling Layer 4 or Layers 5-7"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_rules_importing_verify"
+from_file = "internal/rules/rules.go"
+imports = ["internal/verify/engine.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_rules_importing_graph"
+from_file = "internal/rules/rules.go"
+imports = ["internal/graph/graph.go"]
+should_match = false
+
+[[rules]]
+id = "dag-analytics-layer6-isolation"
+description = "Layer 6 internal/analytics must not import Layer 5, sibling Layer 6, or cmd"
+kind = "boundary_deny"
+scope = ["internal/analytics/**"]
+deny_targets = [
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/setup/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 6 (internal/analytics) cannot import Layer 5, sibling Layer 6, or cmd"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_analytics_importing_hooks"
+from_file = "internal/analytics/runs.go"
+imports = ["internal/hooks/hooks.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_analytics_importing_graph"
+from_file = "internal/analytics/hotspots.go"
+imports = ["internal/graph/graph.go"]
+should_match = false
+
+[[rules]]
+id = "dag-setup-layer6-isolation"
+description = "Layer 6 internal/setup must not import Layer 5, sibling Layer 6, or cmd"
+kind = "boundary_deny"
+scope = ["internal/setup/**"]
+deny_targets = [
+  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
+  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
+  "internal/analytics/**", "internal/hooks/**", "cmd/**"
+]
+max_hops = 1
+severity = "blocker"
+message = "Layer 6 (internal/setup) cannot import Layer 5, sibling Layer 6, or cmd"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_setup_importing_hooks"
+from_file = "internal/setup/init.go"
+imports = ["internal/hooks/hooks.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_setup_importing_config"
+from_file = "internal/setup/init.go"
+imports = ["internal/config/config.go"]
+should_match = false
