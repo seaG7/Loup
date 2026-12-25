@@ -15,8 +15,8 @@ func (p *Packet) FormatText() string {
 // FormatTextWithBudget renders the review packet capped at `budgetTokens` (~4 chars/token; 0 = unlimited).
 func (p *Packet) FormatTextWithBudget(budgetTokens int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "=== LOUP COMMIT REVIEW (%d file(s), %d blocker(s), %d advisory) ===\n",
-		len(p.Items), len(p.Blockers), p.AdvisoryCount)
+	fmt.Fprintf(&b, "=== LOUP COMMIT REVIEW: %s (%d file(s), %d blocker(s), %d advisory) ===\n",
+		p.verdictLabel(), len(p.Items), len(p.Blockers), p.AdvisoryCount)
 	if meta := p.formatHeaderMeta(false); meta != "" {
 		fmt.Fprintf(&b, "%s\n", meta)
 	}
@@ -181,9 +181,9 @@ func (p *Packet) FormatMarkdown() string {
 // (4) High-Signal Behavioral Deltas, (5) Diff Mermaid, (6) bounded Reading Order + collapsed <details> for Advisories/Mechanical/Waivers.
 func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 	var b strings.Builder
-	// 1. 1-line Triage + Blockers + Behavioral/Mechanical LOC + Blast Radius
-	fmt.Fprintf(&b, "## Loup Commit Review (%d file(s), %d blocker(s), %d advisory)\n\n",
-		len(p.Items), len(p.Blockers), p.AdvisoryCount)
+	// 1. 1-line Verdict Banner + Triage + Blockers + Behavioral/Mechanical LOC + Blast Radius
+	fmt.Fprintf(&b, "## Loup Commit Review: %s (%d file(s), %d blocker(s), %d advisory)\n\n",
+		p.verdictLabel(), len(p.Items), len(p.Blockers), p.AdvisoryCount)
 	if meta := p.formatHeaderMeta(true); meta != "" {
 		b.WriteString(meta + "\n\n")
 	}
@@ -469,6 +469,20 @@ func mdFenceFor(body string) string {
 	}
 	n := max(3, maxRun+1)
 	return strings.Repeat("`", n)
+}
+
+func (p *Packet) verdictLabel() string {
+	if len(p.Blockers) > 0 {
+		return "BLOCKED"
+	}
+	switch p.HumanReviewTier {
+	case "recommended":
+		return "REVIEW RECOMMENDED"
+	case "quick-scan":
+		return "QUICK SCAN"
+	default:
+		return "PASS"
+	}
 }
 
 func (p *Packet) formatHeaderMeta(markdown bool) string {

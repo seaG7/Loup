@@ -48,11 +48,6 @@ func IsWebUIFile(relPath string) bool {
 	return false
 }
 
-// IsUIFile is an alias for IsWebUIFile kept for backwards compatibility with web UI verifiers.
-func IsUIFile(relPath string) bool {
-	return IsWebUIFile(relPath)
-}
-
 // IsDesignCapsuleTarget reports whether relPath is eligible for opt-in Design System Capsule
 // injection (web frontend UI files plus Unity UI Toolkit .uxml/.uss and HUD/view scripts).
 func IsDesignCapsuleTarget(relPath string) bool {

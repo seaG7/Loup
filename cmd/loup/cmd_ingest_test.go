@@ -100,14 +100,6 @@ func TestMCPMarkdownEditDoesNotRebuildAST(t *testing.T) {
 		t.Fatalf("expected CSR graph pointer reused unchanged across .md-only edit")
 	}
 
-	// Verify camelCase subsequence matching (`SBR` -> `SymbolBlastRadius`)
-	if !matchesCamelSubsequence("SymbolBlastRadius", "SBR") {
-		t.Fatalf("expected matchesCamelSubsequence(SymbolBlastRadius, SBR) == true")
-	}
-	if matchesCamelSubsequence("SymbolBlastRadius", "XYZ") {
-		t.Fatalf("expected matchesCamelSubsequence(SymbolBlastRadius, XYZ) == false")
-	}
-
 	// Verify structural AST search finds `SymbolBlastRadius`
 	astOut := runStructuralASTSearch(dir, "func SymbolBlastRadius() {}", "go", 5, snap2.files)
 	if !strings.Contains(astOut, "main.go") {

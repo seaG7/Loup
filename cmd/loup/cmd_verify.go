@@ -622,10 +622,9 @@ func cmdReview(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-// buildAndPrintReviewPacket unifies `loup check --review` and `loup review` packet construction and rendering,
-// reusing `vRep.NumStatByFile` (no redundant git diff --numstat!) and pre-computed `hotspotByFile`.
-func buildAndPrintReviewPacket(
-	ctx context.Context,
+// buildReviewPacket is the single shared packet constructor for `loup review`, `loup check --review`, and `loup ci`
+// so SurfaceDelta, Risk, UntouchedCallers, and HumanReviewTier maintain 100% parity across local and CI runs.
+func buildReviewPacket(
 	repoRoot string,
 	changes []gitrepo.FileChange,
 	vRep *verify.Report,
@@ -636,9 +635,8 @@ func buildAndPrintReviewPacket(
 	files []*astcore.FileFacts,
 	workingFiles []string,
 	hotspotByFile map[string]float64,
-	budgetTokens int,
-	format string,
-) error {
+	includeMermaid bool,
+) *review.Packet {
 	if baseFacts == nil {
 		baseFacts = make(map[string]*astcore.FileFacts)
 	}
@@ -669,7 +667,7 @@ func buildAndPrintReviewPacket(
 		changedPaths = append(changedPaths, ch.Path)
 	}
 	var diffMermaid string
-	if format == "markdown" && g != nil {
+	if includeMermaid && g != nil {
 		diffMermaid = view.RenderDiff(g, view.DiffSummaryInput{
 			BaseRef:      diffBase,
 			HeadRef:      cmp.Or(headRef, "WORKING_TREE"),
@@ -677,7 +675,7 @@ func buildAndPrintReviewPacket(
 			Format:       "mermaid",
 		})
 	}
-	pkt := review.BuildWithOptions(changes, baseFacts, headFacts, findings, g, review.BuildOptions{
+	return review.BuildWithOptions(changes, baseFacts, headFacts, findings, g, review.BuildOptions{
 		Codeowners:         gitrepo.LoadCodeowners(repoRoot),
 		KBNotes:            kbNotes,
 		RepoFiles:          files,
@@ -691,6 +689,26 @@ func buildAndPrintReviewPacket(
 		HotspotScoreByFile: hotspotByFile,
 		ProjectMemory:      filterMemoryForPaths(repoRoot, changedPaths),
 	})
+}
+
+// buildAndPrintReviewPacket unifies `loup check --review` and `loup review` packet construction and rendering,
+// reusing `vRep.NumStatByFile` (no redundant git diff --numstat!) and pre-computed `hotspotByFile`.
+func buildAndPrintReviewPacket(
+	_ context.Context,
+	repoRoot string,
+	changes []gitrepo.FileChange,
+	vRep *verify.Report,
+	baseFacts, headFacts map[string]*astcore.FileFacts,
+	diffBase, headRef string,
+	g *graph.Graph,
+	kbNotes []model.KBNote,
+	files []*astcore.FileFacts,
+	workingFiles []string,
+	hotspotByFile map[string]float64,
+	budgetTokens int,
+	format string,
+) error {
+	pkt := buildReviewPacket(repoRoot, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, format == "markdown")
 	switch format {
 	case "json":
 		return writeJSON(pkt)

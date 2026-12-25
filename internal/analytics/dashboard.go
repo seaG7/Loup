@@ -112,7 +112,7 @@ func (r *FullReport) FormatCLI() string {
 		fmt.Fprintf(&b, "  Integrity Blocks: %d | Digest 1-Shot Fix Rate: %.1f%% (%d/%d) | Wrapped/Test Runs: %d\n",
 			r.Runs.TotalIntegrityBlocks, r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns, r.Runs.WrapRuns)
 		if r.Runs.MemoryStaleCount > 0 {
-			fmt.Fprintf(&b, "  Stale Memory Anchors: %d (run `loup remember --list` to reverify)\n", r.Runs.MemoryStaleCount)
+			fmt.Fprintf(&b, "  Stale Memory Anchors: %d (run `loup kb check` to inspect/reverify)\n", r.Runs.MemoryStaleCount)
 		}
 		if r.HookTrace != nil && r.HookTrace.TotalCalls > 0 {
 			fmt.Fprintf(&b, "  Hook Activity (%d calls: noop=%d autowrap=%d restores=%d timeouts=%d | overall p50=%dms p95=%dms):\n",

@@ -75,21 +75,25 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, map[string]string, []tsPathRule) {
 	visited := make(map[string]bool)
 	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, visited, 0)
-	if baseURL == "" || len(rules) == 0 {
-		if b2, r2 := readSingleTSConfig(repoRoot, "", "tsconfig.base.json", "", workspaces, visited, 0); b2 != "" || len(r2) > 0 {
-			if baseURL == "" {
-				baseURL = b2
+	for _, fallbackName := range []string{"tsconfig.base.json", "tsconfig.src.json", "jsconfig.json"} {
+		if baseURL == "" || len(rules) == 0 {
+			if b2, r2 := readSingleTSConfig(repoRoot, "", fallbackName, "", workspaces, visited, 0); b2 != "" || len(r2) > 0 {
+				if baseURL == "" {
+					baseURL = b2
+				}
+				rules = append(rules, r2...)
 			}
-			rules = append(rules, r2...)
 		}
 	}
+	// Also parse Node.js/TS `package.json` `"imports"` (`#...` subpath imports) at root and workspace packages!
+	rules = append(rules, readPackageJSONImportRules(repoRoot, "")...)
 	subBaseURLs := make(map[string]string)
-	// Also discover nested tsconfig*.json files up to depth 6 across monorepo packages/apps/services!
+	// Also discover nested tsconfig*/jsconfig.json & package.json `"imports"` up to depth 6 across monorepo packages!
 	walkManifestDirs(repoRoot, 6, func(relDir string) {
 		if relDir == "" {
 			return
 		}
-		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.base.json"} {
+		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.src.json", "tsconfig.base.json", "jsconfig.json"} {
 			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(relDir), name)); err == nil {
 				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, visited, 0)
 				if subBase != "" && subBaseURLs[relDir] == "" {
@@ -97,6 +101,9 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 				}
 				rules = append(rules, subRules...)
 			}
+		}
+		if pkgRules := readPackageJSONImportRules(repoRoot, relDir); len(pkgRules) > 0 {
+			rules = append(rules, pkgRules...)
 		}
 	})
 	// Most specific scopeDir first so nested `apps/web/tsconfig.json` ALWAYS overrides root `tsconfig.json`!
@@ -186,6 +193,8 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 	resolveDir := relDir
 	if ownBaseURL != "" && ownBaseURL != "." {
 		resolveDir = path.Clean(path.Join(relDir, ownBaseURL))
+	} else if ownBaseURL == "." && resolveDir == "" {
+		resolveDir = "."
 	}
 
 	// Deterministic longest-prefix-first ordering for child rules (child overrides parent!)

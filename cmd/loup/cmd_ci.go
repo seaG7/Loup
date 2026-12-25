@@ -316,44 +316,8 @@ func cmdCI(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
-	// 4. Build change-centric review packet (reusing parsed ASTPairs + CSR graph!)
-	baseFacts := make(map[string]*astcore.FileFacts, len(rep.ASTPairs))
-	headFacts := make(map[string]*astcore.FileFacts, len(rep.ASTPairs))
-	for _, pair := range rep.ASTPairs {
-		if pair.Base != nil {
-			baseFacts[pair.Path] = pair.Base
-		}
-		if pair.Head != nil {
-			headFacts[pair.Path] = pair.Head
-		}
-	}
-	changedPaths := make([]string, 0, len(changes))
-	for _, ch := range changes {
-		changedPaths = append(changedPaths, ch.Path)
-	}
-	var diffMermaid string
-	if g != nil {
-		diffMermaid = view.RenderDiff(g, view.DiffSummaryInput{
-			BaseRef:      diffBase,
-			HeadRef:      cmp.Or(headRef, "HEAD"),
-			ChangedFiles: changedPaths,
-			Format:       "mermaid",
-		})
-	}
-	pkt := review.BuildWithOptions(changes, baseFacts, headFacts, rep.Findings, g, review.BuildOptions{
-		Codeowners:         gitrepo.LoadCodeowners(repo.TopLevel),
-		KBNotes:            kbNotes,
-		RepoFiles:          files,
-		WorkingFiles:       workingFiles,
-		RepoRoot:           repo.TopLevel,
-		DiffMermaid:        diffMermaid,
-		Risk:               rep.Risk,
-		NumStatByFile:      rep.NumStatByFile,
-		BaseRawByPath:      rep.BaseRawByPath,
-		HeadRawByPath:      rep.HeadRawByPath,
-		HotspotScoreByFile: hotspotByFile,
-		ProjectMemory:      filterMemoryForPaths(repo.TopLevel, changedPaths),
-	})
+	// 4. Build change-centric review packet via shared buildReviewPacket (100% parity with `loup review`!)
+	pkt := buildReviewPacket(repo.TopLevel, changes, rep, nil, nil, diffBase, cmp.Or(headRef, "HEAD"), g, kbNotes, files, workingFiles, hotspotByFile, true)
 
 	// 5. Write bounded Step Summary + all requested multi-sink artifacts BEFORE exiting non-zero!
 	emitCISinks(rep, pkt, sinks, baseSHA, headSHA, policySHA, adaptersRun)

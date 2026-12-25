@@ -58,7 +58,7 @@ func CheckUIMechanics(
 		}
 		slices.Sort(lineNums)
 
-		if !design.IsUIFile(rel) || isSlopTestOrFixture(rel) {
+		if !design.IsWebUIFile(rel) || isSlopTestOrFixture(rel) {
 			continue
 		}
 

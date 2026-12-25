@@ -429,7 +429,7 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	repoRoot := repo.TopLevel
 	oversized := 0
 	for _, f := range files {
-		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) && config.ClassifyFileRole(f.Path) == config.RoleFirstParty {
+		if f != nil && f.LineCount > 1000 && !astcore.IsTestFile(f.Path) && config.ClassifyFileRole(f.Path) == config.RoleFirstParty {
 			oversized++
 		}
 	}
@@ -470,7 +470,7 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	if len(hubs) > 0 {
 		hubStr = strings.Join(hubs[:min(3, len(hubs))], ", ")
 	}
-	fmt.Printf("Day-1 Scan: %d prod/test files | oversized(>800 LOC)=%d | top hubs: %s | doctor findings=%d\n",
+	fmt.Printf("Day-1 Scan: %d prod/test files | oversized(>1000 LOC)=%d | top hubs: %s | doctor findings=%d\n",
 		len(files), oversized, hubStr, risks)
 	if linters := detectInstalledLinters(repoRoot); len(linters) > 0 {
 		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml or run `loup check --ingest <report>`\n",

@@ -269,6 +269,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	deletedCLIFlags := make(map[string]bool)
 	addedCLIFlags := make(map[string]bool)
 	changedExports := make(map[string]bool)
+	breakingExports := make(map[string]bool)
 	schemaChanged := make(map[string]bool)
 
 	type loadedChange struct {
@@ -395,32 +396,41 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 			astPairs = append(astPairs, FilePair{Path: ch.Path, Base: baseFacts, Head: headFacts})
 
-			baseExp := make(map[string]string)
+			baseExp := make(map[string]astcore.SymbolDecl)
 			if baseFacts != nil {
 				for _, s := range baseFacts.Symbols {
 					if s.Exported {
-						baseExp[s.Name] = s.Signature
+						baseExp[s.Kind+":"+s.ParentSym+":"+s.Name] = s
 					}
 				}
 			}
-			headExp := make(map[string]string)
+			headExp := make(map[string]astcore.SymbolDecl)
 			if headFacts != nil {
 				for _, s := range headFacts.Symbols {
 					if s.Exported {
-						headExp[s.Name] = s.Signature
+						k := s.Kind + ":" + s.ParentSym + ":" + s.Name
+						headExp[k] = s
 						addedExportedSyms[s.Name] = true
-						if prevSig, existed := baseExp[s.Name]; !existed || prevSig != s.Signature {
+						if prev, existed := baseExp[k]; !existed || prev.Signature != s.Signature {
 							changedExports[ch.Path] = true
 						}
 					}
 				}
 			}
-			for name, sig := range baseExp {
-				if hSig, ok := headExp[name]; !ok {
-					deletedExportedSyms[name] = true
+			for k, bs := range baseExp {
+				if hs, ok := headExp[k]; !ok {
+					deletedExportedSyms[bs.Name] = true
 					changedExports[ch.Path] = true
-				} else if hSig != sig {
+					if !astcore.IsTestFile(ch.Path) {
+						breakingExports[ch.Path] = true
+					}
+				} else if hs.Signature != bs.Signature {
 					changedExports[ch.Path] = true
+					// Exempt ONLY pure struct declarations (`Kind == "struct"`, e.g. adding fields);
+					// interfaces, defined types, functions (even `func(<-chan struct{})`), methods, and classes remain breaking!
+					if !astcore.IsTestFile(ch.Path) && bs.Kind != "struct" {
+						breakingExports[ch.Path] = true
+					}
 				}
 			}
 			// Diff-delta deleted routes, SQL tables, and CLI flags for zero-FP doc drift checks!
@@ -555,7 +565,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	hasUIChange := false
 	for _, ch := range filtered {
-		if design.IsUIFile(ch.Path) {
+		if design.IsWebUIFile(ch.Path) {
 			hasUIChange = true
 			break
 		}
@@ -669,7 +679,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		Graph:                   evalGraph,
 		RepoFiles:               opts.RepoFiles,
 		ChangedFiles:            changedPaths,
-		ContractChangedFiles:    changedExports,
+		ContractChangedFiles:    breakingExports,
 		NumStatByFile:           numStat,
 		HasTestIntegrityFinding: hasTestIntegrity,
 		Archetype:               arch.Kind,

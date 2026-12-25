@@ -188,8 +188,8 @@ func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 		t.Fatalf("expected 0 Layer 3 findings in repo without design tokens, got %+v", res)
 	}
 	// Verify Design Capsule is strictly empty on non-UI files
-	if design.IsUIFile("internal/verify/engine.go") || !design.IsUIFile("src/components/Hero.tsx") {
-		t.Fatalf("unexpected design.IsUIFile classification")
+	if design.IsWebUIFile("internal/verify/engine.go") || !design.IsWebUIFile("src/components/Hero.tsx") {
+		t.Fatalf("unexpected design.IsWebUIFile classification")
 	}
 	// Smoke check verify.Run with packs active flows cleanly into VerificationReceipt.PacksActive
 	cfg := config.Default()

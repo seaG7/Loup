@@ -20,6 +20,7 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 	testScore := make(map[string]int)
 	allTestFiles := make(map[string]struct{})
 	testFacts := make(map[string]*astcore.FileFacts)
+	conftestFiles := make(map[string]*astcore.FileFacts)
 	targetSyms := make(map[string]bool)
 	targetSet := make(map[string]bool, len(targetPaths))
 	for _, tp := range targetPaths {
@@ -28,6 +29,9 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 	for _, f := range files {
 		if f == nil {
 			continue
+		}
+		if strings.ToLower(path.Base(f.Path)) == "conftest.py" {
+			conftestFiles[f.Path] = f
 		}
 		if astcore.IsTestFile(f.Path) {
 			allTestFiles[f.Path] = struct{}{}
@@ -129,6 +133,59 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 			dirHasStrongMatch[tDir] = true
 		}
 	}
+
+	// 2b. Pytest `conftest.py` fixture transitivity (works for root, test/, tests/, and nested conftest.py!):
+	// when a `conftest.py` directly depends on a changed target file, propagate scores ONLY to descendant
+	// runnable `test_*.py` / `*_test.py` files whose `test_*` parameter list consumes a non-generic top-level fixture!
+	matchedConftests := make(map[string]bool)
+	for cf := range conftestFiles {
+		if testScore[cf] >= 5 {
+			matchedConftests[cf] = true
+		}
+	}
+	if g != nil {
+		for _, tp := range targetPaths {
+			normTP := strings.ReplaceAll(filepath.ToSlash(tp), `\`, "/")
+			for _, dep := range g.DirectDependents(normTP) {
+				if _, ok := conftestFiles[dep]; ok {
+					matchedConftests[dep] = true
+				}
+			}
+		}
+	}
+	for cf := range matchedConftests {
+		cfDir := path.Dir(cf)
+		cfFacts := conftestFiles[cf]
+		var fixtures []string
+		if cfFacts != nil {
+			for _, s := range cfFacts.Symbols {
+				if (s.Kind == "func" || s.Kind == "function") && s.ParentSym == "" && len(s.Name) >= 4 && !strings.HasPrefix(s.Name, "_") && !isGenericPyFixtureName(s.Name) {
+					fixtures = append(fixtures, s.Name)
+				}
+			}
+		}
+		if len(fixtures) == 0 {
+			continue
+		}
+		for tf := range allTestFiles {
+			if tf == cf || !strings.HasSuffix(strings.ToLower(tf), ".py") {
+				continue
+			}
+			tBase := strings.ToLower(path.Base(tf))
+			if tBase == "conftest.py" || tBase == "__init__.py" || astcore.IsTestHelperFile(tf) {
+				continue
+			}
+			tfDir := path.Dir(tf)
+			if cfDir != "." && tfDir != cfDir && !strings.HasPrefix(tfDir, cfDir+"/") {
+				continue
+			}
+			if pyTestUsesAnyFixture(testFacts[tf], fixtures) {
+				testScore[tf] += 6
+				dirHasStrongMatch[tfDir] = true
+			}
+		}
+	}
+
 	for tf := range allTestFiles {
 		tDir := path.Dir(tf)
 		if !targetDirs[tDir] {
@@ -153,6 +210,98 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		return cmp.Compare(a, b)
 	})
 	return out
+}
+
+func isGenericPyFixtureName(name string) bool {
+	switch strings.ToLower(name) {
+	case "app", "client", "data", "cfg", "config", "tmp", "temp", "db", "ctx", "env",
+		"req", "res", "user", "item", "mock", "fake", "stub", "setup", "teardown",
+		"helper", "utils", "main", "run", "get", "set", "make", "init", "close", "reset":
+		return true
+	}
+	return false
+}
+
+// pyTestUsesAnyFixture checks ONLY parameter names inside `def test_...(<params>)` of test functions
+// (ignoring function names, type annotations, default values, and arbitrary member calls in ff.Refs!).
+func pyTestUsesAnyFixture(ff *astcore.FileFacts, fixtures []string) bool {
+	if ff == nil || len(fixtures) == 0 {
+		return false
+	}
+	fixSet := make(map[string]bool, len(fixtures))
+	for _, fn := range fixtures {
+		fixSet[fn] = true
+	}
+	for _, s := range ff.Symbols {
+		if !strings.HasPrefix(s.Name, "test_") {
+			continue
+		}
+		if pySigParamUsesAny(s.Signature, fixSet) {
+			return true
+		}
+	}
+	return false
+}
+
+func pySigParamUsesAny(sig string, idents map[string]bool) bool {
+	open := strings.IndexByte(sig, '(')
+	if open < 0 {
+		return false
+	}
+	closeIdx := len(sig)
+	pDepth := 0
+	for i := open; i < len(sig); i++ {
+		if sig[i] == '(' {
+			pDepth++
+		} else if sig[i] == ')' {
+			pDepth--
+			if pDepth == 0 {
+				closeIdx = i
+				break
+			}
+		}
+	}
+	params := sig[open+1 : closeIdx]
+	depth := 0
+	start := 0
+	for i := 0; i <= len(params); i++ {
+		if i < len(params) {
+			switch params[i] {
+			case '(', '[', '{':
+				depth++
+				continue
+			case ')', ']', '}':
+				if depth > 0 {
+					depth--
+				}
+				continue
+			case ',':
+				if depth > 0 {
+					continue
+				}
+			default:
+				continue
+			}
+		}
+		seg := strings.TrimSpace(params[start:i])
+		start = i + 1
+		if seg == "" || seg == "/" || seg == "*" {
+			continue
+		}
+		seg = strings.TrimLeft(seg, "*")
+		// Strip `: type` annotation and `= default` value so only the parameter identifier is checked!
+		if colon := strings.IndexByte(seg, ':'); colon >= 0 {
+			seg = seg[:colon]
+		}
+		if eq := strings.IndexByte(seg, '='); eq >= 0 {
+			seg = seg[:eq]
+		}
+		paramName := strings.TrimSpace(seg)
+		if paramName != "" && idents[paramName] {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeTestStem(lowerBase string) string {

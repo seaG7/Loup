@@ -152,14 +152,14 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 		}
 	}
 
-	// 5. Monster Context-Toxic source files (>800 LOC), sorted descending by LOC!
+	// 5. Monster Context-Toxic source files (>1000 LOC), sorted descending by LOC!
 	type bigFile struct {
 		path string
 		loc  int
 	}
 	var oversized []bigFile
 	for _, f := range files {
-		if f != nil && f.LineCount > 800 && !astcore.IsTestFile(f.Path) && config.ClassifyFileRole(f.Path) == config.RoleFirstParty {
+		if f != nil && f.LineCount > 1000 && !astcore.IsTestFile(f.Path) && config.ClassifyFileRole(f.Path) == config.RoleFirstParty {
 			oversized = append(oversized, bigFile{path: f.Path, loc: f.LineCount})
 		}
 	}
@@ -178,10 +178,10 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 		items = append(items, DoctorItem{
 			Status:  "RISK",
 			Check:   "oversized_files",
-			Message: fmt.Sprintf("%d source file(s) exceed 800 LOC (high context cost for AI): %s", len(oversized), strings.Join(labels, ", ")),
+			Message: fmt.Sprintf("%d source file(s) exceed 1000 LOC (high context cost for AI): %s", len(oversized), strings.Join(labels, ", ")),
 		})
 	} else {
-		items = append(items, DoctorItem{Status: "PASS", Check: "oversized_files", Message: "No oversized (>800 LOC) source files detected"})
+		items = append(items, DoctorItem{Status: "PASS", Check: "oversized_files", Message: "No oversized (>1000 LOC) source files detected"})
 	}
 
 	// 6. Native AI agent hooks (repo + local + global) & PATH readiness

@@ -3,6 +3,7 @@ package review
 import (
 	"cmp"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -146,9 +147,8 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 	sortFindings(pkt.Waivers)
 
 	var changedPaths []string
-	var contractChangedPaths []string
 	changedSet := make(map[string]bool, len(changes))
-	hasContractChange := false
+	hasBreakingContract := false
 	reviewerSet := make(map[string]struct{})
 
 	for _, ch := range changes {
@@ -159,8 +159,12 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 
 		deltas := computeSurfaceDelta(ch, bf, hf, g)
 		if len(deltas) > 0 {
-			hasContractChange = true
-			contractChangedPaths = append(contractChangedPaths, ch.Path)
+			for _, d := range deltas {
+				if isBreakingSurfaceDelta(d) {
+					hasBreakingContract = true
+					break
+				}
+			}
 			pkt.SurfaceDelta = append(pkt.SurfaceDelta, deltas...)
 		}
 
@@ -226,17 +230,11 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 
 	if g != nil && len(changedPaths) > 0 {
 		hops := 1
-		if hasContractChange {
+		if hasBreakingContract {
 			hops = 2
 		}
 		pkt.BlastRadius = g.RankedBlastRadius(changedPaths, hops)
-		if len(contractChangedPaths) > 0 {
-			for _, caller := range g.RankedBlastRadius(contractChangedPaths, 1) {
-				if !changedSet[caller] {
-					pkt.UntouchedCallers = append(pkt.UntouchedCallers, caller)
-				}
-			}
-		}
+		pkt.UntouchedCallers = computeUntouchedSymbolCallers(g, pkt.SurfaceDelta, changedSet, opts.RepoFiles)
 	}
 	if len(changedPaths) > 0 {
 		if len(opts.KBNotes) > 0 {
@@ -261,19 +259,218 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 	return pkt
 }
 
+func isGoTopLevelStructSig(sig string) bool {
+	s := strings.TrimSpace(sig)
+	if !strings.HasPrefix(s, "type ") {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(s, "type "))
+	// Skip type name identifier
+	i := 0
+	for i < len(rest) && (rest[i] == '_' || (rest[i] >= 'a' && rest[i] <= 'z') || (rest[i] >= 'A' && rest[i] <= 'Z') || (rest[i] >= '0' && rest[i] <= '9')) {
+		i++
+	}
+	rest = strings.TrimSpace(rest[i:])
+	// Skip optional generic type parameters `[...]`
+	if strings.HasPrefix(rest, "[") {
+		depth := 0
+		for j := 0; j < len(rest); j++ {
+			if rest[j] == '[' {
+				depth++
+			} else if rest[j] == ']' {
+				depth--
+				if depth == 0 {
+					rest = strings.TrimSpace(rest[j+1:])
+					break
+				}
+			}
+		}
+	}
+	return rest == "struct{}" || strings.HasPrefix(rest, "struct {") || strings.HasPrefix(rest, "struct{")
+}
+
+func isBreakingSurfaceDelta(d SurfaceDeltaItem) bool {
+	if d.Kind == "schema" || d.Action == "removed" {
+		return true
+	}
+	if d.Action != "changed" {
+		return false
+	}
+	// Exempt ONLY top-level struct declarations (`type Foo struct { ... }`); Go interfaces,
+	// defined/func types, functions using `chan struct{}`/`struct{}`, TS type aliases, and methods remain breaking!
+	return !isGoTopLevelStructSig(d.BeforeSig)
+}
+
+// computeUntouchedSymbolCallers resolves untouched callers at the SYMBOL level (via g.CallersOfSymbol)
+// for breaking surface deltas only, avoiding file-level over-counting from unrelated importers.
+// For removed symbols absent from HEAD's graph, inspects DirectDependents + same-dir files (and raw
+// import matches when the file itself was deleted) with qualifier verification to avoid generic-name FPs.
+func computeUntouchedSymbolCallers(g *graph.Graph, deltas []SurfaceDeltaItem, changedSet map[string]bool, repoFiles []*astcore.FileFacts) []string {
+	if g == nil || len(deltas) == 0 {
+		return nil
+	}
+	var factsByPath map[string]*astcore.FileFacts
+	ensureFactsMap := func() map[string]*astcore.FileFacts {
+		if factsByPath == nil {
+			factsByPath = make(map[string]*astcore.FileFacts, len(repoFiles))
+			for _, f := range repoFiles {
+				if f != nil {
+					factsByPath[f.Path] = f
+				}
+			}
+		}
+		return factsByPath
+	}
+
+	seen := make(map[string]bool)
+	var out []string
+	addCaller := func(fp string) {
+		if fp == "" || changedSet[fp] || seen[fp] {
+			return
+		}
+		seen[fp] = true
+		out = append(out, fp)
+	}
+
+	for _, d := range deltas {
+		if !isBreakingSurfaceDelta(d) {
+			continue
+		}
+		if d.Kind == "schema" {
+			for _, caller := range g.RankedBlastRadius([]string{d.File}, 1) {
+				addCaller(caller)
+			}
+			continue
+		}
+		callers := g.CallersOfSymbol(d.File, d.Name)
+		if len(callers) > 0 {
+			for _, sc := range callers {
+				addCaller(sc.CallerFile)
+			}
+			continue
+		}
+		// Removed symbol may no longer exist in HEAD graph; inspect DirectDependents + same-dir files
+		// (or raw import matches if d.File was deleted) with qualifier/binding verification!
+		if d.Action == "removed" && len(repoFiles) > 0 {
+			leaf := d.Name
+			ownerSym := ""
+			if idx := strings.LastIndexAny(leaf, ".#:"); idx >= 0 && idx+1 < len(leaf) {
+				ownerSym = leaf[:idx]
+				leaf = leaf[idx+1:]
+			}
+			defDir := path.Dir(d.File)
+			defPkg := path.Base(defDir)
+			defStem := strings.TrimSuffix(path.Base(d.File), path.Ext(d.File))
+			byPath := ensureFactsMap()
+
+			candSet := make(map[string]bool)
+			var cands []string
+			addCand := func(p string) {
+				if p == "" || p == d.File || changedSet[p] || seen[p] || candSet[p] {
+					return
+				}
+				candSet[p] = true
+				cands = append(cands, p)
+			}
+			directDeps := g.DirectDependents(d.File)
+			hasGraphDeps := len(directDeps) > 0
+			for _, dep := range directDeps {
+				addCand(dep)
+			}
+			for _, f := range repoFiles {
+				if f == nil || f.Path == d.File {
+					continue
+				}
+				if path.Dir(f.Path) == defDir {
+					addCand(f.Path)
+					continue
+				}
+				// Handle deleted files absent from HEAD's CSR graph by matching import paths!
+				if !hasGraphDeps {
+					for _, imp := range f.Imports {
+						t := strings.ReplaceAll(imp.Target, `\`, "/")
+						if (defDir != "." && defDir != "" && (t == defDir || strings.HasSuffix(t, "/"+defDir))) ||
+							(defStem != "" && (strings.HasSuffix(t, "/"+defStem) || t == "./"+defStem || t == "../"+defStem)) {
+							addCand(f.Path)
+							break
+						}
+					}
+				}
+			}
+
+			for _, impPath := range cands {
+				ff := byPath[impPath]
+				if ff == nil {
+					continue
+				}
+				sameDir := path.Dir(impPath) == defDir
+				// Collect valid qualifiers & direct bindings pointing to d.File/defDir in this candidate file.
+				validQuals := make(map[string]bool)
+				directBound := false
+				if ownerSym != "" {
+					validQuals[ownerSym] = true
+				}
+				for _, imp := range ff.Imports {
+					t := strings.ReplaceAll(imp.Target, `\`, "/")
+					matchesTarget := (defDir != "." && defDir != "" && (t == defDir || strings.HasSuffix(t, "/"+defDir))) ||
+						(defStem != "" && (strings.HasSuffix(t, "/"+defStem) || strings.HasSuffix(t, "/"+defStem+path.Ext(d.File)) || t == "./"+defStem || t == "../"+defStem))
+					if !matchesTarget {
+						continue
+					}
+					if imp.Alias != "" && imp.Alias != "_" && imp.Alias != "." {
+						validQuals[imp.Alias] = true
+					}
+					if defPkg != "" && defPkg != "." {
+						validQuals[defPkg] = true
+					}
+					for _, b := range imp.Bindings {
+						if b.IsNamespace && b.LocalName != "" {
+							validQuals[b.LocalName] = true
+						}
+						if b.ImportedName == leaf || b.LocalName == leaf || b.ImportedName == "*" {
+							directBound = true
+						}
+					}
+				}
+				for _, ref := range ff.Refs {
+					if ref.Name != leaf && ref.Name != d.Name {
+						continue
+					}
+					if ref.Qualifier != "" {
+						if validQuals[ref.Qualifier] || (sameDir && ownerSym != "" && ref.Qualifier == ownerSym) {
+							addCaller(impPath)
+							break
+						}
+						continue
+					}
+					if sameDir || directBound {
+						addCaller(impPath)
+						break
+					}
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		at, bt := astcore.IsTestFile(a), astcore.IsTestFile(b)
+		if at != bt {
+			if !at {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a, b)
+	})
+	return out
+}
+
 // computeHumanReviewTriage returns a calibrated, strictly informational review tier
 // ("routine" | "quick-scan" | "recommended"). It NEVER alters CI exit codes or gates,
 // and only surfaces "recommended" on genuinely high-stakes diffs to avoid cry-wolf fatigue.
 func computeHumanReviewTriage(pkt *Packet) (string, []string) {
 	breakingSurface := 0
 	for _, d := range pkt.SurfaceDelta {
-		if d.Kind == "schema" || d.Action == "removed" {
-			breakingSurface++
-			continue
-		}
-		// Struct field additions are usually backwards-compatible; only count changed signatures
-		// that are not pure struct type definitions as breaking contract deltas.
-		if d.Action == "changed" && !strings.HasPrefix(strings.TrimSpace(d.BeforeSig), "type ") {
+		if isBreakingSurfaceDelta(d) {
 			breakingSurface++
 		}
 	}
@@ -286,8 +483,8 @@ func computeHumanReviewTriage(pkt *Packet) (string, []string) {
 		if pkt.Risk.Tier == "critical" {
 			recReasons = append(recReasons, fmt.Sprintf("critical risk (%d/100) with breaking surface", pkt.Risk.Score))
 		}
-		if pkt.DeliveryRisk >= 8 {
-			recReasons = append(recReasons, fmt.Sprintf("high delivery risk (%d/10) with breaking surface", pkt.DeliveryRisk))
+		if pkt.DeliveryRisk >= 8 && len(pkt.UntouchedCallers) >= 2 {
+			recReasons = append(recReasons, fmt.Sprintf("high delivery risk (%d/10) with %d untouched caller(s)", pkt.DeliveryRisk, len(pkt.UntouchedCallers)))
 		}
 		if len(pkt.UntouchedCallers) >= 3 && pkt.Risk.Score >= 60 {
 			recReasons = append(recReasons, fmt.Sprintf("breaking contract delta with %d untouched caller(s)", len(pkt.UntouchedCallers)))
@@ -402,12 +599,12 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 		callers = len(g.SymbolBlastRadius([]string{ch.Path}, 1))
 	}
 
-	// Key by Kind:Name to prevent method-name collisions within a file.
+	// Key by Kind:ParentSym:Name to prevent method/declaration-merging collisions within a file.
 	baseExp := make(map[string]astcore.SymbolDecl)
 	if bf != nil {
 		for _, s := range bf.Symbols {
 			if s.Exported {
-				baseExp[s.Kind+":"+s.Name] = s
+				baseExp[s.Kind+":"+s.ParentSym+":"+s.Name] = s
 			}
 		}
 	}
@@ -415,7 +612,7 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 	if hf != nil {
 		for _, s := range hf.Symbols {
 			if s.Exported {
-				headExp[s.Kind+":"+s.Name] = s
+				headExp[s.Kind+":"+s.ParentSym+":"+s.Name] = s
 			}
 		}
 	}

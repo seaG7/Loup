@@ -52,7 +52,7 @@ func CheckDesignTokenDrift(
 
 	var out []model.Finding
 	for _, rel := range paths {
-		if !design.IsUIFile(rel) || isSlopTestOrFixture(rel) || isTokenDefinitionFile(rel) {
+		if !design.IsWebUIFile(rel) || isSlopTestOrFixture(rel) || isTokenDefinitionFile(rel) {
 			continue
 		}
 		added := addedLinesByPath[rel]

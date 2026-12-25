@@ -186,33 +186,3 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 	}
 	return out, nil
 }
-
-// matchesCamelSubsequence matches CamelCase/snake_case initialisms like "SBR" -> "SymbolBlastRadius".
-func matchesCamelSubsequence(sym, query string) bool {
-	if len(query) < 2 || len(query) > len(sym) {
-		return false
-	}
-	var initials []byte
-	for i := 0; i < len(sym); i++ {
-		c := sym[i]
-		isWordStart := i == 0 || sym[i-1] == '_' || sym[i-1] == '.' ||
-			(c >= 'A' && c <= 'Z' && (sym[i-1] >= 'a' && sym[i-1] <= 'z'))
-		if isWordStart && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			initials = append(initials, c)
-		}
-	}
-	ql := strings.ToLower(query)
-	qi := 0
-	for _, ch := range initials {
-		if ch == ql[qi] {
-			qi++
-			if qi == len(ql) {
-				return true
-			}
-		}
-	}
-	return false
-}

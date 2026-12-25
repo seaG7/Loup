@@ -19,8 +19,9 @@ type goModuleEntry struct {
 type tsPathRule struct {
 	prefix     string
 	suffix     string
-	scopeDir   string // POSIX dir of files this tsconfig governs ("" for root)
-	resolveDir string // POSIX dir relative to which targets resolve (defining tsconfig dir + baseUrl)
+	exact      bool   // true when pattern has no `*` wildcard (exact target match only)
+	scopeDir   string // POSIX dir of files this tsconfig/package.json governs ("" for root)
+	resolveDir string // POSIX dir relative to which targets resolve (defining tsconfig dir + baseUrl, "." for root anchor)
 	targets    []string
 }
 
@@ -479,25 +480,37 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 		if rule.scopeDir != "" && !strings.HasPrefix(fromFile, rule.scopeDir+"/") {
 			continue
 		}
-		after, ok := strings.CutPrefix(target, rule.prefix)
-		if !ok {
-			continue
-		}
-		if rule.suffix != "" {
-			mid, sOk := strings.CutSuffix(after, rule.suffix)
-			if !sOk {
+		var after string
+		if rule.exact {
+			if target != rule.prefix {
 				continue
 			}
-			after = mid
+		} else {
+			var ok bool
+			after, ok = strings.CutPrefix(target, rule.prefix)
+			if !ok {
+				continue
+			}
+			if rule.suffix != "" {
+				mid, sOk := strings.CutSuffix(after, rule.suffix)
+				if !sOk {
+					continue
+				}
+				after = mid
+			}
 		}
 		for _, mapped := range rule.targets {
 			var cand string
-			if strings.ContainsRune(mapped, '*') {
+			if rule.exact {
+				cand = mapped
+			} else if strings.ContainsRune(mapped, '*') {
 				cand = strings.Replace(mapped, "*", after, 1)
 			} else {
 				cand = mapped + after
 			}
-			if rule.resolveDir != "" {
+			if rule.resolveDir == "." {
+				cand = path.Clean(cand)
+			} else if rule.resolveDir != "" {
 				cand = path.Join(rule.resolveDir, cand)
 			} else if r.tsBaseURL != "" && r.tsBaseURL != "." {
 				cand = path.Join(r.tsBaseURL, cand)
@@ -583,6 +596,8 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 			cand := path.Clean(path.Join(dir, name))
 			if id, ok := r.byFile[cand+".py"]; ok {
 				out = append(out, id)
+			} else if id, ok := r.byFile[path.Join(cand, "__init__.py")]; ok {
+				out = append(out, id)
 			} else if ids := pyPkg(cand); len(ids) > 0 {
 				out = append(out, ids...)
 			}
@@ -619,11 +634,14 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 			dir := stepUpDir(path.Dir(fromFile), dots-1)
 			rest := strings.ReplaceAll(tok[dots:], ".", "/")
 			cand := path.Clean(path.Join(dir, rest))
-			// Prefer exact submodule files (`from .sub import mod_b` -> `<dir>/sub/mod_b.py`) before whole package!
+			// Prefer exact submodule files (`from .sub import mod_b` -> `<dir>/sub/mod_b.py` or `<dir>/sub/mod_b/__init__.py`) before whole package!
 			if len(importedNames) > 0 && rest != "" {
 				matchedSub := false
 				for _, nm := range importedNames {
 					if id, ok := r.byFile[path.Join(cand, nm)+".py"]; ok {
+						out = append(out, id)
+						matchedSub = true
+					} else if id, ok := r.byFile[path.Join(cand, nm, "__init__.py")]; ok {
 						out = append(out, id)
 						matchedSub = true
 					}
@@ -653,6 +671,9 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				unmatchedSym := false
 				for _, nm := range importedNames {
 					if id, ok := r.byFile[prefix+clean+"/"+nm+".py"]; ok {
+						out = append(out, id)
+						matchedSub = true
+					} else if id, ok := r.byFile[prefix+clean+"/"+nm+"/__init__.py"]; ok {
 						out = append(out, id)
 						matchedSub = true
 					} else {

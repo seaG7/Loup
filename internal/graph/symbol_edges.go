@@ -2,7 +2,6 @@ package graph
 
 import (
 	"cmp"
-	"maps"
 	"math"
 	"path"
 	"slices"
@@ -38,6 +37,7 @@ type symDefTarget struct {
 	fileID   uint32
 	symID    uint32
 	name     string
+	kind     string
 	buildTag string
 }
 
@@ -106,7 +106,7 @@ func buildSymbolEdges(
 				continue
 			}
 			addUniqueEdge(fid, sid, model.EdgeDefines, model.ConfExact)
-			tgt := symDefTarget{file: f.Path, fileID: fid, symID: sid, name: displayName, buildTag: f.BuildTag}
+			tgt := symDefTarget{file: f.Path, fileID: fid, symID: sid, name: displayName, kind: sym.Kind, buildTag: f.BuildTag}
 			if _, dup := byFileSym[f.Path][displayName]; !dup || sym.Exported {
 				byFileSym[f.Path][displayName] = tgt
 			}
@@ -159,7 +159,7 @@ func buildSymbolEdges(
 		}
 	}
 
-	// 2. Build barrel re-export resolution table (`export { X } from './y'` / `export * from './y'`, depth <= 4)
+	// 2. Build barrel re-export resolution table (`export { X } from './y'` / `export * from './y'`, depth <= 6)
 	type reExportEdge struct {
 		targetFile string
 		origName   string // "*" for wildcard
@@ -213,27 +213,38 @@ func buildSymbolEdges(
 
 	var resolveThroughBarrel func(file, symName string, depth int, visited map[string]bool) (symDefTarget, bool)
 	resolveThroughBarrel = func(file, symName string, depth int, visited map[string]bool) (symDefTarget, bool) {
-		if depth > 4 || visited[file] {
+		if depth > 6 || visited[file] {
 			return symDefTarget{}, false
 		}
 		visited[file] = true
+		var localTgt symDefTarget
+		hasLocal := false
 		if m := byFileSym[file]; m != nil {
-			if tgt, ok := m[symName]; ok {
-				return tgt, true
-			}
+			localTgt, hasLocal = m[symName]
+		}
+		// Prefer genuine local definitions (class/func/interface/type/method) over re-exports so e.g.
+		// Python `from .base import Client; class Client(Client): ...` resolves to the local subclass,
+		// while letting explicit barrel alias re-exports (`export const Button = RawButton`) follow through!
+		if hasLocal && localTgt.kind != "const" && localTgt.kind != "var" {
+			return localTgt, true
 		}
 		rm := reExports[file]
+		if rm != nil {
+			for _, re := range rm[symName] {
+				nextSym := re.origName
+				if nextSym == "*" {
+					nextSym = symName
+				}
+				if tgt, ok := resolveThroughBarrel(re.targetFile, nextSym, depth+1, visited); ok {
+					return tgt, true
+				}
+			}
+		}
+		if hasLocal {
+			return localTgt, true
+		}
 		if rm == nil {
 			return symDefTarget{}, false
-		}
-		for _, re := range rm[symName] {
-			nextSym := re.origName
-			if nextSym == "*" {
-				nextSym = symName
-			}
-			if tgt, ok := resolveThroughBarrel(re.targetFile, nextSym, depth+1, visited); ok {
-				return tgt, true
-			}
 		}
 		for _, re := range rm["*"] {
 			if tgt, ok := resolveThroughBarrel(re.targetFile, symName, depth+1, visited); ok {
@@ -844,8 +855,8 @@ func buildSymbolEdges(
 		}
 	}
 
-	// 3b. Bounded Go structural interface matcher (Wave 4, <= 120 LOC, 60d Kill Switch #5):
-	matchGoStructuralInterfaces(g, sorted, byFileSym, byGoPkgSym, symCallerSeen, filePairCounts, testInSeen, addUniqueEdge)
+	// 3b. Bounded Go structural interface matcher (with 1-hop embedded interface support):
+	matchGoStructuralInterfaces(g, sorted, resolver, byFileSym, byGoPkgSym, symCallerSeen, filePairCounts, testInSeen, addUniqueEdge)
 
 	// 4. Compute Aider-style specificity-weighted file reference adjacency:
 	//    weight(u -> v) = sum_r( (1 / log2(2 + numDefs(r))) * sqrt(freq(u,r)) * genericPenalty(r) )
@@ -892,185 +903,5 @@ func buildSymbolEdges(
 			}
 			return cmp.Compare(a.Line, b.Line)
 		})
-	}
-}
-
-func isCommonGoSingleMethod(m string) bool {
-	if isGenericSymName(m) {
-		return true
-	}
-	switch m {
-	case "ServeHTTP", "Flush", "Less", "Swap", "MarshalJSON", "UnmarshalJSON",
-		"MarshalText", "UnmarshalText", "Scan", "Do", "Handle", "Validate",
-		"Delete", "Create", "Update", "Exec", "Apply", "Encode", "Decode",
-		"Clone", "Equal", "Unwrap", "Lock", "Unlock", "Sync", "Stat", "Bytes", "Err", "Done":
-		return true
-	}
-	return false
-}
-
-// matchGoStructuralInterfaces links concrete Go types implementing 100% of an interface's methods
-// (>= 2 methods or 1 non-generic method, matching arity, <= 6 concrete matches, same-dir for unexported methods)
-// with EdgeExtends(ConfAST) and propagates interface method callers + EdgeCalls (<= 115 LOC, 60d Kill Switch #5).
-func matchGoStructuralInterfaces(
-	g *Graph, sorted []*astcore.FileFacts,
-	byFileSym map[string]map[string]symDefTarget, byGoPkgSym map[string]map[string][]symDefTarget,
-	symCallerSeen map[string]map[string]bool, filePairCounts map[[2]uint32]map[string]int,
-	testInSeen map[uint32]map[uint32]bool, addUniqueEdge func(uint32, uint32, model.EdgeKind, model.EdgeConfidence),
-) {
-	type goMethodMeta struct {
-		tgt        symDefTarget
-		paramCount int
-	}
-	type goTypeMethods struct {
-		dir, name    string
-		typeTgt      symDefTarget
-		hasUnexpMeth bool
-		methods      map[string]goMethodMeta
-	}
-	ifaces := make(map[string]*goTypeMethods)
-	concretes := make(map[string]*goTypeMethods)
-	resolveType := func(dir, name string) symDefTarget {
-		if list := byGoPkgSym["go\x00"+dir][name]; len(list) > 0 {
-			return list[0]
-		}
-		return symDefTarget{}
-	}
-	for _, f := range sorted {
-		if f == nil || f.Lang != astcore.LangGo || astcore.IsTestFile(f.Path) {
-			continue
-		}
-		dir := path.Dir(f.Path)
-		for _, s := range f.Symbols {
-			if s.Kind == "interface" {
-				k := dir + "\x00" + s.Name
-				if ifaces[k] == nil {
-					ifaces[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(dir, s.Name), methods: make(map[string]goMethodMeta)}
-				}
-			}
-		}
-	}
-	if len(ifaces) == 0 {
-		return
-	}
-	for _, f := range sorted {
-		if f == nil || f.Lang != astcore.LangGo || astcore.IsTestFile(f.Path) {
-			continue
-		}
-		dir := path.Dir(f.Path)
-		for _, s := range f.Symbols {
-			if s.Kind != "method" || s.ParentSym == "" {
-				continue
-			}
-			_, leaf, ok := strings.Cut(s.Name, ".")
-			if !ok || leaf == "" {
-				leaf = s.Name
-			}
-			tgt, exists := byFileSym[f.Path][s.ParentSym+"."+leaf]
-			if !exists {
-				continue
-			}
-			k := dir + "\x00" + s.ParentSym
-			if iface := ifaces[k]; iface != nil {
-				iface.methods[leaf] = goMethodMeta{tgt: tgt, paramCount: s.ParamCount}
-				if leaf[0] < 'A' || leaf[0] > 'Z' {
-					iface.hasUnexpMeth = true
-				}
-			} else {
-				ct := concretes[k]
-				if ct == nil {
-					ct = &goTypeMethods{dir: dir, name: s.ParentSym, typeTgt: resolveType(dir, s.ParentSym), methods: make(map[string]goMethodMeta)}
-					concretes[k] = ct
-				}
-				ct.methods[leaf] = goMethodMeta{tgt: tgt, paramCount: s.ParamCount}
-			}
-		}
-	}
-	concKeys := slices.Sorted(maps.Keys(concretes))
-	for _, ik := range slices.Sorted(maps.Keys(ifaces)) {
-		iface := ifaces[ik]
-		if len(iface.methods) == 0 {
-			continue
-		}
-		if len(iface.methods) == 1 {
-			var only string
-			for m := range iface.methods {
-				only = m
-			}
-			if isCommonGoSingleMethod(only) {
-				continue
-			}
-		}
-		var matched []*goTypeMethods
-		for _, ck := range concKeys {
-			ct := concretes[ck]
-			if len(ct.methods) < len(iface.methods) || (iface.hasUnexpMeth && ct.dir != iface.dir) {
-				continue
-			}
-			allOK := true
-			for m, im := range iface.methods {
-				cm, ok := ct.methods[m]
-				if !ok || (im.paramCount > 0 && cm.paramCount > 0 && im.paramCount != cm.paramCount) {
-					allOK = false
-					break
-				}
-			}
-			if allOK {
-				matched = append(matched, ct)
-				if len(matched) > 6 {
-					break
-				}
-			}
-		}
-		if len(matched) == 0 || len(matched) > 6 {
-			continue
-		}
-		for _, ct := range matched {
-			if ct.typeTgt.symID != 0 && iface.typeTgt.symID != 0 && ct.typeTgt.symID != iface.typeTgt.symID {
-				addUniqueEdge(ct.typeTgt.symID, iface.typeTgt.symID, model.EdgeExtends, model.ConfAST)
-			}
-			for m, im := range iface.methods {
-				cmTgt := ct.methods[m].tgt
-				cmKey := cmTgt.file + "#" + cmTgt.name
-				for _, c := range g.symCallers[im.tgt.file+"#"+im.tgt.name] {
-					if symCallerSeen[cmKey] == nil {
-						symCallerSeen[cmKey] = make(map[string]bool)
-					}
-					if symCallerSeen[cmKey][c.CallerFile+"#"+c.CallerSym] {
-						continue
-					}
-					symCallerSeen[cmKey][c.CallerFile+"#"+c.CallerSym] = true
-					g.symCallers[cmKey] = append(g.symCallers[cmKey], SymbolCaller{
-						CallerFile: c.CallerFile, CallerSym: c.CallerSym, Line: c.Line, Kind: c.Kind, Confidence: model.ConfAST,
-					})
-					if fromID, ok := g.byFile[c.CallerFile]; ok {
-						callerNodeID := fromID
-						if c.CallerSym != "" {
-							if sid, ok2 := g.byCanonical["sym:"+c.CallerFile+"#"+c.CallerSym]; ok2 {
-								callerNodeID = sid
-							}
-						}
-						addUniqueEdge(callerNodeID, cmTgt.symID, model.EdgeCalls, model.ConfAST)
-						if cmTgt.file != c.CallerFile {
-							if astcore.IsTestFile(c.CallerFile) {
-								if testInSeen[cmTgt.fileID] == nil {
-									testInSeen[cmTgt.fileID] = make(map[uint32]bool)
-								}
-								if !testInSeen[cmTgt.fileID][fromID] {
-									testInSeen[cmTgt.fileID][fromID] = true
-									g.symTestFileIn[cmTgt.fileID] = append(g.symTestFileIn[cmTgt.fileID], fromID)
-								}
-							} else {
-								pair := [2]uint32{fromID, cmTgt.fileID}
-								if filePairCounts[pair] == nil {
-									filePairCounts[pair] = make(map[string]int)
-								}
-								filePairCounts[pair][cmTgt.name]++
-							}
-						}
-					}
-				}
-			}
-		}
 	}
 }

@@ -167,6 +167,52 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 						}
 					}
 				}
+			} else if decl := node.ChildByFieldName("declaration", lang); decl != nil && decl.Type(lang) == "lexical_declaration" && strings.HasPrefix(strings.TrimSpace(decl.Text(src)), "const ") {
+				// 2-statement alias barrel re-export: `import { Foo } from './foo'; export const Bar = Foo;`
+				for ci := range decl.NamedChildCount() {
+					vd := decl.NamedChild(ci)
+					if vd == nil || vd.Type(lang) != "variable_declarator" {
+						continue
+					}
+					nm := vd.ChildByFieldName("name", lang)
+					val := vd.ChildByFieldName("value", lang)
+					if nm == nil || val == nil || nm.Type(lang) != "identifier" || val.Type(lang) != "identifier" {
+						continue
+					}
+					pub := strings.TrimSpace(nm.Text(src))
+					orig := strings.TrimSpace(val.Text(src))
+					if pub == "" || orig == "" {
+						continue
+					}
+					// Skip if `orig` is locally declared in this file (shadowing any imported symbol).
+					shadowedLocal := false
+					for _, s := range facts.Symbols {
+						if s.Name == orig {
+							shadowedLocal = true
+							break
+						}
+					}
+					if shadowedLocal {
+						continue
+					}
+					for i := range facts.Imports {
+						if facts.Imports[i].TypeOnly {
+							continue
+						}
+						for _, b := range facts.Imports[i].Bindings {
+							if !b.IsReExport && b.LocalName == orig {
+								facts.Imports[i].Bindings = append(facts.Imports[i].Bindings, ImportBinding{
+									LocalName:    pub,
+									ImportedName: b.ImportedName,
+									IsDefault:    b.IsDefault,
+									IsNamespace:  b.IsNamespace,
+									IsReExport:   true,
+								})
+								break
+							}
+						}
+					}
+				}
 			}
 		}
 

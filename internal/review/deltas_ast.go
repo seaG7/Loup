@@ -313,7 +313,7 @@ func computeDeliveryRiskScore(pkt *Packet, changes []gitrepo.FileChange, hotspot
 	}
 	nonAdditiveSurface := 0
 	for _, sd := range pkt.SurfaceDelta {
-		if sd.Action != "added" || sd.Kind == "schema" {
+		if isBreakingSurfaceDelta(sd) {
 			nonAdditiveSurface++
 		}
 	}

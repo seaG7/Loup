@@ -313,33 +313,94 @@ func discoverJSWorkspaces(repoRoot string) map[string]tsWorkspacePkg {
 	return pkgs
 }
 
+func pickPackageJSONTarget(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(x)), "./")
+	case map[string]any:
+		for _, cond := range []string{"types", "import", "module", "node", "browser", "default", "require"} {
+			if val, ok := x[cond]; ok {
+				if t := pickPackageJSONTarget(val); t != "" {
+					return t
+				}
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if t := pickPackageJSONTarget(item); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
+// readPackageJSONImportRules parses Node.js/TS package.json `"imports"` (`#...` subpath imports)
+// into scoped tsPathRule entries so `#internal/*` and `#config` resolve identically to tsconfig paths.
+func readPackageJSONImportRules(repoRoot, relDir string) []tsPathRule {
+	p := filepath.Join(repoRoot, filepath.FromSlash(relDir), "package.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var meta struct {
+		Imports map[string]any `json:"imports"`
+	}
+	if json.Unmarshal(raw, &meta) != nil || len(meta.Imports) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(meta.Imports))
+	for k := range meta.Imports {
+		if strings.HasPrefix(k, "#") {
+			keys = append(keys, k)
+		}
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	resolveDir := relDir
+	if resolveDir == "" {
+		// Anchor root package.json `#...` imports to repo root so tsconfig `baseUrl` never prefixes them!
+		resolveDir = "."
+	}
+	var rules []tsPathRule
+	for _, k := range keys {
+		target := pickPackageJSONTarget(meta.Imports[k])
+		if target == "" {
+			continue
+		}
+		var prefix, suffix string
+		exact := false
+		if pre, suf, ok := strings.Cut(k, "*"); ok {
+			prefix, suffix = pre, suf
+		} else {
+			prefix = k
+			exact = true
+		}
+		if !exact && suffix == "" {
+			target = strings.TrimSuffix(target, "*")
+		}
+		rules = append(rules, tsPathRule{
+			prefix:     prefix,
+			suffix:     suffix,
+			exact:      exact,
+			scopeDir:   relDir,
+			resolveDir: resolveDir,
+			targets:    []string{target},
+		})
+	}
+	return rules
+}
+
 func parsePackageJSONExports(raw any) map[string]string {
 	if raw == nil {
 		return nil
 	}
 	out := make(map[string]string)
-	var pickTarget func(v any) string
-	pickTarget = func(v any) string {
-		switch x := v.(type) {
-		case string:
-			return strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(x)), "./")
-		case map[string]any:
-			for _, cond := range []string{"types", "import", "module", "default", "require"} {
-				if val, ok := x[cond]; ok {
-					if t := pickTarget(val); t != "" {
-						return t
-					}
-				}
-			}
-		case []any:
-			for _, item := range x {
-				if t := pickTarget(item); t != "" {
-					return t
-				}
-			}
-		}
-		return ""
-	}
+	pickTarget := pickPackageJSONTarget
 	switch e := raw.(type) {
 	case string:
 		if t := pickTarget(e); t != "" {
