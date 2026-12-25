@@ -33,7 +33,7 @@ func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Pa
 		}
 	}
 	if parser == nil {
-		parser = astcore.NewParser()
+		parser = astcore.NewParserWithRepo(repoRoot)
 	}
 	stubs := make([]*astcore.FileFacts, 0, len(base.byFile))
 	for fp := range base.byFile {
@@ -43,9 +43,15 @@ func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Pa
 		}
 		stubs = append(stubs, &astcore.FileFacts{Path: fp, Lang: lang})
 	}
+	res := newDepResolver(repoRoot, stubs, base.byFile)
+	if base.domRes != nil {
+		res.domRes = base.domRes
+	} else if repoRoot != "" {
+		res.domRes = newDomainResolver(repoRoot)
+	}
 	return &HistoricalOverlayBuilder{
 		base:     base,
-		resolver: newDepResolver(repoRoot, stubs, base.byFile),
+		resolver: res,
 	}
 }
 
@@ -72,6 +78,10 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 		byFile:            make(map[string]uint32, len(hb.base.byFile)+len(overrides)*2),
 		domRes:            hb.base.domRes,
 		isNamespaceFanout: make(map[uint32]bool, len(hb.base.isNamespaceFanout)),
+		barrelFiles:       make(map[uint32]bool, len(hb.base.barrelFiles)),
+	}
+	for k, v := range hb.base.barrelFiles {
+		g.barrelFiles[k] = v
 	}
 	for k, v := range hb.base.isNamespaceFanout {
 		g.isNamespaceFanout[k] = v

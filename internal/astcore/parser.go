@@ -21,6 +21,7 @@ type DefaultParser struct {
 	customByExt map[string]*compiledCustomLang
 	scmByLang   map[string]string
 	specHash    string
+	isUnity     bool
 }
 
 // NewParser returns the universal multi-language parser covering all 202 built-in languages.
@@ -36,17 +37,25 @@ func NewParserWithRepo(repoRoot string) Parser {
 		customByExt: customByExt,
 		scmByLang:   scmByLang,
 		specHash:    hash,
+		isUnity:     hasUnityProjectMarker(repoRoot),
 	}
 }
 
 // NewParserFromBlobs builds a trusted parser strictly from BaseRef-loaded `.loup/languages/*` blobs
 // so an AI commit cannot tamper with custom language specs to blind `verify.Run`!
 func NewParserFromBlobs(tomlBlobs, scmBlobs map[string][]byte) Parser {
+	return NewParserFromBlobsForRepo("", tomlBlobs, scmBlobs)
+}
+
+// NewParserFromBlobsForRepo builds a trusted parser strictly from BaseRef-loaded `.loup/languages/*` blobs
+// while preserving built-in Unity `.uxml`/`.uss` detection for `repoRoot`.
+func NewParserFromBlobsForRepo(repoRoot string, tomlBlobs, scmBlobs map[string][]byte) Parser {
 	customByExt, scmByLang, hash := compileLanguageBlobs(tomlBlobs, scmBlobs)
 	return &DefaultParser{
 		customByExt: customByExt,
 		scmByLang:   scmByLang,
 		specHash:    hash,
+		isUnity:     hasUnityProjectMarker(repoRoot),
 	}
 }
 
@@ -118,6 +127,11 @@ func isNonSourceAssetOrLockPath(path string) bool {
 		"flake.lock", "gradlew", "mvnw", "gradlew.bat", "mvnw.cmd", "project.godot":
 		return true
 	}
+	for _, suf := range []string{".min.js", ".min.mjs", ".min.cjs", ".min.css", ".bundle.js", ".map", ".snap"} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
 	ext := strings.ToLower(filepath.Ext(base))
 	switch ext {
 	case ".meta", ".unity", ".prefab", ".asset", ".mat", ".anim", ".controller",
@@ -138,6 +152,9 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 	// Core built-in deep parsers NEVER get shadowed by custom TOML!
 	if lang, ok := coreBuiltinLang(ext); ok {
 		return lang, true
+	}
+	if p.isUnity && (ext == ".uxml" || ext == ".uss") {
+		return Language(strings.TrimPrefix(ext, ".")), true
 	}
 	if cl, ok := p.customByExt[ext]; ok {
 		return Language(strings.ToLower(cl.spec.Name)), true
@@ -172,6 +189,9 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 			extractFrameworkRoutes(ff, src)
 		}
 		return ff, err
+	}
+	if p.isUnity && (ext == ".uxml" || ext == ".uss") {
+		return parseUnityUIFile(path, ext, src), nil
 	}
 	if cl, ok := p.customByExt[ext]; ok {
 		ff, err = parseCustomLanguageFile(path, cl, src)

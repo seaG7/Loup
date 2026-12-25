@@ -17,6 +17,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 		facts.Imports = append(facts.Imports, ImportSpec{
 			Target:   target,
 			Line:     line,
+			TypeOnly: isInsidePyTypeChecking(node, lang, src),
 			Bindings: parsePyImportBindings(text),
 		})
 

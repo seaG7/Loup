@@ -30,7 +30,7 @@ func cmdTest(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: working tree against HEAD or merge-base)")
 	dryRun := fs.Bool("dry-run", false, "Print selected test files and commands without executing them")
-	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw, ./vendor/bin/phpunit)")
+	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw)")
 	budget := fs.Int("budget", 1500, "Max token budget for failure Repair Brief (~4 chars/token)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry recording")
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true})

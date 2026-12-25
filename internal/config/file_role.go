@@ -62,7 +62,7 @@ func ClassifyFileRole(relPath string) FileRole {
 	for _, seg := range []string{
 		"/vendor/", "/third_party/", "/third-party/", "/3rdparty/", "/3rd_party/",
 		"/external/", "/extern/", "/pods/", "/carthage/", "/node_modules/", "/bower_components/",
-		"/assets/plugins/", "/assets/textmesh pro/",
+		"/assets/plugins/", "/assets/textmesh pro/", "/assets/thirdparty/", "/.venv/", "/venv/",
 	} {
 		if strings.Contains(padded, seg) {
 			return RoleVendored
@@ -72,9 +72,10 @@ func ClassifyFileRole(relPath string) FileRole {
 	// 3. Universal generated code suffixes
 	for _, suf := range []string{
 		".pb.go", "_grpc.pb.go", ".sql.go", "_gen.go", ".gen.go",
+		"_pb2.py", "_pb2_grpc.py", ".generated.py",
 		".generated.ts", ".generated.js", ".generated.go", ".generated.cs",
-		".g.cs", ".designer.cs", ".g.dart", ".freezed.dart",
-		".snap", ".min.js", ".min.mjs", ".min.css", ".bundle.js", ".map",
+		".g.cs", ".g.i.cs", ".designer.cs", ".g.dart", ".freezed.dart",
+		".snap", ".min.js", ".min.mjs", ".min.cjs", ".min.css", ".bundle.js", ".map",
 	} {
 		if strings.HasSuffix(base, suf) {
 			return RoleGenerated

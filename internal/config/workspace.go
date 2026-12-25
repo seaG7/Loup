@@ -274,6 +274,10 @@ func detectUnitAtDir(repoRoot, relDir string, entries []os.DirEntry) (WorkspaceU
 
 	// 1. Unity (ProjectSettings/ProjectVersion.txt OR Assets/ + Packages/manifest.json)
 	if hasFile("ProjectSettings/ProjectVersion.txt") || (hasDir("Assets") && hasFile("Packages/manifest.json")) {
+		vendored := prefixGlobs("Assets/Plugins/**", "Assets/ThirdParty/**")
+		if !hasLocalUnityAsmdefPackage(absDir) {
+			vendored = append(vendored, prefixGlobs("Packages/**")...)
+		}
 		return WorkspaceUnit{
 			Root:             relDir,
 			Kind:             ArchetypeUnity,
@@ -288,7 +292,7 @@ func detectUnitAtDir(repoRoot, relDir string, entries []os.DirEntry) (WorkspaceU
 				"SceneDependencyCache/**", "MemoryCaptures/**", "Recordings/**",
 				"Assets/TextMesh Pro/**",
 			),
-			VendoredGlobs: prefixGlobs("Assets/Plugins/**", "Packages/**"),
+			VendoredGlobs: vendored,
 			LockfileHints: prefixGlobs("Packages/packages-lock.json"),
 		}, true
 	}
@@ -444,6 +448,54 @@ func hasWorkspaceRootMarker(repoRoot string) bool {
 	if hasFile("Cargo.toml") {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, "Cargo.toml")); err == nil && strings.Contains(string(raw), "[workspace]") {
 			return true
+		}
+	}
+	if hasFile("pyproject.toml") {
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, "pyproject.toml")); err == nil && strings.Contains(string(raw), "[tool.uv.workspace]") {
+			return true
+		}
+	}
+	// Multi-project .NET solution (`>= 2` Project(...) entries in root *.sln)
+	if entries, err := os.ReadDir(repoRoot); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".sln") {
+				if raw, rErr := os.ReadFile(filepath.Join(repoRoot, e.Name())); rErr == nil && strings.Count(string(raw), "Project(") >= 2 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasLocalUnityAsmdefPackage reports whether `<unityDir>/Packages/com.*` contains local studio `.asmdef` files.
+func hasLocalUnityAsmdefPackage(unityAbsDir string) bool {
+	pkgsDir := filepath.Join(unityAbsDir, "Packages")
+	entries, err := os.ReadDir(pkgsDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		subEntries, err := os.ReadDir(filepath.Join(pkgsDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		for _, se := range subEntries {
+			if !se.IsDir() && strings.HasSuffix(strings.ToLower(se.Name()), ".asmdef") {
+				return true
+			}
+			if se.IsDir() && (strings.EqualFold(se.Name(), "Runtime") || strings.EqualFold(se.Name(), "Editor")) {
+				if rEntries, rErr := os.ReadDir(filepath.Join(pkgsDir, e.Name(), se.Name())); rErr == nil {
+					for _, re := range rEntries {
+						if !re.IsDir() && strings.HasSuffix(strings.ToLower(re.Name()), ".asmdef") {
+							return true
+						}
+					}
+				}
+			}
 		}
 	}
 	return false

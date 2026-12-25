@@ -97,7 +97,13 @@ func (g *Graph) SymbolBlastRadius(changedFiles []string, maxHops int) []string {
 			curFile = g.Nodes[cur.id].File
 		}
 		isNSFile := isNamespaceDirImportFile(curFile)
-		if isNSFile && len(symIn) > 0 {
+		isBarrel := cur.hops >= 1 && g.isBarrelNode(cur.id, curFile)
+		if isBarrel {
+			// Barrel explosion suppression (Wave 4): at hop >= 1 on a re-export barrel (`index.ts`, `__init__.py`),
+			// follow ONLY direct symbol callers of the barrel itself (`symIn`), NEVER fanning out raw `EdgeImports`
+			// to unrelated consumers (real consumers of the changed symbol already resolved directly via `symFileIn`)!
+			callers = symIn
+		} else if isNSFile && len(symIn) > 0 {
 			// On Go/C#/JVM files with verified symbol callers, use symFileIn to eliminate namespace fan-out noise.
 			callers = symIn
 		} else if isNSFile && len(symIn) == 0 && g.isNamespaceFanout[cur.id] && g.fileHasExportedSymbols(cur.id) {
@@ -105,7 +111,8 @@ func (g *Graph) SymbolBlastRadius(changedFiles []string, maxHops int) []string {
 			// yet ZERO files actually reference any of its symbols -> do NOT dump 64+ unrelated namespace importers!
 			callers = nil
 		} else {
-			// Preserve EdgeImports/EdgeTypeImports dependents for TS/Py/Rust and 1-to-1 imports!
+			// Preserve EdgeImports/EdgeTypeImports dependents for TS/Py/Rust and 1-to-1 imports (excluding test files
+			// so prod SymbolBlastRadius matches symFileIn isolation; FindPairedTests uses DirectDependents/SymbolTestDependents).
 			seenC := make(map[uint32]bool, len(symIn)+4)
 			for _, id := range symIn {
 				seenC[id] = true
@@ -113,6 +120,9 @@ func (g *Graph) SymbolBlastRadius(changedFiles []string, maxHops int) []string {
 			}
 			for _, e := range g.InEdges(cur.id, 0) {
 				if isImportEdgeKind(e.Kind) && !seenC[e.From] {
+					if int(e.From) < len(g.Nodes) && astcore.IsTestFile(g.Nodes[e.From].File) {
+						continue
+					}
 					seenC[e.From] = true
 					callers = append(callers, e.From)
 				}
@@ -131,6 +141,21 @@ func (g *Graph) SymbolBlastRadius(changedFiles []string, maxHops int) []string {
 	}
 	slices.Sort(impacted)
 	return impacted
+}
+
+func (g *Graph) isBarrelNode(fileID uint32, relPath string) bool {
+	if g != nil && g.barrelFiles != nil && g.barrelFiles[fileID] {
+		return true
+	}
+	base := strings.ToLower(relPath)
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	switch base {
+	case "index.ts", "index.tsx", "index.js", "index.jsx", "index.mts", "index.mjs", "index.cjs", "__init__.py", "mod.rs":
+		return true
+	}
+	return false
 }
 
 func (g *Graph) fileHasExportedSymbols(fileID uint32) bool {

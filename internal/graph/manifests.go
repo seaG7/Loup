@@ -73,9 +73,10 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 }
 
 func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, map[string]string, []tsPathRule) {
-	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, 0)
+	visited := make(map[string]bool)
+	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, visited, 0)
 	if baseURL == "" || len(rules) == 0 {
-		if b2, r2 := readSingleTSConfig(repoRoot, "", "tsconfig.base.json", "", workspaces, 0); b2 != "" || len(r2) > 0 {
+		if b2, r2 := readSingleTSConfig(repoRoot, "", "tsconfig.base.json", "", workspaces, visited, 0); b2 != "" || len(r2) > 0 {
 			if baseURL == "" {
 				baseURL = b2
 			}
@@ -90,7 +91,7 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 		}
 		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.base.json"} {
 			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(relDir), name)); err == nil {
-				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, 0)
+				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, visited, 0)
 				if subBase != "" && subBaseURLs[relDir] == "" {
 					subBaseURLs[relDir] = path.Clean(path.Join(relDir, subBase))
 				}
@@ -144,9 +145,22 @@ func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) 
 	walk("", 1)
 }
 
-func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, depth int) (string, []tsPathRule) {
+func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, visited map[string]bool, depth int) (string, []tsPathRule) {
 	if depth > 4 {
 		return "", nil
+	}
+	if relDir == "." {
+		relDir = ""
+	}
+	if scopeDir == "." {
+		scopeDir = ""
+	}
+	visitKey := path.Join(relDir, fileName) + "\x00" + scopeDir
+	if visited != nil {
+		if visited[visitKey] {
+			return "", nil
+		}
+		visited[visitKey] = true
 	}
 	fullPath := filepath.Join(repoRoot, filepath.FromSlash(relDir), filepath.FromSlash(fileName))
 	raw, err := os.ReadFile(fullPath)
@@ -160,6 +174,9 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 			BaseURL string              `json:"baseUrl"`
 			Paths   map[string][]string `json:"paths"`
 		} `json:"compilerOptions"`
+		References []struct {
+			Path string `json:"path"`
+		} `json:"references"`
 	}
 	if err := json.Unmarshal([]byte(clean), &cfg); err != nil {
 		return "", nil
@@ -225,7 +242,7 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 		if !ok {
 			continue
 		}
-		pBase, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, depth+1)
+		pBase, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, visited, depth+1)
 		if parentBase == "" {
 			parentBase = pBase
 		}
@@ -236,6 +253,32 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 	baseURL := ownBaseURL
 	if baseURL == "" {
 		baseURL = parentBase
+	}
+	// Follow TS project references (`"references": [{"path": "./packages/core"}]`) so referenced project paths resolve!
+	if depth < 3 {
+		for _, ref := range cfg.References {
+			refPath := strings.TrimSpace(ref.Path)
+			if refPath == "" {
+				continue
+			}
+			refRel := path.Clean(path.Join(relDir, filepath.ToSlash(refPath)))
+			if strings.HasPrefix(refRel, "..") {
+				continue
+			}
+			refDir, refFile := refRel, "tsconfig.json"
+			if strings.HasSuffix(strings.ToLower(refRel), ".json") {
+				refDir = path.Dir(refRel)
+				if refDir == "." {
+					refDir = ""
+				}
+				refFile = path.Base(refRel)
+			}
+			if refDir == "." {
+				refDir = ""
+			}
+			_, refRules := readSingleTSConfig(repoRoot, refDir, refFile, refDir, workspaces, visited, depth+1)
+			rules = append(rules, refRules...)
+		}
 	}
 	return baseURL, rules
 }

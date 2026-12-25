@@ -45,10 +45,12 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 		}
 	}
 
-	// Build line-range lookup for EnclosingSymIdx + attach DocSummary/Deprecated/ParentSym/ParamCount/BranchCount
+	// Build line-range lookup for EnclosingSymIdx (first symbol on a line wins so single-line interfaces keep their own index!)
 	symByStart := make(map[int]int, len(facts.Symbols))
 	for i, s := range facts.Symbols {
-		symByStart[s.StartLine] = i
+		if _, exists := symByStart[s.StartLine]; !exists {
+			symByStart[s.StartLine] = i
+		}
 		if dot := strings.IndexByte(s.Name, '.'); dot > 0 && s.Kind == "method" {
 			facts.Symbols[i].ParentSym = s.Name[:dot]
 		}
@@ -61,6 +63,17 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 		}
 		rawRefs = append(rawRefs, ref)
 	}
+
+	// Collect import local names & intra-file struct field types for bounded `varTypes` receiver resolution!
+	impLocals := make(map[string]bool, len(facts.Imports))
+	for _, imp := range facts.Imports {
+		for _, b := range imp.Bindings {
+			if b.LocalName != "" {
+				impLocals[b.LocalName] = true
+			}
+		}
+	}
+	structFields := collectGoStructFieldTypes(file)
 
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
@@ -90,7 +103,8 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 				collectGoTypeRefs(fset, d.Type, symIdx, appendRef)
 			}
 			if d.Body != nil {
-				collectGoBodyRefs(fset, d.Body, symIdx, appendRef)
+				varTypes := collectGoFuncVarTypes(d)
+				collectGoBodyRefs(fset, d.Body, symIdx, impLocals, structFields, varTypes, appendRef)
 			}
 
 		case *ast.GenDecl:
@@ -147,7 +161,7 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 					}
 				case *ast.ValueSpec:
 					for _, v := range s.Values {
-						collectGoBodyRefs(fset, v, -1, appendRef)
+						collectGoBodyRefs(fset, v, -1, impLocals, structFields, nil, appendRef)
 					}
 				}
 			}
@@ -174,7 +188,20 @@ func collectGoTypeRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit fu
 	})
 }
 
-func collectGoBodyRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit func(SymbolRef)) {
+type goVarType struct {
+	typ     string
+	declEnd token.Pos
+}
+
+func collectGoBodyRefs(
+	fset *token.FileSet,
+	node ast.Node,
+	symIdx int16,
+	impLocals map[string]bool,
+	structFields map[string]map[string]string,
+	varTypes map[string]goVarType,
+	emit func(SymbolRef),
+) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
@@ -183,10 +210,7 @@ func collectGoBodyRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit fu
 			argCount := len(x.Args)
 			switch fn := x.Fun.(type) {
 			case *ast.SelectorExpr:
-				q := ""
-				if id, ok := fn.X.(*ast.Ident); ok {
-					q = id.Name
-				}
+				q := resolveGoSelectorReceiver(fn.X, impLocals, structFields, varTypes)
 				emit(SymbolRef{Name: fn.Sel.Name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
 			case *ast.Ident:
 				emit(SymbolRef{Name: fn.Name, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
@@ -226,9 +250,127 @@ func collectGoBodyRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit fu
 	})
 }
 
+func collectGoStructFieldTypes(file *ast.File) map[string]map[string]string {
+	out := make(map[string]map[string]string)
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				continue
+			}
+			fm := make(map[string]string)
+			for _, fld := range st.Fields.List {
+				_, tn := goExprQualName(fld.Type)
+				if tn == "" {
+					continue
+				}
+				if len(fld.Names) == 0 {
+					fm[tn] = tn
+				} else {
+					for _, nm := range fld.Names {
+						fm[nm.Name] = tn
+					}
+				}
+			}
+			if len(fm) > 0 {
+				out[ts.Name.Name] = fm
+			}
+		}
+	}
+	return out
+}
+
+func collectGoFuncVarTypes(fn *ast.FuncDecl) map[string]goVarType {
+	out := make(map[string]goVarType)
+	addList := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			if _, tn := goExprQualName(f.Type); tn != "" {
+				for _, nm := range f.Names {
+					out[nm.Name] = goVarType{typ: tn}
+				}
+			}
+		}
+	}
+	addList(fn.Recv)
+	if fn.Type != nil {
+		addList(fn.Type.Params)
+	}
+	if fn.Body != nil {
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if len(out) >= 48 {
+				return false
+			}
+			switch s := n.(type) {
+			case *ast.ValueSpec:
+				if _, tn := goExprQualName(s.Type); tn != "" {
+					for _, nm := range s.Names {
+						out[nm.Name] = goVarType{typ: tn, declEnd: s.End()}
+					}
+				}
+			case *ast.AssignStmt:
+				for i, lhs := range s.Lhs {
+					if i >= len(s.Rhs) {
+						break
+					}
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						rhs := s.Rhs[i]
+						if u, ok := rhs.(*ast.UnaryExpr); ok && u.Op == token.AND {
+							rhs = u.X
+						}
+						if cl, ok := rhs.(*ast.CompositeLit); ok {
+							if _, tn := goExprQualName(cl.Type); tn != "" {
+								out[id.Name] = goVarType{typ: tn, declEnd: s.End()}
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	return out
+}
+
+func resolveGoSelectorReceiver(expr ast.Expr, impLocals map[string]bool, structFields map[string]map[string]string, varTypes map[string]goVarType) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if vt, ok := varTypes[e.Name]; ok && e.Pos() > vt.declEnd {
+			return vt.typ
+		}
+		if impLocals[e.Name] {
+			return e.Name
+		}
+		return e.Name
+	case *ast.SelectorExpr:
+		if id, ok := e.X.(*ast.Ident); ok && e.Sel != nil {
+			if vt, ok := varTypes[id.Name]; ok && id.Pos() > vt.declEnd {
+				if fType := structFields[vt.typ][e.Sel.Name]; fType != "" {
+					return fType
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func goExprQualName(expr ast.Expr) (qual, name string) {
 	switch t := expr.(type) {
 	case *ast.StarExpr:
+		return goExprQualName(t.X)
+	case *ast.IndexExpr:
+		return goExprQualName(t.X)
+	case *ast.IndexListExpr:
 		return goExprQualName(t.X)
 	case *ast.SelectorExpr:
 		if id, ok := t.X.(*ast.Ident); ok && t.Sel != nil {
@@ -267,12 +409,36 @@ func countGoBranches(body *ast.BlockStmt) int {
 	return branches
 }
 
-// extractTSASTRefs walks a TS/JS/TSX gotreesitter CST once to capture call/new/extends/implements refs
+// extractTSASTRefs walks a TS/JS/TSX gotreesitter CST once to capture call/new/extends/implements refs,
+// callback value-refs (strictly for known imported/local names -> 0 noise), bounded intra-file varTypes,
 // and ParentSym class containment without relying on line regexes.
 func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
 	if root == nil || lang == nil || facts == nil {
 		return
 	}
+	knownNames := make(map[string]bool, len(facts.Imports)*2+len(facts.Symbols))
+	for _, imp := range facts.Imports {
+		for _, b := range imp.Bindings {
+			if !b.IsReExport && b.LocalName != "" {
+				knownNames[b.LocalName] = true
+			}
+		}
+	}
+	for _, s := range facts.Symbols {
+		if s.Name != "" {
+			knownNames[s.Name] = true
+		}
+	}
+	varTypes := collectTSLocalVarTypes(root, lang, src, facts.Symbols)
+	impLocals := make(map[string]bool, len(facts.Imports)*2)
+	for _, imp := range facts.Imports {
+		for _, b := range imp.Bindings {
+			if !b.IsReExport && b.LocalName != "" {
+				impLocals[b.LocalName] = true
+			}
+		}
+	}
+
 	var rawRefs []SymbolRef
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		k := node.Type(lang)
@@ -287,17 +453,57 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 				return gts.WalkContinue
 			}
 			q, name := tsCalleeQualName(fnNode, lang, src)
+			encIdx := findEnclosingSymIdx(facts.Symbols, ln)
+			if q != "" {
+				if ty, ok := varTypes[scopedVarKey{enc: encIdx, name: q}]; ok {
+					q = ty
+				} else if !impLocals[q] {
+					if ty, ok := varTypes[scopedVarKey{enc: -1, name: q}]; ok {
+						q = ty
+					}
+				}
+			}
 			if name != "" {
 				argCount, hasSpread := tsArgsInfo(node.ChildByFieldName("arguments", lang), lang)
 				rawRefs = append(rawRefs, SymbolRef{
 					Name:            name,
 					Qualifier:       q,
 					Kind:            "call",
-					EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+					EnclosingSymIdx: encIdx,
 					Line:            ln,
 					ArgCount:        argCount,
 					HasSpread:       hasSpread,
 				})
+			}
+			// Callback value-refs (e.g. `prices.map(formatPrice)`, `router.get("/x", ctrl.handle)`):
+			// strictly limited to imported or locally declared names so arbitrary variables never add noise!
+			if args := node.ChildByFieldName("arguments", lang); args != nil && len(knownNames) > 0 {
+				for i := range args.NamedChildCount() {
+					arg := args.NamedChild(i)
+					switch arg.Type(lang) {
+					case "identifier":
+						nm := strings.TrimSpace(arg.Text(src))
+						if knownNames[nm] {
+							rawRefs = append(rawRefs, SymbolRef{
+								Name:            nm,
+								Kind:            "value",
+								EnclosingSymIdx: encIdx,
+								Line:            int(arg.StartPoint().Row) + 1,
+							})
+						}
+					case "member_expression":
+						aq, an := tsCalleeQualName(arg, lang, src)
+						if aq != "" && an != "" && knownNames[aq] {
+							rawRefs = append(rawRefs, SymbolRef{
+								Name:            an,
+								Qualifier:       aq,
+								Kind:            "value",
+								EnclosingSymIdx: encIdx,
+								Line:            int(arg.StartPoint().Row) + 1,
+							})
+						}
+					}
+				}
 			}
 		case "jsx_opening_element", "jsx_self_closing_element":
 			if nameNode := node.ChildByFieldName("name", lang); nameNode != nil {
@@ -351,6 +557,72 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 		return gts.WalkContinue
 	})
 	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+type scopedVarKey struct {
+	enc  int16
+	name string
+}
+
+// collectTSLocalVarTypes builds a function-scoped bounded map of `const svc = new Foo()` and `svc: Foo`
+// so `svc.bar()` resolves against `Foo.bar` without cross-function variable shadowing.
+func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms []SymbolDecl) map[scopedVarKey]string {
+	out := make(map[scopedVarKey]string)
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if len(out) >= 64 {
+			return gts.WalkStop
+		}
+		enc := findEnclosingSymIdx(syms, int(n.StartPoint().Row)+1)
+		switch n.Type(lang) {
+		case "variable_declarator":
+			nm := n.ChildByFieldName("name", lang)
+			if nm == nil || nm.Type(lang) != "identifier" {
+				return gts.WalkContinue
+			}
+			vName := strings.TrimSpace(nm.Text(src))
+			if vName == "" {
+				return gts.WalkContinue
+			}
+			if val := n.ChildByFieldName("value", lang); val != nil && val.Type(lang) == "new_expression" {
+				if ctor := val.ChildByFieldName("constructor", lang); ctor != nil {
+					if _, cName := tsCalleeQualName(ctor, lang, src); cName != "" && cName[0] >= 'A' && cName[0] <= 'Z' {
+						out[scopedVarKey{enc: enc, name: vName}] = cName
+						return gts.WalkContinue
+					}
+				}
+			}
+			if ty := extractTSTypeAnnotationIdent(n.ChildByFieldName("type", lang), lang, src); ty != "" {
+				out[scopedVarKey{enc: enc, name: vName}] = ty
+			}
+		case "required_parameter", "optional_parameter":
+			pat := n.ChildByFieldName("pattern", lang)
+			if pat != nil && pat.Type(lang) == "identifier" {
+				if ty := extractTSTypeAnnotationIdent(n.ChildByFieldName("type", lang), lang, src); ty != "" {
+					out[scopedVarKey{enc: enc, name: strings.TrimSpace(pat.Text(src))}] = ty
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return out
+}
+
+func extractTSTypeAnnotationIdent(ann *gts.Node, lang *gts.Language, src []byte) string {
+	if ann == nil {
+		return ""
+	}
+	var found string
+	gts.Walk(ann, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "type_identifier" {
+			t := strings.TrimSpace(n.Text(src))
+			if len(t) >= 2 && t[0] >= 'A' && t[0] <= 'Z' {
+				found = t
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
 }
 
 func tsCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, name string) {
@@ -465,11 +737,11 @@ func parsePyImportBindings(stmt string) []ImportBinding {
 			if orig, alias, ok := strings.Cut(p, " as "); ok {
 				out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig), IsNamespace: true})
 			} else {
-				base := p
-				if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
-					base = base[dot+1:]
+				// For `import core.crypto`, Python code invokes `core.crypto.sign_payload(...)`!
+				out = append(out, ImportBinding{LocalName: p, ImportedName: p, IsNamespace: true})
+				if dot := strings.LastIndexByte(p, '.'); dot >= 0 && dot+1 < len(p) {
+					out = append(out, ImportBinding{LocalName: p[dot+1:], ImportedName: p, IsNamespace: true})
 				}
-				out = append(out, ImportBinding{LocalName: base, ImportedName: p, IsNamespace: true})
 			}
 		}
 	}

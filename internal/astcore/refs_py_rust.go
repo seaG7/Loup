@@ -7,11 +7,35 @@ import (
 )
 
 // extractPyASTRefs walks a Python gotreesitter CST once to capture module-level & function-body calls,
-// decorator references (`@Depends(get_db)`), and class inheritance (`class A(Base)` -> EdgeExtends).
+// FastAPI `Depends(fn)` / callback value-refs (strictly for known imported/local names -> 0 noise),
+// bounded intra-file `varTypes`, decorator references, and class inheritance (`EdgeExtends`).
 func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
 	if root == nil || lang == nil || facts == nil {
 		return
 	}
+	knownNames := make(map[string]bool, len(facts.Imports)*2+len(facts.Symbols))
+	for _, imp := range facts.Imports {
+		for _, b := range imp.Bindings {
+			if !b.IsReExport && b.LocalName != "" {
+				knownNames[b.LocalName] = true
+			}
+		}
+	}
+	for _, s := range facts.Symbols {
+		if s.Name != "" {
+			knownNames[s.Name] = true
+		}
+	}
+	impLocals := make(map[string]bool, len(facts.Imports)*2)
+	for _, imp := range facts.Imports {
+		for _, b := range imp.Bindings {
+			if !b.IsReExport && b.LocalName != "" {
+				impLocals[b.LocalName] = true
+			}
+		}
+	}
+	varTypes := collectPyLocalVarTypes(root, lang, src, facts.Symbols)
+
 	var rawRefs []SymbolRef
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		k := node.Type(lang)
@@ -23,14 +47,59 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 				return gts.WalkContinue
 			}
 			q, name := pyCalleeQualName(fnNode, lang, src)
+			encIdx := findEnclosingSymIdx(facts.Symbols, ln)
+			if q != "" {
+				if ty, ok := varTypes[scopedVarKey{enc: encIdx, name: q}]; ok {
+					q = ty
+				} else if !impLocals[q] {
+					if ty, ok := varTypes[scopedVarKey{enc: -1, name: q}]; ok {
+						q = ty
+					}
+				}
+			}
 			if name != "" {
 				rawRefs = append(rawRefs, SymbolRef{
 					Name:            name,
 					Qualifier:       q,
 					Kind:            "call",
-					EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+					EnclosingSymIdx: encIdx,
 					Line:            ln,
 				})
+			}
+			// Callback / FastAPI Depends(get_current_user) value-refs (strictly for known imported/local names!)
+			if args := node.ChildByFieldName("arguments", lang); args != nil && len(knownNames) > 0 {
+				for i := range args.NamedChildCount() {
+					arg := args.NamedChild(i)
+					if arg.Type(lang) == "keyword_argument" {
+						arg = arg.ChildByFieldName("value", lang)
+						if arg == nil {
+							continue
+						}
+					}
+					switch arg.Type(lang) {
+					case "identifier":
+						nm := strings.TrimSpace(arg.Text(src))
+						if knownNames[nm] {
+							rawRefs = append(rawRefs, SymbolRef{
+								Name:            nm,
+								Kind:            "value",
+								EnclosingSymIdx: encIdx,
+								Line:            int(arg.StartPoint().Row) + 1,
+							})
+						}
+					case "attribute":
+						aq, an := pyCalleeQualName(arg, lang, src)
+						if aq != "" && an != "" && knownNames[aq] {
+							rawRefs = append(rawRefs, SymbolRef{
+								Name:            an,
+								Qualifier:       aq,
+								Kind:            "value",
+								EnclosingSymIdx: encIdx,
+								Line:            int(arg.StartPoint().Row) + 1,
+							})
+						}
+					}
+				}
 			}
 		case "decorator":
 			for _, ch := range node.Children() {
@@ -71,6 +140,121 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 		return gts.WalkContinue
 	})
 	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func isInsidePyTypeChecking(node *gts.Node, lang *gts.Language, src []byte) bool {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "else_clause" || cur.Type(lang) == "elif_clause" {
+			return false
+		}
+		if cur.Type(lang) == "if_statement" {
+			if cond := cur.ChildByFieldName("condition", lang); cond != nil {
+				if strings.Contains(cond.Text(src), "TYPE_CHECKING") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// markPyInitReExports marks `from ... import Sym` bindings inside `__init__.py` as package re-exports
+// (strictly respecting `__all__ = [...]` when defined!).
+func markPyInitReExports(root *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
+	if facts == nil || !strings.HasSuffix(strings.ToLower(facts.Path), "/__init__.py") && strings.ToLower(facts.Path) != "__init__.py" {
+		return
+	}
+	var allNames map[string]bool
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "assignment" {
+			lhs := n.ChildByFieldName("left", lang)
+			rhs := n.ChildByFieldName("right", lang)
+			if lhs != nil && rhs != nil && strings.TrimSpace(lhs.Text(src)) == "__all__" {
+				allNames = make(map[string]bool)
+				for _, lit := range collectASTStringLiterals(rhs, lang, src) {
+					allNames[lit] = true
+				}
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	for i := range facts.Imports {
+		for j := range facts.Imports[i].Bindings {
+			b := &facts.Imports[i].Bindings[j]
+			if b.IsNamespace && b.ImportedName == "*" {
+				b.IsReExport = true
+				continue
+			}
+			if b.LocalName != "" && !strings.HasPrefix(b.LocalName, "_") {
+				if allNames == nil || allNames[b.LocalName] {
+					b.IsReExport = true
+				}
+			}
+		}
+	}
+}
+
+// collectPyLocalVarTypes builds a function-scoped bounded map of `svc = BillingService()` and `svc: BillingService`
+// so `svc.charge_card()` resolves cleanly without cross-function shadowing.
+func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms []SymbolDecl) map[scopedVarKey]string {
+	out := make(map[scopedVarKey]string)
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if len(out) >= 64 {
+			return gts.WalkStop
+		}
+		enc := findEnclosingSymIdx(syms, int(n.StartPoint().Row)+1)
+		switch n.Type(lang) {
+		case "assignment":
+			lhs := n.ChildByFieldName("left", lang)
+			rhs := n.ChildByFieldName("right", lang)
+			if lhs != nil && lhs.Type(lang) == "identifier" {
+				vName := strings.TrimSpace(lhs.Text(src))
+				if tyNode := n.ChildByFieldName("type", lang); tyNode != nil {
+					if ty := extractPySimpleTypeName(tyNode.Text(src)); ty != "" {
+						out[scopedVarKey{enc: enc, name: vName}] = ty
+						return gts.WalkContinue
+					}
+				}
+				if rhs != nil && rhs.Type(lang) == "call" {
+					if fn := rhs.ChildByFieldName("function", lang); fn != nil {
+						if _, cName := pyCalleeQualName(fn, lang, src); len(cName) >= 2 && cName[0] >= 'A' && cName[0] <= 'Z' {
+							out[scopedVarKey{enc: enc, name: vName}] = cName
+						}
+					}
+				}
+			}
+		case "typed_parameter", "typed_default_parameter":
+			var vName string
+			for i := range n.NamedChildCount() {
+				if ch := n.NamedChild(i); ch.Type(lang) == "identifier" {
+					vName = strings.TrimSpace(ch.Text(src))
+					break
+				}
+			}
+			if tyNode := n.ChildByFieldName("type", lang); vName != "" && tyNode != nil {
+				if ty := extractPySimpleTypeName(tyNode.Text(src)); ty != "" {
+					out[scopedVarKey{enc: enc, name: vName}] = ty
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return out
+}
+
+func extractPySimpleTypeName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(s, "[| "); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
+		s = s[dot+1:]
+	}
+	if len(s) >= 2 && s[0] >= 'A' && s[0] <= 'Z' {
+		return s
+	}
+	return ""
 }
 
 func pyCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, name string) {

@@ -78,12 +78,14 @@ type depResolver struct {
 	tsWorkspaceKeys []string                  // sorted longest-first for deterministic prefix resolution
 	rustCrates      map[string]string         // crate_name -> src dir (POSIX)
 	pySourceRoots   []string                  // Python import roots from pyproject.toml & __init__.py layout
-	phpPSR4         []phpPSR4Prefix           // composer.json PSR-4 namespace prefixes
+	domRes          *domainResolver           // Unity .asmdef reachability filter for C# imports
+	fileByID        map[uint32]string         // fileNodeID -> POSIX path (for .asmdef filtering)
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
 	r := &depResolver{
 		byFile:       byFile,
+		fileByID:     make(map[uint32]string, len(byFile)),
 		pkgByLang:    make(map[langDirKey][]uint32, len(files)),
 		bySuffix:     make(map[langSuffixKey][]uint32, len(files)*4),
 		byDirSuf:     make(map[langSuffixKey][]uint32, len(files)*2),
@@ -92,8 +94,11 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
 		rustCrates:   make(map[string]string),
 	}
+	for fp, id := range byFile {
+		r.fileByID[id] = fp
+	}
 
-	var hasGo, hasJS, hasPy, hasRust, hasPHP bool
+	var hasGo, hasJS, hasPy, hasRust bool
 	for _, f := range files {
 		if f == nil {
 			continue
@@ -107,8 +112,6 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 			hasPy = true
 		case astcore.LangRust:
 			hasRust = true
-		case "php":
-			hasPHP = true
 		}
 		if astcore.IsTestFile(f.Path) {
 			continue
@@ -140,9 +143,6 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		}
 		if hasRust {
 			r.rustCrates = discoverRustCrates(repoRoot)
-		}
-		if hasPHP {
-			r.phpPSR4 = discoverPHPPSR4(repoRoot)
 		}
 	}
 	if hasPy {
@@ -212,6 +212,7 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 	}
 	cp := &depResolver{
 		byFile:          newByFile,
+		fileByID:        make(map[uint32]string, len(newByFile)),
 		pkgByLang:       make(map[langDirKey][]uint32, len(r.pkgByLang)+len(overrides)),
 		bySuffix:        make(map[langSuffixKey][]uint32, len(r.bySuffix)+len(overrides)*4),
 		byDirSuf:        make(map[langSuffixKey][]uint32, len(r.byDirSuf)+len(overrides)*2),
@@ -225,7 +226,10 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 		tsWorkspaceKeys: r.tsWorkspaceKeys,
 		rustCrates:      r.rustCrates,
 		pySourceRoots:   r.pySourceRoots,
-		phpPSR4:         r.phpPSR4,
+		domRes:          r.domRes,
+	}
+	for fp, id := range newByFile {
+		cp.fileByID[id] = fp
 	}
 	for k, v := range r.pkgByLang {
 		if fv := filterIDs(v); len(fv) > 0 {
@@ -311,9 +315,39 @@ func (r *depResolver) resolve(fromFile string, lang astcore.Language, target str
 		}
 		return nil, model.ConfAST
 
+	case "uxml", "uss":
+		if ids, ok := r.resolveUnityUI(fromFile, target); ok {
+			return ids, model.ConfExact
+		}
+		return nil, model.ConfAST
+
 	default:
 		return r.resolveUniversal(fromFile, lang, target)
 	}
+}
+
+func (r *depResolver) resolveUnityUI(fromFile, target string) ([]uint32, bool) {
+	t := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(target), `\`, "/"), "/")
+	if t == "" {
+		return nil, false
+	}
+	if id, ok := r.byFile[t]; ok {
+		return []uint32{id}, true
+	}
+	// Support nested Unity / mixed monorepo roots (`client/Assets/UI/Hud.uxml` referencing `project://database/Assets/...`)!
+	for _, anchor := range []string{"/Assets/", "/Packages/"} {
+		if idx := strings.Index(fromFile, anchor); idx > 0 {
+			prefixed := fromFile[:idx+1] + t
+			if id, ok := r.byFile[prefixed]; ok {
+				return []uint32{id}, true
+			}
+		}
+	}
+	rel := path.Clean(path.Join(path.Dir(fromFile), t))
+	if id, ok := r.byFile[rel]; ok {
+		return []uint32{id}, true
+	}
+	return nil, false
 }
 
 func (r *depResolver) resolveGo(target string) ([]uint32, bool) {
@@ -339,13 +373,27 @@ func (r *depResolver) resolveGo(target string) ([]uint32, bool) {
 func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 	tryBase := func(base string) ([]uint32, bool) {
 		base = path.Clean(strings.TrimPrefix(base, "./"))
-		candidates := []string{base}
-		if trimmed, ok := strings.CutSuffix(base, ".js"); ok {
-			candidates = append(candidates, trimmed+".ts", trimmed+".tsx")
-		} else if trimmed, ok := strings.CutSuffix(base, ".mjs"); ok {
-			candidates = append(candidates, trimmed+".mts")
-		} else if trimmed, ok := strings.CutSuffix(base, ".cjs"); ok {
-			candidates = append(candidates, trimmed+".cts")
+		expandTSBase := func(b string) []string {
+			cands := []string{b}
+			if trimmed, ok := strings.CutSuffix(b, ".d.ts"); ok {
+				cands = append(cands, trimmed+".ts", trimmed+".tsx")
+			} else if trimmed, ok := strings.CutSuffix(b, ".js"); ok {
+				cands = append(cands, trimmed+".ts", trimmed+".tsx")
+			} else if trimmed, ok := strings.CutSuffix(b, ".mjs"); ok {
+				cands = append(cands, trimmed+".mts")
+			} else if trimmed, ok := strings.CutSuffix(b, ".cjs"); ok {
+				cands = append(cands, trimmed+".cts")
+			}
+			return cands
+		}
+		candidates := expandTSBase(base)
+		// Workspace dist/build/lib -> src fallback (e.g. `"main": "./dist/index.js"` -> `src/index.ts`)
+		for _, outSeg := range []string{"/dist/", "/build/", "/lib/"} {
+			if idx := strings.Index("/"+base, outSeg); idx >= 0 {
+				srcMapped := strings.TrimPrefix(strings.Replace("/"+base, outSeg, "/src/", 1), "/")
+				candidates = append(candidates, expandTSBase(srcMapped)...)
+				break
+			}
 		}
 		for _, c := range candidates {
 			for _, ext := range []string{"", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".cts", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs", "/index.cjs"} {
@@ -592,13 +640,22 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 		for _, prefix := range roots {
 			if len(importedNames) > 0 {
 				matchedSub := false
+				unmatchedSym := false
 				for _, nm := range importedNames {
 					if id, ok := r.byFile[prefix+clean+"/"+nm+".py"]; ok {
 						out = append(out, id)
 						matchedSub = true
+					} else {
+						unmatchedSym = true
 					}
 				}
 				if matchedSub {
+					// Handle mixed `from core import auth, TokenVerifier`: also link `__init__.py` for re-exported symbols!
+					if unmatchedSym {
+						if id, ok := r.byFile[prefix+clean+"/__init__.py"]; ok {
+							out = append(out, id)
+						}
+					}
 					break
 				}
 			}

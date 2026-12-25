@@ -12,11 +12,6 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-type phpPSR4Prefix struct {
-	prefix string // normalized lowercase namespace prefix ending with `/` (e.g. "app/")
-	dir    string // POSIX relative directory (e.g. "src")
-}
-
 func discoverRustCrates(repoRoot string) map[string]string {
 	crates := make(map[string]string)
 	visited := make(map[string]bool)
@@ -144,7 +139,11 @@ func discoverPythonSourceRoots(repoRoot string, byFile map[string]uint32) []stri
 		}
 	}
 	if repoRoot != "" {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, "pyproject.toml")); err == nil {
+		readPyProject := func(relDir string) {
+			raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(relDir), "pyproject.toml"))
+			if err != nil {
+				return
+			}
 			var py struct {
 				Tool struct {
 					Poetry struct {
@@ -171,38 +170,66 @@ func discoverPythonSourceRoots(repoRoot string, byFile map[string]uint32) []stri
 					} `toml:"pytest"`
 				} `toml:"tool"`
 			}
-			if toml.Unmarshal(raw, &py) == nil {
-				for _, p := range py.Tool.Poetry.Packages {
-					addRoot(p.From)
+			if toml.Unmarshal(raw, &py) != nil {
+				return
+			}
+			joinDir := func(sub string) string {
+				sub = strings.Trim(filepath.ToSlash(strings.TrimSpace(sub)), "/")
+				if relDir == "" {
+					return sub
 				}
-				for _, w := range py.Tool.Setuptools.Packages.Find.Where {
-					addRoot(w)
+				if sub == "" || sub == "." {
+					return relDir
 				}
-				for _, pp := range py.Tool.Pytest.IniOptions.Pythonpath {
-					addRoot(pp)
-				}
-				for _, mem := range py.Tool.UV.Workspace.Members {
-					for _, relSlash := range expandWorkspacePattern(repoRoot, mem) {
-						addRoot(relSlash)
-						addRoot(path.Join(relSlash, "src"))
-					}
+				return path.Join(relDir, sub)
+			}
+			for _, p := range py.Tool.Poetry.Packages {
+				addRoot(joinDir(p.From))
+			}
+			for _, w := range py.Tool.Setuptools.Packages.Find.Where {
+				addRoot(joinDir(w))
+			}
+			for _, pp := range py.Tool.Pytest.IniOptions.Pythonpath {
+				addRoot(joinDir(pp))
+			}
+			for _, mem := range py.Tool.UV.Workspace.Members {
+				for _, relSlash := range expandWorkspacePattern(repoRoot, joinDir(mem)) {
+					addRoot(relSlash)
+					addRoot(path.Join(relSlash, "src"))
 				}
 			}
+			if relDir != "" {
+				addRoot(relDir)
+				addRoot(path.Join(relDir, "src"))
+			}
 		}
+		readPyProject("")
+		// Discover nested pyproject.toml in monorepo services/packages up to depth 4!
+		walkManifestDirs(repoRoot, 4, func(relDir string) {
+			readPyProject(relDir)
+		})
 	}
-	var initFiles []string
+	var pyFiles []string
 	for fp := range byFile {
-		if path.Base(fp) == "__init__.py" {
-			initFiles = append(initFiles, fp)
+		if strings.HasSuffix(fp, ".py") {
+			pyFiles = append(pyFiles, fp)
 		}
 	}
-	slices.Sort(initFiles)
-	for _, fp := range initFiles {
+	slices.Sort(pyFiles)
+	for _, fp := range pyFiles {
+		base := path.Base(fp)
 		pkgDir := path.Dir(fp)
-		parent := path.Dir(pkgDir)
-		if parent != "." && parent != "" {
-			if _, parentIsPkg := byFile[path.Join(parent, "__init__.py")]; !parentIsPkg {
-				addRoot(parent)
+		if base == "__init__.py" {
+			parent := path.Dir(pkgDir)
+			if parent != "." && parent != "" {
+				if _, parentIsPkg := byFile[path.Join(parent, "__init__.py")]; !parentIsPkg {
+					addRoot(parent)
+				}
+			}
+		} else if strings.Contains(pkgDir, "/src/") {
+			// PEP 420 namespace packages under nested `*/src/` roots (without __init__.py!)
+			if idx := strings.Index(pkgDir, "/src/"); idx > 0 {
+				addRoot(pkgDir[:idx+4])
 			}
 		}
 	}
@@ -338,58 +365,5 @@ func parsePackageJSONExports(raw any) map[string]string {
 			}
 		}
 	}
-	return out
-}
-
-// discoverPHPPSR4 parses root `composer.json` PSR-4 `autoload` and `autoload-dev` namespace mappings.
-func discoverPHPPSR4(repoRoot string) []phpPSR4Prefix {
-	raw, err := os.ReadFile(filepath.Join(repoRoot, "composer.json"))
-	if err != nil {
-		return nil
-	}
-	var comp struct {
-		Autoload struct {
-			PSR4 map[string]any `json:"psr-4"`
-		} `json:"autoload"`
-		AutoloadDev struct {
-			PSR4 map[string]any `json:"psr-4"`
-		} `json:"autoload-dev"`
-	}
-	if json.Unmarshal(raw, &comp) != nil {
-		return nil
-	}
-	var out []phpPSR4Prefix
-	addMap := func(m map[string]any) {
-		for ns, v := range m {
-			pref := strings.ToLower(strings.Trim(strings.ReplaceAll(ns, `\`, "/"), "/")) + "/"
-			if pref == "/" {
-				continue
-			}
-			addDir := func(d string) {
-				d = strings.Trim(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(d)), "./"), "/")
-				if d != "" {
-					out = append(out, phpPSR4Prefix{prefix: pref, dir: d})
-				}
-			}
-			switch x := v.(type) {
-			case string:
-				addDir(x)
-			case []any:
-				for _, item := range x {
-					if s, ok := item.(string); ok {
-						addDir(s)
-					}
-				}
-			}
-		}
-	}
-	addMap(comp.Autoload.PSR4)
-	addMap(comp.AutoloadDev.PSR4)
-	slices.SortFunc(out, func(a, b phpPSR4Prefix) int {
-		if c := cmp.Compare(len(b.prefix), len(a.prefix)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.prefix, b.prefix)
-	})
 	return out
 }

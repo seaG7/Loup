@@ -156,23 +156,10 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 }
 
 // resolveUniversal resolves imports strictly within the SAME language family using relative paths,
-// PHP PSR-4 composer.json mappings, Java/Kotlin wildcard packages, and the Repo Suffix-Trie!
+// Java/Kotlin wildcard packages, and the Repo Suffix-Trie!
 func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, target string) ([]uint32, model.EdgeConfidence) {
 	fam := langFamily(lang)
 	norm := strings.ReplaceAll(strings.TrimSpace(target), `\`, "/")
-
-	// PHP PSR-4 namespace resolution (`App\Services\Billing` -> `src/Services/Billing.php`)
-	if fam == "php" && len(r.phpPSR4) > 0 {
-		lowNorm := strings.ToLower(strings.TrimPrefix(norm, "/"))
-		for _, p4 := range r.phpPSR4 {
-			if rest, ok := strings.CutPrefix(lowNorm, p4.prefix); ok && rest != "" {
-				cand := path.Join(p4.dir, rest) + ".php"
-				if ids := r.bySuffix[langSuffixKey{family: fam, suffix: strings.ToLower(cand)}]; len(ids) > 0 && len(ids) <= 4 {
-					return ids, model.ConfAST
-				}
-			}
-		}
-	}
 
 	// Dart `package:<pkg_name>/foo/bar.dart` -> `lib/foo/bar.dart`
 	if fam == "dart" && strings.HasPrefix(norm, "package:") {
@@ -235,10 +222,33 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 
 	// Declared namespace match FIRST (e.g. C# `using SampleGame.Core;` -> `namespace SampleGame.Core`)
 	// Works even when C# folder paths don't match namespaces OR when a namespace has >64 files!
+	// For Unity C# projects with `.asmdef`, filter strictly by assembly reachability (`r.domRes.asmReachable`)!
+	filterReachable := func(ids []uint32) []uint32 {
+		if fam != "c_sharp" || r.domRes == nil || len(r.domRes.asmdefs) == 0 {
+			return ids
+		}
+		var out []uint32
+		for _, id := range ids {
+			if fp := r.fileByID[id]; fp != "" && r.domRes.asmReachable(fromFile, fp) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
 	if len(r.byNamespace) > 0 && !hasFileExtension(norm) {
 		nsKey := strings.ToLower(strings.TrimSpace(norm))
-		if ids := r.byNamespace[langSuffixKey{family: fam, suffix: nsKey}]; len(ids) > 0 {
+		if ids := filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: nsKey}]); len(ids) > 0 {
 			return ids, model.ConfManifest
+		}
+		// C# `using static Game.Core.HealthConfig` or `using HC = Game.Core.HealthConfig`:
+		// strip trailing type segment to match parent namespace `Game.Core`!
+		if fam == "c_sharp" {
+			if dot := strings.LastIndexByte(nsKey, '.'); dot > 0 {
+				parentNS := nsKey[:dot]
+				if ids := filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: parentNS}]); len(ids) > 0 {
+					return ids, model.ConfManifest
+				}
+			}
 		}
 	}
 
@@ -271,7 +281,7 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		pkgParts := parts[:len(parts)-1]
 		for start := 0; start < len(pkgParts); start++ {
 			dirSuf := strings.Join(pkgParts[start:], "/")
-			if ids := r.byPkgSym[langPkgSymKey{family: fam, dirSuf: dirSuf, sym: symLow}]; len(ids) > 0 && len(ids) <= 4 {
+			if ids := filterReachable(r.byPkgSym[langPkgSymKey{family: fam, dirSuf: dirSuf, sym: symLow}]); len(ids) > 0 && len(ids) <= 4 {
 				return ids, model.ConfAST
 			}
 		}
@@ -283,16 +293,16 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		if len(parts)-start < 2 && !hasFileExtension(sub) {
 			continue
 		}
-		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 4 {
+		if ids := filterReachable(r.bySuffix[langSuffixKey{family: fam, suffix: sub}]); len(ids) > 0 && len(ids) <= 4 {
 			return ids, model.ConfAST
 		}
-		if ids := r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 64 {
+		if ids := filterReachable(r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]); len(ids) > 0 && len(ids) <= 64 {
 			return ids, model.ConfAST
 		}
 	}
 	if len(parts) >= 3 {
 		parent := strings.Join(parts[:len(parts)-1], "/")
-		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: parent}]; len(ids) > 0 && len(ids) <= 4 {
+		if ids := filterReachable(r.bySuffix[langSuffixKey{family: fam, suffix: parent}]); len(ids) > 0 && len(ids) <= 4 {
 			return ids, model.ConfAST
 		}
 	}

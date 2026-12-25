@@ -93,9 +93,14 @@ func TestWave11AstGrepDiffScopingAndPolyglotTestCommands(t *testing.T) {
 		"tests/PaymentTest.php",
 	})
 	joined := strings.Join(cmds, "\n")
-	for _, want := range []string{"mvn test -Dtest=OrderTest", "dotnet test --filter", "rspec spec/auth_spec.rb", "phpunit tests/PaymentTest.php"} {
+	for _, want := range []string{"mvn test -Dtest=OrderTest", "dotnet test --filter"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expected polyglot test command %q in:\n%s", want, joined)
+		}
+	}
+	for _, cut := range []string{"rspec", "phpunit"} {
+		if strings.Contains(joined, cut) {
+			t.Errorf("Tier-3 runner %q should not be emitted after Wave 4 slim cuts:\n%s", cut, joined)
 		}
 	}
 }

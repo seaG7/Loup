@@ -32,21 +32,7 @@ func TestStageB_PolyglotImportsTestRunnersAndMixedStackArchetype(t *testing.T) {
 		t.Fatalf("C# parse failed: %v", err)
 	}
 
-	// 4. Polyglot test command inference: Flutter, Elixir, Zig, Ruby Minitest vs RSpec, Android Gradle
-	flDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(flDir, "pubspec.yaml"), []byte("name: app\ndependencies:\n  flutter:\n    sdk: flutter\n"), 0o644)
-	flCmds := InferTestCommandSpecs(flDir, []string{"test/widget_test.dart"})
-	if len(flCmds) != 1 || flCmds[0].Bin != "flutter" {
-		t.Fatalf("expected flutter test command, got %+v", flCmds)
-	}
-
-	exDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(exDir, "mix.exs"), []byte("defmodule App.MixProject do end\n"), 0o644)
-	exCmds := InferTestCommandSpecs(exDir, []string{"test/order_test.exs"})
-	if len(exCmds) != 1 || exCmds[0].Bin != "mix" {
-		t.Fatalf("expected mix test command, got %+v", exCmds)
-	}
-
+	// 4. Polyglot test command inference: Tier-1/2 runners (Android Gradle); Tier-3 runners cut in Wave 4
 	andDir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(andDir, "app"), 0o755)
 	_ = os.WriteFile(filepath.Join(andDir, "build.gradle.kts"), []byte("plugins {}\n"), 0o644)

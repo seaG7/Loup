@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -40,6 +41,7 @@ type Graph struct {
 	symFileIn         map[uint32][]uint32
 	symTestFileIn     map[uint32][]uint32 // test-file symbol callers (for FindPairedTests, isolated from prod centrality!)
 	isNamespaceFanout map[uint32]bool     // true when file received multi-file namespace directory EdgeImports
+	barrelFiles       map[uint32]bool     // true when file re-exports symbols from other files (suppresses barrel explosion in SymbolBlastRadius!)
 
 	resolver       *depResolver
 	domRes         *domainResolver
@@ -177,6 +179,7 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 	}
 
 	resolver := newDepResolver(repoRoot, sorted, g.byFile)
+	resolver.domRes = domRes
 	g.resolver = resolver
 	g.isNamespaceFanout = make(map[uint32]bool)
 	for _, f := range sorted {
@@ -618,10 +621,21 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 		pr, next = next, pr
 	}
 
+	isGenIdx := make([]bool, n)
+	for i, nid := range prodIDs {
+		isGenIdx[i] = config.ClassifyFileRole(g.Nodes[nid].File) == config.RoleGenerated
+	}
 	maxPR := 1e-12
-	for _, v := range pr {
-		if v > maxPR {
-			maxPR = v
+	maxFanIn = 1
+	for i := range n {
+		if isGenIdx[i] {
+			continue
+		}
+		if pr[i] > maxPR {
+			maxPR = pr[i]
+		}
+		if fanIn[i] > maxFanIn {
+			maxFanIn = fanIn[i]
 		}
 	}
 	// Blend symbol-level caller fan-in and exported symbol density so Go/Java/C# files in the same package
@@ -633,7 +647,7 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 	for _, node := range g.Nodes {
 		if node.Kind == model.NodeExportedSymbol {
 			if fid, ok := g.byFile[node.File]; ok {
-				if idx, ok2 := idxByNode[fid]; ok2 {
+				if idx, ok2 := idxByNode[fid]; ok2 && !isGenIdx[idx] {
 					expCnt[idx]++
 					if expCnt[idx] > maxExp {
 						maxExp = expCnt[idx]
@@ -643,6 +657,9 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 		}
 	}
 	for i, nid := range prodIDs {
+		if isGenIdx[i] {
+			continue
+		}
 		if callers := g.symFileIn[nid]; len(callers) > 0 {
 			symIn[i] = len(callers)
 			if symIn[i] > maxSymIn {
@@ -651,11 +668,16 @@ func (g *Graph) computeFileCentrality() map[string]float64 {
 		}
 	}
 	for i, nid := range prodIDs {
+		fp := g.Nodes[nid].File
+		if isGenIdx[i] {
+			scores[fp] = 0.0
+			continue
+		}
 		normPR := pr[i] / maxPR
 		normIn := float64(fanIn[i]) / float64(maxFanIn)
 		normSym := float64(symIn[i]) / float64(maxSymIn)
 		normExp := float64(expCnt[i]) / float64(maxExp)
-		scores[g.Nodes[nid].File] = 0.50*normPR + 0.25*normIn + 0.22*normSym + 0.03*normExp
+		scores[fp] = 0.50*normPR + 0.25*normIn + 0.22*normSym + 0.03*normExp
 	}
 	return scores
 }

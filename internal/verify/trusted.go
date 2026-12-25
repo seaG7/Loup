@@ -130,9 +130,9 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 		}
 	}
 	if len(tomlBlobs) == 0 && len(scmBlobs) == 0 {
-		return astcore.NewParser()
+		return astcore.NewParserFromBlobsForRepo(repo.TopLevel, nil, nil)
 	}
-	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobsForRepo(repo.TopLevel, tomlBlobs, scmBlobs)
 }
 
 // loadTrustedParser loads `.loup/languages/*.{toml,scm}` strictly from BaseRef so an AI commit
@@ -143,7 +143,7 @@ func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, 
 	}
 	treeFiles, err := repo.ListTreeFiles(ctx, baseRef, astcore.CustomLangsDir)
 	if err != nil || len(treeFiles) == 0 {
-		return astcore.NewParser()
+		return astcore.NewParserFromBlobsForRepo(repo.TopLevel, nil, nil)
 	}
 	var specs []string
 	for _, rel := range treeFiles {

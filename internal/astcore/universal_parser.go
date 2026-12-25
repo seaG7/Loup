@@ -106,11 +106,15 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 			spanText = string(src[tag.Range.StartByte:tag.Range.EndByte])
 		}
 		kind := strings.TrimPrefix(tag.Kind, "definition.")
+		sig := firstLineTrimmed(spanText)
+		if strings.EqualFold(entry.Name, "c_sharp") {
+			sig = csharpDeclHeader(spanText)
+		}
 		sym := SymbolDecl{
 			Name:      tag.Name,
 			Kind:      kind,
 			Exported:  inferUniversalExported(entry.Name, tag.Name, spanText),
-			Signature: firstLineTrimmed(spanText),
+			Signature: sig,
 			StartLine: startLine,
 			EndLine:   endLine,
 			LineCount: max(1, endLine-startLine+1),
@@ -138,6 +142,10 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	//    - Universal Production Security Signals (TLS/cert bypass)
 	seenTests := make(map[string]bool)
 	isCSharp := strings.EqualFold(entry.Name, "c_sharp")
+	var csVarTypes map[scopedVarKey]string
+	if isCSharp {
+		csVarTypes = collectCSharpLocalVarTypes(root, tsLang, src, facts.Symbols)
+	}
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		if node.IsError() || node.IsMissing() {
 			facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
@@ -150,14 +158,19 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		line := int(node.StartPoint().Row) + 1
 		endLine := int(node.EndPoint().Row) + 1
 
-		// 3a. Universal Imports (Java, C#, C/C++, PHP, Ruby, Kotlin, Swift, Dart, Elixir, Scala, Zig, Lua, Proto, etc.)
 		if isCSharp && (kind == "namespace_declaration" || kind == "file_scoped_namespace_declaration") {
 			if ns := extractCSharpNamespace(node, tsLang, src); ns != "" && facts.Package == "" {
 				facts.Package = ns
 			}
 		}
 		if isCSharp {
-			collectCSharpRefs(node, kind, line, tsLang, src, &tagRefs)
+			collectCSharpRefs(node, kind, line, tsLang, src, &tagRefs, facts)
+		}
+		if isCSharp && kind == "using_directive" {
+			if spec, ok := extractCSharpUsingSpec(node, line, src); ok {
+				facts.Imports = append(facts.Imports, spec)
+			}
+			return gts.WalkSkipChildren
 		}
 		if isUniversalImportNode(kind) {
 			for _, target := range extractUniversalImportTargets(kind, node, tsLang, src) {
@@ -181,6 +194,14 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, Bindings: universalImportBindings(target)})
 			}
 			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
+				if isCSharp && ref.Qualifier != "" {
+					enc := findEnclosingSymIdx(facts.Symbols, line)
+					if ty, ok := csVarTypes[scopedVarKey{enc: enc, name: ref.Qualifier}]; ok {
+						ref.Qualifier = ty
+					} else if ty, ok := csVarTypes[scopedVarKey{enc: -1, name: ref.Qualifier}]; ok {
+						ref.Qualifier = ty
+					}
+				}
 				tagRefs = append(tagRefs, ref)
 				if isCSharp && isCSharpCustomTypeIdent(ref.Qualifier) {
 					tagRefs = append(tagRefs, SymbolRef{Name: ref.Qualifier, Kind: "type", Line: line, EnclosingSymIdx: -1})

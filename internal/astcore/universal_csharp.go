@@ -17,8 +17,11 @@ const csharpExactTagsQuery = `
 (record_declaration name: (identifier) @name) @definition.class
 (interface_declaration name: (identifier) @name) @definition.interface
 (enum_declaration name: (identifier) @name) @definition.enum
+(delegate_declaration name: (identifier) @name) @definition.type
 (method_declaration name: (identifier) @name) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.method
+(property_declaration name: (identifier) @name) @definition.var
+(event_declaration name: (identifier) @name) @definition.var
 (invocation_expression function: (identifier) @name) @reference.call
 (invocation_expression function: (member_access_expression name: (identifier) @name)) @reference.call
 (object_creation_expression type: (identifier) @name) @reference.class
@@ -72,10 +75,9 @@ func extractCSharpNamespace(node *gts.Node, lang *gts.Language, src []byte) stri
 	return ""
 }
 
-// collectCSharpRefs extracts high-signal C# type, generic-argument, object-creation, and base-list
-// references during the single universal AST walk so namespace-imported C# files resolve to exact
-// symbol callers instead of 64-file directory fan-out.
-func collectCSharpRefs(node *gts.Node, kind string, line int, lang *gts.Language, src []byte, out *[]SymbolRef) {
+// collectCSharpRefs extracts high-signal C# type, attribute, typeof, is/as pattern, static member/enum,
+// generic-argument, object-creation, and base-list references during the single universal AST walk.
+func collectCSharpRefs(node *gts.Node, kind string, line int, lang *gts.Language, src []byte, out *[]SymbolRef, facts *FileFacts) {
 	switch kind {
 	case "base_list":
 		for i := range node.NamedChildCount() {
@@ -88,11 +90,245 @@ func collectCSharpRefs(node *gts.Node, kind string, line int, lang *gts.Language
 		}
 	case "generic_name":
 		emitCSharpTypeNodeRefs(node, "type", line, lang, src, out)
-	case "parameter", "field_declaration", "variable_declaration", "property_declaration":
+	case "attribute":
+		if nm := node.ChildByFieldName("name", lang); nm != nil {
+			raw := strings.TrimSpace(nm.Text(src))
+			if idx := strings.LastIndexByte(raw, '.'); idx >= 0 {
+				raw = raw[idx+1:]
+			}
+			if isCSharpCustomTypeIdent(raw) {
+				*out = append(*out, SymbolRef{Name: raw, Kind: "type", Line: line, EnclosingSymIdx: -1})
+				if !strings.HasSuffix(raw, "Attribute") {
+					*out = append(*out, SymbolRef{Name: raw + "Attribute", Kind: "type", Line: line, EnclosingSymIdx: -1})
+				}
+			}
+		}
+	case "typeof_expression":
+		if t := node.ChildByFieldName("type", lang); t != nil {
+			emitCSharpTypeNodeRefs(t, "type", line, lang, src, out)
+		} else {
+			for i := range node.NamedChildCount() {
+				emitCSharpTypeNodeRefs(node.NamedChild(i), "type", line, lang, src, out)
+			}
+		}
+	case "is_expression", "as_expression":
+		if t := node.ChildByFieldName("right", lang); t != nil {
+			emitCSharpTypeNodeRefs(t, "type", line, lang, src, out)
+		} else if t := node.ChildByFieldName("type", lang); t != nil {
+			emitCSharpTypeNodeRefs(t, "type", line, lang, src, out)
+		}
+	case "declaration_pattern", "type_pattern":
+		if t := node.ChildByFieldName("type", lang); t != nil {
+			emitCSharpTypeNodeRefs(t, "type", line, lang, src, out)
+		} else if node.NamedChildCount() > 0 {
+			emitCSharpTypeNodeRefs(node.NamedChild(0), "type", line, lang, src, out)
+		}
+	case "member_access_expression":
+		// Capture static member/enum accesses (`DamageKind.Fire`, `HealthConfig.MaxHP`) when NOT already a call target!
+		if p := node.Parent(); p == nil || p.Type(lang) != "invocation_expression" {
+			obj := node.ChildByFieldName("expression", lang)
+			mem := node.ChildByFieldName("name", lang)
+			if obj != nil && mem != nil && obj.Type(lang) == "identifier" {
+				q := strings.TrimSpace(obj.Text(src))
+				m := strings.TrimSpace(mem.Text(src))
+				if isCSharpCustomTypeIdent(q) && len(m) >= 2 {
+					*out = append(*out, SymbolRef{Name: q, Kind: "type", Line: line, EnclosingSymIdx: -1})
+					*out = append(*out, SymbolRef{Name: m, Qualifier: q, Kind: "value", Line: line, EnclosingSymIdx: -1})
+				}
+			}
+		}
+	case "field_declaration":
+		if t := node.ChildByFieldName("type", lang); t != nil {
+			emitCSharpTypeNodeRefs(t, "type", line, lang, src, out)
+		}
+		if facts != nil && hasCSharpModifier(node, lang, src, "const") {
+			emitDirectCSharpFieldSymbols(node, "const", line, lang, src, facts)
+		}
+	case "event_field_declaration":
+		if facts != nil {
+			emitDirectCSharpFieldSymbols(node, "var", line, lang, src, facts)
+		}
+	case "parameter", "variable_declaration", "property_declaration":
 		if t := node.ChildByFieldName("type", lang); t != nil {
 			emitCSharpTypeNodeRefs(t, "type", line, lang, src, out)
 		}
 	}
+}
+
+// extractCSharpUsingSpec preserves `global using`, `using static`, and `using Alias = Target`.
+func extractCSharpUsingSpec(node *gts.Node, line int, src []byte) (ImportSpec, bool) {
+	txt := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(node.Text(src)), ";"))
+	if txt == "" {
+		return ImportSpec{}, false
+	}
+	isGlobal := false
+	if after, ok := strings.CutPrefix(txt, "global "); ok {
+		isGlobal = true
+		txt = strings.TrimSpace(after)
+	}
+	after, ok := strings.CutPrefix(txt, "using ")
+	if !ok {
+		return ImportSpec{}, false
+	}
+	txt = strings.TrimSpace(after)
+	isStatic := false
+	if afterStatic, ok := strings.CutPrefix(txt, "static "); ok {
+		isStatic = true
+		txt = strings.TrimSpace(afterStatic)
+	}
+	alias := ""
+	var binds []ImportBinding
+	if lhs, rhs, hasEq := strings.Cut(txt, "="); hasEq {
+		alias = strings.TrimSpace(lhs)
+		txt = strings.TrimSpace(rhs)
+		leaf := txt
+		if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+			leaf = leaf[dot+1:]
+		}
+		if alias != "" {
+			binds = append(binds, ImportBinding{LocalName: alias, ImportedName: leaf})
+		}
+	} else if isStatic {
+		alias = "static"
+		leaf := txt
+		if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+			leaf = leaf[dot+1:]
+		}
+		if leaf != "" {
+			binds = append(binds, ImportBinding{LocalName: leaf, ImportedName: leaf, IsNamespace: true})
+		}
+	} else if isGlobal {
+		alias = "global"
+	}
+	if txt == "" {
+		return ImportSpec{}, false
+	}
+	return ImportSpec{Target: txt, Alias: alias, Line: line, Bindings: binds}, true
+}
+
+// hasCSharpModifier checks direct `modifier` children (never string literals or initializer lambdas).
+func hasCSharpModifier(node *gts.Node, lang *gts.Language, src []byte, want string) bool {
+	for i := range node.NamedChildCount() {
+		ch := node.NamedChild(i)
+		if ch != nil && ch.Type(lang) == "modifier" && strings.TrimSpace(ch.Text(src)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// emitDirectCSharpFieldSymbols indexes only direct variable_declarator children (never nested lambdas).
+func emitDirectCSharpFieldSymbols(node *gts.Node, kind string, line int, lang *gts.Language, src []byte, facts *FileFacts) {
+	txt := strings.TrimSpace(node.Text(src))
+	endLine := int(node.EndPoint().Row) + 1
+	for i := range node.NamedChildCount() {
+		vd := node.NamedChild(i)
+		if vd == nil || vd.Type(lang) != "variable_declaration" {
+			continue
+		}
+		for j := range vd.NamedChildCount() {
+			decl := vd.NamedChild(j)
+			if decl == nil || decl.Type(lang) != "variable_declarator" {
+				continue
+			}
+			nm := decl.ChildByFieldName("name", lang)
+			if nm == nil && decl.NamedChildCount() > 0 && decl.NamedChild(0).Type(lang) == "identifier" {
+				nm = decl.NamedChild(0)
+			}
+			if nm != nil {
+				if name := strings.TrimSpace(nm.Text(src)); name != "" {
+					facts.Symbols = append(facts.Symbols, SymbolDecl{
+						Name:      name,
+						Kind:      kind,
+						Exported:  inferUniversalExported("c_sharp", name, txt),
+						Signature: firstLineTrimmed(txt),
+						StartLine: line,
+						EndLine:   endLine,
+						LineCount: max(1, endLine-line+1),
+					})
+				}
+			}
+		}
+	}
+}
+
+// collectCSharpLocalVarTypes builds a method-scoped bounded map of `var p = new PlayerController()`,
+// `target is PlayerController pc`, and typed params/locals without cross-method shadowing (<= 50 LOC).
+func collectCSharpLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms []SymbolDecl) map[scopedVarKey]string {
+	out := make(map[scopedVarKey]string)
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if len(out) >= 64 {
+			return gts.WalkStop
+		}
+		enc := findEnclosingSymIdx(syms, int(n.StartPoint().Row)+1)
+		switch n.Type(lang) {
+		case "declaration_pattern", "parameter":
+			ty, nm := n.ChildByFieldName("type", lang), n.ChildByFieldName("name", lang)
+			if ty == nil && n.Type(lang) == "declaration_pattern" && n.NamedChildCount() >= 2 {
+				ty, nm = n.NamedChild(0), n.NamedChild(1)
+			}
+			if ty != nil && nm != nil {
+				if tName := lastIdentSegment(strings.TrimSpace(ty.Text(src))); isCSharpCustomTypeIdent(tName) {
+					if vName := strings.TrimSpace(nm.Text(src)); vName != "" && vName != "_" {
+						out[scopedVarKey{enc: enc, name: vName}] = tName
+					}
+				}
+			}
+		case "variable_declarator":
+			nm := n.ChildByFieldName("name", lang)
+			if nm == nil && n.NamedChildCount() > 0 && n.NamedChild(0).Type(lang) == "identifier" {
+				nm = n.NamedChild(0)
+			}
+			if nm == nil {
+				return gts.WalkContinue
+			}
+			vName := strings.TrimSpace(nm.Text(src))
+			var tName string
+			// Check ONLY direct initializer expression (never call arguments like `GetCount(new Filter())`!)
+			for i := range n.NamedChildCount() {
+				ch := n.NamedChild(i)
+				if ch == nm {
+					continue
+				}
+				if ch.Type(lang) == "equals_value_clause" && ch.NamedChildCount() > 0 {
+					ch = ch.NamedChild(0)
+				}
+				if ch.Type(lang) == "object_creation_expression" {
+					if ty := ch.ChildByFieldName("type", lang); ty != nil {
+						tName = lastIdentSegment(strings.TrimSpace(ty.Text(src)))
+					}
+				}
+				break
+			}
+			if tName == "" {
+				if p := n.Parent(); p != nil && p.Type(lang) == "variable_declaration" {
+					if ty := p.ChildByFieldName("type", lang); ty != nil {
+						tName = lastIdentSegment(strings.TrimSpace(ty.Text(src)))
+					}
+				}
+			}
+			if isCSharpCustomTypeIdent(tName) && vName != "" && vName != "_" {
+				out[scopedVarKey{enc: enc, name: vName}] = tName
+			}
+		}
+		return gts.WalkContinue
+	})
+	return out
+}
+
+// csharpDeclHeader returns the declaration line (skipping leading `[Attr]` lines) so `partial class` is preserved.
+func csharpDeclHeader(spanText string) string {
+	for line := range strings.SplitSeq(spanText, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "[") || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+			continue
+		}
+		if len(t) > 120 {
+			return t[:120]
+		}
+		return t
+	}
+	return firstLineTrimmed(spanText)
 }
 
 func emitCSharpTypeNodeRefs(node *gts.Node, refKind string, line int, lang *gts.Language, src []byte, out *[]SymbolRef) {

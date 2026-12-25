@@ -12,15 +12,20 @@ import (
 )
 
 type asmdefEntry struct {
-	dir           string // POSIX repo-relative directory containing the .asmdef file
-	name          string // Assembly name (e.g. "SampleGame.Core", "SampleGame.Match", "SampleGame.World")
-	rootNamespace string
-	references    []string
+	dir            string // POSIX repo-relative directory containing the .asmdef or .asmref file
+	name           string // Resolved assembly name (e.g. "SampleGame.Core", "SampleGame.Match", "SampleGame.World")
+	guid           string // Lowercase Unity .asmdef.meta GUID (empty for .asmref)
+	rootNamespace  string
+	references     []string // Resolved assembly names (GUID:<hex> mapped to target assembly name!)
+	autoReferenced bool
+	isAsmRef       bool
 }
 
 type domainResolver struct {
-	topo    config.WorkspaceTopology
-	asmdefs []asmdefEntry // sorted longest dir first (nearest enclosing .asmdef wins)
+	topo          config.WorkspaceTopology
+	asmdefs       []asmdefEntry              // sorted longest dir first (nearest enclosing .asmdef/.asmref wins)
+	asmRefsBy     map[string]map[string]bool // assemblyName -> set of directly referenced assembly names
+	asmAutoRefOff map[string]bool            // assemblyName -> true when autoReferenced == false
 }
 
 func newDomainResolver(repoRoot string) *domainResolver {
@@ -34,23 +39,113 @@ func newDomainResolver(repoRoot string) *domainResolver {
 			asmdefs = append(asmdefs, discoverUnityAsmdefs(repoRoot, u.Root)...)
 		}
 	}
+	// Resolve GUID:<hex> references across all discovered .asmdef and .asmref entries!
+	guidToName := make(map[string]string, len(asmdefs))
+	for _, a := range asmdefs {
+		if !a.isAsmRef && a.guid != "" && a.name != "" {
+			guidToName[a.guid] = a.name
+		}
+	}
+	resolveRefName := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if after, ok := strings.CutPrefix(s, "GUID:"); ok {
+			if resolved, found := guidToName[strings.ToLower(strings.TrimSpace(after))]; found {
+				return resolved
+			}
+			return s
+		}
+		if after, ok := strings.CutPrefix(s, "guid:"); ok {
+			if resolved, found := guidToName[strings.ToLower(strings.TrimSpace(after))]; found {
+				return resolved
+			}
+			return s
+		}
+		return s
+	}
+	asmRefsBy := make(map[string]map[string]bool, len(asmdefs))
+	asmAutoRefOff := make(map[string]bool)
+	for i := range asmdefs {
+		if asmdefs[i].isAsmRef {
+			asmdefs[i].name = resolveRefName(asmdefs[i].name)
+			continue
+		}
+		if !asmdefs[i].autoReferenced {
+			asmAutoRefOff[asmdefs[i].name] = true
+		}
+		resolved := make([]string, 0, len(asmdefs[i].references))
+		refSet := asmRefsBy[asmdefs[i].name]
+		if refSet == nil {
+			refSet = make(map[string]bool, len(asmdefs[i].references))
+			asmRefsBy[asmdefs[i].name] = refSet
+		}
+		for _, r := range asmdefs[i].references {
+			rn := resolveRefName(r)
+			if rn != "" {
+				resolved = append(resolved, rn)
+				refSet[rn] = true
+			}
+		}
+		asmdefs[i].references = resolved
+	}
 	slices.SortFunc(asmdefs, func(a, b asmdefEntry) int {
 		if c := cmp.Compare(len(b.dir), len(a.dir)); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.dir, b.dir)
 	})
-	return &domainResolver{topo: topo, asmdefs: asmdefs}
+	return &domainResolver{topo: topo, asmdefs: asmdefs, asmRefsBy: asmRefsBy, asmAutoRefOff: asmAutoRefOff}
+}
+
+// assemblyForFile returns the enclosing Unity assembly name for relPath ("" if none / default Assembly-CSharp).
+func (dr *domainResolver) assemblyForFile(relPath string) string {
+	if dr == nil || len(dr.asmdefs) == 0 {
+		return ""
+	}
+	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
+	for _, a := range dr.asmdefs {
+		if norm == a.dir || strings.HasPrefix(norm, a.dir+"/") {
+			if strings.HasPrefix(strings.ToUpper(a.name), "GUID:") {
+				return ""
+			}
+			return a.name
+		}
+	}
+	return ""
+}
+
+// asmReachable enforces Unity .asmdef one-way compiler reachability between C# files:
+//   - same assembly (or both default Assembly-CSharp) -> true
+//   - default Assembly-CSharp (fromAsm == "") -> true unless target sets `autoReferenced: false`
+//   - explicit .asmdef -> Assembly-CSharp (toAsm == "") -> false (impossible in Unity C#!)
+//   - explicit .asmdef -> explicit .asmdef -> true iff directly listed in `references`!
+func (dr *domainResolver) asmReachable(fromFile, toFile string) bool {
+	if dr == nil || len(dr.asmdefs) == 0 {
+		return true
+	}
+	fromAsm := dr.assemblyForFile(fromFile)
+	toAsm := dr.assemblyForFile(toFile)
+	if fromAsm == toAsm {
+		return true
+	}
+	if fromAsm == "" {
+		return !dr.asmAutoRefOff[toAsm]
+	}
+	if toAsm == "" {
+		return false
+	}
+	return dr.asmRefsBy[fromAsm][toAsm]
 }
 
 // resolve returns (domain, isExplicitManifestDomain) for a POSIX repo-relative file path.
 func (dr *domainResolver) resolve(relPath string) (string, bool) {
 	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
 	if dr != nil {
-		// 1. Nearest enclosing Unity .asmdef wins (exact Unity compiler assembly boundary!)
+		// 1. Nearest enclosing Unity .asmdef/.asmref wins (exact Unity compiler assembly boundary!)
 		for _, a := range dr.asmdefs {
 			if norm == a.dir || strings.HasPrefix(norm, a.dir+"/") {
-				return a.name, true
+				if !strings.HasPrefix(strings.ToUpper(a.name), "GUID:") {
+					return a.name, true
+				}
 			}
 		}
 		// 2. Strip nested PrimaryRoot prefix ONLY when a single nested project governs the repo
@@ -61,27 +156,65 @@ func (dr *domainResolver) resolve(relPath string) (string, bool) {
 				return InferDomain(after), false
 			}
 		}
+		// 3. Mixed multi-unit monorepos (e.g. `server/match/match.go` + `tools/sim/Engine.cs` + `client/` Unity):
+		//    derive per-unit domains while keeping standard `apps/*`/`packages/*`/`services/*` layouts unchanged!
+		if len(dr.topo.Units) >= 2 {
+			if u, ok := dr.topo.UnitForPath(norm); ok && u.Root != "" {
+				firstSeg := u.Root
+				if idx := strings.IndexByte(firstSeg, '/'); idx > 0 {
+					firstSeg = firstSeg[:idx]
+				}
+				switch firstSeg {
+				case "apps", "packages", "services", "libs", "crates":
+					// Preserve canonical `apps/<app>`, `packages/<pkg>`, `services/<svc>` domain names!
+				default:
+					if after, cut := strings.CutPrefix(norm, u.Root+"/"); cut && after != "" {
+						sub := InferDomain(after)
+						if sub == "" || sub == "root" {
+							return u.Root, false
+						}
+						return u.Root + "/" + sub, false
+					}
+					return u.Root, false
+				}
+			}
+		}
 	}
 	return InferDomain(norm), false
 }
 
-// discoverUnityAsmdefs finds Unity `.asmdef` manifests under `<unityRoot>/Assets`
-// (symlink-safe, depth <= 8, maxDirs = 512, skipping Plugins/TextMesh Pro/cache dirs).
+// discoverUnityAsmdefs finds Unity `.asmdef` (plus sibling `.asmdef.meta` GUIDs) and `.asmref` manifests
+// under `<unityRoot>/Assets` and local `<unityRoot>/Packages/com.*` (symlink-safe, depth <= 8, maxDirs = 512).
 func discoverUnityAsmdefs(repoRoot, unityRoot string) []asmdefEntry {
+	var scanRoots []string
 	assetsRel := "Assets"
+	pkgsRel := "Packages"
 	if unityRoot != "" {
 		assetsRel = unityRoot + "/Assets"
+		pkgsRel = unityRoot + "/Packages"
 	}
-	assetsAbs := filepath.Join(repoRoot, filepath.FromSlash(assetsRel))
-	if fi, err := os.Lstat(assetsAbs); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return nil
+	scanRoots = append(scanRoots, assetsRel)
+	// Also discover local studio packages under `<unityRoot>/Packages/*` that contain `.asmdef`!
+	pkgsAbs := filepath.Join(repoRoot, filepath.FromSlash(pkgsRel))
+	if entries, err := os.ReadDir(pkgsAbs); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && e.Type()&os.ModeSymlink == 0 && !strings.HasPrefix(e.Name(), ".") {
+				scanRoots = append(scanRoots, pkgsRel+"/"+e.Name())
+			}
+		}
 	}
 
 	type qItem struct {
 		rel   string
 		depth int
 	}
-	q := []qItem{{rel: assetsRel, depth: 0}}
+	var q []qItem
+	for _, sr := range scanRoots {
+		abs := filepath.Join(repoRoot, filepath.FromSlash(sr))
+		if fi, err := os.Lstat(abs); err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+			q = append(q, qItem{rel: sr, depth: 0})
+		}
+	}
 	visited := 0
 	const maxDirs = 512
 	const maxDepth = 8
@@ -103,19 +236,42 @@ func discoverUnityAsmdefs(repoRoot, unityRoot string) []asmdefEntry {
 			}
 			name := e.Name()
 			if !e.IsDir() {
-				if strings.HasSuffix(strings.ToLower(name), ".asmdef") {
-					if raw, rErr := os.ReadFile(filepath.Join(absDir, name)); rErr == nil && len(raw) > 0 && len(raw) <= 128*1024 {
+				lowName := strings.ToLower(name)
+				if strings.HasSuffix(lowName, ".asmdef") {
+					full := filepath.Join(absDir, name)
+					if raw, rErr := os.ReadFile(full); rErr == nil && len(raw) > 0 && len(raw) <= 128*1024 {
 						var parsed struct {
-							Name          string   `json:"name"`
-							RootNamespace string   `json:"rootNamespace"`
-							References    []string `json:"references"`
+							Name           string   `json:"name"`
+							RootNamespace  string   `json:"rootNamespace"`
+							References     []string `json:"references"`
+							AutoReferenced *bool    `json:"autoReferenced"`
 						}
 						if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Name) != "" {
+							autoRef := true
+							if parsed.AutoReferenced != nil {
+								autoRef = *parsed.AutoReferenced
+							}
 							out = append(out, asmdefEntry{
-								dir:           cur.rel,
-								name:          strings.TrimSpace(parsed.Name),
-								rootNamespace: strings.TrimSpace(parsed.RootNamespace),
-								references:    parsed.References,
+								dir:            cur.rel,
+								name:           strings.TrimSpace(parsed.Name),
+								guid:           readUnityMetaGUID(full + ".meta"),
+								rootNamespace:  strings.TrimSpace(parsed.RootNamespace),
+								references:     parsed.References,
+								autoReferenced: autoRef,
+							})
+						}
+					}
+				} else if strings.HasSuffix(lowName, ".asmref") {
+					full := filepath.Join(absDir, name)
+					if raw, rErr := os.ReadFile(full); rErr == nil && len(raw) > 0 && len(raw) <= 64*1024 {
+						var parsed struct {
+							Reference string `json:"reference"`
+						}
+						if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Reference) != "" {
+							out = append(out, asmdefEntry{
+								dir:      cur.rel,
+								name:     strings.TrimSpace(parsed.Reference),
+								isAsmRef: true,
 							})
 						}
 					}
@@ -126,11 +282,25 @@ func discoverUnityAsmdefs(repoRoot, unityRoot string) []asmdefEntry {
 				continue
 			}
 			low := strings.ToLower(name)
-			if config.IsEngineCacheDirName(name) || low == "plugins" || low == "textmesh pro" || low == "streamingassets" || low == "resources" {
+			if config.IsEngineCacheDirName(name) || low == "plugins" || low == "textmesh pro" || low == "streamingassets" || low == "resources" || low == "thirdparty" {
 				continue
 			}
 			q = append(q, qItem{rel: cur.rel + "/" + name, depth: cur.depth + 1})
 		}
 	}
 	return out
+}
+
+func readUnityMetaGUID(metaPath string) string {
+	raw, err := os.ReadFile(metaPath)
+	if err != nil || len(raw) == 0 || len(raw) > 16*1024 {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if after, ok := strings.CutPrefix(t, "guid:"); ok {
+			return strings.ToLower(strings.TrimSpace(after))
+		}
+	}
+	return ""
 }

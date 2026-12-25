@@ -126,6 +126,32 @@ func extractGoGenDecl(fset *token.FileSet, src []byte, d *ast.GenDecl, isTest, i
 				EndLine:   endLine,
 				LineCount: endLine - startLine + 1,
 			})
+			// Index named interface methods (`OrderStore.SaveOrder`) for exact interface & structural-impl call graphs!
+			if iface, ok := s.Type.(*ast.InterfaceType); ok && iface.Methods != nil {
+				ifaceExported := ast.IsExported(s.Name.Name)
+				for _, m := range iface.Methods.List {
+					ft, isFunc := m.Type.(*ast.FuncType)
+					if !isFunc {
+						continue
+					}
+					pCnt := countGoFieldList(ft.Params)
+					for _, mn := range m.Names {
+						mStart := fset.Position(mn.Pos()).Line
+						mEnd := fset.Position(m.End()).Line
+						facts.Symbols = append(facts.Symbols, SymbolDecl{
+							Name:       s.Name.Name + "." + mn.Name,
+							Kind:       "method",
+							ParentSym:  s.Name.Name,
+							Exported:   ifaceExported && ast.IsExported(mn.Name),
+							Signature:  compactGoExpr(src, fset, m.Type),
+							ParamCount: pCnt,
+							StartLine:  mStart,
+							EndLine:    mEnd,
+							LineCount:  max(1, mEnd-mStart+1),
+						})
+					}
+				}
+			}
 		case *ast.ValueSpec:
 			kind := "var"
 			if d.Tok == token.CONST {

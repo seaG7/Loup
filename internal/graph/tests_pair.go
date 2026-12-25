@@ -71,12 +71,9 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		// use exact SymbolTestDependents + SymbolBlastRadius so importing a shared namespace does not drag
 		// unrelated consumer tests into `loup test` / `loup review`!
 		if g != nil {
-			var deps []string
-			if isNamespaceDirImportFile(tp) {
-				deps = append(deps, g.SymbolTestDependents(tp)...)
-				deps = append(deps, g.SymbolBlastRadius([]string{tp}, 1)...)
-			} else {
-				deps = g.DirectDependents(tp)
+			deps := g.SymbolTestDependents(tp)
+			if !isNamespaceDirImportFile(tp) {
+				deps = append(deps, g.DirectDependents(tp)...)
 			}
 			for _, dep := range deps {
 				if astcore.IsTestFile(dep) && isRunnableTestCodeFile(dep) {
@@ -86,19 +83,22 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		}
 	}
 
-	// 2. Symbol-overlap ranking (highest signal!), stem match, and same-directory fallback!
+	// 2. Symbol-overlap ranking (highest signal!), stem match, and bounded same-directory fallback!
+	// For large packages (>5 test files, e.g. Go internal/verify or internal/billing), suppress blanket `+1`
+	// sameDir fallback whenever at least one test in that directory matched by stem, symbol overlap, or graph!
+	dirTestCount := make(map[string]int, len(allTestFiles))
+	for tf := range allTestFiles {
+		dirTestCount[path.Dir(tf)]++
+	}
+	dirHasStrongMatch := make(map[string]bool)
 	for tf := range allTestFiles {
 		tDir := path.Dir(tf)
 		tBase := strings.ToLower(path.Base(tf))
 		tStem := normalizeTestStem(tBase)
-		matched := testScore[tf] > 0
+		strong := testScore[tf] > 0
 		if tStem != "" && targetStems[tStem] {
 			testScore[tf] += 8
-			matched = true
-		}
-		if targetDirs[tDir] {
-			testScore[tf] += 1
-			matched = true
+			strong = true
 		}
 		if len(targetSyms) > 0 {
 			if ff := testFacts[tf]; ff != nil {
@@ -119,11 +119,25 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 						}
 					}
 				}
-				if symHits > 0 && (matched || targetDirs[tDir] || testScore[tf] > 0) {
+				if symHits > 0 && (strong || targetDirs[tDir]) {
 					testScore[tf] += min(40, symHits*10)
+					strong = true
 				}
 			}
 		}
+		if strong {
+			dirHasStrongMatch[tDir] = true
+		}
+	}
+	for tf := range allTestFiles {
+		tDir := path.Dir(tf)
+		if !targetDirs[tDir] {
+			continue
+		}
+		if dirTestCount[tDir] > 5 && dirHasStrongMatch[tDir] {
+			continue
+		}
+		testScore[tf] += 1
 	}
 
 	out := make([]string, 0, len(testScore))
@@ -202,8 +216,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		return nil
 	}
 	goPkgs := make(map[string]struct{})
-	var tsTests, pyTests, rustIntegrationTests, jvmTestClasses, dotnetTestClasses []string
-	var rubySpecTests, rubyMinitests, phpTests, cppTests, swiftTestClasses, dartTests, elixirTests, zigTests []string
+	var tsTests, pyTests, rustIntegrationTests, jvmTestClasses, dotnetTestClasses, cppTests []string
 	hasRust := false
 
 	topo := config.DiscoverWorkspace(repoRoot)
@@ -254,29 +267,12 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 				continue
 			}
 			cls := strings.TrimSuffix(path.Base(tf), path.Ext(tf))
-			if cls != "" && !slices.Contains(dotnetTestClasses, cls) {
+			if cls != "" {
 				dotnetTestClasses = append(dotnetTestClasses, cls)
 				dotnetTestFiles = append(dotnetTestFiles, tf)
 			}
-		case strings.HasSuffix(l, "_spec.rb"):
-			rubySpecTests = append(rubySpecTests, tf)
-		case strings.HasSuffix(l, "_test.rb"):
-			rubyMinitests = append(rubyMinitests, tf)
-		case strings.HasSuffix(l, "test.php"), strings.HasSuffix(l, "tests.php"):
-			phpTests = append(phpTests, tf)
 		case strings.HasSuffix(l, ".cpp"), strings.HasSuffix(l, ".cc"), strings.HasSuffix(l, ".c"):
 			cppTests = append(cppTests, tf)
-		case strings.HasSuffix(l, ".swift"):
-			cls := strings.TrimSuffix(path.Base(tf), ".swift")
-			if cls != "" && !slices.Contains(swiftTestClasses, cls) {
-				swiftTestClasses = append(swiftTestClasses, cls)
-			}
-		case strings.HasSuffix(l, "_test.dart"):
-			dartTests = append(dartTests, tf)
-		case strings.HasSuffix(l, "_test.exs"):
-			elixirTests = append(elixirTests, tf)
-		case strings.HasSuffix(l, ".zig"):
-			zigTests = append(zigTests, tf)
 		}
 	}
 
@@ -424,108 +420,37 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		cmds = append(cmds, inferJVMTestCommandSpec(repoRoot, jvmTestClasses))
 	}
 	if len(dotnetTestClasses) > 0 && topo.Kind != config.ArchetypeUnity {
-		_ = dotnetTestFiles
-		slices.Sort(dotnetTestClasses)
-		args := []string{"test"}
-		if len(dotnetTestClasses) <= 6 {
-			var parts []string
-			for _, cls := range dotnetTestClasses {
-				parts = append(parts, "FullyQualifiedName~"+cls)
+		// Group .NET tests by nearest `.csproj` / `.sln` directory so mixed monorepos pass the right `Dir`!
+		byDotnetDir := make(map[string][]string)
+		for i, cls := range dotnetTestClasses {
+			projDir := ""
+			if repoRoot != "" && i < len(dotnetTestFiles) {
+				projDir = findNearestDotnetManifestDir(repoRoot, path.Dir(dotnetTestFiles[i]))
 			}
-			args = append(args, "--filter", strings.Join(parts, "|"))
+			byDotnetDir[projDir] = append(byDotnetDir[projDir], cls)
 		}
-		cmds = append(cmds, TestCommand{Bin: "dotnet", Args: args})
-	}
-	if len(rubySpecTests) > 0 {
-		slices.Sort(rubySpecTests)
-		bin := "rspec"
-		var args []string
-		if repoRoot != "" {
-			if _, err := os.Stat(filepath.Join(repoRoot, "Gemfile")); err == nil {
-				bin = "bundle"
-				args = []string{"exec", "rspec"}
+		dirs := make([]string, 0, len(byDotnetDir))
+		for d := range byDotnetDir {
+			dirs = append(dirs, d)
+		}
+		slices.Sort(dirs)
+		for _, d := range dirs {
+			classes := byDotnetDir[d]
+			slices.Sort(classes)
+			classes = slices.Compact(classes)
+			args := []string{"test"}
+			if len(classes) <= 6 {
+				var parts []string
+				for _, cls := range classes {
+					parts = append(parts, "FullyQualifiedName~"+cls)
+				}
+				args = append(args, "--filter", strings.Join(parts, "|"))
 			}
+			cmds = append(cmds, TestCommand{Dir: d, Bin: "dotnet", Args: args})
 		}
-		if len(rubySpecTests) <= 8 {
-			args = append(args, rubySpecTests...)
-		}
-		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
-	}
-	if len(rubyMinitests) > 0 {
-		slices.Sort(rubyMinitests)
-		bin := "ruby"
-		args := []string{"-Itest"}
-		if repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "Gemfile")) {
-			bin = "bundle"
-			args = []string{"exec", "ruby", "-Itest"}
-		}
-		if len(rubyMinitests) == 1 {
-			args = append(args, rubyMinitests[0])
-		} else {
-			args = append(args, "-e", "ARGV.each { |f| require File.expand_path(f) }")
-			args = append(args, rubyMinitests[:min(len(rubyMinitests), 8)]...)
-		}
-		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
-	}
-	if len(phpTests) > 0 {
-		slices.Sort(phpTests)
-		bin := "phpunit"
-		localWrap := false
-		if repoRoot != "" {
-			if runtime.GOOS == "windows" && fileExistsSimple(filepath.Join(repoRoot, "vendor", "bin", "phpunit.bat")) {
-				bin = "./vendor/bin/phpunit.bat"
-				localWrap = true
-			} else if fileExistsSimple(filepath.Join(repoRoot, "vendor", "bin", "phpunit")) {
-				bin = "./vendor/bin/phpunit"
-				localWrap = true
-			}
-		}
-		var args []string
-		if len(phpTests) <= 8 {
-			args = append(args, phpTests...)
-		}
-		cmds = append(cmds, TestCommand{Bin: bin, Args: args, UsesLocalWrapper: localWrap})
 	}
 	if len(cppTests) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "CMakeLists.txt")) {
 		cmds = append(cmds, TestCommand{Bin: "ctest", Args: []string{"--output-on-failure"}})
-	}
-	if len(swiftTestClasses) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "Package.swift")) {
-		slices.Sort(swiftTestClasses)
-		args := []string{"test"}
-		if len(swiftTestClasses) <= 6 {
-			args = append(args, "--filter", strings.Join(swiftTestClasses, "|"))
-		}
-		cmds = append(cmds, TestCommand{Bin: "swift", Args: args})
-	}
-	if len(dartTests) > 0 {
-		slices.Sort(dartTests)
-		bin := "dart"
-		if repoRoot != "" {
-			if raw, err := os.ReadFile(filepath.Join(repoRoot, "pubspec.yaml")); err == nil && strings.Contains(string(raw), "sdk: flutter") {
-				bin = "flutter"
-			}
-		}
-		args := []string{"test"}
-		if len(dartTests) <= 8 {
-			args = append(args, dartTests...)
-		}
-		cmds = append(cmds, TestCommand{Bin: bin, Args: args})
-	}
-	if len(elixirTests) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "mix.exs")) {
-		slices.Sort(elixirTests)
-		args := []string{"test"}
-		if len(elixirTests) <= 8 {
-			args = append(args, elixirTests...)
-		}
-		cmds = append(cmds, TestCommand{Bin: "mix", Args: args})
-	}
-	if len(zigTests) > 0 {
-		slices.Sort(zigTests)
-		if repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "build.zig")) {
-			cmds = append(cmds, TestCommand{Bin: "zig", Args: []string{"build", "test"}})
-		} else {
-			cmds = append(cmds, TestCommand{Bin: "zig", Args: []string{"test", zigTests[0]}})
-		}
 	}
 	return cmds
 }
@@ -721,6 +646,39 @@ func readCargoPackageName(cargoPath string) string {
 func fileExistsSimple(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && !info.IsDir()
+}
+
+func findNearestDotnetManifestDir(repoRoot, startDir string) string {
+	cur := strings.TrimPrefix(filepath.ToSlash(path.Clean(startDir)), "./")
+	if cur == "." {
+		cur = ""
+	}
+	for {
+		dirPath := repoRoot
+		if cur != "" {
+			dirPath = filepath.Join(repoRoot, filepath.FromSlash(cur))
+		}
+		if entries, err := os.ReadDir(dirPath); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				low := strings.ToLower(e.Name())
+				if strings.HasSuffix(low, ".csproj") || strings.HasSuffix(low, ".fsproj") || strings.HasSuffix(low, ".sln") {
+					return cur
+				}
+			}
+		}
+		if cur == "" {
+			return ""
+		}
+		parent := path.Dir(cur)
+		if parent == "." || parent == cur {
+			cur = ""
+		} else {
+			cur = parent
+		}
+	}
 }
 
 func isRunnableTestCodeFile(relPath string) bool {

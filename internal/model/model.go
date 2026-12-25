@@ -12,7 +12,7 @@ const (
 
 // CacheSchemaVersion bumps whenever the on-disk CBOR facts cache format changes.
 // Older caches are silently rebuilt rather than failing.
-const CacheSchemaVersion = 12
+const CacheSchemaVersion = 13
 
 // SearchCacheSchemaVersion bumps whenever the on-disk BM25F+Trigram search index format changes.
 const SearchCacheSchemaVersion = 3

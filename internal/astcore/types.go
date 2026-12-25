@@ -104,6 +104,7 @@ type SymbolDecl struct {
 	Deprecated          bool       `cbor:"20,keyasint,omitempty"`
 	BranchCount         int        `cbor:"21,keyasint,omitempty"`
 	ParamCount          int        `cbor:"22,keyasint,omitempty"`
+	IsDefaultExport     bool       `cbor:"23,keyasint,omitempty"`
 }
 
 // TestCaseAST captures a single test function or table-driven/parametrized subcase.

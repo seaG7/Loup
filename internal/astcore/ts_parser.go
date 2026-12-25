@@ -71,6 +71,7 @@ func parseTreeSitterFile(path string, lang Language, src []byte) (*FileFacts, er
 		}
 	}
 	if lang == LangPython {
+		markPyInitReExports(root, tsLang, src, facts)
 		extractPyASTRefs(root, tsLang, src, facts)
 	} else {
 		extractTSASTRefs(root, tsLang, src, facts)
@@ -94,18 +95,74 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, TypeOnly: typeOnly, Bindings: parseTSImportBindings(stmtTxt)})
 			}
 		} else if kind == "export_statement" {
-			// Mark locally declared symbols exported via `export { foo, bar }`!
-			stmtTxt := strings.TrimSpace(node.Text(src))
-			if m := tsNamedImportRe.FindStringSubmatch(stmtTxt); len(m) == 2 {
-				for part := range strings.SplitSeq(m[1], ",") {
-					orig := strings.TrimSpace(part)
-					if before, _, ok := strings.Cut(orig, " as "); ok {
-						orig = strings.TrimSpace(before)
-					}
-					if orig != "" {
+			// Only inspect actual `export_clause` (`export { foo, bar }`) or `export default <ident>` —
+			// NEVER match destructured params `{ theme }` in `export function Card({ theme })`!
+			if hasTSChildKind(node, lang, "export_clause") {
+				stmtTxt := strings.TrimSpace(node.Text(src))
+				if m := tsNamedImportRe.FindStringSubmatch(stmtTxt); len(m) == 2 {
+					for part := range strings.SplitSeq(m[1], ",") {
+						p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "type "))
+						if p == "" {
+							continue
+						}
+						orig, pub := p, p
+						if before, after, ok := strings.Cut(p, " as "); ok {
+							orig = strings.TrimSpace(before)
+							pub = strings.TrimSpace(after)
+						}
+						if orig == "" {
+							continue
+						}
 						for i := range facts.Symbols {
 							if facts.Symbols[i].Name == orig {
 								facts.Symbols[i].Exported = true
+								if pub == "default" {
+									facts.Symbols[i].IsDefaultExport = true
+								}
+							}
+						}
+						for i := range facts.Imports {
+							for _, b := range facts.Imports[i].Bindings {
+								if !b.IsReExport && b.LocalName == orig {
+									facts.Imports[i].Bindings = append(facts.Imports[i].Bindings, ImportBinding{
+										LocalName:    pub,
+										ImportedName: b.ImportedName,
+										IsDefault:    b.IsDefault,
+										IsNamespace:  b.IsNamespace,
+										IsReExport:   true,
+									})
+									break
+								}
+							}
+						}
+					}
+				}
+			} else if isTSBareDefaultIdentExport(node, lang) {
+				stmtTxt := strings.TrimSpace(node.Text(src))
+				rest := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(stmtTxt, "export default "), ";"))
+				if rest != "" && !strings.ContainsAny(rest, " \t\n({[") {
+					matchedLocal := false
+					for i := range facts.Symbols {
+						if facts.Symbols[i].Name == rest {
+							facts.Symbols[i].Exported = true
+							facts.Symbols[i].IsDefaultExport = true
+							matchedLocal = true
+						}
+					}
+					if !matchedLocal {
+						// 2-step default re-export: `import Button from './Button'; export default Button;`
+						for i := range facts.Imports {
+							for _, b := range facts.Imports[i].Bindings {
+								if !b.IsReExport && b.LocalName == rest {
+									facts.Imports[i].Bindings = append(facts.Imports[i].Bindings, ImportBinding{
+										LocalName:    "default",
+										ImportedName: b.ImportedName,
+										IsDefault:    b.IsDefault,
+										IsNamespace:  b.IsNamespace,
+										IsReExport:   true,
+									})
+									break
+								}
 							}
 						}
 					}
@@ -145,14 +202,15 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			normKind = "type"
 		}
 		sym := SymbolDecl{
-			Name:      symName,
-			Kind:      normKind,
-			ParentSym: parentSym,
-			Exported:  exported,
-			Signature: tsDeclSignature(node, lang, src),
-			StartLine: line,
-			EndLine:   endLine,
-			LineCount: endLine - line + 1,
+			Name:            symName,
+			Kind:            normKind,
+			ParentSym:       parentSym,
+			Exported:        exported,
+			IsDefaultExport: exported && isTSDefaultExport(node, lang, src),
+			Signature:       tsDeclSignature(node, lang, src),
+			StartLine:       line,
+			EndLine:         endLine,
+			LineCount:       endLine - line + 1,
 		}
 		if sym.LineCount >= 5 {
 			if isTest {
@@ -220,7 +278,11 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 		callee := fnNode.Text(src)
 		if callee == "require" || callee == "import" {
 			if target := firstStringArgAST(node, lang, src); target != "" {
-				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line})
+				var binds []ImportBinding
+				if callee == "require" {
+					binds = extractCJSRequireBindings(node, lang, src)
+				}
+				facts.Imports = append(facts.Imports, ImportSpec{Target: target, Line: line, Bindings: binds})
 			}
 		}
 		if isTest {
@@ -321,9 +383,15 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 		}
 
 	case "assignment_expression":
+		left := node.ChildByFieldName("left", lang)
+		right := node.ChildByFieldName("right", lang)
+		if left != nil && right != nil {
+			lt := strings.TrimSpace(left.Text(src))
+			if lt == "module.exports" || lt == "exports" || strings.HasPrefix(lt, "exports.") || strings.HasPrefix(lt, "module.exports.") {
+				markCJSExportedSymbols(lt, right, lang, src, facts)
+			}
+		}
 		if !isTest {
-			left := node.ChildByFieldName("left", lang)
-			right := node.ChildByFieldName("right", lang)
 			if left != nil && right != nil && strings.Contains(left.Text(src), "NODE_TLS_REJECT_UNAUTHORIZED") {
 				rText := strings.TrimSpace(strings.Trim(right.Text(src), `"'`))
 				if rText == "0" || rText == "String(0)" {
@@ -704,4 +772,101 @@ func isTSPrivateOrProtectedMethod(node *gts.Node, lang *gts.Language, src []byte
 		}
 	}
 	return false
+}
+
+func hasTSChildKind(node *gts.Node, lang *gts.Language, want string) bool {
+	for i := range node.NamedChildCount() {
+		if ch := node.NamedChild(i); ch != nil && ch.Type(lang) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func isTSBareDefaultIdentExport(node *gts.Node, lang *gts.Language) bool {
+	return node.NamedChildCount() == 1 && node.NamedChild(0).Type(lang) == "identifier"
+}
+
+func isTSDefaultExport(node *gts.Node, lang *gts.Language, src []byte) bool {
+	p := node.Parent()
+	if p == nil || p.Type(lang) != "export_statement" {
+		return false
+	}
+	for i := range p.ChildCount() {
+		ch := p.Child(i)
+		if ch != nil && ch.Text(src) == "default" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCJSRequireBindings(callNode *gts.Node, lang *gts.Language, src []byte) []ImportBinding {
+	p := callNode.Parent()
+	if p == nil || p.Type(lang) != "variable_declarator" {
+		return nil
+	}
+	nm := p.ChildByFieldName("name", lang)
+	if nm == nil {
+		return nil
+	}
+	switch nm.Type(lang) {
+	case "identifier":
+		if id := strings.TrimSpace(nm.Text(src)); id != "" {
+			return []ImportBinding{{LocalName: id, ImportedName: "*", IsNamespace: true}}
+		}
+	case "object_pattern":
+		var out []ImportBinding
+		for i := range nm.NamedChildCount() {
+			ch := nm.NamedChild(i)
+			switch ch.Type(lang) {
+			case "shorthand_property_identifier_pattern":
+				if id := strings.TrimSpace(ch.Text(src)); id != "" {
+					out = append(out, ImportBinding{LocalName: id, ImportedName: id})
+				}
+			case "pair_pattern":
+				k := ch.ChildByFieldName("key", lang)
+				v := ch.ChildByFieldName("value", lang)
+				if k != nil && v != nil && v.Type(lang) == "identifier" {
+					out = append(out, ImportBinding{
+						LocalName:    strings.TrimSpace(v.Text(src)),
+						ImportedName: strings.TrimSpace(k.Text(src)),
+					})
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func markCJSExportedSymbols(leftText string, right *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
+	markName := func(nm string) {
+		for i := range facts.Symbols {
+			if facts.Symbols[i].Name == nm {
+				facts.Symbols[i].Exported = true
+			}
+		}
+	}
+	if right.Type(lang) == "identifier" {
+		markName(strings.TrimSpace(right.Text(src)))
+		return
+	}
+	if right.Type(lang) == "object" {
+		for i := range right.NamedChildCount() {
+			ch := right.NamedChild(i)
+			switch ch.Type(lang) {
+			case "shorthand_property_identifier":
+				markName(strings.TrimSpace(ch.Text(src)))
+			case "pair":
+				if v := ch.ChildByFieldName("value", lang); v != nil && v.Type(lang) == "identifier" {
+					markName(strings.TrimSpace(v.Text(src)))
+				}
+			}
+		}
+		return
+	}
+	if idx := strings.LastIndexByte(leftText, '.'); idx >= 0 && idx+1 < len(leftText) {
+		markName(strings.TrimSpace(leftText[idx+1:]))
+	}
 }
