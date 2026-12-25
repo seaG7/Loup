@@ -54,48 +54,63 @@ func run(ctx context.Context, args []string) int {
 			printUsage()
 		}
 		return model.ExitOK
+	// 12 Canonical Commands
+	case "init":
+		return cmdInit(ctx, args[1:])
+	case "doctor":
+		return cmdDoctor(ctx, args[1:])
 	case "check":
 		return cmdCheck(ctx, args[1:])
 	case "ci":
 		return cmdCI(ctx, args[1:])
-	case "baseline":
-		return cmdBaseline(ctx, args[1:])
-	case "review":
-		return cmdReview(ctx, args[1:])
-	case "docs":
-		return cmdDocs(ctx, args[1:])
-	case "kb":
-		return cmdKB(ctx, args[1:])
-	case "remember":
-		return cmdRemember(ctx, args[1:])
-	case "mcp":
-		return cmdMCP(ctx, args[1:])
 	case "ctx":
 		return cmdCtx(ctx, args[1:])
-	case "search":
-		return cmdSearch(ctx, args[1:])
-	case "view":
-		return cmdView(ctx, args[1:])
-	case "map":
-		return cmdMap(ctx, args[1:])
-	case "digest":
-		return cmdDigest(ctx, args[1:])
-	case "wrap":
-		return cmdWrap(ctx, args[1:])
 	case "test":
 		return cmdTest(ctx, args[1:])
+	case "wrap":
+		return cmdWrap(ctx, args[1:])
+	case "map":
+		return cmdMap(ctx, args[1:])
+	case "review":
+		return cmdReview(ctx, args[1:])
 	case "stats":
 		return cmdStats(ctx, args[1:])
-	case "doctor":
-		return cmdDoctor(ctx, args[1:])
-	case "init":
-		return cmdInit(ctx, args[1:])
-	case "changed":
-		return cmdChanged(ctx, args[1:])
-	case "rule":
-		return cmdRule(ctx, args[1:])
+	case "kb":
+		return cmdKB(ctx, args[1:])
 	case "hook":
 		return cmdHook(ctx, args[1:])
+	// 8 Hidden Compatibility Aliases (1 minor cycle; TTY-only deprecation hint on stderr)
+	case "baseline":
+		warnDeprecatedAlias("baseline", "loup check baseline")
+		return cmdBaseline(ctx, args[1:])
+	case "rule":
+		warnDeprecatedAlias("rule", "loup check rule")
+		return cmdRule(ctx, args[1:])
+	case "search":
+		warnDeprecatedAlias("search", "loup ctx search")
+		return cmdSearch(ctx, args[1:])
+	case "changed":
+		warnDeprecatedAlias("changed", "loup test changed")
+		return cmdChanged(ctx, args[1:])
+	case "digest":
+		warnDeprecatedAlias("digest", "loup wrap")
+		return cmdDigest(ctx, args[1:])
+	case "view":
+		warnDeprecatedAlias("view", "loup map")
+		return cmdView(ctx, args[1:])
+	case "remember":
+		warnDeprecatedAlias("remember", "loup kb add")
+		return cmdRemember(ctx, args[1:])
+	case "docs":
+		if len(args) > 1 && args[1] == "audit" {
+			warnDeprecatedAlias("docs audit", "loup doctor --context")
+		} else {
+			warnDeprecatedAlias("docs", "loup doctor --context / loup map")
+		}
+		return cmdDocs(ctx, args[1:])
+	// Frozen under 60-day Kill Switch (hidden from help; 3 read-only tools)
+	case "mcp":
+		return cmdMCP(ctx, args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "loup: unknown command %q\n\n", args[0])
 		printUsage()
@@ -103,54 +118,49 @@ func run(ctx context.Context, args []string) int {
 	}
 }
 
+func warnDeprecatedAlias(oldCmd, replacement string) {
+	if fi, err := os.Stderr.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+		fmt.Fprintf(os.Stderr, "loup: %q is a deprecated alias; use `%s` instead.\n", oldCmd, replacement)
+	}
+}
+
 func printUsage() {
 	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
-Core Workflow (8 Commands):
-  loup init      [--team] [--auto-wrap] [--full-hooks] [--with-docs] [--write-agents] [--skill] [--mcp] [--dry-run] [--uninstall]
-  loup check     [range] [--ci] [--fast] [--staged|--uncommitted] [--explain] [--ingest <fmt>:<path>] [--adapters] [--fix] [--mutate] [--format text|agent|json|sarif|github-review]
-  loup ci        [range] [--stage ...] [--mode ...] [--sarif-out <p>] [--review-out <p>] [--fix-packet-out <p>] [--receipt-out <p>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ctx       [--task "<intent>"] [--diff] [--refs|--trace|--impact] [--budget N] [target | file#Symbol | file:line ...]
-  loup test      [--base <ref>] [--dry-run] [--budget N]          (graph-targeted compressed test run)
-  loup wrap      [discover | recall <id>] [--budget N] [--sarif|--junit|--stdin] -- <cmd> [args...]
-  loup map       [--diff <working|range>] [--scope <domain>] [--open]
+Core Commands:
+  loup init      [--team] [--auto-wrap] [--full-hooks] [--dry-run] [--uninstall]
+  loup doctor    [--context] [--format text|json]
+  loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--fix] [--worktrees] [--format text|agent|json|sarif]
+  loup ci        [range] [--stage ...] [--ingest <fmt>:<path>] [--adapters] [--sarif-out <p>] [--review-out <p>]
+  loup ctx       [search "<query>" | --impact | --diff | --refs | --trace | --task "<intent>"] [target...]
+  loup test      [changed | --base <ref>] [--dry-run] [--budget N]
+  loup wrap      [recall <id> | discover | --sarif|--junit|--stdin|--from-gh] -- <cmd> [args...]
+  loup map       [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--refresh-metrics] [--open]
+  loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
   loup stats     [--gain [--format text|json|markdown]] [--days N] [--open]
+  loup kb        <add | new | list | check | prune | forget | reverify>
+  loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--profile minimal|standard|full]
 
-Day-0 Zero-Setup Audit & Integrations:
-  loup docs audit [--strict] [--migrate [--apply]] [--format text|json]
-  loup rule       <test | backtest [--last N] | pack <list|show|eject>>
-  loup hook       <install|uninstall|git-install|pre|post|stop> [--profile minimal|standard|full]
-
-Run 'loup help --all' for all commands (search, remember, review, changed, docs, kb, baseline, doctor).
+Run 'loup help --all' for full flags and subcommand details.
 `)
 }
 
 func printUsageAll() {
 	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
-Core Workflow (8 Commands):
-  loup init     [--team] [--local] [--auto-wrap] [--full-hooks] [--with-docs] [--write-agents] [--skill] [--mcp] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
-  loup check    [range] [--staged] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ci       [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--docs-out <dir>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ctx      [--task "<intent>"] [--diff] [--refs|--trace|--impact] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
-  loup test     [--base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]
-  loup wrap     [discover | recall <id> | --budget N | --sarif|--junit|--go-test-json|--stdin|-] -- <cmd> [args...]
-  loup map      [--out <path>] [--diff <working|range>] [--scope <domain>] [--max-domains N] [--open]
-  loup stats    [--gain [--format text|json|markdown] | merge <runs.jsonl...> | --days N --open --record --export <path> --format text|json|markdown]
-
-Advanced & Plumbing Commands:
-  loup search   [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"
-  loup rule     <test | backtest [--last N] | pack <list|show|eject>>
-  loup remember "<decision>" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | --reverify <id> | --list [--for <scope>] | --supersede <id> "<text>" | --forget <id> | --prune
-  loup doctor   [--format text|json]
-  loup mcp      (read-only 3-tool NDJSON stdio MCP: loup_impact, loup_context, loup_verify)
-  loup hook     <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
-  loup kb       <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
-  loup review   [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
-  loup docs     <audit [--format text|json] [--strict] [--migrate [--apply] [--drop-redundant] [--force]]|show [map|overview|arch|data|metrics]|update [--out <dir>]|check>
-  loup baseline <capture [--base <ref>] [--repo] [--repo-kb] [--ingest <fmt>:<path>] [--adapters] [--allow-dirty] | tighten>
-  loup changed  [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix]
-  loup version
+All Commands (12):
+  loup init      [--team] [--local] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
+  loup doctor    [--context [--strict] [--migrate [--apply]]] [--format text|json]
+  loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--mutate] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
+  loup ci        [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
+  loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --task "<intent>" | --diff | --refs|--trace|--impact] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
+  loup test      [changed [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix] | --base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]
+  loup wrap      [discover | recall <id> | --budget N | --sarif|--junit|--go-test-json|--from-gh|--stdin|-] -- <cmd> [args...]
+  loup map       [--out <path>] [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--reaches <t>] [--deps-of <s>] [--path <from> <to>] [--flow <q>] [--max-domains N] [--refresh-metrics] [--no-abs-paths] [--ide vscode|cursor|zed|idea] [--open]
+  loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
+  loup stats     [--gain [--format text|json|markdown] | merge <runs.jsonl...> | --days N --open --record --export <path> --format text|json|markdown]
+  loup kb        <add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | new <slug> [--for <target>] | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify <id>>
+  loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
 `)
 }
 
@@ -418,9 +428,9 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		close(outCh)
 
 		if ctx.Err() != nil {
-			// Cooperative timeout: abort cleanly WITHOUT saving a partial cache!
+			// Cooperative timeout: abort cleanly WITHOUT saving a partial cache, returning an empty non-nil Graph!
 			invalidateRepoSnapshot()
-			return nil, nil, paths
+			return nil, graph.Build(repo.TopLevel, nil), paths
 		}
 		for r := range outCh {
 			activeKeys[r.key] = true
@@ -435,7 +445,7 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 
 	if ctx.Err() != nil {
 		invalidateRepoSnapshot()
-		return nil, nil, paths
+		return nil, graph.Build(repo.TopLevel, nil), paths
 	}
 	files := make([]*astcore.FileFacts, 0, len(supported))
 	for _, f := range results {
@@ -459,7 +469,7 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	if dirty && !opts.SkipSave {
 		_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
 	}
-	if !opts.SkipSave {
+	if !opts.SkipSave && ctx.Err() == nil {
 		hooks.WarmHeadDesignProfile(ctx, repo, paths)
 		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
 			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
@@ -484,6 +494,16 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 	var err error
 
 	if ciFlag {
+		// 0-commit repository (HEAD absent): degrade gracefully to empty-tree working-tree diff!
+		if headSHA == "" {
+			fmt.Fprintln(os.Stderr, "loup: warning: repository has 0 commits (HEAD absent); checking working tree against empty tree.")
+			changes, err = repo.DiffWorkingTree(ctx, gitrepo.EmptyTreeSHA)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "loup: %v\n", err)
+				return nil, "", "", "", model.ExitRuntimeError
+			}
+			return changes, gitrepo.EmptyTreeSHA, "", "", -1
+		}
 		headRef = "HEAD"
 		prBaseEnv := os.Getenv("GITHUB_BASE_REF") != "" || os.Getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") != ""
 		if mb, mbErr := repo.MergeBase(ctx, baseRef, "HEAD"); mbErr == nil && mb != headSHA {
@@ -501,8 +521,8 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 			} else if commits, _ := repo.RecentCommits(ctx, 2); len(commits) >= 2 {
 				diffBase = commits[1].SHA
 			} else if repo.IsShallow {
-				fmt.Fprintf(os.Stderr, "loup: shallow clone detected (fetch-depth: 1) — cannot resolve base commit for CI diff; set `fetch-depth: 0` in actions/checkout.\n")
-				return nil, "", "", "", model.ExitRuntimeError
+				fmt.Fprintln(os.Stderr, "loup: warning: shallow clone (fetch-depth: 1) has no parent commit; diffing HEAD against empty tree (set `fetch-depth: 0` in actions/checkout for incremental diffs).")
+				diffBase = gitEmptyTree
 			} else {
 				diffBase = gitEmptyTree
 			}

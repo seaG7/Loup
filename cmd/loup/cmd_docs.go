@@ -244,6 +244,9 @@ func discoverRepoCommands(repoRoot string) []string {
 }
 
 func cmdCtx(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "search" {
+		return cmdSearch(ctx, args[1:])
+	}
 	fs := flag.NewFlagSet("ctx", flag.ContinueOnError)
 	budget := fs.Int("budget", 2000, "Max output token budget (~4 chars/token)")
 	diffMode := fs.Bool("diff", false, "Build surgical context for current diff (honors --base / branch merge-base)")

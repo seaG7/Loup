@@ -127,7 +127,7 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 
 	// 4. Context Hygiene: check root AI instruction size against startup_token_budget
-	budget := cmp.Or(cfg.Docs.StartupTokenBudget, 600)
+	budget := cmp.Or(cfg.Docs.StartupTokenBudget, 150)
 	for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, doc)); err == nil {
 			toks := max(1, len(raw)/4)

@@ -232,6 +232,15 @@ func AddLocalRepoExcludes(repoRoot string, relPaths []string) error {
 	return addLocalHookExcludes(r.CommonDir, relPaths)
 }
 
+// RemoveLocalRepoExcludes strips Loup's managed block from `<git-common-dir>/info/exclude` on uninstall.
+func RemoveLocalRepoExcludes(repoRoot string) error {
+	r, _, err := gitrepo.OpenFast(context.Background(), repoRoot)
+	if err != nil || r == nil || r.CommonDir == "" {
+		return err
+	}
+	return clearLocalHookExcludes(r.CommonDir)
+}
+
 // IsFileGitTracked reports whether relPath is tracked in git index for repoRoot.
 func IsFileGitTracked(repoRoot, relPath string) bool {
 	tracked := batchGitTracked(repoRoot, relPath)

@@ -24,8 +24,7 @@ import (
 )
 
 const (
-	maxPostFactsCacheBytes = 8 * 1024 * 1024 // Skip full-repo cache load in hot PostToolUse only if > 8 MiB compressed (defer to Stop)
-	maxPostFactsFiles      = 2000            // Hard cap on files scanned in hot PostToolUse (<20ms budget)
+	maxPostFactsCacheBytes = 8 * 1024 * 1024 // Size cap for reading cached analytics-cache.json in pre-edit co-change helper
 	maxJITDocFiles         = 200             // Hard cap on HEAD markdown files inspected during first-edit JIT scan
 	maxJITDocBytes         = 256 * 1024      // Hard cap per markdown file during JIT scan
 	hookSeenTTL            = 2 * time.Hour
@@ -352,43 +351,6 @@ func recordSessionJITInjection(cacheDir, sessionKey string) {
 func shortSHA256(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
-}
-
-// loadBoundedPostFacts loads cached FileFacts deterministically ONLY when facts.cbor.zst <= 512 KiB compressed
-// and excludes `excludePath` (preventing stale self-clone false positives against pre-edit versions!).
-func loadBoundedPostFacts(repo *gitrepo.Repo, parser astcore.Parser, excludePath string) []*astcore.FileFacts {
-	if repo == nil {
-		return nil
-	}
-	cacheFile := filepath.Join(repo.CacheDir(), graph.FactsCacheFileName)
-	info, err := os.Stat(cacheFile)
-	if err != nil || info.Size() > maxPostFactsCacheBytes {
-		return nil
-	}
-	fc := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
-	if fc == nil || len(fc.ByContentKey) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(fc.ByContentKey))
-	for k := range fc.ByContentKey {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	seen := make(map[string]bool, len(keys))
-	out := make([]*astcore.FileFacts, 0, min(len(keys), maxPostFactsFiles))
-	for _, k := range keys {
-		f := fc.ByContentKey[k]
-		if f == nil || f.Path == excludePath || seen[f.Path] {
-			continue
-		}
-		seen[f.Path] = true
-		out = append(out, f)
-		if len(out) >= maxPostFactsFiles {
-			break
-		}
-	}
-	return out
 }
 
 // detectExportedSignatureDelta returns sorted names of exported symbols whose signature changed or were removed.

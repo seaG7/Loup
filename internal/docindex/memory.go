@@ -31,17 +31,42 @@ var (
 	memoryWriteMu     sync.Mutex
 )
 
-// LoadMemoryRecords loads active records from `.loup/memory.jsonl` merged with legacy `.loup/memory.md`.
+// LoadMemoryRecords loads active records from `.loup/memory.jsonl` merged with read-only legacy `.loup/memory.md`.
+// JSONL records use last-write-wins by ID so a `decayed` tombstone suppresses a read-only `.loup/memory.md` entry,
+// while a subsequent `active` JSONL record cleanly revives it.
 func LoadMemoryRecords(repoRoot string) []model.MemoryRecord {
 	if repoRoot == "" {
 		return nil
 	}
-	var all []model.MemoryRecord
+	var jsonlRecs []model.MemoryRecord
 	if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))); err == nil && len(raw) > 0 {
-		all = append(all, ParseMemoryJSONL(raw)...)
+		jsonlRecs = ParseMemoryJSONL(raw)
 	}
+	// Resolve JSONL records last-write-wins by ID so later active records revive earlier decayed tombstones.
+	latestIdx := make(map[string]int, len(jsonlRecs))
+	for i, r := range jsonlRecs {
+		latestIdx[r.ID] = i
+	}
+	resolvedJSONL := make([]model.MemoryRecord, 0, len(latestIdx))
+	suppressedLegacyIDs := make(map[string]bool)
+	for i, r := range jsonlRecs {
+		if latestIdx[r.ID] != i {
+			continue
+		}
+		if r.Status == "decayed" || r.Status == "superseded" {
+			suppressedLegacyIDs[r.ID] = true
+		}
+		resolvedJSONL = append(resolvedJSONL, r)
+	}
+	var all []model.MemoryRecord
+	all = append(all, resolvedJSONL...)
 	if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(MemoryMDRelPath))); err == nil && len(raw) > 0 {
-		all = append(all, ParseMemoryMD(raw)...)
+		for _, lr := range ParseMemoryMD(raw) {
+			if suppressedLegacyIDs[lr.ID] {
+				continue
+			}
+			all = append(all, lr)
+		}
 	}
 	return DeduplicateActiveMemories(all)
 }
@@ -282,66 +307,6 @@ func WriteMemoryJSONL(repoRoot string, records []model.MemoryRecord) error {
 		return cErr
 	}
 	if err := root.Rename(tmpRel, MemoryJSONLRelPath); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	return nil
-}
-
-// PruneLegacyMemoryMD atomically removes stale scope entries from `.loup/memory.md` (if present),
-// preserving untouched human comments/dates and rejecting symlinks via os.OpenRoot.
-func PruneLegacyMemoryMD(repoRoot string, keepScope func(scope string) bool) error {
-	memoryWriteMu.Lock()
-	defer memoryWriteMu.Unlock()
-
-	loupDir := filepath.Join(repoRoot, ".loup")
-	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refused symlink at .loup")
-	}
-	legacyFull := filepath.Join(repoRoot, filepath.FromSlash(MemoryMDRelPath))
-	if info, err := os.Lstat(legacyFull); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	} else if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refused symlink at .loup/memory.md")
-	}
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	raw, err := root.ReadFile(MemoryMDRelPath)
-	if err != nil || len(raw) == 0 {
-		return err
-	}
-	var keptLines []string
-	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "- [") {
-			if closeIdx := strings.IndexByte(t, ']'); closeIdx > 3 {
-				sc := NormalizeMemoryScope(t[3:closeIdx])
-				if !keepScope(sc) {
-					continue
-				}
-			}
-		}
-		keptLines = append(keptLines, line)
-	}
-	out := strings.TrimRight(strings.Join(keptLines, "\n"), "\n") + "\n"
-	tmpRel := fmt.Sprintf(".loup/.memory.md.tmp.%d", time.Now().UnixNano())
-	tf, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	_, wErr := tf.WriteString(out)
-	cErr := tf.Close()
-	if wErr != nil || cErr != nil {
-		_ = root.Remove(tmpRel)
-		return cmp.Or(wErr, cErr)
-	}
-	if err := root.Rename(tmpRel, MemoryMDRelPath); err != nil {
 		_ = root.Remove(tmpRel)
 		return err
 	}

@@ -27,6 +27,9 @@ import (
 // via exec.CommandContext (zero shell string parsing, monorepo per-package Dir, bounded buffer + heartbeat,
 // and BaseRef wrapper trust verification!) with Loup wrap compression on PASS / Repair Brief on FAIL.
 func cmdTest(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "changed" {
+		return cmdChanged(ctx, args[1:])
+	}
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: working tree against HEAD or merge-base)")
 	dryRun := fs.Bool("dry-run", false, "Print selected test files and commands without executing them")

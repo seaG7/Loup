@@ -126,7 +126,7 @@ func Default() Config {
 			Sources:            []string{"AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"},
 			KBDirs:             []string{"docs/kb", "docs/adr"},
 			OutputMode:         "",
-			StartupTokenBudget: 600,
+			StartupTokenBudget: 150,
 			SyncAgentRules:     "none",
 			Tier2DocsMode:      "check-only",
 		},

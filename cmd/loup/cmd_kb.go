@@ -179,11 +179,29 @@ func (m *multiStringFlag) Set(v string) error {
 
 func cmdKB(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup kb <new <slug> [--for <path|symbol|route>] | list [--tag <t>] [--format text|json] | check [--format text|json]>")
+		fmt.Fprintln(os.Stderr, "usage: loup kb <add | new <slug> | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify <id>>")
 		return model.ExitRuntimeError
 	}
 
 	switch args[0] {
+	case "add":
+		return cmdRemember(ctx, args[1:])
+	case "prune":
+		return cmdRemember(ctx, append([]string{"--prune"}, args[1:]...))
+	case "forget":
+		id, rest := extractFirstPositionalArg(args[1:], map[string]bool{})
+		if id == "" {
+			fmt.Fprintln(os.Stderr, "usage: loup kb forget <id>")
+			return model.ExitRuntimeError
+		}
+		return cmdRemember(ctx, append([]string{"--forget", id}, rest...))
+	case "reverify":
+		id, rest := extractFirstPositionalArg(args[1:], map[string]bool{"anchor": true})
+		if id == "" {
+			fmt.Fprintln(os.Stderr, "usage: loup kb reverify <id> [--anchor <path#Sym>]")
+			return model.ExitRuntimeError
+		}
+		return cmdRemember(ctx, append([]string{"--reverify", id}, rest...))
 	case "new":
 		fs := flag.NewFlagSet("kb new", flag.ContinueOnError)
 		titleFlag := fs.String("title", "", "Optional note title (defaults to title-cased slug)")
@@ -253,6 +271,7 @@ func cmdKB(ctx context.Context, args []string) int {
 	case "list":
 		fs := flag.NewFlagSet("kb list", flag.ContinueOnError)
 		tagFilter := fs.String("tag", "", "Filter notes by tag")
+		forScope := fs.String("for", "", "Filter memory records by scope")
 		format := fs.String("format", "text", "Output format: text | json")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
@@ -261,12 +280,41 @@ func cmdKB(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		if *forScope != "" {
+			if *format != "json" {
+				return cmdRemember(ctx, []string{"--list", "--for", *forScope})
+			}
+			repo, _, err := openRepoAndConfig(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			scopeFilter := docindex.NormalizeMemoryScope(*forScope)
+			recs := docindex.LoadMemoryRecords(repo.TopLevel)
+			matched := make([]model.MemoryRecord, 0)
+			for _, r := range recs {
+				if strings.EqualFold(r.Scope, scopeFilter) ||
+					docindex.MemoryScopeMatchesPath(scopeFilter, r.Scope) ||
+					docindex.MemoryScopeMatchesPath(r.Scope, scopeFilter) {
+					matched = append(matched, r)
+				}
+			}
+			if err := writeJSON(matched); err != nil {
+				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			return model.ExitOK
+		}
 		repo, cfg, err := openRepoAndConfig(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		notes, _ := indexDocs(ctx, repo, cfg, nil)
+		var memRecs []model.MemoryRecord
+		if *tagFilter == "" {
+			memRecs = docindex.LoadMemoryRecords(repo.TopLevel)
+		}
 		if *tagFilter != "" {
 			want := strings.ToLower(strings.TrimSpace(*tagFilter))
 			var filtered []model.KBNote
@@ -285,21 +333,33 @@ func cmdKB(ctx context.Context, args []string) int {
 			}
 			return model.ExitOK
 		}
-		if len(notes) == 0 {
-			fmt.Println("loup kb list: 0 knowledge notes found (create one with `loup kb new <slug>`).")
+		if len(notes) == 0 && len(memRecs) == 0 {
+			fmt.Println("loup kb list: 0 knowledge notes or memory records found (create one with `loup kb new <slug>` or `loup kb add \"<rule>\" --for <scope>`).")
 			return model.ExitOK
 		}
-		fmt.Printf("=== LOUP KNOWLEDGE BASE (%d note(s)) ===\n", len(notes))
-		for _, n := range notes {
-			tagStr := ""
-			if len(n.Tags) > 0 {
-				tagStr = " [" + strings.Join(n.Tags, ", ") + "]"
+		if len(notes) > 0 {
+			fmt.Printf("=== LOUP KNOWLEDGE BASE (%d note(s)) ===\n", len(notes))
+			for _, n := range notes {
+				tagStr := ""
+				if len(n.Tags) > 0 {
+					tagStr = " [" + strings.Join(n.Tags, ", ") + "]"
+				}
+				blStr := ""
+				if len(n.Backlinks) > 0 {
+					blStr = fmt.Sprintf(" <- %d backlink(s)", len(n.Backlinks))
+				}
+				fmt.Printf("  %-10s %-28s %s (%s, ~%d tok)%s%s\n", "["+n.Status+"]", n.ID, n.Title, n.File, n.TokenCount, tagStr, blStr)
 			}
-			blStr := ""
-			if len(n.Backlinks) > 0 {
-				blStr = fmt.Sprintf(" <- %d backlink(s)", len(n.Backlinks))
+		}
+		if len(memRecs) > 0 {
+			fmt.Printf("=== SCOPED MEMORY RECORDS (%d in %s) ===\n", len(memRecs), docindex.MemoryJSONLRelPath)
+			for _, r := range memRecs {
+				extra := ""
+				if len(r.Anchors) > 0 {
+					extra = " [anchors: " + strings.Join(r.Anchors, ", ") + "]"
+				}
+				fmt.Printf("  - [%s] (%s %s)%s %s\n", r.Scope, r.ID, r.Kind, extra, r.Text)
 			}
-			fmt.Printf("  %-10s %-28s %s (%s, ~%d tok)%s%s\n", "["+n.Status+"]", n.ID, n.Title, n.File, n.TokenCount, tagStr, blStr)
 		}
 		return model.ExitOK
 
@@ -321,6 +381,33 @@ func cmdKB(ctx context.Context, args []string) int {
 		files, _, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 		notes, _ := indexDocs(ctx, repo, cfg, workingFiles)
 		rawFindings := verify.CheckKBIntegrity(notes, files, workingFiles, nil)
+		// Unified Wave 6 KB check: also verify AST anchors in `.loup/memory.jsonl`!
+		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+		if len(memRecs) > 0 {
+			filesByPath := make(map[string]*astcore.FileFacts, len(files))
+			for _, f := range files {
+				if f != nil {
+					filesByPath[filepath.ToSlash(f.Path)] = f
+				}
+			}
+			for _, r := range memRecs {
+				if len(r.Anchors) == 0 {
+					continue
+				}
+				if stale, detail := docindex.MemoryAnchorDriftStatus(r, filesByPath); stale {
+					rawFindings = append(rawFindings, model.Finding{
+						RuleID:       "MEMORY_ANCHOR_STALE",
+						Category:     "kb",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         docindex.MemoryJSONLRelPath,
+						Line:         1,
+						Message:      fmt.Sprintf("Memory record %s (%s) has stale AST anchor: %s", r.ID, r.Scope, detail),
+						FixHint:      fmt.Sprintf("Run `loup kb reverify %s` after reviewing the invariant, or `loup kb forget %s`.", r.ID, r.ID),
+					})
+				}
+			}
+		}
 		headSHA, _ := repo.HeadSHA(ctx)
 		findings := verify.FinalizeFindings(rawFindings, nil, verify.Options{
 			BaseRef:    "HEAD",
@@ -334,9 +421,9 @@ func cmdKB(ctx context.Context, args []string) int {
 				return model.ExitRuntimeError
 			}
 		} else if len(findings) == 0 {
-			fmt.Printf("loup kb check: PASS (%d note(s) verified, 0 broken links)\n", len(notes))
+			fmt.Printf("loup kb check: PASS (%d note(s), %d memory record(s) verified, 0 broken links)\n", len(notes), len(memRecs))
 		} else {
-			fmt.Printf("loup kb check: %d issue(s) across %d note(s):\n", len(findings), len(notes))
+			fmt.Printf("loup kb check: %d issue(s) across %d note(s) and %d memory record(s):\n", len(findings), len(notes), len(memRecs))
 			for _, f := range findings {
 				fmt.Printf("  [%s] %s %s:%d — %s\n", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, f.Message)
 			}
@@ -349,9 +436,32 @@ func cmdKB(ctx context.Context, args []string) int {
 		return model.ExitOK
 
 	default:
-		fmt.Fprintf(os.Stderr, "loup kb: unknown subcommand %q (expected new | list | check)\n", args[0])
+		fmt.Fprintf(os.Stderr, "loup kb: unknown subcommand %q (expected add | new | list | check | prune | forget | reverify)\n", args[0])
 		return model.ExitRuntimeError
 	}
+}
+
+func extractFirstPositionalArg(args []string, valueFlags map[string]bool) (string, []string) {
+	var pos string
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			rest = append(rest, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.ContainsRune(name, '=') && valueFlags[name] && i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
+			continue
+		}
+		if pos == "" {
+			pos = a
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return pos, rest
 }
 
 func sanitizeKBSlug(s string) string {

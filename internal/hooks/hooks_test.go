@@ -497,8 +497,19 @@ message = "Core must never import app."
 		t.Fatalf("expected new session to receive JIT context again, got: %s", dec3.StdoutJSON)
 	}
 
-	// 2. PostToolUse exported signature change emits non-blocking impact hint with dependent + paired test!
+	// 2. PostToolUse exported signature change emits compact <=35-tok nudge strictly from jit-index.json when >=3 dependents!
 	_ = os.WriteFile(filepath.Join(dir, "internal", "core", "calc.go"), []byte("package core\n\nfunc Add(a, b, c int) int { return a + b + c }\n"), 0o644)
+	// Seed jit-index with >=3 dependents to exercise the O(1) reactive nudge without loading facts.cbor.zst
+	jitIdx := jitIndexFile{
+		Entries: map[string]JITIndexEntry{
+			"internal/core/calc.go": {
+				Dependents: []string{"internal/app/main.go", "internal/b/b.go", "internal/c/c.go"},
+			},
+		},
+	}
+	if rawJIT, mErr := json.Marshal(jitIdx); mErr == nil {
+		_ = os.WriteFile(filepath.Join(repo.CacheDir(), jitIndexFileName), rawJIT, 0o644)
+	}
 	decPost := HandlePost(ctx, repo, cfg, parser, Event{
 		ToolName:  "Edit",
 		ToolInput: map[string]any{"file_path": filepath.Join(dir, "internal", "core", "calc.go")},
@@ -506,8 +517,8 @@ message = "Core must never import app."
 	if decPost.Blocked {
 		t.Fatalf("exported signature change hint must be non-blocking: %+v", decPost)
 	}
-	if !strings.Contains(decPost.StdoutJSON, "Exported signature changed") || !strings.Contains(decPost.StdoutJSON, "internal/app/main.go") {
-		t.Fatalf("expected PostToolUse signature impact hint with dependent internal/app/main.go, got: %s", decPost.StdoutJSON)
+	if !strings.Contains(decPost.StdoutJSON, "loup ctx --impact internal/core/calc.go") {
+		t.Fatalf("expected PostToolUse 1-line signature impact nudge, got: %s", decPost.StdoutJSON)
 	}
 
 	// 3. HandleStopWithGraph catches real boundary_deny rule violation!

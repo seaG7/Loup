@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -226,7 +228,25 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 }
 
 func cmdDoctor(ctx context.Context, args []string) int {
+	// Route `loup doctor --context [...]` directly to zero-write context audit (`cmdDocsAudit`).
+	var auditArgs []string
+	contextAudit := false
+	for _, a := range args {
+		switch a {
+		case "--context", "-context", "--context=true", "-context=true":
+			contextAudit = true
+			continue
+		case "--context=false", "-context=false":
+			contextAudit = false
+			continue
+		}
+		auditArgs = append(auditArgs, a)
+	}
+	if contextAudit {
+		return cmdDocsAudit(ctx, auditArgs)
+	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	_ = fs.Bool("context", false, "Run zero-write AI context audit")
 	format := fs.String("format", "text", "Output format: text | json")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -272,7 +292,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		items = append(items, setup.DoctorItem{
 			Status:  "RISK",
 			Check:   "context_audit",
-			Message: fmt.Sprintf("%d context hygiene issue(s) found (~%d tokens; run `loup docs audit` for details)%s", len(auditRep.Issues), auditRep.TotalTokens, firstMsg),
+			Message: fmt.Sprintf("%d context hygiene issue(s) found (~%d tokens; run `loup doctor --context` for details)%s", len(auditRep.Issues), auditRep.TotalTokens, firstMsg),
 		})
 	}
 	if red := docindex.FindRedundantProse(repo.TopLevel, activeRules); len(red) > 0 {
@@ -289,6 +309,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			Message: lErr.Error(),
 		})
 	}
+	items = append(items, inspectDoctorRuntimeStatus(ctx, repo.TopLevel)...)
 
 	if *format == "json" {
 		if err := writeJSON(items); err != nil {
@@ -301,4 +322,73 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		fmt.Printf("  [%-4s] %-16s %s\n", it.Status, it.Check, it.Message)
 	}
 	return model.ExitOK
+}
+
+// inspectDoctorRuntimeStatus performs strictly read-only runtime diagnostics:
+// binary size, optional index.scip presence, and Windows OS spawn latency (with Defender hint >100ms).
+func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.DoctorItem {
+	var out []setup.DoctorItem
+	exe, exeErr := os.Executable()
+	isTestBin := exeErr == nil && (strings.HasSuffix(strings.ToLower(exe), ".test") || strings.HasSuffix(strings.ToLower(exe), ".test.exe"))
+
+	if exeErr == nil && !isTestBin {
+		if info, err := os.Stat(exe); err == nil {
+			mb := float64(info.Size()) / (1024 * 1024)
+			st := "PASS"
+			msg := fmt.Sprintf("%.1f MB (%s)", mb, filepath.Base(exe))
+			if mb > 27.0 {
+				st = "RISK"
+				buildScript := "scripts/build-local.sh"
+				if runtime.GOOS == "windows" {
+					buildScript = "scripts/install-local.ps1"
+				}
+				msg += " — rebuild slim 15-grammar binary via " + buildScript + " for faster hook spawn"
+			}
+			out = append(out, setup.DoctorItem{Status: st, Check: "binary_size", Message: msg})
+		}
+	}
+
+	scipCount := 0
+	if _, err := os.Stat(filepath.Join(repoRoot, "index.scip")); err == nil {
+		scipCount++
+	}
+	if matches, err := filepath.Glob(filepath.Join(repoRoot, ".loup", "scip", "*.scip")); err == nil {
+		scipCount += len(matches)
+	}
+	if scipCount > 0 {
+		out = append(out, setup.DoctorItem{
+			Status:  "PASS",
+			Check:   "scip_index",
+			Message: fmt.Sprintf("%d SCIP compiler index file(s) active (upgrading graph edges to ConfCompiler)", scipCount),
+		})
+	} else {
+		out = append(out, setup.DoctorItem{
+			Status:  "PASS",
+			Check:   "scip_index",
+			Message: "No index.scip / .loup/scip/*.scip present (optional: add SCIP for compiler-exact edges)",
+		})
+	}
+
+	if runtime.GOOS == "windows" && exeErr == nil && !isTestBin {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		t0 := time.Now()
+		_ = exec.CommandContext(probeCtx, exe, "version").Run()
+		elapsedMs := time.Since(t0).Milliseconds()
+		cancel()
+		if elapsedMs > 100 {
+			psDir := strings.ReplaceAll(filepath.Dir(exe), "'", "''")
+			out = append(out, setup.DoctorItem{
+				Status:  "RISK",
+				Check:   "windows_spawn",
+				Message: fmt.Sprintf("OS spawn took %dms (>100ms, likely Windows Defender) — run elevated PowerShell: Add-MpPreference -ExclusionPath '%s'", elapsedMs, psDir),
+			})
+		} else {
+			out = append(out, setup.DoctorItem{
+				Status:  "PASS",
+				Check:   "windows_spawn",
+				Message: fmt.Sprintf("OS spawn latency %dms (<=100ms)", elapsedMs),
+			})
+		}
+	}
+	return out
 }

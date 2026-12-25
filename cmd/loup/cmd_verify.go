@@ -26,6 +26,14 @@ import (
 )
 
 func cmdCheck(ctx context.Context, args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "baseline":
+			return cmdBaseline(ctx, args[1:])
+		case "rule":
+			return cmdRule(ctx, args[1:])
+		}
+	}
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: auto-resolved)")
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree")
@@ -416,6 +424,11 @@ func cmdCheck(ctx context.Context, args []string) int {
 	if err := renderReportWithOpts(rep, *format, *advisoriesFlag); err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	if *format == "text" && rep.BlockerCount > 0 {
+		if nudge := buildBlockerImpactNudge(repo.CacheDir(), rep.Findings); nudge != "" {
+			fmt.Println(nudge)
+		}
 	}
 	return rep.ExitCode
 }

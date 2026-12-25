@@ -70,9 +70,9 @@ jobs:
         run: |
           ./loup version
           ./loup doctor
-          ./loup rule test
+          ./loup check rule test
           ./loup kb check
-          ./loup docs audit
+          ./loup doctor --context
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             ./loup ci --base "origin/${{ github.base_ref }}" --sarif-out loup.sarif --fix-packet-out loup-fix-packet.json --receipt-out loup-receipt.json
           elif [ "${{ github.event_name }}" = "merge_group" ]; then
@@ -118,4 +118,4 @@ jobs:
           go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o "$BIN" ./cmd/loup
           "./$BIN" version
           "./$BIN" doctor
-          "./$BIN" docs audit
+          "./$BIN" doctor --context

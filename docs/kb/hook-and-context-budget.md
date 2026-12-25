@@ -14,7 +14,7 @@ tags: ["hooks", "latency", "tokens", "telemetry"]
 - **Zero Read-tool hooks:** Never include `Read` or `read_file` in default `PreToolUse`, `preToolUse`, or `BeforeTool` matchers. Read-only calls must incur `0ms` OS spawn overhead.
 - **Hot-path latency (`PreToolUse p95 <= 25ms`):** No JSON compaction, no log rotation, no full-repo graph builds on the hook hot path. Telemetry uses `<0.15ms` lock-free `O_APPEND` TSV (`AppendHookTrace`); compaction runs strictly off the hot path.
 - **Zero startup tax:** Never auto-generate or bloat `AGENTS.md` / `CLAUDE.md`. Keep root context at `Grade A`; deliver project knowledge via scoped `docs/kb/*.md` and `.loup/memory.jsonl` on demand.
-- **Single Responsibility skills:** Generated `SKILL.md` / `loup.mdc` must never compete with native file read/grep; trigger Loup only for deterministic impact (`--impact`), branch diff (`--diff`), output compression (`test`/`wrap`), and scoped memory (`remember`).
+- **Single Responsibility skills (`<= 120 tok`):** Generated `SKILL.md` / `loup.mdc` must never compete with native file read/grep; trigger Loup only for deterministic impact (`--impact`), branch diff (`--diff`), output compression (`test`/`wrap`), and scoped memory (`loup kb add`).
 
 ## Honest Telemetry
 - `NetTokenDelta = TokensSaved - TokensInjected` must bill actual emitted stdout tokens and never hide overhead behind synthetic multipliers.

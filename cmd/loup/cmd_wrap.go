@@ -467,6 +467,8 @@ func cmdWrap(ctx context.Context, args []string) int {
 				}
 			} else if hint := buildStrike1MiniBrief(repoTop, cacheDir, brief); hint != "" {
 				rendered += "\n" + hint
+			} else if nudge := buildWrapImpactNudge(cacheDir, brief); nudge != "" {
+				rendered += "\n" + nudge
 			}
 		}
 		if logID != "" {

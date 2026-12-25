@@ -92,30 +92,55 @@ func cmdRemember(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup remember --prune: failed to list repo files: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
+		legacyRaw, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryMDRelPath)))
+		legacyIDs := make(map[string]bool)
+		for _, lr := range docindex.ParseMemoryMD(legacyRaw) {
+			legacyIDs[lr.ID] = true
+		}
+		// Preserve existing decayed tombstones for read-only `.loup/memory.md` records so pruning never resurrects them.
+		existingTombstones := make(map[string]model.MemoryRecord)
+		if rawJSONL, rErr := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath))); rErr == nil {
+			for _, jr := range docindex.ParseMemoryJSONL(rawJSONL) {
+				if legacyIDs[jr.ID] {
+					if jr.Status == "decayed" {
+						existingTombstones[jr.ID] = jr
+					} else if jr.Status == "active" {
+						delete(existingTombstones, jr.ID)
+					}
+				}
+			}
+		}
 		var kept []model.MemoryRecord
+		activeKept := 0
 		pruned := 0
 		for _, r := range recs {
 			if memoryScopeMatchesAnyRepoFile(r.Scope, workingFiles) {
 				kept = append(kept, r)
+				activeKept++
 			} else {
 				pruned++
+				if legacyIDs[r.ID] {
+					// Keep `.loup/memory.md` strictly read-only by recording a decayed tombstone in `.loup/memory.jsonl`.
+					tomb := r
+					tomb.Status = "decayed"
+					tomb.Supersedes = ""
+					existingTombstones[r.ID] = tomb
+				}
 			}
 		}
 		if pruned == 0 {
-			fmt.Printf("loup remember --prune: all %d entry(s) match live repo files\n", len(kept))
+			fmt.Printf("loup kb prune: all %d entry(s) match live repo files\n", activeKept)
 			return model.ExitOK
 		}
+		for _, tomb := range existingTombstones {
+			kept = append(kept, tomb)
+		}
 		if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, kept); wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup remember --prune: %v\n", wErr)
+			fmt.Fprintf(os.Stderr, "loup kb prune: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
-		// Safely prune stale entries from legacy `.loup/memory.md` (if present) via os.OpenRoot + symlink check
-		if pErr := docindex.PruneLegacyMemoryMD(repo.TopLevel, func(scope string) bool {
-			return memoryScopeMatchesAnyRepoFile(scope, workingFiles)
-		}); pErr != nil {
-			fmt.Fprintf(os.Stderr, "loup remember --prune: warning pruning legacy memory.md: %v\n", pErr)
-		}
-		fmt.Printf("loup remember --prune: removed %d stale entry(s), kept %d in %s\n", pruned, len(kept), docindex.MemoryJSONLRelPath)
+		// Legacy `.loup/memory.md` is strictly read-only import; never mutated.
+		fmt.Printf("loup kb prune: removed %d stale entry(s), kept %d in %s\n", pruned, activeKept, docindex.MemoryJSONLRelPath)
 		return model.ExitOK
 	}
 
@@ -127,11 +152,10 @@ func cmdRemember(ctx context.Context, args []string) int {
 		for i, r := range recs {
 			if r.ID == targetID {
 				idx = i
-				break
 			}
 		}
-		if idx < 0 {
-			fmt.Fprintf(os.Stderr, "loup remember --reverify: record ID %q not found\n", targetID)
+		if idx < 0 || recs[idx].Status == "decayed" || recs[idx].Status == "superseded" {
+			fmt.Fprintf(os.Stderr, "loup kb reverify: active record ID %q not found\n", targetID)
 			return model.ExitRuntimeError
 		}
 		if len(anchorFlags) > 0 {
@@ -165,42 +189,52 @@ func cmdRemember(ctx context.Context, args []string) int {
 		targetID := strings.TrimSpace(*forgetID)
 		rawJSONL, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
 		recs := docindex.ParseMemoryJSONL(rawJSONL)
+		legacyRaw, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryMDRelPath)))
+		legacyByID := make(map[string]model.MemoryRecord)
+		for _, lr := range docindex.ParseMemoryMD(legacyRaw) {
+			legacyByID[lr.ID] = lr
+		}
 		var kept []model.MemoryRecord
 		found := false
+		activeKept := 0
 		for _, r := range recs {
 			if r.ID == targetID {
-				found = true
+				if r.Status != "decayed" && r.Status != "superseded" {
+					found = true
+				}
 				continue
 			}
 			kept = append(kept, r)
+			if r.Status != "decayed" && r.Status != "superseded" {
+				activeKept++
+			}
+		}
+		if lr, isLegacy := legacyByID[targetID]; isLegacy {
+			// Always retain a decayed tombstone when targetID exists in read-only `.loup/memory.md`
+			// so repeat `forget` or a prior `prune` can NEVER resurrect the legacy record!
+			kept = append(kept, model.MemoryRecord{
+				ID:     lr.ID,
+				Kind:   lr.Kind,
+				Scope:  lr.Scope,
+				Text:   lr.Text,
+				Status: "decayed",
+			})
+			if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, kept); wErr != nil {
+				fmt.Fprintf(os.Stderr, "loup kb forget: %v\n", wErr)
+				return model.ExitRuntimeError
+			}
+			fmt.Printf("loup kb forget: marked legacy record %q decayed in %s (legacy %s left read-only)\n", targetID, docindex.MemoryJSONLRelPath, docindex.MemoryMDRelPath)
+			return model.ExitOK
 		}
 		if !found {
-			// Also allow forgetting a legacy `.loup/memory.md` record cleanly without resurrecting it!
-			legacyRaw, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryMDRelPath)))
-			legacyRecs := docindex.ParseMemoryMD(legacyRaw)
-			legacyScope := ""
-			for _, lr := range legacyRecs {
-				if lr.ID == targetID {
-					found = true
-					legacyScope = lr.Scope
-					break
-				}
-			}
-			if found && legacyScope != "" {
-				_ = docindex.PruneLegacyMemoryMD(repo.TopLevel, func(scope string) bool {
-					return !strings.EqualFold(scope, legacyScope)
-				})
-				fmt.Printf("loup remember: forgotten legacy record %q from %s\n", targetID, docindex.MemoryMDRelPath)
-				return model.ExitOK
-			}
-			fmt.Fprintf(os.Stderr, "loup remember --forget: record ID %q not found\n", targetID)
+			fmt.Fprintf(os.Stderr, "loup kb forget: record ID %q not found\n", targetID)
 			return model.ExitRuntimeError
 		}
 		if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, kept); wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup remember --forget: %v\n", wErr)
+			fmt.Fprintf(os.Stderr, "loup kb forget: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup remember: forgotten record %q (kept %d active record(s))\n", targetID, len(kept))
+		fmt.Printf("loup kb forget: forgotten record %q (kept %d active record(s))\n", targetID, activeKept)
 		return model.ExitOK
 	}
 

@@ -15,10 +15,10 @@ Loup develops and verifies itself in an isolated local dev contour (`.git/loup/l
 After every meaningful change to Loup:
 1. **Rebuild the local slim binary** via `powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1` (`CGO_ENABLED=0`, tags from `scripts/build-tags.txt`, `-trimpath -ldflags="-s -w -buildid="`, `<= 27 MB` size gate) into `%LOCALAPPDATA%\loup\bin\loup.exe`.
 2. **Run Loup against its own live diff before committing:**
-   - `loup doctor` — 5/5 PASS, `0` source files `> 800 LOC`.
-   - `loup rule test` — all 8 DAG architectural rules PASS.
-   - `loup docs audit` — `Grade A` (`0` startup tokens in root AI context files).
-   - `loup kb check` & `loup remember --list` — `0` broken KB anchors, `0` `[STALE]` memory anchors.
+   - `loup doctor` — PASS across lockfile, CI, hooks, binary size, and context audit.
+   - `loup check rule test` — all 8-layer DAG architectural rules PASS.
+   - `loup doctor --context` — `Grade A` (`0` startup tokens in root AI context files; `SKILL.md <= 120 tok`).
+   - `loup kb check` — `0` broken KB anchors, `0` `[STALE]` memory anchors.
    - `loup check --explain --no-record` & `loup review --budget 200` — inspect real risk score, advisories, and triage calibration on our own diff.
 3. **Inspect telemetry & auto-demotion periodically:**
    - `loup stats --gain` — verify `ROI Verdict` is `NET POSITIVE`, `PreToolUse p95 <= 25ms`, `Stop` timeouts `< 1%`, and advisory `AUTO_DEMOTE` status stays clean.

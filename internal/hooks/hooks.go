@@ -344,8 +344,9 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 				pairs = append(pairs, pair)
 				findings = append(findings, verify.CheckASTIntegrity([]verify.FilePair{pair})...)
 
-				// Lean PostToolUse: only load bounded facts cache + graph when an exported signature actually changed
-				// (deduplicated per session+file+changedSyms so subsequent edits never re-spam!).
+				// Opt-in PostToolUse Nudge (zero facts.cbor.zst load, zero graph.Build!):
+				// read strictly from precomputed jit-index.json and emit a 1-line <=35-tok nudge
+				// ONLY when an exported signature changed on a file with >= 3 consumers!
 				if cfg.Hooks.JITContext && AgentSupportsAdditionalContext(ev.Agent) {
 					if changedSyms := detectExportedSignatureDelta(bf, hf); len(changedSyms) > 0 {
 						sessKey := resolveHookSessionKey(repo, ev)
@@ -356,80 +357,19 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 							alreadySent = true
 						}
 						if !alreadySent {
-							cachedFiles := loadBoundedPostFacts(repo, parser, rel)
-							if len(cachedFiles) > 0 {
-								graphFiles := cachedFiles
-								if hf != nil {
-									graphFiles = append(append([]*astcore.FileFacts(nil), cachedFiles...), hf)
-								}
-								g := graph.Build(repo.TopLevel, graphFiles)
-								var callSites []string
-								seenSite := make(map[string]bool)
-								for _, sym := range changedSyms {
-									for _, c := range g.CallersOfSymbol(rel, sym) {
-										loc := fmt.Sprintf("%s:%d", c.CallerFile, c.Line)
-										if !seenSite[loc] {
-											seenSite[loc] = true
-											callSites = append(callSites, loc)
-										}
-									}
-								}
-								deps := g.DirectDependents(rel)
-								paired := graph.FindPairedTests(g, graphFiles, nil, []string{rel})
-								if len(callSites) > 0 || len(deps) > 0 || len(paired) > 0 {
-									var parts []string
-									if len(callSites) > 0 {
-										if len(callSites) > 6 {
-											callSites = append(callSites[:6:6], fmt.Sprintf("+%d", len(callSites)-6))
-										}
-										parts = append(parts, "call sites: ["+strings.Join(callSites, ", ")+"]")
-									} else if len(deps) > 0 {
-										if len(deps) > 5 {
-											deps = append(deps[:5:5], fmt.Sprintf("+%d", len(deps)-5))
-										}
-										parts = append(parts, "direct dependents: ["+strings.Join(deps, ", ")+"]")
-									}
-									if len(paired) > 0 {
-										if len(paired) > 4 {
-											paired = append(paired[:4:4], fmt.Sprintf("+%d", len(paired)-4))
-										}
-										parts = append(parts, "paired tests: ["+strings.Join(paired, ", ")+"]")
-									}
-									markHookSeenMarker(repo.CacheDir(), sigMarker, time.Now())
-									findings = append(findings, model.Finding{
-										RuleID:   "SIGNATURE_CHANGED_IMPACT",
-										Category: "code-health",
-										Severity: model.SevAdvisory,
-										File:     rel,
-										Line:     1,
-										Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
-									})
-								}
-							} else if ent, ok := LookupJITIndex(repo.CacheDir(), rel); ok && (len(ent.Dependents) > 0 || len(ent.PairedTests) > 0) {
-								// Scale fallback (>8 MiB facts cache): serve exact precomputed dependents & paired tests from jit-index.json!
-								var parts []string
-								if len(ent.Dependents) > 0 {
-									deps := ent.Dependents
-									if len(deps) > 5 {
-										deps = append(append([]string(nil), deps[:5]...), fmt.Sprintf("+%d", len(deps)-5))
-									}
-									parts = append(parts, "direct dependents: ["+strings.Join(deps, ", ")+"]")
-								}
-								if len(ent.PairedTests) > 0 {
-									pt := ent.PairedTests
-									if len(pt) > 4 {
-										pt = append(append([]string(nil), pt[:4]...), fmt.Sprintf("+%d", len(pt)-4))
-									}
-									parts = append(parts, "paired tests: ["+strings.Join(pt, ", ")+"]")
-								}
+							if ent, ok := LookupJITIndex(repo.CacheDir(), rel); ok && len(ent.Dependents) >= 3 {
 								markHookSeenMarker(repo.CacheDir(), sigMarker, time.Now())
+								symLabel := changedSyms[0]
+								if len(changedSyms) > 1 {
+									symLabel = fmt.Sprintf("%s+%d", changedSyms[0], len(changedSyms)-1)
+								}
 								findings = append(findings, model.Finding{
 									RuleID:   "SIGNATURE_CHANGED_IMPACT",
 									Category: "code-health",
 									Severity: model.SevAdvisory,
 									File:     rel,
 									Line:     1,
-									Message:  fmt.Sprintf("Exported signature changed (%s) — %s", strings.Join(changedSyms, ", "), strings.Join(parts, " | ")),
+									Message:  fmt.Sprintf("Signature %s changed (%d deps) -> loup ctx --impact %s", symLabel, len(ent.Dependents), rel),
 								})
 							}
 						}
@@ -487,8 +427,10 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 			blockers = append(blockers, line)
 			blockerIDs = append(blockerIDs, f.RuleID)
 		} else if f.RuleID == "SIGNATURE_CHANGED_IMPACT" {
-			// Quiet mid-edit PostToolUse: only surface actionable impact notes!
-			advisories = append(advisories, line)
+			// Quiet mid-edit PostToolUse: emit at most ONE compact 1-line nudge (<=35 tok)!
+			if len(advisories) == 0 {
+				advisories = append(advisories, f.Message)
+			}
 		}
 	}
 	if len(blockers) > 0 {
@@ -514,11 +456,10 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		return applyHookLoopBreakerWithHash(repo.CacheDir(), sessKey, "post:"+strings.Join(blockerFiles, ","), contentHash, dec)
 	}
 	if len(advisories) > 0 {
-		shown := advisories
-		if len(shown) > 3 {
-			shown = shown[:3]
+		note := "loup nudge: " + advisories[0]
+		if len(note) > 140 {
+			note = note[:137] + "..."
 		}
-		note := "loup hook post [NOTE]:\n" + strings.Join(shown, "\n")
 		return Decision{
 			Blocked:           false,
 			StdoutJSON:        buildHookAdditionalContextJSON("PostToolUse", note),

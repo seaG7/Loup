@@ -29,7 +29,7 @@ type InitOptions struct {
 	CI                 string // auto | github | gitlab | none
 	DefaultBranch      string // optional resolved integration branch for generated CI triggers
 	DryRun             bool
-	StartupTokenBudget int    // optional adaptive startup budget (e.g. 400 for prototype, default 600)
+	StartupTokenBudget int    // optional startup token budget (default 150)
 	SkipGitattributes  bool   // true in prototype/ephemeral mode to avoid unnecessary .gitattributes churn
 	HookProfile        string // minimal | standard | full (default minimal)
 	WriteAgents        bool   // opt-in: create AGENTS.md if absent (default false: only patch existing AGENTS.md/CLAUDE.md)
@@ -196,6 +196,7 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 
 	for _, f := range []string{
 		"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
+		"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json",
 		"dashboard.html", "map.html",
 		"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
 		"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",
@@ -208,9 +209,16 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	}
 	if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
 		for _, e := range entries {
-			if !e.IsDir() && (strings.HasPrefix(e.Name(), "hook-") || strings.HasPrefix(e.Name(), "compact-") || strings.HasPrefix(e.Name(), "head-config-") || strings.HasPrefix(e.Name(), "design-profile-") || strings.HasPrefix(e.Name(), "wrap-thrash-")) {
-				if os.Remove(filepath.Join(cacheDir, e.Name())) == nil {
-					removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, e.Name())))
+			if e.IsDir() {
+				continue
+			}
+			n := e.Name()
+			if strings.HasPrefix(n, "hook-") || strings.HasPrefix(n, "compact-") ||
+				strings.HasPrefix(n, "head-config-") || strings.HasPrefix(n, "design-profile-") ||
+				strings.HasPrefix(n, "wrap-thrash-") || strings.HasPrefix(n, "stop-clean") ||
+				strings.HasPrefix(n, "session-edits-") || strings.HasPrefix(n, "filters-head-") {
+				if os.Remove(filepath.Join(cacheDir, n)) == nil {
+					removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, n)))
 				}
 			}
 		}
@@ -238,6 +246,7 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 		_ = os.RemoveAll(cacheDir)
 	} else {
 		_ = os.Remove(mPath)
+		_ = os.Remove(cacheDir) // removes cacheDir ONLY if completely empty (preserves runs.jsonl)
 	}
 	return removed, nil
 }
@@ -550,7 +559,7 @@ func stripJSONCComments(s string) string {
 }
 
 func defaultLoupTOML(budget int, hookProfile string) string {
-	budget = cmp.Or(budget, 600)
+	budget = cmp.Or(budget, 150)
 	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(hookProfile)), "minimal")
 	return fmt.Sprintf(`version = 1
 offline = false

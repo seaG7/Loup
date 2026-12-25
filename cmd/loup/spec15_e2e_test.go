@@ -313,7 +313,8 @@ func TestSpec15_CIMultiSinkAndShallowCloneFailClosed(t *testing.T) {
 		}
 	}
 
-	// Shallow clone (`--depth 1`) on `push` CI MUST fail closed with ExitRuntimeError (3)!
+	// Shallow clone (`--depth 1`) on `push` CI (without explicit --base / GITHUB_BASE_REF)
+	// degrades safely to empty-tree diff with a 1-line fetch-depth: 0 warning (no false exit 3).
 	shallowDir := filepath.Join(t.TempDir(), "shallow")
 	fileURL := "file:///" + strings.TrimPrefix(filepath.ToSlash(dir), "/")
 	cloneCmd := exec.CommandContext(t.Context(), "git", "clone", "--depth", "1", fileURL, shallowDir)
@@ -323,8 +324,15 @@ func TestSpec15_CIMultiSinkAndShallowCloneFailClosed(t *testing.T) {
 	t.Setenv("GITHUB_EVENT_NAME", "push")
 	t.Setenv("GITHUB_BASE_REF", "")
 	code, _, errOut = captureRunSpec15(t, shallowDir, []string{"ci"})
-	if code != model.ExitRuntimeError || !strings.Contains(errOut, "fetch-depth: 0") {
-		t.Fatalf("expected shallow clone push CI to fail closed (exit 3 + fetch-depth hint), got code=%d stderr=%s", code, errOut)
+	if code != model.ExitOK || !strings.Contains(errOut, "fetch-depth: 0") {
+		t.Fatalf("expected shallow clone push CI to warn (fetch-depth: 0) and run safely (exit 0), got code=%d stderr=%s", code, errOut)
+	}
+	// Explicit PR base on a shallow clone where base ref is missing MUST still fail closed (exit 3).
+	t.Setenv("GITHUB_EVENT_NAME", "pull_request")
+	t.Setenv("GITHUB_BASE_REF", "missing-base-branch")
+	code, _, errOut = captureRunSpec15(t, shallowDir, []string{"ci"})
+	if code != model.ExitRuntimeError {
+		t.Fatalf("expected shallow clone PR CI with missing base ref to fail closed (exit 3), got code=%d stderr=%s", code, errOut)
 	}
 }
 

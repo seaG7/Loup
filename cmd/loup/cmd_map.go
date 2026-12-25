@@ -160,6 +160,7 @@ func cmdMap(ctx context.Context, args []string) int {
 		return cmdView(ctx, viewArgs)
 	}
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
+	formatFlag := fs.String("format", "html", "Output format: html | mermaid | ascii")
 	outFlag := fs.String("out", "", "Output HTML path (defaults to <git-dir>/loup/map.html)")
 	diffFlag := fs.String("diff", "", "Highlight diff & blast radius (e.g. 'working' or 'HEAD~1..HEAD')")
 	scopeFlag := fs.String("scope", "", "Focus map on a single domain and its 1-hop neighbors")
@@ -168,8 +169,12 @@ func cmdMap(ctx context.Context, args []string) int {
 	noAbsPaths := fs.Bool("no-abs-paths", false, "Omit local repo_root and IDE deep-links for shareable HTML")
 	ideFlag := fs.String("ide", "vscode", "IDE deep-link scheme: vscode | cursor | zed | idea")
 	refreshMetrics := fs.Bool("refresh-metrics", false, "Run git log to refresh 14d rework, churn hotspots, bus factor, and co-changes")
-	args = reorderFlags(args, map[string]bool{"out": true, "diff": true, "scope": true, "max-domains": true, "ide": true})
+	args = reorderFlags(args, map[string]bool{"format": true, "out": true, "diff": true, "scope": true, "max-domains": true, "ide": true})
 	if err := fs.Parse(args); err != nil {
+		return model.ExitRuntimeError
+	}
+	if err := validateFormat(*formatFlag, "html", "ascii", "mermaid"); err != nil {
+		fmt.Fprintf(os.Stderr, "loup map: %v\n", err)
 		return model.ExitRuntimeError
 	}
 
@@ -701,24 +706,79 @@ func diffExportedSignatures(bf, hf *astcore.FileFacts) []string {
 
 func routeMapToViewArgs(args []string) ([]string, bool) {
 	isView := false
+	hasDiff := false
 	out := make([]string, 0, len(args)+2)
-	for _, a := range args {
+	var scopePos string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		switch a {
-		case "--ascii":
+		case "--ascii", "-ascii":
 			isView = true
 			out = append(out, "--format", "ascii")
-		case "--mermaid":
+		case "--mermaid", "-mermaid":
 			isView = true
 			out = append(out, "--format", "mermaid")
-		case "--reaches", "--deps-of", "--path", "--flow":
+		case "--format", "-format":
+			if i+1 < len(args) {
+				v := strings.ToLower(strings.TrimSpace(args[i+1]))
+				if v == "ascii" || v == "mermaid" {
+					isView = true
+				}
+				out = append(out, "--format", args[i+1])
+				i++
+			} else {
+				out = append(out, a)
+			}
+		case "--diff", "-diff":
+			hasDiff = true
+			out = append(out, "--diff")
+			// Map-style `--diff working|HEAD~1..HEAD` -> cmdView bool `--diff` (+ range positional if not working/dirty)
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				v := strings.TrimSpace(args[i+1])
+				i++
+				if !strings.EqualFold(v, "working") && !strings.EqualFold(v, "dirty") && v != "" {
+					out = append(out, v)
+				}
+			}
+		case "--scope", "-scope":
+			if i+1 < len(args) {
+				scopePos = args[i+1]
+				i++
+			}
+		case "--reaches", "-reaches", "--deps-of", "-deps-of", "--path", "-path", "--flow", "-flow":
 			isView = true
 			out = append(out, a)
 		default:
-			if strings.HasPrefix(a, "--reaches=") || strings.HasPrefix(a, "--deps-of=") || strings.HasPrefix(a, "--flow=") {
-				isView = true
+			if strings.HasPrefix(a, "--format=") || strings.HasPrefix(a, "-format=") {
+				_, v, _ := strings.Cut(a, "=")
+				if vl := strings.ToLower(strings.TrimSpace(v)); vl == "ascii" || vl == "mermaid" {
+					isView = true
+				}
+				out = append(out, a)
+			} else if strings.HasPrefix(a, "--diff=") || strings.HasPrefix(a, "-diff=") {
+				hasDiff = true
+				_, v, _ := strings.Cut(a, "=")
+				out = append(out, "--diff")
+				v = strings.TrimSpace(v)
+				if !strings.EqualFold(v, "working") && !strings.EqualFold(v, "dirty") && v != "" {
+					out = append(out, v)
+				}
+			} else if strings.HasPrefix(a, "--scope=") || strings.HasPrefix(a, "-scope=") {
+				_, v, _ := strings.Cut(a, "=")
+				scopePos = v
+			} else {
+				for _, pref := range []string{"--reaches=", "-reaches=", "--deps-of=", "-deps-of=", "--flow=", "-flow="} {
+					if strings.HasPrefix(a, pref) {
+						isView = true
+						break
+					}
+				}
+				out = append(out, a)
 			}
-			out = append(out, a)
 		}
+	}
+	if scopePos != "" && !hasDiff {
+		out = append(out, scopePos)
 	}
 	return out, isView
 }

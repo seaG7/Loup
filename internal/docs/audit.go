@@ -14,6 +14,8 @@ import (
 )
 
 const (
+	DefaultStartupTokenBudget     = 150
+	LoupSkillTokenCeiling         = 150
 	MaxRecommendedAgentTokens     = 800
 	MaxRecommendedAgentDirectives = 60
 )
@@ -124,14 +126,20 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 				skillRel := skillRoot + "/" + e.Name() + "/SKILL.md"
 				if raw, rErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(skillRel))); rErr == nil {
 					toks := max(1, len(raw)/4)
-					if toks > 500 {
-						rep.RecoverableTokens += toks - 350
+					ceiling := 500
+					target := 350
+					if strings.EqualFold(e.Name(), "loup") {
+						ceiling = LoupSkillTokenCeiling
+						target = 120
+					}
+					if toks > ceiling {
+						rep.RecoverableTokens += toks - target
 						rep.Issues = append(rep.Issues, AuditIssue{
 							Kind:    "skill_bloat",
 							File:    skillRel,
 							Line:    1,
-							Message: fmt.Sprintf("%s is ~%d tokens (exceeds 500-token Agent Skill budget)", skillRel, toks),
-							FixHint: "Keep Agent Skills under ~350 tokens and move reference details into on-demand docs/kb/ notes.",
+							Message: fmt.Sprintf("%s is ~%d tokens (exceeds %d-token Agent Skill budget)", skillRel, toks, ceiling),
+							FixHint: fmt.Sprintf("Keep %s under ~%d tokens and move reference details into on-demand docs/kb/ notes.", skillRel, target),
 						})
 					}
 				}
@@ -149,7 +157,7 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 		stale := 0
 
 		if toks > MaxRecommendedAgentTokens {
-			rep.RecoverableTokens += toks - 600
+			rep.RecoverableTokens += toks - DefaultStartupTokenBudget
 			rep.Issues = append(rep.Issues, AuditIssue{
 				Kind:    "bloat_tokens",
 				File:    rel,

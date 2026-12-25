@@ -287,6 +287,20 @@ func UninstallSkillAndMCP(repoRoot string) []string {
 			removed = append(removed, codexConfigRelPath+" (loup server)")
 		}
 	}
+	// Prune strictly empty Loup skill/agent directories AFTER removing files & MCP entries (never touches foreign files).
+	for _, chain := range [][]string{
+		{".agents/skills/loup", ".agents/skills", ".agents"},
+		{".claude/skills/loup", ".claude/skills", ".claude"},
+		{".cursor/rules", ".cursor"},
+		{".codex"},
+		{".gemini"},
+	} {
+		for _, relDir := range chain {
+			if os.Remove(filepath.Join(repoRoot, filepath.FromSlash(relDir))) != nil {
+				break
+			}
+		}
+	}
 	return removed
 }
 
@@ -340,57 +354,51 @@ func hasLoupMCPConfig(repoRoot string) bool {
 }
 
 func claudeSkillMD(hasMCP, hasCLITests bool) string {
-	testLine := ""
+	testTrigger := "- **Branch resume:** `loup ctx --diff`\n"
 	if hasCLITests {
-		testLine = "- **Noisy tests/builds:** run `loup test` or `loup wrap -- <cmd>` for a 1-line PASS or clustered Repair Brief.\n"
+		testTrigger = "- **Noisy tests/builds:** `loup test` or `loup wrap -- <cmd>`\n"
 	}
 	if hasMCP {
 		return `---
 name: loup
-description: On-demand blast radius, session diff context, domain glossary/invariants, and commit integrity checks.
+description: On-demand blast radius, diff context, scoped invariants, and commit checks.
 ---
-# Loup Engineering Workflow
-
-Keep using native file read and grep for routine lookups. Reach for Loup when you need deterministic graph/verification facts:
-
-- **Before breaking or refactoring exported APIs:** call ` + "`loup_impact`" + ` (or ` + "`loup ctx --impact <file[#Symbol]>`" + `) to list all callers; use ` + "`loup_context`" + ` (` + "`diff: true`" + `) when resuming a branch.
-` + testLine + `- **Commit integrity:** runs automatically on stop when hooks are active; call ` + "`loup_verify`" + ` (or ` + "`loup check --format agent`" + `) manually only for mid-task PR checks or ` + "`--fix`" + `.
-- **Domain terms & invariants:** record scoped terms/invariants with ` + "`loup remember \"<rule>\" --kind term|invariant --for <path> --anchor <path#Symbol>`" + `.
+Use native file read/grep for routine lookups. Use Loup only when needed:
+- **Before API refactors:** ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + `
+` + testTrigger + `- **Scoped invariants / PR check:** ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup_verify`" + `
 `
 	}
 	return `---
 name: loup
-description: On-demand blast radius, session diff context, domain glossary/invariants, and commit integrity checks.
+description: On-demand blast radius, diff context, scoped invariants, and commit checks.
 ---
-# Loup Engineering Workflow
-
-Keep using native file read and grep for routine lookups. Reach for Loup when you need deterministic graph/verification facts:
-
-- **Before breaking or refactoring exported APIs:** run ` + "`loup ctx --impact <file[#Symbol]>`" + ` to inspect callers, or ` + "`loup ctx --diff`" + ` when resuming a branch.
-` + testLine + `- **Commit integrity:** runs automatically on stop when hooks are active; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `.
-- **Domain terms & invariants:** record scoped definitions/rules via ` + "`loup remember \"<rule>\" --kind term|invariant --for <path> --anchor <path#Symbol>`" + ` or ` + "`// loup:invariant: <text>`" + `.
+Use native file read/grep for routine lookups. Use Loup only when needed:
+- **Before API refactors:** ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
+` + testTrigger + `- **Scoped invariants / PR check:** ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `
 }
 
 func cursorRuleMDC(hasMCP, hasCLITests bool) string {
-	testLine := ""
+	testTrigger := "- Branch resume: `loup ctx --diff`\n"
 	if hasCLITests {
-		testLine = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`.\n"
+		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
 	}
 	if hasMCP {
 		return `---
-description: Use Loup MCP/CLI on demand for blast radius before refactors, branch diff context, domain terms, and commit integrity.
+description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.
 alwaysApply: false
 ---
-- Keep native file read/grep for routine lookups. Before breaking exported APIs call ` + "`loup_impact`" + ` (or ` + "`loup ctx --impact <file[#Symbol]>`" + `); use ` + "`loup_context`" + ` (` + "`diff: true`" + `) to resume a branch.
-` + testLine + `- Integrity checks run automatically on stop; call ` + "`loup_verify`" + ` / ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record terms/invariants via ` + "`loup remember --kind term|invariant`" + `.
+Use native file read/grep for routine lookups. Use Loup only when needed:
+- Before API refactors: ` + "`loup_impact`" + ` / ` + "`loup ctx --impact <file#Sym>`" + `
+` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path>`" + ` | ` + "`loup_verify`" + `
 `
 	}
 	return `---
-description: Use Loup CLI on demand for blast radius before refactors, branch diff context, domain terms, and commit integrity.
+description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.
 alwaysApply: false
 ---
-- Keep native file read/grep for routine lookups. Before breaking exported APIs run ` + "`loup ctx --impact <file[#Symbol]>`" + `; use ` + "`loup ctx --diff`" + ` to resume a branch.
-` + testLine + `- Integrity checks run automatically on stop; run ` + "`loup check --format agent`" + ` manually only for mid-task PR checks or ` + "`--fix`" + `. Record terms/invariants via ` + "`loup remember --kind term|invariant`" + `.
+Use native file read/grep for routine lookups. Use Loup only when needed:
+- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + `
+` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path>`" + ` | ` + "`loup check --format agent`" + `
 `
 }

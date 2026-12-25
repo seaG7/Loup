@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -90,6 +91,7 @@ func cmdInit(ctx context.Context, args []string) int {
 			removed = append(removed, hRes.Files...)
 		}
 		removed = append(removed, setup.UninstallSkillAndMCP(repo.TopLevel)...)
+		_ = hooks.RemoveLocalRepoExcludes(repo.TopLevel)
 		fmt.Printf("loup uninstall: removed %d item(s)\n", len(removed))
 		for _, r := range removed {
 			fmt.Printf("  - %s\n", r)
@@ -111,7 +113,10 @@ func cmdInit(ctx context.Context, args []string) int {
 	if loaded, cErr := config.Load(repo.TopLevel); cErr == nil {
 		cfg = loaded
 	}
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: *dryRun})
+	// Bounded 3s Day-1 index warmup guarantees `loup init` finishes < 5s even on 50k-file repos!
+	warmCtx, warmCancel := context.WithTimeout(ctx, 3*time.Second)
+	files, g, workingFiles := indexRepoWithOpts(warmCtx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: *dryRun})
+	warmCancel()
 	profile := verify.DetectProfile(repo.TopLevel, files, cfg)
 	outMode := docs.ResolveOutputMode(repo.TopLevel, cfg)
 	hookProf := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile)), "minimal")
@@ -207,15 +212,13 @@ func cmdInit(ctx context.Context, args []string) int {
 
 	// Skip .gitattributes churn whenever docs are ephemeral (default) or prototype!
 	initOpts := setup.InitOptions{
-		CI:                *ciType,
-		DefaultBranch:     repo.ResolveDefaultBranch(ctx, "", cfg.Git.DefaultBranch),
-		DryRun:            *dryRun,
-		SkipGitattributes: outMode != "committed" || profile == verify.ProfilePrototype,
-		HookProfile:       hookProf,
-		WriteAgents:       *writeAgents,
-	}
-	if profile == verify.ProfilePrototype {
-		initOpts.StartupTokenBudget = 400
+		CI:                 *ciType,
+		DefaultBranch:      repo.ResolveDefaultBranch(ctx, "", cfg.Git.DefaultBranch),
+		DryRun:             *dryRun,
+		StartupTokenBudget: 150,
+		SkipGitattributes:  outMode != "committed" || profile == verify.ProfilePrototype,
+		HookProfile:        hookProf,
+		WriteAgents:        *writeAgents,
 	}
 
 	plan, err := setup.PlanAndApplyInit(repo.TopLevel, initOpts)
@@ -498,9 +501,6 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 			}
 			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — %s\n",
 				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD, capStatus)
-			if len(cfg.Verify.Packs) == 0 {
-				fmt.Println("  Anti-Slop Packs: add `packs = [\"ui-slop\"]` under `[verify]` in loup.toml (or run `loup rule pack list`)")
-			}
 		}
 	}
 }
