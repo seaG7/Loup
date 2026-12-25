@@ -26,6 +26,7 @@ type CodeDocMeta struct {
 	DocLen      float64 `cbor:"2,keyasint"`
 	IsTest      bool    `cbor:"3,keyasint,omitempty"`
 	ContentHash uint64  `cbor:"4,keyasint,omitempty"`
+	BlobOID     string  `cbor:"5,keyasint,omitempty"`
 }
 
 // TermPosting is one compact inverted-list entry for BM25F scoring.
@@ -258,6 +259,7 @@ func buildSingleDocPostings(root *os.Root, f *astcore.FileFacts) (CodeDocMeta, m
 		DocLen:      dl,
 		IsTest:      astcore.IsTestFile(f.Path) || astcore.IsTestHelperFile(f.Path),
 		ContentHash: contentHash,
+		BlobOID:     f.BlobOID,
 	}
 	return meta, tf, extractPackedTrigrams(triSource.String(), 1024), true
 }

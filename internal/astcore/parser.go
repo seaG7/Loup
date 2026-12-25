@@ -176,7 +176,27 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 	return "", false
 }
 
+// IsCoreBuiltinPath reports whether relPath uses a built-in core parser (no custom .loup/languages or Unity marker needed).
+func IsCoreBuiltinPath(relPath string) bool {
+	_, ok := coreBuiltinLang(strings.ToLower(filepath.Ext(relPath)))
+	return ok
+}
+
+// ParseFileLight invokes a lightweight AST parse (skipping MinHash, Cognitive Complexity, CallSites,
+// symbol refs, code invariants, and framework routes) for latency-critical paths (`Stop` hook & `loup ctx file#Symbol`).
+// GUARDRAIL: NEVER persist ParseFileLight outputs into `facts.cbor.zst`!
+func ParseFileLight(p Parser, path string, src []byte) (*FileFacts, error) {
+	if dp, ok := p.(*DefaultParser); ok && dp != nil {
+		return dp.parseFileMode(path, src, true)
+	}
+	return p.ParseFile(path, src)
+}
+
 func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
+	return p.parseFileMode(path, src, false)
+}
+
+func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*FileFacts, error) {
 	var (
 		ff  *FileFacts
 		err error
@@ -193,7 +213,7 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 		case LangSQL:
 			ff, err = parseSQLFile(path, src)
 		}
-		if ff != nil {
+		if ff != nil && !light {
 			enrichSymbolMetrics(ff, src)
 			enrichRefsAndMeta(ff, src)
 			extractCodeInvariants(src, ff)
@@ -218,16 +238,18 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 		ff, err = parseTreeSitterFile(path, scriptLang, scriptSrc)
 		if ff != nil {
 			ff.LineCount = strings.Count(string(src), "\n") + 1
-			enrichSymbolMetrics(ff, scriptSrc)
-			enrichRefsAndMeta(ff, scriptSrc)
-			extractCodeInvariants(src, ff)
-			extractFrameworkRoutes(ff, scriptSrc)
+			if !light {
+				enrichSymbolMetrics(ff, scriptSrc)
+				enrichRefsAndMeta(ff, scriptSrc)
+				extractCodeInvariants(src, ff)
+				extractFrameworkRoutes(ff, scriptSrc)
+			}
 		}
 		return ff, err
 	}
 	if cl, ok := p.customByExt[ext]; ok {
 		ff, err = parseCustomLanguageFile(path, cl, src)
-		if ff != nil {
+		if ff != nil && !light {
 			enrichSymbolMetrics(ff, src)
 			enrichRefsAndMeta(ff, src)
 			extractCodeInvariants(src, ff)
@@ -241,7 +263,7 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 	}
 	scm := p.scmByLang[strings.ToLower(entry.Name)]
 	ff, err = parseUniversalTreeSitterFile(path, entry, src, scm)
-	if ff != nil {
+	if ff != nil && !light {
 		enrichSymbolMetrics(ff, src)
 		enrichRefsAndMeta(ff, src)
 		extractCodeInvariants(src, ff)

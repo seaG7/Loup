@@ -25,7 +25,7 @@ builds:
       - grammar_subset_sql
     flags:
       - -trimpath
-      - -gcflags=github.com/seaG7/Loup/...=-l
+      - -gcflags=github.com/seaG7/Loup/cmd/...=-l
       - -gcflags=net/...=-l
       - -gcflags=crypto/...=-l
       - -gcflags=vendor/...=-l

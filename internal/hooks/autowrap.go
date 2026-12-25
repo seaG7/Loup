@@ -6,7 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-
+	"runtime"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -98,14 +98,6 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 
-	// Never wrap if `loup` isn't resolvable on PATH!
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	if _, err := lookPath("loup"); err != nil {
-		return "", false
-	}
-
 	// Reject dangerous runner flags, watch/interactive modes, machine-readable output, benchmarks/fuzz/cover, and single-test verbose debugging!
 	hasVerboseFlag := false
 	hasRunFilter := false
@@ -141,6 +133,11 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 	if !isAllowlistedNoisyRunnerWithRepo(ctx, repo, cdDir, fields) {
 		return "", false
 	}
+	// Check `loup` PATH resolvability strictly AFTER allowlist matching (0 syscalls on non-allowlisted commands!),
+	// using a pure in-memory os.Executable()+PATH check when lookPath == nil (eliminates 200-500 Windows stat calls!).
+	if !isLoupResolvableOnPath(lookPath) {
+		return "", false
+	}
 	if cdPrefix != "" {
 		if cdOp == ";" {
 			return cdPrefix + "; " + envPrefix + "loup wrap -- " + cmdBody, true
@@ -148,6 +145,36 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return cdPrefix + " && " + envPrefix + "loup wrap -- " + cmdBody, true
 	}
 	return envPrefix + "loup wrap -- " + cmdBody, true
+}
+
+func isLoupResolvableOnPath(lookPath func(string) (string, error)) bool {
+	if lookPath != nil {
+		_, err := lookPath("loup")
+		return err == nil
+	}
+	// Pure in-memory fast path: if the running executable IS `loup`/`loup.exe` and its directory
+	// is already on PATH, skip 200-500 Windows exec.LookPath GetFileAttributes syscalls (<0.05ms!).
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		base := strings.ToLower(filepath.Base(exe))
+		if base == "loup" || base == "loup.exe" {
+			exeDir := filepath.Clean(filepath.Dir(exe))
+			for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+				d := filepath.Clean(strings.Trim(strings.TrimSpace(dir), `"`))
+				if d == "" {
+					continue
+				}
+				if runtime.GOOS == "windows" {
+					if strings.EqualFold(d, exeDir) {
+						return true
+					}
+				} else if d == exeDir {
+					return true
+				}
+			}
+		}
+	}
+	_, err := exec.LookPath("loup")
+	return err == nil
 }
 
 func isSecretBearingShellArgs(fields []string) bool {

@@ -18,20 +18,26 @@ func (g *Graph) CallersOfSymbol(file, symName string) []SymbolCaller {
 		return exact
 	}
 	if !strings.Contains(symName, ".") {
-		prefix := file + "#"
-		suffix := "." + symName
-		var keys []string
-		for k := range g.symCallers {
-			if strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) {
+		g.symLeafOnce.Do(func() {
+			byLeaf := make(map[string][]SymbolCaller, len(g.symCallers)/2)
+			keys := make([]string, 0, len(g.symCallers))
+			for k := range g.symCallers {
 				keys = append(keys, k)
 			}
-		}
-		slices.Sort(keys)
-		var matched []SymbolCaller
-		for _, k := range keys {
-			matched = append(matched, g.symCallers[k]...)
-		}
-		return matched
+			slices.Sort(keys)
+			for _, k := range keys {
+				fPart, sPart, ok := strings.Cut(k, "#")
+				if !ok {
+					continue
+				}
+				if dot := strings.LastIndexByte(sPart, '.'); dot >= 0 && dot+1 < len(sPart) {
+					leafKey := fPart + "#" + sPart[dot+1:]
+					byLeaf[leafKey] = append(byLeaf[leafKey], g.symCallers[k]...)
+				}
+			}
+			g.symCallersByLeaf = byLeaf
+		})
+		return g.symCallersByLeaf[file+"#"+symName]
 	}
 	return nil
 }

@@ -124,8 +124,18 @@ func recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey, contentHash stri
 }
 
 func writeHookFileAtomic(path string, data []byte) {
-	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, wErr := f.Write(data); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(tmp)
 		return
 	}
 	for range 5 {
@@ -271,9 +281,35 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 		}
 	}
 
-	headFiles, err := repo.ListTreeFiles(ctx, "HEAD", "")
-	if err != nil || ctx.Err() != nil {
-		return nil, nil, nil, nil
+	// Pathspec-scoped tree listing in light mode (avoids enumerating 100k files on Stop!).
+	var headFiles []string
+	if !wantCompleteInvariants {
+		seenHF := make(map[string]bool)
+		prefixes := []string{".loup"}
+		for _, kd := range kbDirs {
+			if clean := strings.Trim(strings.TrimSpace(filepath.ToSlash(kd)), "/"); clean != "" {
+				prefixes = append(prefixes, clean)
+			}
+		}
+		for _, pref := range prefixes {
+			if ctx.Err() != nil {
+				return nil, nil, nil, nil
+			}
+			if list, lErr := repo.ListTreeFiles(ctx, "HEAD", pref); lErr == nil {
+				for _, hf := range list {
+					if !seenHF[hf] {
+						seenHF[hf] = true
+						headFiles = append(headFiles, hf)
+					}
+				}
+			}
+		}
+	} else {
+		var err error
+		headFiles, err = repo.ListTreeFiles(ctx, "HEAD", "")
+		if err != nil || ctx.Err() != nil {
+			return nil, nil, nil, nil
+		}
 	}
 
 	rulesPrefix := rules.RulesDir + "/"
@@ -322,9 +358,10 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 		}
 	} else if len(prevInvPaths) > 0 {
 		// Light Stop refresh: re-verify only previously known invariant files strictly from current HEAD
-		// inside the SAME single BatchShowFiles call (zero stale/cross-branch carryover!).
+		// inside the SAME single BatchShowFiles call (do NOT filter through pathspec-scoped headSet,
+		// because headSet only covers .loup/kbDirs in light mode; BatchShowFiles skips deleted files cleanly!).
 		for _, p := range prevInvPaths {
-			if headSet[p] {
+			if !wantCompleteInvariants || headSet[p] {
 				invCandidates = append(invCandidates, p)
 				if len(invCandidates) >= maxJITDocFiles {
 					break

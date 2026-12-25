@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -198,6 +200,14 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		}
 	}
 
+	type stopASTJob struct {
+		idx       int
+		path      string
+		baseBytes []byte
+		headBytes []byte
+	}
+	var astJobs []stopASTJob
+
 	for _, ch := range filtered {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
@@ -237,19 +247,53 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 		}
 
-		// Diff-scoped AST anti-cheat & security checks (ONLY on changed supported code files)
+		// Collect AST anti-cheat parse jobs to run in parallel via lightweight ParseFileLight!
 		if parser != nil {
-			if _, ok := parser.Supports(ch.Path); ok {
-				var bf, hf *astcore.FileFacts
-				if len(baseBytes) > 0 {
-					bf, _ = parser.ParseFile(ch.Path, baseBytes)
+			if _, ok := parser.Supports(ch.Path); ok && (len(baseBytes) > 0 || len(headBytes) > 0) {
+				astJobs = append(astJobs, stopASTJob{
+					idx:       len(astJobs),
+					path:      ch.Path,
+					baseBytes: baseBytes,
+					headBytes: headBytes,
+				})
+			}
+		}
+	}
+
+	if len(astJobs) > 0 && ctx.Err() == nil {
+		parsedPairs := make([]FilePair, len(astJobs))
+		workers := max(1, min(runtime.GOMAXPROCS(0), len(astJobs)))
+		jobCh := make(chan stopASTJob, len(astJobs))
+		for _, j := range astJobs {
+			jobCh <- j
+		}
+		close(jobCh)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					if ctx.Err() != nil {
+						return
+					}
+					var bf, hf *astcore.FileFacts
+					if len(j.baseBytes) > 0 {
+						bf, _ = astcore.ParseFileLight(parser, j.path, j.baseBytes)
+					}
+					if len(j.headBytes) > 0 {
+						hf, _ = astcore.ParseFileLight(parser, j.path, j.headBytes)
+					}
+					if bf != nil || hf != nil {
+						parsedPairs[j.idx] = FilePair{Path: j.path, Base: bf, Head: hf}
+					}
 				}
-				if len(headBytes) > 0 {
-					hf, _ = parser.ParseFile(ch.Path, headBytes)
-				}
-				if bf != nil || hf != nil {
-					astPairs = append(astPairs, FilePair{Path: ch.Path, Base: bf, Head: hf})
-				}
+			}()
+		}
+		wg.Wait()
+		for _, p := range parsedPairs {
+			if p.Path != "" {
+				astPairs = append(astPairs, p)
 			}
 		}
 	}

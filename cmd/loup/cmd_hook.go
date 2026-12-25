@@ -145,7 +145,25 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
 	ev := hooks.ParseEvent(raw)
 	ev.Agent = *agent
-	repo, cfg, headSHA = openRepoTrustedFromHead(ctx)
+	// North Star Law: 0ms and 0 git/disk I/O on read-only PreToolUse tools (`Read`, `Glob`, `Grep`, `LS`).
+	if phase == "pre" && hooks.IsReadOnlyTool(ev.ToolName) && strings.TrimSpace(ev.ExtractCommand()) == "" {
+		code, outMsg, _ := hooks.FormatAgentOutput(*agent, phase, hooks.Decision{})
+		if outMsg != "" {
+			fmt.Println(outMsg)
+		}
+		return code
+	}
+
+	// Bound `openRepoTrustedFromHead` on Stop so a cold `git show HEAD:loup.toml` can NEVER overrun Stop budget!
+	openCtx := ctx
+	var openCancel context.CancelFunc
+	if phase == "stop" {
+		openCtx, openCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(false))*time.Millisecond))
+	}
+	repo, cfg, headSHA = openRepoTrustedFromHead(openCtx)
+	if openCancel != nil {
+		openCancel()
+	}
 	ev.HeadSHA = headSHA
 
 	prof := strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile))
@@ -203,9 +221,12 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 				}
 			} else if cErr == nil && len(changes) == 0 && headSHA != "" && cfg.Hooks.JITContext && hooks.AgentSupportsAdditionalContext(*agent) {
 				// Clean tree (e.g. right after `git commit`): opportunistically refresh stale kb-cache.json
-				// using the light 2-git-call path (never scanning 200 arbitrary files on Stop!).
+				// using the light pathspec-scoped path (never scanning 100k files on Stop!).
 				if hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
 					hooks.WarmHeadJITCacheLight(stopCtx, repo, headSHA, cfg.Docs.KBDirs)
+				}
+				if stopCtx.Err() != nil {
+					stopTimedOut = true
 				}
 			} else if stopCtx.Err() != nil {
 				stopTimedOut = true

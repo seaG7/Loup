@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -522,6 +523,10 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		slices.Sort(g.symTestFileIn[toID])
 	}
 
+	if added > 0 || pruned {
+		g.symLeafOnce = sync.Once{}
+		g.symCallersByLeaf = nil
+	}
 	if (added > 0 || pruned) && len(g.outOffsets) > 0 {
 		g.buildCSR()
 	}

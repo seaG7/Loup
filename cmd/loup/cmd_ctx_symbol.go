@@ -100,18 +100,26 @@ func parseLineRangeTarget(repoRoot, raw string) (lineRangeTarget, bool) {
 }
 
 func renderLineRangeRead(repoRoot string, files []*astcore.FileFacts, target lineRangeTarget, maxLines int) (string, int, int, int, error) {
+	return renderLineRangeReadWithCache(repoRoot, files, nil, target, maxLines)
+}
+
+func renderLineRangeReadWithCache(repoRoot string, files []*astcore.FileFacts, preloaded map[string][]byte, target lineRangeTarget, maxLines int) (string, int, int, int, error) {
 	if maxLines <= 0 {
 		maxLines = 250
 	}
 	maxLines = min(maxLines, 250)
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return "", 0, 0, 0, err
-	}
-	defer root.Close()
-	raw, err := root.ReadFile(filepath.FromSlash(target.RelFile))
-	if err != nil {
-		return "", 0, 0, 0, err
+	raw, ok := preloaded[target.RelFile]
+	if !ok {
+		root, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			return "", 0, 0, 0, err
+		}
+		defer root.Close()
+		var rErr error
+		raw, rErr = root.ReadFile(filepath.FromSlash(target.RelFile))
+		if rErr != nil {
+			return "", 0, 0, 0, rErr
+		}
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	rawLines := len(lines)
@@ -187,6 +195,10 @@ func parseFileLineTarget(repoRoot, raw string) (fileLineTarget, bool) {
 // renderFileLineTarget resolves `file:line` to its enclosing AST symbol body (plus imports) when available,
 // or falls back cleanly to a ±25-line surgical window centered on `line`.
 func renderFileLineTarget(repoRoot string, files []*astcore.FileFacts, target fileLineTarget, maxLines int) (string, int, int, int, error) {
+	return renderFileLineTargetWithCache(repoRoot, files, nil, target, maxLines)
+}
+
+func renderFileLineTargetWithCache(repoRoot string, files []*astcore.FileFacts, preloaded map[string][]byte, target fileLineTarget, maxLines int) (string, int, int, int, error) {
 	var bestSym *astcore.SymbolDecl
 	for _, f := range files {
 		if f == nil || filepath.ToSlash(f.Path) != target.RelFile {
@@ -203,9 +215,13 @@ func renderFileLineTarget(repoRoot string, files []*astcore.FileFacts, target fi
 		break
 	}
 	if bestSym != nil && bestSym.Name != "" {
-		return renderSymbolReadBatch(repoRoot, files, []symbolTarget{{RelFile: target.RelFile, SymName: bestSym.Name}}, 0, maxLines, true, false)
+		symName := bestSym.Name
+		if bestSym.ParentSym != "" && !strings.Contains(symName, ".") {
+			symName = bestSym.ParentSym + "." + symName
+		}
+		return renderSymbolReadBatchWithCache(repoRoot, files, preloaded, []symbolTarget{{RelFile: target.RelFile, SymName: symName}}, 0, maxLines, true, false)
 	}
-	return renderLineRangeRead(repoRoot, files, lineRangeTarget{
+	return renderLineRangeReadWithCache(repoRoot, files, preloaded, lineRangeTarget{
 		RelFile:   target.RelFile,
 		StartLine: max(1, target.Line-25),
 		EndLine:   target.Line + 25,
@@ -237,6 +253,18 @@ func renderSymbolReadBatch(
 	includeImports bool,
 	isMCP bool,
 ) (rendered string, rawBytes int, rawLines int, totalOutLines int, err error) {
+	return renderSymbolReadBatchWithCache(repoRoot, files, nil, targets, offsetLine, maxLines, includeImports, isMCP)
+}
+
+func renderSymbolReadBatchWithCache(
+	repoRoot string,
+	files []*astcore.FileFacts,
+	preloaded map[string][]byte,
+	targets []symbolTarget,
+	offsetLine, maxLines int,
+	includeImports bool,
+	isMCP bool,
+) (rendered string, rawBytes int, rawLines int, totalOutLines int, err error) {
 	if len(targets) == 0 {
 		return "", 0, 0, 0, fmt.Errorf("at least one file#Symbol target is required")
 	}
@@ -248,11 +276,25 @@ func renderSymbolReadBatch(
 	}
 	maxLines = min(maxLines, 250)
 
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return "", 0, 0, 0, err
+	var root *os.Root
+	defer func() {
+		if root != nil {
+			_ = root.Close()
+		}
+	}()
+	readTargetFile := func(rel string) ([]byte, error) {
+		if raw, ok := preloaded[rel]; ok {
+			return raw, nil
+		}
+		if root == nil {
+			var openErr error
+			root, openErr = os.OpenRoot(repoRoot)
+			if openErr != nil {
+				return nil, openErr
+			}
+		}
+		return root.ReadFile(filepath.FromSlash(rel))
 	}
-	defer root.Close()
 
 	type symMatch struct {
 		file *astcore.FileFacts
@@ -321,7 +363,7 @@ func renderSymbolReadBatch(
 		targetSym := matches[0].sym
 		lines, cached := linesCache[targetFile.Path]
 		if !cached {
-			raw, rErr := root.ReadFile(targetFile.Path)
+			raw, rErr := readTargetFile(targetFile.Path)
 			if rErr != nil {
 				return "", 0, 0, 0, rErr
 			}

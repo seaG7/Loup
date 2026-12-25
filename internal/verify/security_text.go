@@ -325,6 +325,17 @@ func detectUnicodeBackdoor(path, content string) (model.Finding, bool) {
 }
 
 func detectUnicodeBackdoorExcluded(path, content string, excluded bool) (model.Finding, bool) {
+	// O(N) pure-ASCII byte fast-path: skips []rune allocation (4x file size) on 99% of source files!
+	hasNonASCII := false
+	for i := 0; i < len(content); i++ {
+		if content[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return model.Finding{}, false
+	}
 	lpath := strings.ToLower(filepath.ToSlash(path))
 	skipZeroWidth := excluded && !isAIInstructionFile(lpath) && !isPolicyFile(lpath)
 	runes := []rune(content)

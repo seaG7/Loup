@@ -10,7 +10,7 @@ mkdir -p "$(dirname -- "${OUT_PATH}")"
 (
   cd "${REPO_ROOT}"
   CGO_ENABLED=0 go build -tags "${BUILD_TAGS}" -trimpath \
-    -gcflags="github.com/seaG7/Loup/...=-l" \
+    -gcflags="github.com/seaG7/Loup/cmd/...=-l" \
     -gcflags="net/...=-l" \
     -gcflags="crypto/...=-l" \
     -gcflags="vendor/...=-l" \

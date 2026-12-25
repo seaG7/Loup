@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -726,31 +725,23 @@ func (r *Repo) git(ctx context.Context, args ...string) (string, error) {
 	return runGit(ctx, r.TopLevel, args...)
 }
 
-func gitNeutralLocaleEnv() []string {
-	return append(os.Environ(), "LC_ALL=C", "LANG=C")
-}
-
 func (r *Repo) gitBytes(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = r.TopLevel
-	cmd.Env = gitNeutralLocaleEnv()
+	cmd := newGitCommand(ctx, r.TopLevel, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runGitCmdWithTreeKill(ctx, cmd); err != nil {
 		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = gitNeutralLocaleEnv()
+	cmd := newGitCommand(ctx, dir, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runGitCmdWithTreeKill(ctx, cmd); err != nil {
 		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil

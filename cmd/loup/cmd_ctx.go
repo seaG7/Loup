@@ -63,10 +63,21 @@ func cmdCtx(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup ctx: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	parser := astcore.NewParserWithRepo(repo.TopLevel)
-
 	// Fast-path surgical reads (`file#Symbol`, `file#L10-L40`, `file:line`) BEFORE full-repo indexRepo()!
-	// Parses ONLY the 1..N requested files directly via os.OpenRoot (<30ms warm vs 5.8s full-repo graph build).
+	// Parses ONLY the 1..N requested files directly via os.OpenRoot + ParseFileLight (<30ms warm vs 5.8s full-repo graph build).
+	surgicalParserFor := func(relPaths []string) astcore.Parser {
+		allBuiltin := len(relPaths) > 0
+		for _, rp := range relPaths {
+			if !astcore.IsCoreBuiltinPath(rp) {
+				allBuiltin = false
+				break
+			}
+		}
+		if allBuiltin {
+			return astcore.NewParser()
+		}
+		return astcore.NewParserWithRepo(repo.TopLevel)
+	}
 	if !*impactFlag && !*refsFlag && !*traceFlag && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			allHaveFile := true
@@ -79,8 +90,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 				relPaths = append(relPaths, st.RelFile)
 			}
 			if allHaveFile {
-				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, relPaths)
-				out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, localFiles, symTargets, *offsetFlag, *maxLinesFlag, true, false)
+				localFiles, preloaded := parseLocalFilesForSurgicalRead(repo.TopLevel, surgicalParserFor(relPaths), relPaths)
+				out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatchWithCache(repo.TopLevel, localFiles, preloaded, symTargets, *offsetFlag, *maxLinesFlag, true, false)
 				if sErr != nil {
 					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
 					return model.ExitRuntimeError
@@ -95,8 +106,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		if len(posArgs) == 1 {
 			if lr, ok := parseLineRangeTarget(repo.TopLevel, posArgs[0]); ok {
-				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, []string{lr.RelFile})
-				out, rawBytes, rawLines, outLines, rErr := renderLineRangeRead(repo.TopLevel, localFiles, lr, *maxLinesFlag)
+				localFiles, preloaded := parseLocalFilesForSurgicalRead(repo.TopLevel, surgicalParserFor([]string{lr.RelFile}), []string{lr.RelFile})
+				out, rawBytes, rawLines, outLines, rErr := renderLineRangeReadWithCache(repo.TopLevel, localFiles, preloaded, lr, *maxLinesFlag)
 				if rErr != nil {
 					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", rErr)
 					return model.ExitRuntimeError
@@ -128,12 +139,12 @@ func cmdCtx(ctx context.Context, args []string) int {
 				}
 			}
 			if allFileLines && len(flTargets) > 0 {
-				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, relPaths)
+				localFiles, preloaded := parseLocalFilesForSurgicalRead(repo.TopLevel, surgicalParserFor(relPaths), relPaths)
 				var combined strings.Builder
 				totalRawBytes, totalRawLines, totalOutLines := 0, 0, 0
 				countedFile := make(map[string]bool, len(relPaths))
 				for i, fl := range flTargets {
-					out, rawBytes, rawLines, outLines, fErr := renderFileLineTarget(repo.TopLevel, localFiles, fl, *maxLinesFlag)
+					out, rawBytes, rawLines, outLines, fErr := renderFileLineTargetWithCache(repo.TopLevel, localFiles, preloaded, fl, *maxLinesFlag)
 					if fErr != nil {
 						fmt.Fprintf(os.Stderr, "loup ctx: %v\n", fErr)
 						return model.ExitRuntimeError
@@ -160,6 +171,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 	}
 
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
@@ -518,35 +530,40 @@ func isBulkSkippedPath(rel string) bool {
 	return strings.HasSuffix(l, ".pb.go") || strings.HasSuffix(l, ".gen.go") || strings.HasSuffix(l, ".min.js")
 }
 
-func parseLocalFilesForSurgicalRead(repoRoot string, parser astcore.Parser, relPaths []string) []*astcore.FileFacts {
-	if repoRoot == "" || parser == nil || len(relPaths) == 0 {
-		return nil
+func parseLocalFilesForSurgicalRead(repoRoot string, parser astcore.Parser, relPaths []string) ([]*astcore.FileFacts, map[string][]byte) {
+	if repoRoot == "" || len(relPaths) == 0 {
+		return nil, nil
 	}
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer root.Close()
 	seen := make(map[string]bool, len(relPaths))
 	out := make([]*astcore.FileFacts, 0, len(relPaths))
+	rawByPath := make(map[string][]byte, len(relPaths))
 	for _, rel := range relPaths {
 		norm := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(rel), "./"))
 		if norm == "" || seen[norm] {
 			continue
 		}
 		seen[norm] = true
-		if _, ok := parser.Supports(norm); !ok {
-			continue
-		}
 		raw, rErr := root.ReadFile(filepath.FromSlash(norm))
 		if rErr != nil || len(raw) == 0 || len(raw) > 4*1024*1024 {
 			continue
 		}
-		if ff, pErr := parser.ParseFile(norm, gitrepo.NormalizeLF(raw)); pErr == nil && ff != nil {
+		rawByPath[norm] = raw
+		if parser == nil {
+			continue
+		}
+		if _, ok := parser.Supports(norm); !ok {
+			continue
+		}
+		if ff, pErr := astcore.ParseFileLight(parser, norm, gitrepo.NormalizeLF(raw)); pErr == nil && ff != nil {
 			out = append(out, ff)
 		}
 	}
-	return out
+	return out, rawByPath
 }
 
 func sumRepoFileStats(repoRoot string, paths []string) (rawBytes, rawLines int) {

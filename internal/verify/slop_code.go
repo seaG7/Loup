@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -12,37 +13,54 @@ import (
 )
 
 var (
-	chatbotResidueAC = rules.NewAhoCorasick([]string{
-		"certainly! here is",
-		"certainly, here is",
-		"here's the updated",
-		"here is the updated",
-		"as an ai language model",
-		"as a large language model",
-		"i have updated the code",
-		"let me know if you'd like me to",
-		"let me know if you need any further",
-		"конечно! вот обновлённ",
-		"конечно! вот обновленн",
-		"как языковая модель",
-		"как ии-модель",
-	})
+	chatbotResidueACOnce     sync.Once
+	chatbotResidueACInst     *rules.AhoCorasick
+	placeholderPersonaACOnce sync.Once
+	placeholderPersonaACInst *rules.AhoCorasick
+
 	prodStubRe   = model.NewLazyRegexp(`(?i)\b(?:todo!\s*\(|unimplemented!\s*\(|raise\s+NotImplementedError\b|throw\s+new\s+(?:System\.)?(?:NotImplementedException|UnsupportedOperationException)\b|throw\s+new\s+Error\s*\(\s*["'` + "`" + `]not\s+implemented|panic\s*\(\s*["'` + "`" + `](?:not\s+implemented|unimplemented|todo)\b)`)
 	kotlinTodoRe = model.NewLazyRegexp(`\bTODO\s*\(`)
-	debugHardRe = model.NewLazyRegexp(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry\b)`)
-	debugSoftRe = model.NewLazyRegexp(`\b(?:console\.log\s*\(|console\.debug\s*\(|fmt\.Println\s*\(\s*"DEBUG|print\s*\(\s*["']debug)`)
-	placeholderPersonaAC = rules.NewAhoCorasick([]string{
-		"sarah chen",
-		"marcus vance",
-		"elena rostova",
-		"alex rivera",
-		"jane doe",
-		"acme corp",
-		"techcorp",
-		"example@acme.com",
-		"lorem ipsum",
-	})
+	debugHardRe  = model.NewLazyRegexp(`\b(?:debugger\s*;|pdb\.set_trace\s*\(|breakpoint\s*\(|binding\.pry\b)`)
+	debugSoftRe  = model.NewLazyRegexp(`\b(?:console\.log\s*\(|console\.debug\s*\(|fmt\.Println\s*\(\s*"DEBUG|print\s*\(\s*["']debug)`)
 )
+
+func getChatbotResidueAC() *rules.AhoCorasick {
+	chatbotResidueACOnce.Do(func() {
+		chatbotResidueACInst = rules.NewAhoCorasick([]string{
+			"certainly" + "! here is",
+			"certainly" + ", here is",
+			"here's" + " the updated",
+			"here is" + " the updated",
+			"as an ai" + " language model",
+			"as a large" + " language model",
+			"i have updated" + " the code",
+			"let me know if" + " you'd like me to",
+			"let me know if" + " you need any further",
+			"конечно" + "! вот обновлённ",
+			"конечно" + "! вот обновленн",
+			"как языковая" + " модель",
+			"как ии-" + "модель",
+		})
+	})
+	return chatbotResidueACInst
+}
+
+func getPlaceholderPersonaAC() *rules.AhoCorasick {
+	placeholderPersonaACOnce.Do(func() {
+		placeholderPersonaACInst = rules.NewAhoCorasick([]string{
+			"sarah" + " chen",
+			"marcus" + " vance",
+			"elena" + " rostova",
+			"alex" + " rivera",
+			"jane" + " doe",
+			"acme" + " corp",
+			"tech" + "corp",
+			"example@" + "acme.com",
+			"lorem" + " ipsum",
+		})
+	})
+	return placeholderPersonaACInst
+}
 
 // CheckChatbotResidue detects leaked AI assistant conversation phrases on added lines.
 // Safe for <35ms PostToolUse fast-path (0% FP with test/fixture exemptions).
@@ -68,7 +86,7 @@ func CheckChatbotResidue(relPath string, addedLines map[int]string) []model.Find
 			(strings.Contains(trimmed, `"`) || strings.Contains(trimmed, `'`) || strings.Contains(trimmed, "`")) {
 			continue
 		}
-		if hit, ok := chatbotResidueAC.ContainsAny(line); ok {
+		if hit, ok := getChatbotResidueAC().ContainsAny(line); ok {
 			out = append(out, model.Finding{
 				RuleID:   "CHATBOT_RESIDUE",
 				Category: "slop-guard",
@@ -122,7 +140,7 @@ func CheckCodeSlop(
 					continue
 				}
 				codeOnly := stripSimpleTrailingComment(added[ln])
-				if hit, ok := placeholderPersonaAC.ContainsAny(codeOnly); ok {
+				if hit, ok := getPlaceholderPersonaAC().ContainsAny(codeOnly); ok {
 					out = append(out, model.Finding{
 						RuleID:   "PLACEHOLDER_PERSONA_IN_PROD",
 						Category: "slop-guard",

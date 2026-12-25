@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -114,10 +115,13 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				RecordSessionEditedPaths(repo.CacheDir(), sessID, []string{"*bash*"})
 			}
 		}
-		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks!
+		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks with a tight UX deadline!
 		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
 		if cfg.Hooks.AutoWrap && !runInBg {
-			if wrapped, ok := AutoWrapCommandWithRepo(ctx, repo, cmdStr, ev.Agent, lookPath); ok {
+			uxCtx, uxCancel := context.WithTimeout(ctx, preToolUXBudget())
+			wrapped, ok := AutoWrapCommandWithRepo(uxCtx, repo, cmdStr, ev.Agent, lookPath)
+			uxCancel()
+			if ok {
 				if outJSON := buildPreAutoWrapJSON(wrapped, ev.ToolInput, ev.Agent, ev.HookEventName, cfg.Hooks.AutoWrapAllow); outJSON != "" {
 					return Decision{
 						Blocked:    false,
@@ -149,15 +153,17 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				const maxPreToolJITChars = 960 // <= ~240-250 tokens hard ceiling across ALL JIT sources
 				var jitParts []string
 				totalLen := 0
+				uxCtx, uxCancel := context.WithTimeout(ctx, preToolUXBudget())
 				for _, rel := range rels {
-					if len(jitParts) >= 3 || totalLen >= maxPreToolJITChars {
+					if len(jitParts) >= 3 || totalLen >= maxPreToolJITChars || uxCtx.Err() != nil {
 						break
 					}
-					if jit := buildPreEditJITContext(ctx, repo, cfg, ev, rel); jit != "" {
+					if jit := buildPreEditJITContext(uxCtx, repo, cfg, ev, rel); jit != "" {
 						jitParts = append(jitParts, jit)
 						totalLen += len(jit)
 					}
 				}
+				uxCancel()
 				if len(jitParts) > 0 {
 					combined := strings.Join(jitParts, "\n")
 					if len(combined) > maxPreToolJITChars {
@@ -217,7 +223,9 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 			RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 		}
 	}
-	if dirtyCode, ok := firstDirtyCodeFile(ctx, repo); ok {
+	secCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if dirtyCode, ok := firstDirtyCodeFile(secCtx, repo); ok {
 		return Decision{
 			Blocked: true,
 			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.\n  fix: %s", policyRel, dirtyCode, verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true)),
@@ -227,8 +235,18 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 	return Decision{}
 }
 
+func preToolUXBudget() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 150 * time.Millisecond
+	}
+	return 40 * time.Millisecond
+}
+
 func hasDirtyCodeFiles(ctx context.Context, repo *gitrepo.Repo) bool {
-	_, ok := firstDirtyCodeFile(ctx, repo)
+	// Dedicated 1500ms budget for security policy-tampering check (never fail-open on 40ms/150ms UX budget!).
+	secCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	_, ok := firstDirtyCodeFile(secCtx, repo)
 	return ok
 }
 
@@ -237,7 +255,8 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 		return "", false
 	}
 	// Single-call DiffWorkingTreeFast (includes untracked code files too, preventing untracked-file bypass!).
-	if changes, err := repo.DiffWorkingTreeFast(ctx); err == nil {
+	changes, err := repo.DiffWorkingTreeFast(ctx)
+	if err == nil {
 		for _, ch := range changes {
 			if !verify.IsPolicyFile(ch.Path) && !verify.IsPolicyDocCompanion(ch.Path) {
 				return ch.Path, true
@@ -245,12 +264,18 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 		}
 		return "", false
 	}
-	if dirty, err := repo.DirtyPaths(ctx); err == nil {
+	if ctx.Err() != nil {
+		// Fail closed on security policy-tampering check timeout (never allow policy edit when git status timed out!).
+		return "<git-timeout>", true
+	}
+	if dirty, dErr := repo.DirtyPaths(ctx); dErr == nil {
 		for p := range dirty {
 			if !verify.IsPolicyFile(p) && !verify.IsPolicyDocCompanion(p) {
 				return p, true
 			}
 		}
+	} else if ctx.Err() != nil {
+		return "<git-timeout>", true
 	}
 	return "", false
 }

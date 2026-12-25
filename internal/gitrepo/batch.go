@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -27,9 +26,7 @@ func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch", "-Z")
-	cmd.Dir = r.TopLevel
-	cmd.Env = gitNeutralLocaleEnv()
+	cmd := newGitCommand(ctx, r.TopLevel, "cat-file", "--batch", "-Z")
 
 	var stdinBuf bytes.Buffer
 	for _, s := range specs {
@@ -47,6 +44,8 @@ func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	cleanupJob := attachKillJob(ctx, cmd)
+	defer cleanupJob()
 
 	out := make(map[string][]byte, len(specs))
 	br := bufio.NewReaderSize(stdout, 64*1024)
@@ -122,8 +121,7 @@ func (r *Repo) batchShowFilesLegacy(ctx context.Context, specs []string) (map[st
 		stdinBuf.WriteString(s)
 		stdinBuf.WriteByte('\n')
 	}
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch")
-	cmd.Dir = r.TopLevel
+	cmd := newGitCommand(ctx, r.TopLevel, "cat-file", "--batch")
 	cmd.Stdin = &stdinBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -132,6 +130,8 @@ func (r *Repo) batchShowFilesLegacy(ctx context.Context, specs []string) (map[st
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	cleanupJob := attachKillJob(ctx, cmd)
+	defer cleanupJob()
 	out := make(map[string][]byte, len(specs))
 	br := bufio.NewReaderSize(stdout, 64*1024)
 	var readErr error

@@ -33,6 +33,9 @@ var (
 
 // ScrubPII redacts user home directories across POSIX, macOS, WSL, and Windows paths.
 func ScrubPII(s string) string {
+	if s == "" || (!strings.ContainsRune(s, '/') && !strings.ContainsRune(s, '\\')) {
+		return s
+	}
 	return piiPathExtendedRe.ReplaceAllString(s, "<home>/")
 }
 
@@ -41,15 +44,37 @@ func ScrubCmdText(s string) string {
 	if s == "" {
 		return ""
 	}
+	// Fast-path skip regex compilation for short safe telemetry strings like "hook:pre", "ctx_symbol", "go test"!
+	if len(s) <= 256 && !mayContainScrubbableSecretOrPath(s) {
+		return s
+	}
 	s = ScrubPII(s)
-	s = uriCredsRe.ReplaceAllString(s, "${1}<redacted>${2}")
-	s = cliSecretFlagRe.ReplaceAllString(s, "${1}<redacted>")
-	s = bearerSecretRe.ReplaceAllString(s, "${1}<redacted>")
-	s = knownTokenRe.ReplaceAllString(s, "<redacted>")
+	if strings.Contains(s, "://") && strings.ContainsRune(s, '@') {
+		s = uriCredsRe.ReplaceAllString(s, "${1}<redacted>${2}")
+	}
+	if strings.ContainsRune(s, '-') {
+		s = cliSecretFlagRe.ReplaceAllString(s, "${1}<redacted>")
+	}
+	if strings.Contains(strings.ToLower(s), "bearer ") {
+		s = bearerSecretRe.ReplaceAllString(s, "${1}<redacted>")
+	}
+	if strings.ContainsAny(s, "_-") || strings.Contains(s, "AKIA") {
+		s = knownTokenRe.ReplaceAllString(s, "<redacted>")
+	}
 	if len(s) > 256 {
 		s = s[:253] + "..."
 	}
 	return s
+}
+
+func mayContainScrubbableSecretOrPath(s string) bool {
+	if strings.ContainsRune(s, '/') || strings.ContainsRune(s, '\\') || strings.ContainsRune(s, '@') || strings.ContainsRune(s, '-') || strings.ContainsRune(s, '_') {
+		return true
+	}
+	if strings.Contains(s, "AKIA") || strings.Contains(strings.ToLower(s), "bearer ") {
+		return true
+	}
+	return false
 }
 
 // ScrubRunEvent sanitizes all user-facing string fields in a CommitRunEvent in place.

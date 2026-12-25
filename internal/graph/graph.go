@@ -37,6 +37,8 @@ type Graph struct {
 
 	// Two-tier symbol resolution metadata (populated by buildSymbolEdges in Layer 3)
 	symCallers        map[string][]SymbolCaller
+	symLeafOnce       sync.Once
+	symCallersByLeaf  map[string][]SymbolCaller // lazy O(1) secondary index: "file#LeafName" -> callers of all Parent.LeafName in file
 	symFileOut        map[uint32]map[uint32]float64
 	symFileIn         map[uint32][]uint32
 	symTestFileIn     map[uint32][]uint32 // test-file symbol callers (for FindPairedTests, isolated from prod centrality!)

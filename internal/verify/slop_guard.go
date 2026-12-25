@@ -114,8 +114,9 @@ func checkSilentFallbacksWithContext(path, headStr string, added map[int]string,
 	return findings
 }
 
-// diffAddedLines computes genuinely added/modified 1-based line numbers in headSrc via prefix/suffix-trimmed LCS
-// so adding a new block ABOVE an identical existing block is ALWAYS detected!
+// diffAddedLines computes genuinely added/modified 1-based line numbers in headSrc via prefix/suffix-trimmed
+// O(min(M,N))-space Hirschberg LCS so adding a new block ABOVE an identical existing block is ALWAYS detected
+// without allocating multi-megabyte 2D DP matrices!
 func diffAddedLines(baseStr, headStr string) map[int]string {
 	out := make(map[int]string)
 	headLines := strings.Split(headStr, "\n")
@@ -129,7 +130,7 @@ func diffAddedLines(baseStr, headStr string) map[int]string {
 	}
 	baseLines := strings.Split(baseStr, "\n")
 
-	// Trim matching prefix & suffix to keep DP matrix tiny on typical edits!
+	// Trim matching prefix & suffix to keep diff window tiny on typical edits!
 	pre := 0
 	for pre < len(baseLines) && pre < len(headLines) && baseLines[pre] == headLines[pre] {
 		pre++
@@ -151,42 +152,14 @@ func diffAddedLines(baseStr, headStr string) map[int]string {
 		return addedLines(baseStr, headStr)
 	}
 
-	m, n := len(bMid), len(hMid)
-	dp := make([][]int, m+1)
-	for i := range m + 1 {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if bMid[i] == hMid[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
-			}
+	matchedHead := make([]bool, len(hMid))
+	hirschbergMatch(bMid, hMid, 0, 0, func(_, hj int) {
+		matchedHead[hj] = true
+	})
+	for j, ln := range hMid {
+		if !matchedHead[j] && strings.TrimSpace(ln) != "" {
+			out[pre+j+1] = ln
 		}
-	}
-
-	i, j := 0, 0
-	for i < m && j < n {
-		if bMid[i] == hMid[j] {
-			i++
-			j++
-		} else if dp[i+1][j] >= dp[i][j+1] {
-			i++
-		} else {
-			if strings.TrimSpace(hMid[j]) != "" {
-				out[pre+j+1] = hMid[j]
-			}
-			j++
-		}
-	}
-	for j < n {
-		if strings.TrimSpace(hMid[j]) != "" {
-			out[pre+j+1] = hMid[j]
-		}
-		j++
 	}
 	return out
 }
@@ -229,43 +202,140 @@ func diffRemovedHeadLines(baseStr, headStr string) map[int]bool {
 		markNear(hEnd)
 		return out
 	}
-	m, n := len(bMid), len(hMid)
-	dp := make([][]int, m+1)
-	for i := range m + 1 {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if bMid[i] == hMid[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
+
+	type pair struct{ bi, hj int }
+	var matches []pair
+	hirschbergMatch(bMid, hMid, 0, 0, func(bi, hj int) {
+		matches = append(matches, pair{bi: bi, hj: hj})
+	})
+	prevB, prevH := 0, 0
+	for _, mt := range matches {
+		for bi := prevB; bi < mt.bi; bi++ {
+			if strings.TrimSpace(bMid[bi]) != "" {
+				markNear(pre + prevH)
+				markNear(pre + mt.hj)
 			}
 		}
+		prevB = mt.bi + 1
+		prevH = mt.hj + 1
 	}
-	i, j := 0, 0
-	for i < m && j < n {
-		if bMid[i] == hMid[j] {
-			i++
-			j++
-		} else if dp[i+1][j] >= dp[i][j+1] {
-			if strings.TrimSpace(bMid[i]) != "" {
-				markNear(pre + j)
-			}
-			i++
-		} else {
-			j++
+	for bi := prevB; bi < len(bMid); bi++ {
+		if strings.TrimSpace(bMid[bi]) != "" {
+			markNear(pre + prevH)
 		}
-	}
-	for i < m {
-		if strings.TrimSpace(bMid[i]) != "" {
-			markNear(pre + j)
-		}
-		i++
 	}
 	return out
+}
+
+// hirschbergMatch emits (baseIdx, headIdx) pairs along an optimal LCS alignment in strictly
+// O(min(M,N)) extra memory (single flat []int32 for tiny diffs <= 65k cells, 2-row Hirschberg above).
+func hirschbergMatch(a, b []string, aOff, bOff int, emit func(ai, bj int)) {
+	m, n := len(a), len(b)
+	if m == 0 || n == 0 {
+		return
+	}
+	if m == 1 {
+		for j := 0; j < n; j++ {
+			if a[0] == b[j] {
+				emit(aOff, bOff+j)
+				return
+			}
+		}
+		return
+	}
+	if n == 1 {
+		for i := 0; i < m; i++ {
+			if a[i] == b[0] {
+				emit(aOff+i, bOff)
+				return
+			}
+		}
+		return
+	}
+	if m*n <= 65536 {
+		cols := n + 1
+		dp := make([]int32, (m+1)*cols)
+		for i := m - 1; i >= 0; i-- {
+			row := i * cols
+			nextRow := (i + 1) * cols
+			for j := n - 1; j >= 0; j-- {
+				if a[i] == b[j] {
+					dp[row+j] = dp[nextRow+j+1] + 1
+				} else if dp[nextRow+j] >= dp[row+j+1] {
+					dp[row+j] = dp[nextRow+j]
+				} else {
+					dp[row+j] = dp[row+j+1]
+				}
+			}
+		}
+		i, j := 0, 0
+		for i < m && j < n {
+			if a[i] == b[j] {
+				emit(aOff+i, bOff+j)
+				i++
+				j++
+			} else if dp[(i+1)*cols+j] >= dp[i*cols+j+1] {
+				i++
+			} else {
+				j++
+			}
+		}
+		return
+	}
+	mid := m / 2
+	l1 := lcsRowFwd(a[:mid], b)
+	l2 := lcsRowRev(a[mid:], b)
+	split := 0
+	best := int32(-1)
+	for j := 0; j <= n; j++ {
+		if s := l1[j] + l2[n-j]; s > best {
+			best = s
+			split = j
+		}
+	}
+	hirschbergMatch(a[:mid], b[:split], aOff, bOff, emit)
+	hirschbergMatch(a[mid:], b[split:], aOff+mid, bOff+split, emit)
+}
+
+func lcsRowFwd(a, b []string) []int32 {
+	n := len(b)
+	prev := make([]int32, n+1)
+	curr := make([]int32, n+1)
+	for _, x := range a {
+		curr[0] = 0
+		for j := 0; j < n; j++ {
+			if x == b[j] {
+				curr[j+1] = prev[j] + 1
+			} else if prev[j+1] >= curr[j] {
+				curr[j+1] = prev[j+1]
+			} else {
+				curr[j+1] = curr[j]
+			}
+		}
+		prev, curr = curr, prev
+	}
+	return prev
+}
+
+func lcsRowRev(a, b []string) []int32 {
+	n := len(b)
+	prev := make([]int32, n+1)
+	curr := make([]int32, n+1)
+	for i := len(a) - 1; i >= 0; i-- {
+		x := a[i]
+		curr[0] = 0
+		for j := 0; j < n; j++ {
+			if x == b[n-1-j] {
+				curr[j+1] = prev[j] + 1
+			} else if prev[j+1] >= curr[j] {
+				curr[j+1] = prev[j+1]
+			} else {
+				curr[j+1] = curr[j]
+			}
+		}
+		prev, curr = curr, prev
+	}
+	return prev
 }
 
 // maskStringLiterals replaces quoted string contents with empty quotes so regex detectors

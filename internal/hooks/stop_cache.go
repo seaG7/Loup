@@ -43,7 +43,7 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 		Scopes  map[string]config.ScopeConfig `json:"scopes,omitempty"`
 	}
 	h := sha256.New()
-	h.Write([]byte("v2|"))
+	h.Write([]byte("v3|"))
 	h.Write([]byte(headSHA))
 	h.Write([]byte("|"))
 	if cfgJSON, err := json.Marshal(stopPolicyKey{
@@ -54,6 +54,13 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 	}); err == nil {
 		h.Write(cfgJSON)
 	}
+	// Include baseline file content hash so changing `.loup/baseline.json` invalidates stop-clean.json!
+	blPath := cmp.Or(strings.TrimSpace(cfg.Verify.BaselinePath), ".loup/baseline.json")
+	if blRaw, bErr := repo.ReadWorkingFile(blPath); bErr == nil && len(blRaw) > 0 {
+		blSum := sha256.Sum256(blRaw)
+		h.Write([]byte("|bl:"))
+		h.Write(blSum[:])
+	}
 	h.Write([]byte("|"))
 
 	sorted := slices.Clone(changes)
@@ -63,6 +70,8 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 	for _, ch := range sorted {
 		rel := filepath.ToSlash(ch.Path)
 		h.Write([]byte(rel))
+		h.Write([]byte{0})
+		h.Write([]byte(filepath.ToSlash(ch.OldPath)))
 		h.Write([]byte{0})
 		h.Write([]byte(ch.Kind))
 		h.Write([]byte{0})
@@ -156,14 +165,19 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 		_ = os.Chtimes(p, now, now)
 		return
 	}
+	// Best-effort deduplication: skip appending paths already recorded so long sessions stay <2 KiB!
+	existing := LoadSessionEditedPaths(cacheDir, sessionID)
 	var b strings.Builder
 	for _, rel := range relPaths {
-		if norm := strings.TrimPrefix(filepath.ToSlash(rel), "./"); norm != "" {
+		if norm := strings.TrimPrefix(filepath.ToSlash(rel), "./"); norm != "" && !existing[norm] {
+			existing[norm] = true
 			b.WriteString(norm)
 			b.WriteByte('\n')
 		}
 	}
 	if b.Len() == 0 {
+		now := time.Now()
+		_ = os.Chtimes(p, now, now)
 		return
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

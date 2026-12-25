@@ -44,8 +44,12 @@ func LoadOrBuildCodeSearchIndex(cacheDir, repoRoot, digestKey string, files []*a
 
 func tryIncrementalPatchSearch(prev *CodeSearchIndex, repoRoot string, files []*astcore.FileFacts, memories []model.MemoryRecord) *CodeSearchIndex {
 	prevHash := make(map[string]uint64, len(prev.Docs))
+	prevOID := make(map[string]string, len(prev.Docs))
 	for _, d := range prev.Docs {
 		prevHash[d.Path] = d.ContentHash
+		if d.BlobOID != "" {
+			prevOID[d.Path] = d.BlobOID
+		}
 	}
 	root, err := os.OpenRoot(repoRoot)
 	if err != nil {
@@ -68,7 +72,11 @@ func tryIncrementalPatchSearch(prev *CodeSearchIndex, repoRoot string, files []*
 			}
 			continue
 		}
-		// Quick check: if file content hash changed (or unreadable), mark updated.
+		// Zero-I/O fast-path: clean tracked file with unchanged Git BlobOID skips disk ReadFile completely!
+		if f.BlobOID != "" && prevOID[f.Path] == f.BlobOID {
+			continue
+		}
+		// Dirty/untracked fallback: check FNV-64a content hash.
 		raw, rErr := root.ReadFile(f.Path)
 		var curH uint64
 		if rErr == nil && len(raw) > 0 && len(raw) <= maxIndexedBodyBytes && !isMinifiedSource(raw) {

@@ -20,7 +20,7 @@ Push-Location $RepoRoot
 try {
     $env:CGO_ENABLED = "0"
     go build -tags $BuildTags -trimpath `
-        -gcflags="github.com/seaG7/Loup/...=-l" `
+        -gcflags="github.com/seaG7/Loup/cmd/...=-l" `
         -gcflags="net/...=-l" `
         -gcflags="crypto/...=-l" `
         -gcflags="vendor/...=-l" `

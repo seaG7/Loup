@@ -399,6 +399,9 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 				key := graph.BlobCacheKey(rel, oid)
 				activeKeys[key] = true
 				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
+					if cached.BlobOID == "" {
+						cached.BlobOID = oid
+					}
 					results[i] = cached
 					continue
 				}
@@ -419,6 +422,9 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 				key := graph.BlobCacheKey(rel, oid)
 				activeKeys[key] = true
 				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
+					if cached.BlobOID == "" {
+						cached.BlobOID = oid
+					}
 					results[i] = cached
 					continue
 				}
