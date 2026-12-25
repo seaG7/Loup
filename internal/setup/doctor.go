@@ -1,13 +1,18 @@
 package setup
 
 import (
+	"bytes"
 	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -220,6 +225,80 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 		}
 	}
 
+	// 7. Large-repo scale readiness: read-only Git fsmonitor & Windows Stop-hook timeout hints (>= 5000 tracked files)
+	if trackedCount, fsmonitorOn, ok := inspectGitScaleState(repoRoot); ok {
+		items = append(items, evaluateLargeRepoScaleHints(cfg, trackedCount, fsmonitorOn, runtime.GOOS)...)
+	}
+
+	return items
+}
+
+const largeRepoTrackedThreshold = 5000
+
+func inspectGitScaleState(repoRoot string) (trackedCount int, fsmonitorEnabled bool, ok bool) {
+	if _, err := os.Stat(filepath.Join(repoRoot, ".git")); err != nil {
+		return 0, false, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	lsCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
+	lsCmd.Dir = repoRoot
+	out, err := lsCmd.Output()
+	if err != nil {
+		return 0, false, false
+	}
+	trackedCount = bytes.Count(out, []byte{0})
+	if trackedCount < largeRepoTrackedThreshold {
+		return trackedCount, false, true
+	}
+
+	cfgCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "config", "--get", "core.fsmonitor")
+	cfgCmd.Dir = repoRoot
+	val, cErr := cfgCmd.Output()
+	if cErr != nil {
+		if ctx.Err() != nil {
+			return 0, false, false
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(cErr, &exitErr) || exitErr.ExitCode() != 1 {
+			return 0, false, false
+		}
+	} else {
+		v := strings.ToLower(strings.TrimSpace(string(val)))
+		fsmonitorEnabled = v != "" && v != "false" && v != "0" && v != "no" && v != "off"
+	}
+	return trackedCount, fsmonitorEnabled, true
+}
+
+func evaluateLargeRepoScaleHints(cfg config.Config, trackedCount int, fsmonitorEnabled bool, goos string) []DoctorItem {
+	if trackedCount < largeRepoTrackedThreshold {
+		return nil
+	}
+	var items []DoctorItem
+	if fsmonitorEnabled {
+		items = append(items, DoctorItem{
+			Status:  "PASS",
+			Check:   "git_fsmonitor",
+			Message: fmt.Sprintf("Git fsmonitor enabled (%d tracked files)", trackedCount),
+		})
+	} else if goos == "windows" || goos == "darwin" {
+		// Built-in `git fsmonitor--daemon` (`core.fsmonitor = true`) is supported on Windows and macOS only.
+		items = append(items, DoctorItem{
+			Status:  "GAP",
+			Check:   "git_fsmonitor",
+			Message: fmt.Sprintf("Large repository (%d tracked files) without Git fsmonitor — run `git config core.fsmonitor true` for faster status and hook latency", trackedCount),
+		})
+	}
+	// On Windows, `stop_timeout_ms = 0` already defaults adaptively to 1200ms (1800ms for >15 files).
+	// Flag ONLY when loup.toml explicitly pins a lower timeout (< 1200ms), e.g. copied from Linux/macOS.
+	if goos == "windows" && cfg.Hooks.StopTimeoutMs > 0 && cfg.Hooks.StopTimeoutMs < 1200 {
+		items = append(items, DoctorItem{
+			Status:  "GAP",
+			Check:   "stop_timeout",
+			Message: fmt.Sprintf("Windows repository with %d tracked files pins `hooks.stop_timeout_ms = %d` (< 1200ms) — remove the low pin or raise it to >= 1200ms in loup.toml to avoid fail-open Stop timeouts", trackedCount, cfg.Hooks.StopTimeoutMs),
+		})
+	}
 	return items
 }
 

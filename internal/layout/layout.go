@@ -411,10 +411,10 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 					Subsystem: n.Subsystem,
 					Layer:     layerIdx,
 					Order:     i,
-					X:         math.Round(startX + float64(i)*(cardW+gapX)),
-					Y:         math.Round(curY),
-					W:         cardW,
-					H:         cardH,
+					X:         roundTenth(startX + float64(i)*(cardW+gapX)),
+					Y:         roundTenth(curY),
+					W:         roundTenth(cardW),
+					H:         roundTenth(cardH),
 					InDegree:  inDeg[id],
 					OutDegree: outDeg[id],
 					InCycle:   inCycleNode[id],
@@ -447,9 +447,9 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		startX := (canvasW - rowW) / 2
 		for ord, id := range row {
 			n := nodeMap[id]
-			nx := math.Round(startX + float64(ord)*(cardW+gapX))
+			nx := roundTenth(startX + float64(ord)*(cardW+gapX))
 			if aligned, ok := bkX[id]; ok {
-				nx = aligned
+				nx = roundTenth(aligned)
 			}
 			ln := LayoutNode{
 				ID:        id,
@@ -459,9 +459,9 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 				Layer:     layerIdx,
 				Order:     ord,
 				X:         nx,
-				Y:         math.Round(curY),
-				W:         cardW,
-				H:         cardH,
+				Y:         roundTenth(curY),
+				W:         roundTenth(cardW),
+				H:         roundTenth(cardH),
 				InDegree:  inDeg[id],
 				OutDegree: outDeg[id],
 				InCycle:   inCycleNode[id],

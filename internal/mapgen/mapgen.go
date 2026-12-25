@@ -5,6 +5,7 @@ package mapgen
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"path/filepath"
 	"slices"
@@ -155,9 +156,11 @@ type DomainCard struct {
 	BusFactor      int            `json:"bus_factor,omitempty"`
 	TruncatedFiles int            `json:"truncated_files,omitempty"`
 	ReworkRate     float64        `json:"rework_rate,omitempty"`
-	Summary        string         `json:"summary,omitempty"`
-	Owner          string         `json:"owner,omitempty"`
-	DiffStatus     string         `json:"diff_status,omitempty"` // "" | "changed" | "hop1" | "hop2"
+	Summary          string         `json:"summary,omitempty"`
+	Owner            string         `json:"owner,omitempty"`
+	DirPrefix        string         `json:"dir_prefix,omitempty"`
+	CollapsedDomains []string       `json:"collapsed_domains,omitempty"`
+	DiffStatus       string         `json:"diff_status,omitempty"` // "" | "changed" | "hop1" | "hop2"
 	SigDeltas      []string       `json:"sig_deltas,omitempty"`
 	Rules          []string       `json:"rules,omitempty"`
 	KBNotes        []KBNoteRef    `json:"kb_notes,omitempty"`
@@ -536,29 +539,30 @@ func BuildIR(in Input) MapIR {
 				aggFiles = aggFiles[:40]
 			}
 			return DomainCard{
-				ID:             ln.ID,
-				Label:          ln.Label,
-				Role:           string(ln.Role),
-				Layer:          ln.Layer,
-				X:              ln.X,
-				Y:              ln.Y,
-				W:              ln.W,
-				H:              ln.H,
-				InDegree:       ln.InDegree,
-				OutDegree:      ln.OutDegree,
-				InCycle:        ln.InCycle,
-				FileCount:      len(aggFiles) + trunc,
-				TestCount:      aggTests,
-				TotalLOC:       aggLOC,
-				MaxComplexity:  aggMaxC,
-				MaxNesting:     aggMaxN,
-				HotspotScore:   aggHotspot,
-				Churn90d:       aggChurn,
-				CloneCount:     aggClones,
-				TruncatedFiles: trunc,
-				ReworkRate:     avgRework,
-				Summary:        "Collapsed domains: " + strings.Join(res.CollapsedDomains, ", "),
-				Files:          aggFiles,
+				ID:               ln.ID,
+				Label:            ln.Label,
+				Role:             string(ln.Role),
+				Layer:            ln.Layer,
+				X:                ln.X,
+				Y:                ln.Y,
+				W:                ln.W,
+				H:                ln.H,
+				InDegree:         ln.InDegree,
+				OutDegree:        ln.OutDegree,
+				InCycle:          ln.InCycle,
+				FileCount:        len(aggFiles) + trunc,
+				TestCount:        aggTests,
+				TotalLOC:         aggLOC,
+				MaxComplexity:    aggMaxC,
+				MaxNesting:       aggMaxN,
+				HotspotScore:     aggHotspot,
+				Churn90d:         aggChurn,
+				CloneCount:       aggClones,
+				TruncatedFiles:   trunc,
+				ReworkRate:       avgRework,
+				Summary:          fmt.Sprintf("%d tail domains collapsed — select one below to scope the map", len(res.CollapsedDomains)),
+				CollapsedDomains: slices.Clone(res.CollapsedDomains),
+				Files:            aggFiles,
 			}
 		}
 		diffStatus := ""
@@ -627,6 +631,11 @@ func BuildIR(in Input) MapIR {
 		if len(extOut) > 24 {
 			extOut = extOut[:24]
 		}
+		dirPrefix := commonDomainDirPrefix(filesByDom[d])
+		// Keep path-based domains at their full directory glob instead of narrowing e.g. `internal/foo` -> `internal/foo/sub`.
+		if dirPrefix == d || strings.HasPrefix(dirPrefix, d+"/") {
+			dirPrefix = ""
+		}
 		return DomainCard{
 			ID:             ln.ID,
 			Label:          ln.Label,
@@ -652,6 +661,7 @@ func BuildIR(in Input) MapIR {
 			ReworkRate:     in.ReworkByDomain[d],
 			Summary:        summary,
 			Owner:          owner,
+			DirPrefix:      dirPrefix,
 			DiffStatus:     diffStatus,
 			SigDeltas:      sigByDom[d],
 			Rules:          rulesByDom[d],

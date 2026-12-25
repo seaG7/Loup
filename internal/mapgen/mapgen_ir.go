@@ -14,7 +14,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-const maxMapIRBytes = 2 * 1024 * 1024 // Hard 2 MiB JSON cap for instant offline map.html load
+const maxMapIRBytes = 1400 * 1024 // Default JSON cap leaving headroom for HTML/CSS/JS shell inside 1.50 MiB total
 
 // SubsystemFrame groups domains into a collapsible compound container on the Overview canvas.
 type SubsystemFrame struct {
@@ -40,6 +40,34 @@ type FlowStepEdge struct {
 	Label string `json:"label,omitempty"`
 }
 
+// commonDomainDirPrefix returns the longest shared POSIX directory prefix across all files
+// in a domain (e.g. "Assets/Scripts/Gameplay" for a Unity .asmdef domain), or "" if none.
+func commonDomainDirPrefix(files []FileCard) string {
+	var parts []string
+	for _, f := range files {
+		p := strings.TrimPrefix(strings.ReplaceAll(f.Path, `\`, "/"), "./")
+		dir := path.Dir(p)
+		if dir == "." || dir == "/" || dir == "" {
+			return ""
+		}
+		segs := strings.Split(dir, "/")
+		if parts == nil {
+			parts = segs
+			continue
+		}
+		n := min(len(parts), len(segs))
+		k := 0
+		for k < n && parts[k] == segs[k] {
+			k++
+		}
+		parts = parts[:k]
+		if len(parts) == 0 {
+			return ""
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
 // normalizeIDEScheme strictly allowlists supported local IDE URI schemes.
 func normalizeIDEScheme(ide string) string {
 	switch strings.ToLower(strings.TrimSpace(ide)) {
@@ -55,7 +83,7 @@ func normalizeIDEScheme(ide string) string {
 }
 
 // buildSymbolEdgesByDomain extracts Level-2 call/inheritance edges for ALL visible domains
-// (removing the silent top-8 domain cliff; progressive shedding in capMapIRSize enforces the 2 MiB budget).
+// (removing the silent top-8 domain cliff; progressive shedding in capMapIRSize enforces the 1.50 MiB HTML budget).
 func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[string]bool, domCent map[string]float64) map[string][]SymbolEdgeIR {
 	if g == nil {
 		return nil
@@ -121,6 +149,16 @@ func buildSymbolEdgesByDomain(g *graph.Graph, scope string, changedDoms map[stri
 	}
 	for d, list := range out {
 		slices.SortFunc(list, func(a, b SymbolEdgeIR) int {
+			// Prioritize intra-domain symbol call edges so progressive capping (48 -> 24 -> 12)
+			// keeps Level-1 drill-down edges before cross-domain fanout!
+			aIntra := g.FileDomain(a.FromFile) == d && g.FileDomain(a.ToFile) == d
+			bIntra := g.FileDomain(b.FromFile) == d && g.FileDomain(b.ToFile) == d
+			if aIntra != bIntra {
+				if aIntra {
+					return -1
+				}
+				return 1
+			}
 			if c := cmp.Compare(a.FromFile, b.FromFile); c != 0 {
 				return c
 			}
@@ -215,7 +253,7 @@ func buildFlowSteps(seedDoms []string, allowedDoms map[string]bool, domAdj map[s
 	return steps
 }
 
-// capMapIRSize enforces the strict 2 MiB JSON payload cap via deterministic progressive shedding.
+// capMapIRSize enforces the strict map JSON payload cap via deterministic progressive shedding.
 func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = maxMapIRBytes
@@ -242,7 +280,25 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 		return [][]DomainCard{ir.Nodes, ir.CompositionRoots, ir.SharedFoundations}
 	}
 
-	// Stage 1: shed SymbolEdges on unchanged domains, then all SymbolEdges (marking SymbolEdgesTrimmed for UI transparency!).
+	// Stage 1: progressively trim SymbolEdges (48 -> 24 -> 12, keeping intra-domain edges first!),
+	// before shedding SymbolEdges on unchanged domains, then all domains.
+	for _, capN := range []int{48, 24, 12} {
+		trimmedAny := false
+		for _, sl := range allCardSlices() {
+			for i := range sl {
+				if len(sl[i].SymbolEdges) > capN {
+					sl[i].SymbolEdges = sl[i].SymbolEdges[:capN]
+					ir.SymbolEdgesTrimmed = true
+					trimmedAny = true
+				}
+			}
+		}
+		if trimmedAny {
+			if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
+				return raw, nil
+			}
+		}
+	}
 	for _, sl := range allCardSlices() {
 		for i := range sl {
 			if sl[i].DiffStatus == "" && len(sl[i].SymbolEdges) > 0 {

@@ -142,10 +142,8 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	//    - Universal Production Security Signals (TLS/cert bypass)
 	seenTests := make(map[string]bool)
 	isCSharp := strings.EqualFold(entry.Name, "c_sharp")
-	var csVarTypes map[scopedVarKey]string
-	if isCSharp {
-		csVarTypes = collectCSharpLocalVarTypes(root, tsLang, src, facts.Symbols)
-	}
+	var csVarDecls []csVarTypeDecl
+	var csMemberCallIdx []int
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		if node.IsError() || node.IsMissing() {
 			facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
@@ -165,6 +163,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		}
 		if isCSharp {
 			collectCSharpRefs(node, kind, line, tsLang, src, &tagRefs, facts)
+			collectCSharpLocalVarDecl(node, kind, line, tsLang, src, &csVarDecls)
 		}
 		if isCSharp && kind == "using_directive" {
 			if spec, ok := extractCSharpUsingSpec(node, line, src); ok {
@@ -195,17 +194,9 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 			}
 			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
 				if isCSharp && ref.Qualifier != "" {
-					enc := findEnclosingSymIdx(facts.Symbols, line)
-					if ty, ok := csVarTypes[scopedVarKey{enc: enc, name: ref.Qualifier}]; ok {
-						ref.Qualifier = ty
-					} else if ty, ok := csVarTypes[scopedVarKey{enc: -1, name: ref.Qualifier}]; ok {
-						ref.Qualifier = ty
-					}
+					csMemberCallIdx = append(csMemberCallIdx, len(tagRefs))
 				}
 				tagRefs = append(tagRefs, ref)
-				if isCSharp && isCSharpCustomTypeIdent(ref.Qualifier) {
-					tagRefs = append(tagRefs, SymbolRef{Name: ref.Qualifier, Kind: "type", Line: line, EnclosingSymIdx: -1})
-				}
 			}
 			if !isTest {
 				checkUniversalProdSignal(node, line, src, facts)
@@ -299,8 +290,45 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 
 	assignUniversalParentSyms(facts.Symbols)
 	if len(tagRefs) > 0 {
+		symIdx := newSymSpanIndex(facts.Symbols)
 		for i := range tagRefs {
-			tagRefs[i].EnclosingSymIdx = findEnclosingSymIdx(facts.Symbols, tagRefs[i].Line)
+			tagRefs[i].EnclosingSymIdx = symIdx.find(tagRefs[i].Line)
+		}
+		if isCSharp && len(csMemberCallIdx) > 0 {
+			var csVarTypes map[scopedVarKey]string
+			if len(csVarDecls) > 0 {
+				csVarTypes = make(map[scopedVarKey]string, min(len(csVarDecls), 64))
+				for _, d := range csVarDecls {
+					enc := symIdx.find(d.line)
+					k := scopedVarKey{enc: enc, name: d.varName}
+					if _, exists := csVarTypes[k]; !exists && len(csVarTypes) >= 64 {
+						continue
+					}
+					csVarTypes[k] = d.tyName
+				}
+			}
+			var extraTypeRefs []SymbolRef
+			for _, idx := range csMemberCallIdx {
+				ref := &tagRefs[idx]
+				if csVarTypes != nil {
+					if ty, ok := csVarTypes[scopedVarKey{enc: ref.EnclosingSymIdx, name: ref.Qualifier}]; ok {
+						ref.Qualifier = ty
+					} else if ty, ok := csVarTypes[scopedVarKey{enc: -1, name: ref.Qualifier}]; ok {
+						ref.Qualifier = ty
+					}
+				}
+				if isCSharpCustomTypeIdent(ref.Qualifier) {
+					extraTypeRefs = append(extraTypeRefs, SymbolRef{
+						Name:            ref.Qualifier,
+						Kind:            "type",
+						Line:            ref.Line,
+						EnclosingSymIdx: ref.EnclosingSymIdx,
+					})
+				}
+			}
+			if len(extraTypeRefs) > 0 {
+				tagRefs = append(tagRefs, extraTypeRefs...)
+			}
 		}
 		facts.Refs = compactSymbolRefs(append(facts.Refs, tagRefs...))
 	}

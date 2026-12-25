@@ -33,8 +33,39 @@ func domainSubsystemMap(g *graph.Graph, domains []string) map[string]string {
 		}
 		return byPre, valid
 	}
-	if byPrefix, validPrefix := groupBySep('/'); validPrefix >= 2 {
+	groupBySlashSegs := func(segs int) (map[string][]string, int) {
+		byPre := make(map[string][]string)
+		for _, d := range domains {
+			parts := strings.Split(d, "/")
+			if len(parts) <= segs {
+				continue
+			}
+			pre := strings.Join(parts[:segs], "/")
+			if pre != "" {
+				byPre[pre] = append(byPre[pre], d)
+			}
+		}
+		valid := 0
+		for _, list := range byPre {
+			if len(list) >= 2 && len(list) < len(domains) {
+				valid++
+			}
+		}
+		return byPre, valid
+	}
+	if byPrefix, validPrefix := groupBySlashSegs(1); validPrefix >= 2 {
 		for pre, list := range byPrefix {
+			if len(list) >= 2 && len(list) < len(domains) {
+				for _, d := range list {
+					out[d] = "sub:" + pre
+				}
+			}
+		}
+		return out
+	}
+	// 2-segment `/` fallback for single-root repos (`src/features/*`, `apps/web/*`, `Assets/Scripts/*`)
+	if byPrefix2, validPrefix2 := groupBySlashSegs(2); validPrefix2 >= 2 {
+		for pre, list := range byPrefix2 {
 			if len(list) >= 2 && len(list) < len(domains) {
 				for _, d := range list {
 					out[d] = "sub:" + pre
@@ -132,7 +163,39 @@ func buildSubsystems(g *graph.Graph, res layout.Result) []SubsystemFrame {
 		}
 		return nil
 	}
-	if pf := buildPrefixFrames('/', "/", 2); len(pf) > 0 {
+	buildSlashSegFrames := func(segs, minGroups int) []SubsystemFrame {
+		byPrefix := make(map[string][]string)
+		for _, n := range res.Nodes {
+			parts := strings.Split(n.ID, "/")
+			if len(parts) <= segs {
+				continue
+			}
+			pre := strings.Join(parts[:segs], "/")
+			if pre != "" {
+				byPrefix[pre] = append(byPrefix[pre], n.ID)
+			}
+		}
+		var pf []SubsystemFrame
+		for pre, doms := range byPrefix {
+			if len(doms) >= 2 && len(doms) < len(res.Nodes) {
+				slices.Sort(doms)
+				pf = append(pf, SubsystemFrame{
+					ID:      "sub:" + pre,
+					Label:   pre + "/",
+					Domains: doms,
+				})
+			}
+		}
+		if len(pf) >= minGroups {
+			slices.SortFunc(pf, func(a, b SubsystemFrame) int { return cmp.Compare(a.ID, b.ID) })
+			return filterNonOverlappingSubsystems(pf, res.Nodes, nodeByID)
+		}
+		return nil
+	}
+	if pf := buildSlashSegFrames(1, 2); len(pf) > 0 {
+		return pf
+	}
+	if pf := buildSlashSegFrames(2, 2); len(pf) > 0 {
 		return pf
 	}
 	if pf := buildPrefixFrames('.', ".*", 1); len(pf) > 0 {

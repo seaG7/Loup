@@ -5,6 +5,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -45,6 +46,11 @@ type langPkgSymKey struct {
 	sym    string
 }
 
+type csNSKey struct {
+	fromAsm string
+	nsKey   string
+}
+
 // langFamily groups compatible languages so imports NEVER create false cross-language edges
 // (e.g. Java `java.util.List` never resolves to `internal/util/list.go`!).
 func langFamily(lang astcore.Language) string {
@@ -80,6 +86,8 @@ type depResolver struct {
 	pySourceRoots   []string                  // Python import roots from pyproject.toml & __init__.py layout
 	domRes          *domainResolver           // Unity .asmdef reachability filter for C# imports
 	fileByID        map[uint32]string         // fileNodeID -> POSIX path (for .asmdef filtering)
+	csNSMu          sync.RWMutex
+	csNSCache       map[csNSKey][]uint32 // memoized C# namespace resolution per (fromAsm, nsKey)
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
@@ -93,6 +101,7 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		byPkgSym:     make(map[langPkgSymKey][]uint32, len(files)*2),
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
 		rustCrates:   make(map[string]string),
+		csNSCache:    make(map[csNSKey][]uint32),
 	}
 	for fp, id := range byFile {
 		r.fileByID[id] = fp
@@ -227,6 +236,7 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 		rustCrates:      r.rustCrates,
 		pySourceRoots:   r.pySourceRoots,
 		domRes:          r.domRes,
+		csNSCache:       make(map[csNSKey][]uint32),
 	}
 	for fp, id := range newByFile {
 		cp.fileByID[id] = fp

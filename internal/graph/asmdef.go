@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"encoding/json"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/seaG7/Loup/internal/config"
 )
@@ -24,8 +26,11 @@ type asmdefEntry struct {
 type domainResolver struct {
 	topo          config.WorkspaceTopology
 	asmdefs       []asmdefEntry              // sorted longest dir first (nearest enclosing .asmdef/.asmref wins)
+	asmDirExact   map[string]string          // POSIX dir -> resolved assembly name ("" for unresolved GUID)
 	asmRefsBy     map[string]map[string]bool // assemblyName -> set of directly referenced assembly names
 	asmAutoRefOff map[string]bool            // assemblyName -> true when autoReferenced == false
+	asmMu         sync.RWMutex
+	asmByFile     map[string]string          // memoized relPath -> assemblyName
 }
 
 func newDomainResolver(repoRoot string) *domainResolver {
@@ -93,7 +98,51 @@ func newDomainResolver(repoRoot string) *domainResolver {
 		}
 		return cmp.Compare(a.dir, b.dir)
 	})
-	return &domainResolver{topo: topo, asmdefs: asmdefs, asmRefsBy: asmRefsBy, asmAutoRefOff: asmAutoRefOff}
+	asmDirExact := make(map[string]string, len(asmdefs))
+	for _, a := range asmdefs {
+		if _, exists := asmDirExact[a.dir]; exists {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(a.name), "GUID:") {
+			asmDirExact[a.dir] = ""
+		} else {
+			asmDirExact[a.dir] = a.name
+		}
+	}
+	return &domainResolver{
+		topo:          topo,
+		asmdefs:       asmdefs,
+		asmDirExact:   asmDirExact,
+		asmRefsBy:     asmRefsBy,
+		asmAutoRefOff: asmAutoRefOff,
+		asmByFile:     make(map[string]string),
+	}
+}
+
+func (dr *domainResolver) lookupAsmByNormalized(norm string) string {
+	if len(dr.asmDirExact) == 0 {
+		for _, a := range dr.asmdefs {
+			if norm == a.dir || strings.HasPrefix(norm, a.dir+"/") {
+				if strings.HasPrefix(strings.ToUpper(a.name), "GUID:") {
+					return ""
+				}
+				return a.name
+			}
+		}
+		return ""
+	}
+	cur := norm
+	for {
+		if name, ok := dr.asmDirExact[cur]; ok {
+			return name
+		}
+		next := path.Dir(cur)
+		if next == cur || next == "." || next == "/" || next == "" {
+			break
+		}
+		cur = next
+	}
+	return ""
 }
 
 // assemblyForFile returns the enclosing Unity assembly name for relPath ("" if none / default Assembly-CSharp).
@@ -101,29 +150,27 @@ func (dr *domainResolver) assemblyForFile(relPath string) string {
 	if dr == nil || len(dr.asmdefs) == 0 {
 		return ""
 	}
-	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
-	for _, a := range dr.asmdefs {
-		if norm == a.dir || strings.HasPrefix(norm, a.dir+"/") {
-			if strings.HasPrefix(strings.ToUpper(a.name), "GUID:") {
-				return ""
-			}
-			return a.name
-		}
+	dr.asmMu.RLock()
+	if cached, ok := dr.asmByFile[relPath]; ok {
+		dr.asmMu.RUnlock()
+		return cached
 	}
-	return ""
+	dr.asmMu.RUnlock()
+
+	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
+	res := dr.lookupAsmByNormalized(norm)
+
+	dr.asmMu.Lock()
+	if dr.asmByFile == nil {
+		dr.asmByFile = make(map[string]string)
+	}
+	dr.asmByFile[relPath] = res
+	dr.asmMu.Unlock()
+	return res
 }
 
-// asmReachable enforces Unity .asmdef one-way compiler reachability between C# files:
-//   - same assembly (or both default Assembly-CSharp) -> true
-//   - default Assembly-CSharp (fromAsm == "") -> true unless target sets `autoReferenced: false`
-//   - explicit .asmdef -> Assembly-CSharp (toAsm == "") -> false (impossible in Unity C#!)
-//   - explicit .asmdef -> explicit .asmdef -> true iff directly listed in `references`!
-func (dr *domainResolver) asmReachable(fromFile, toFile string) bool {
-	if dr == nil || len(dr.asmdefs) == 0 {
-		return true
-	}
-	fromAsm := dr.assemblyForFile(fromFile)
-	toAsm := dr.assemblyForFile(toFile)
+// asmNamesReachable checks Unity .asmdef one-way reachability between two pre-resolved assembly names.
+func (dr *domainResolver) asmNamesReachable(fromAsm, toAsm string) bool {
 	if fromAsm == toAsm {
 		return true
 	}
@@ -136,16 +183,26 @@ func (dr *domainResolver) asmReachable(fromFile, toFile string) bool {
 	return dr.asmRefsBy[fromAsm][toAsm]
 }
 
+// asmReachable enforces Unity .asmdef one-way compiler reachability between C# files:
+//   - same assembly (or both default Assembly-CSharp) -> true
+//   - default Assembly-CSharp (fromAsm == "") -> true unless target sets `autoReferenced: false`
+//   - explicit .asmdef -> Assembly-CSharp (toAsm == "") -> false (impossible in Unity C#!)
+//   - explicit .asmdef -> explicit .asmdef -> true iff directly listed in `references`!
+func (dr *domainResolver) asmReachable(fromFile, toFile string) bool {
+	if dr == nil || len(dr.asmdefs) == 0 {
+		return true
+	}
+	return dr.asmNamesReachable(dr.assemblyForFile(fromFile), dr.assemblyForFile(toFile))
+}
+
 // resolve returns (domain, isExplicitManifestDomain) for a POSIX repo-relative file path.
 func (dr *domainResolver) resolve(relPath string) (string, bool) {
 	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
 	if dr != nil {
 		// 1. Nearest enclosing Unity .asmdef/.asmref wins (exact Unity compiler assembly boundary!)
-		for _, a := range dr.asmdefs {
-			if norm == a.dir || strings.HasPrefix(norm, a.dir+"/") {
-				if !strings.HasPrefix(strings.ToUpper(a.name), "GUID:") {
-					return a.name, true
-				}
+		if len(dr.asmdefs) > 0 {
+			if asm := dr.assemblyForFile(relPath); asm != "" {
+				return asm, true
 			}
 		}
 		// 2. Strip nested PrimaryRoot prefix ONLY when a single nested project governs the repo

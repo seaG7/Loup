@@ -15,10 +15,11 @@ import (
 // from at most 2 parallel git commands (ls-files --stage -z + status --porcelain=v1 -z),
 // cutting warm indexing on 100k-file repos from ~5.5s (ls-files -d -o) down to ~220ms.
 type WorkingSnapshot struct {
-	Files    []string
-	BlobOIDs map[string]string
-	DirtyMap map[string]bool
-	DirtyErr error
+	Files        []string
+	BlobOIDs     map[string]string
+	DirtyMap     map[string]bool
+	HasUntracked bool
+	DirtyErr     error
 }
 
 // ListWorkingSnapshot returns all existing tracked + non-ignored untracked POSIX relative paths
@@ -44,10 +45,13 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 			"--no-optional-locks",
 			"-c", "core.quotepath=false",
 			"-c", "status.renames=false",
-			"status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty", "-z",
+			"status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
 		)
 	}()
 	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if stageErr != nil {
 		return nil, fmt.Errorf("git ls-files --stage: %w", stageErr)
 	}
@@ -60,25 +64,32 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 	if statusErr == nil {
 		dirtyMap = make(map[string]bool)
 		parsePorcelainWorkingStatus(r.TopLevel, rawStatus, deleted, &others, dirtyMap)
+		var expErr error
+		others, expErr = r.expandUntrackedEntries(ctx, others)
+		if expErr != nil {
+			return nil, expErr
+		}
 	} else {
 		// Fail-closed fallback: preserve file listing via `ls-files -d -o`, but surface
 		// dirtyErr so callers never assume an empty dirtyMap is authoritative!
 		dirtyErr = statusErr
-		if rawDO, doErr := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-d", "-o", "--exclude-standard", "-t", "-z"); doErr == nil && len(rawDO) > 0 {
-			for entry := range bytes.SplitSeq(rawDO, []byte{0}) {
-				if len(entry) < 3 || entry[1] != ' ' {
-					continue
-				}
-				tag := entry[0]
-				p := strings.ReplaceAll(filepath.ToSlash(string(entry[2:])), `\`, "/")
-				if p == "" {
-					continue
-				}
-				switch tag {
-				case 'R':
-					deleted[p] = true
-				case '?':
-					others = append(others, p)
+		if ctx.Err() == nil {
+			if rawDO, doErr := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-d", "-o", "--exclude-standard", "-t", "-z"); doErr == nil && len(rawDO) > 0 {
+				for entry := range bytes.SplitSeq(rawDO, []byte{0}) {
+					if len(entry) < 3 || entry[1] != ' ' {
+						continue
+					}
+					tag := entry[0]
+					p := strings.ReplaceAll(filepath.ToSlash(string(entry[2:])), `\`, "/")
+					if p == "" {
+						continue
+					}
+					switch tag {
+					case 'R':
+						deleted[p] = true
+					case '?':
+						others = append(others, p)
+					}
 				}
 			}
 		}
@@ -127,24 +138,30 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 	}
 	slices.Sort(out)
 	return &WorkingSnapshot{
-		Files:    out,
-		BlobOIDs: blobOIDs,
-		DirtyMap: dirtyMap,
-		DirtyErr: dirtyErr,
+		Files:        out,
+		BlobOIDs:     blobOIDs,
+		DirtyMap:     dirtyMap,
+		HasUntracked: len(others) > 0,
+		DirtyErr:     dirtyErr,
 	}, nil
 }
 
 // DiffWorkingTreeFast returns all modified, staged, deleted, and untracked working-tree files
 // relative to HEAD in a SINGLE `git status --porcelain=v1` subprocess (cutting 2 git spawns to 1
-// for hot Stop / PreToolUse policy-guard paths). Falls back to DiffWorkingTree if status fails.
+// for hot Stop / PreToolUse policy-guard paths). Uses `--untracked-files=normal` with lazy
+// expansion of non-cache untracked directories so huge untracked build/engine folders never stall hooks.
+// Returns ctx.Err() immediately on context cancellation/timeout instead of falling back to slower git diff.
 func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 	rawStatus, err := r.gitBytes(
 		ctx,
 		"--no-optional-locks",
 		"-c", "core.quotepath=false",
-		"status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty", "-z",
+		"status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
 	)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return r.DiffWorkingTree(ctx, "HEAD")
 	}
 	if len(rawStatus) == 0 {
@@ -153,6 +170,7 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 	tokens := bytes.Split(rawStatus, []byte{0})
 	seen := make(map[string]bool)
 	var out []FileChange
+	var untrackedEntries []string
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		if len(tok) < 4 || tok[2] != ' ' {
@@ -179,12 +197,7 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 			continue
 		}
 		if x == '?' && y == '?' {
-			info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(p)))
-			if lErr != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-				continue
-			}
-			seen[p] = true
-			out = append(out, FileChange{Path: p, Kind: ChangeAdded, Untracked: true})
+			untrackedEntries = append(untrackedEntries, p)
 			continue
 		}
 		kind := ChangeModified
@@ -210,13 +223,109 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 		seen[p] = true
 		out = append(out, FileChange{Path: p, OldPath: orig, Kind: kind})
 	}
+	if len(untrackedEntries) > 0 {
+		expanded, expErr := r.expandUntrackedEntries(ctx, untrackedEntries)
+		if expErr != nil {
+			return nil, expErr
+		}
+		for _, p := range expanded {
+			if seen[p] {
+				continue
+			}
+			info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(p)))
+			if lErr != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+				continue
+			}
+			seen[p] = true
+			out = append(out, FileChange{Path: p, Kind: ChangeAdded, Untracked: true})
+		}
+	}
 	slices.SortFunc(out, func(a, b FileChange) int {
 		return strings.Compare(a.Path, b.Path)
 	})
 	return out, nil
 }
 
-// parsePorcelainWorkingStatus decodes `git status --porcelain=v1 --untracked-files=all -z` records.
+// expandUntrackedEntries lazily expands directory entries (`dir/`) returned by `git status -unormal`
+// using `git ls-files --others --exclude-standard -z -- :(literal)<dir>...` so `.gitignore` rules,
+// negation rules (`!important.log`), and embedded git repositories are handled natively by Git
+// without starving sibling directories or blinding hooks to first-party directories like `internal/env/`.
+func (r *Repo) expandUntrackedEntries(ctx context.Context, entries []string) ([]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(entries))
+	var dirs []string
+	for _, e := range entries {
+		if !strings.HasSuffix(e, "/") {
+			out = append(out, e)
+			continue
+		}
+		dirRel := strings.TrimSuffix(e, "/")
+		if dirRel == "" || isUnambiguousUntrackedCacheDir(dirRel) {
+			continue
+		}
+		// Skip symlinks / embedded git repositories at the untracked directory root before invoking git.
+		absDir := filepath.Join(r.TopLevel, filepath.FromSlash(dirRel))
+		info, err := os.Lstat(absDir)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if _, gitErr := os.Lstat(filepath.Join(absDir, ".git")); gitErr == nil {
+			continue
+		}
+		dirs = append(dirs, dirRel)
+	}
+	if len(dirs) == 0 {
+		return out, nil
+	}
+	const chunkSize = 64
+	for start := 0; start < len(dirs); start += chunkSize {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		end := min(len(dirs), start+chunkSize)
+		args := make([]string, 0, 8+(end-start))
+		args = append(args, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z", "--")
+		for _, d := range dirs[start:end] {
+			args = append(args, ":(literal)"+d)
+		}
+		raw, err := r.gitBytes(ctx, args...)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		for entry := range bytes.SplitSeq(raw, []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			p := strings.ReplaceAll(filepath.ToSlash(string(entry)), `\`, "/")
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out, nil
+}
+
+// isUnambiguousUntrackedCacheDir skips ONLY unambiguous dependency/VCS cache directories that
+// are never legitimate first-party source packages (leaving `build/`, `env/`, `library/`, `logs/`,
+// `out/`, `target/`, `temp/`, `bin/` to `.gitignore` via `--exclude-standard`).
+func isUnambiguousUntrackedCacheDir(relDir string) bool {
+	for seg := range strings.SplitSeq(relDir, "/") {
+		switch strings.ToLower(seg) {
+		case ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", ".tox",
+			".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".nuxt",
+			".svelte-kit", ".turbo", ".parcel-cache", "deriveddatacache", "site-packages":
+			return true
+		}
+	}
+	return false
+}
+
+// parsePorcelainWorkingStatus decodes `git status --porcelain=v1 --untracked-files=normal -z` records.
 // In `-z` mode, rename/copy records emit `XY <new>\0<orig>\0` (new path first, orig path second).
 // Merge-conflict entries (`DU`/`UD`/`UU`/`AA`/`AU`/`UA`) and typechanges (`T`) are verified via
 // os.Lstat so existing conflicted working files are never dropped and symlink replacements are skipped.

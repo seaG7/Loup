@@ -222,14 +222,20 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 
 	// Declared namespace match FIRST (e.g. C# `using SampleGame.Core;` -> `namespace SampleGame.Core`)
 	// Works even when C# folder paths don't match namespaces OR when a namespace has >64 files!
-	// For Unity C# projects with `.asmdef`, filter strictly by assembly reachability (`r.domRes.asmReachable`)!
+	// For Unity C# projects with `.asmdef`, filter strictly by assembly reachability (`r.domRes.asmNamesReachable`)
+	// and memoize by `(fromAsm, nsKey)` so repeated `using` directives across hundreds of C# files are O(1)!
+	hasCSharpAsm := fam == "c_sharp" && r.domRes != nil && len(r.domRes.asmdefs) > 0
+	fromAsm := ""
+	if hasCSharpAsm {
+		fromAsm = r.domRes.assemblyForFile(fromFile)
+	}
 	filterReachable := func(ids []uint32) []uint32 {
-		if fam != "c_sharp" || r.domRes == nil || len(r.domRes.asmdefs) == 0 {
+		if !hasCSharpAsm || len(ids) == 0 {
 			return ids
 		}
 		var out []uint32
 		for _, id := range ids {
-			if fp := r.fileByID[id]; fp != "" && r.domRes.asmReachable(fromFile, fp) {
+			if fp := r.fileByID[id]; fp != "" && r.domRes.asmNamesReachable(fromAsm, r.domRes.assemblyForFile(fp)) {
 				out = append(out, id)
 			}
 		}
@@ -237,17 +243,38 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 	}
 	if len(r.byNamespace) > 0 && !hasFileExtension(norm) {
 		nsKey := strings.ToLower(strings.TrimSpace(norm))
-		if ids := filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: nsKey}]); len(ids) > 0 {
-			return ids, model.ConfManifest
-		}
-		// C# `using static Game.Core.HealthConfig` or `using HC = Game.Core.HealthConfig`:
-		// strip trailing type segment to match parent namespace `Game.Core`!
 		if fam == "c_sharp" {
-			if dot := strings.LastIndexByte(nsKey, '.'); dot > 0 {
-				parentNS := nsKey[:dot]
-				if ids := filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: parentNS}]); len(ids) > 0 {
+			ck := csNSKey{fromAsm: fromAsm, nsKey: nsKey}
+			r.csNSMu.RLock()
+			cached, hit := r.csNSCache[ck]
+			r.csNSMu.RUnlock()
+			if hit {
+				if len(cached) > 0 {
+					return cached, model.ConfManifest
+				}
+			} else {
+				ids := filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: nsKey}])
+				// C# `using static Game.Core.HealthConfig` or `using HC = Game.Core.HealthConfig`:
+				// strip trailing type segment to match parent namespace `Game.Core`!
+				if len(ids) == 0 {
+					if dot := strings.LastIndexByte(nsKey, '.'); dot > 0 {
+						parentNS := nsKey[:dot]
+						ids = filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: parentNS}])
+					}
+				}
+				r.csNSMu.Lock()
+				if r.csNSCache == nil {
+					r.csNSCache = make(map[csNSKey][]uint32)
+				}
+				r.csNSCache[ck] = ids
+				r.csNSMu.Unlock()
+				if len(ids) > 0 {
 					return ids, model.ConfManifest
 				}
+			}
+		} else {
+			if ids := filterReachable(r.byNamespace[langSuffixKey{family: fam, suffix: nsKey}]); len(ids) > 0 {
+				return ids, model.ConfManifest
 			}
 		}
 	}

@@ -1,4 +1,15 @@
 // Side Inspector (Path Finder, Co-Change TOML, File + Level-2 Symbol Calls, Domain) & Command Palette.
+function isCollapsedCard(id){
+  const n = nodeByID[id];
+  return !!(n && n.collapsed_domains && n.collapsed_domains.length);
+}
+function domainRuleGlob(id){
+  const n = nodeByID[id];
+  if (n && n.dir_prefix) return escToml(n.dir_prefix) + "/**";
+  if (id === "root") return "*";
+  return escToml(id) + "/**";
+}
+
 function renderInspector(){
   clearEl(inspector);
   if (state.selectedID && state.pathTargetID) {
@@ -9,12 +20,14 @@ function renderInspector(){
     if (p) {
       s.appendChild(el("div", "muted", "Shortest path (" + (p.length - 1) + " hops):"));
       p.forEach((d, i) => s.appendChild(el("div", "item mono", (i + 1) + ". " + d)));
-      const maxHops = Math.max(2, p.length - 1);
-      const toml = "[[rules]]\nid = \"NO_" + state.selectedID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + state.pathTargetID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nmax_hops = " + maxHops + "\nscope = [\"" + escToml(state.selectedID) + "/**\"]\ndeny_targets = [\"" + escToml(state.pathTargetID) + "/**\"]\nmessage = \"Forbid dependency path from " + escToml(state.selectedID) + " to " + escToml(state.pathTargetID) + "\"";
-      const btn = el("button", null, "Copy boundary_deny TOML");
-      btn.style.marginTop = "8px";
-      btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1200); });
-      s.appendChild(btn);
+      if (!isCollapsedCard(state.selectedID) && !isCollapsedCard(state.pathTargetID)) {
+        const maxHops = Math.max(2, p.length - 1);
+        const toml = "[[rules]]\nid = \"NO_" + state.selectedID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + state.pathTargetID.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nmax_hops = " + maxHops + "\nscope = [\"" + domainRuleGlob(state.selectedID) + "\"]\ndeny_targets = [\"" + domainRuleGlob(state.pathTargetID) + "\"]\nmessage = \"Forbid dependency path from " + escToml(state.selectedID) + " to " + escToml(state.pathTargetID) + "\"";
+        const btn = el("button", null, "Copy boundary_deny TOML");
+        btn.style.marginTop = "8px";
+        btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1200); });
+        s.appendChild(btn);
+      }
     } else {
       s.appendChild(el("div", "muted", "No directed dependency path found."));
     }
@@ -104,11 +117,13 @@ function renderInspector(){
     [["Weight", e.weight || 1], ["Cycle Edge", e.is_cycle ? "Yes" : "No"], ["Transitive", e.transitive ? "Yes" : "No"]].forEach(([k, v]) => {
       const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
     });
-    const toml = "[[rules]]\nid = \"NO_" + e.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + e.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nscope = [\"" + escToml(e.from) + "/**\"]\ndeny_targets = [\"" + escToml(e.to) + "/**\"]\nmessage = \"Keep " + escToml(e.from) + " decoupled from " + escToml(e.to) + "\"";
-    const btn = el("button", null, "Copy boundary_deny TOML");
-    btn.style.marginTop = "8px";
-    btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied TOML!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1400); });
-    s.appendChild(btn);
+    if (!isCollapsedCard(e.from) && !isCollapsedCard(e.to)) {
+      const toml = "[[rules]]\nid = \"NO_" + e.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + e.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nscope = [\"" + domainRuleGlob(e.from) + "\"]\ndeny_targets = [\"" + domainRuleGlob(e.to) + "\"]\nmessage = \"Keep " + escToml(e.from) + " decoupled from " + escToml(e.to) + "\"";
+      const btn = el("button", null, "Copy boundary_deny TOML");
+      btn.style.marginTop = "8px";
+      btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied TOML!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1400); });
+      s.appendChild(btn);
+    }
     inspector.appendChild(s);
     return;
   }
@@ -155,6 +170,30 @@ function renderInspector(){
   btnRow.appendChild(cBtn); btnRow.appendChild(dBtn); head.appendChild(btnRow);
   inspector.appendChild(head);
 
+  if (n.collapsed_domains && n.collapsed_domains.length) {
+    const s = el("div", "sec");
+    s.appendChild(el("h3", null, "Collapsed Domains (" + n.collapsed_domains.length + ")"));
+    n.collapsed_domains.forEach(cd => {
+      const row = el("div", "item");
+      row.style.display = "flex";
+      row.style.justifyContent = "space-between";
+      row.style.alignItems = "center";
+      row.style.gap = "6px";
+      row.appendChild(el("span", "mono", cd));
+      const b = el("button", null, "Copy scope");
+      b.style.padding = "2px 6px";
+      b.style.fontSize = "11px";
+      b.addEventListener("click", () => {
+        const arg = /[\s"']/.test(cd) ? JSON.stringify(cd) : cd;
+        copyText("loup map --scope " + arg);
+        b.textContent = "Copied!";
+        setTimeout(() => { b.textContent = "Copy scope"; }, 1200);
+      });
+      row.appendChild(b);
+      s.appendChild(row);
+    });
+    inspector.appendChild(s);
+  }
   if (n.symbol_edges && n.symbol_edges.length) {
     const s = el("div", "sec"); s.appendChild(el("h3", null, "Symbol Calls (" + n.symbol_edges.length + ")"));
     n.symbol_edges.slice(0, 14).forEach(se => s.appendChild(el("div", "item mono", se.from_sym + " -> " + se.to_sym)));

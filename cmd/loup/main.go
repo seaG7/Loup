@@ -256,17 +256,29 @@ func loadRepoRunEvents(repo *gitrepo.Repo) ([]model.CommitRunEvent, error) {
 }
 
 type repoGitSnapshot struct {
-	repoRoot string
-	takenAt  time.Time
-	blobOIDs map[string]string
-	dirtyMap map[string]bool
-	dirtyErr error
+	repoRoot     string
+	takenAt      time.Time
+	blobOIDs     map[string]string
+	dirtyMap     map[string]bool
+	hasUntracked bool
+	dirtyErr     error
 }
 
 var (
 	lastSnapMu sync.Mutex
 	lastSnap   *repoGitSnapshot
 )
+
+// peekCachedRepoSnapshot reads a fresh (<5s) repo snapshot without clearing it so callers like
+// `cmdMap` can share the snapshot taken by `indexRepo` with `indexDocs` in the same CLI invocation.
+func peekCachedRepoSnapshot(repoRoot string) (*repoGitSnapshot, bool) {
+	lastSnapMu.Lock()
+	defer lastSnapMu.Unlock()
+	if lastSnap != nil && lastSnap.repoRoot == repoRoot && time.Since(lastSnap.takenAt) <= 5*time.Second {
+		return lastSnap, true
+	}
+	return nil, false
+}
 
 // getCachedRepoSnapshot consumes a fresh (<5s) repo snapshot at most once so subsequent writes
 // or long-lived MCP sessions never observe a stale snapshot!
@@ -310,7 +322,14 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	dirtyMap := snap.DirtyMap
 	dirtyErr := snap.DirtyErr
 	lastSnapMu.Lock()
-	lastSnap = &repoGitSnapshot{repoRoot: repo.TopLevel, takenAt: time.Now(), blobOIDs: blobOIDs, dirtyMap: dirtyMap, dirtyErr: dirtyErr}
+	lastSnap = &repoGitSnapshot{
+		repoRoot:     repo.TopLevel,
+		takenAt:      time.Now(),
+		blobOIDs:     blobOIDs,
+		dirtyMap:     dirtyMap,
+		hasUntracked: snap.HasUntracked,
+		dirtyErr:     dirtyErr,
+	}
 	lastSnapMu.Unlock()
 	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
 	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0

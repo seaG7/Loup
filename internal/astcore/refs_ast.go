@@ -4,7 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"path"
-
+	"slices"
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -889,6 +889,98 @@ func enrichRefsAndMeta(facts *FileFacts, src []byte) {
 	} else {
 		facts.Refs = compactSymbolRefs(facts.Refs)
 	}
+}
+
+type symSpanEntry struct {
+	start   int
+	end     int
+	origIdx int16
+	parent  int // index into symSpanIndex.entries of nearest stack ancestor (-1 if root)
+}
+
+// symSpanIndex answers innermost-enclosing-symbol lookups in O(log S + nestingDepth)
+// instead of O(S) per call, preserving exact parity with linear findEnclosingSymIdx.
+type symSpanIndex struct {
+	entries []symSpanEntry
+}
+
+func newSymSpanIndex(syms []SymbolDecl) symSpanIndex {
+	if len(syms) == 0 {
+		return symSpanIndex{}
+	}
+	entries := make([]symSpanEntry, len(syms))
+	for i, s := range syms {
+		entries[i] = symSpanEntry{
+			start:   s.StartLine,
+			end:     s.EndLine,
+			origIdx: int16(i),
+			parent:  -1,
+		}
+	}
+	slices.SortFunc(entries, func(a, b symSpanEntry) int {
+		if a.start != b.start {
+			if a.start < b.start {
+				return -1
+			}
+			return 1
+		}
+		if a.end != b.end {
+			if a.end > b.end {
+				return -1
+			}
+			return 1
+		}
+		if a.origIdx < b.origIdx {
+			return -1
+		}
+		if a.origIdx > b.origIdx {
+			return 1
+		}
+		return 0
+	})
+	stack := make([]int, 0, 8)
+	for i := range entries {
+		for len(stack) > 0 && entries[stack[len(stack)-1]].end < entries[i].start {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) > 0 {
+			entries[i].parent = stack[len(stack)-1]
+		}
+		stack = append(stack, i)
+	}
+	return symSpanIndex{entries: entries}
+}
+
+func (idx symSpanIndex) find(line int) int16 {
+	n := len(idx.entries)
+	if n == 0 {
+		return -1
+	}
+	// Binary search last entry with start <= line.
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if idx.entries[mid].start <= line {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	cur := lo - 1
+	bestIdx := int16(-1)
+	bestSpan := int(1e9)
+	for cur >= 0 {
+		e := idx.entries[cur]
+		if line >= e.start && line <= e.end {
+			span := e.end - e.start
+			if span < bestSpan || (span == bestSpan && e.origIdx < bestIdx) {
+				bestSpan = span
+				bestIdx = e.origIdx
+			}
+		}
+		cur = e.parent
+	}
+	return bestIdx
 }
 
 func findEnclosingSymIdx(syms []SymbolDecl, line int) int16 {

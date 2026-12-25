@@ -186,6 +186,7 @@ func cmdMap(ctx context.Context, args []string) int {
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	mapSnap, hasMapSnap := peekCachedRepoSnapshot(repo.TopLevel)
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	if g != nil {
 		g.AttachDocs(sections, notes)
@@ -333,8 +334,12 @@ func cmdMap(ctx context.Context, args []string) int {
 		}
 		collectDiffSignals(changes, baseRef, headRef)
 	} else {
-		if dirty, dErr := repo.DiffWorkingTree(ctx, "HEAD"); dErr == nil && len(dirty) > 0 {
-			collectDiffSignals(dirty, "HEAD", "")
+		// Reuse indexRepo's working-tree snapshot (captured before indexDocs consumes it)
+		// to skip redundant git diff/status on clean repositories!
+		if !hasMapSnap || mapSnap.dirtyErr != nil || len(mapSnap.dirtyMap) > 0 || mapSnap.hasUntracked {
+			if dirty, dErr := repo.DiffWorkingTreeFast(ctx); dErr == nil && len(dirty) > 0 {
+				collectDiffSignals(dirty, "HEAD", "")
+			}
 		}
 	}
 

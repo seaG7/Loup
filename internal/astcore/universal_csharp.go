@@ -252,68 +252,71 @@ func emitDirectCSharpFieldSymbols(node *gts.Node, kind string, line int, lang *g
 	}
 }
 
-// collectCSharpLocalVarTypes builds a method-scoped bounded map of `var p = new PlayerController()`,
-// `target is PlayerController pc`, and typed params/locals without cross-method shadowing (<= 50 LOC).
-func collectCSharpLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, syms []SymbolDecl) map[scopedVarKey]string {
-	out := make(map[scopedVarKey]string)
-	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-		if len(out) >= 64 {
-			return gts.WalkStop
+type csVarTypeDecl struct {
+	line    int
+	varName string
+	tyName  string
+}
+
+// collectCSharpLocalVarDecl captures one `var p = new PlayerController()`,
+// `target is PlayerController pc`, or typed param/local/field during the single universal AST pass.
+func collectCSharpLocalVarDecl(n *gts.Node, kind string, line int, lang *gts.Language, src []byte, out *[]csVarTypeDecl) {
+	if len(*out) >= 128 {
+		return
+	}
+	switch kind {
+	case "declaration_pattern", "parameter":
+		ty, nm := n.ChildByFieldName("type", lang), n.ChildByFieldName("name", lang)
+		if ty == nil && kind == "declaration_pattern" && n.NamedChildCount() >= 2 {
+			ty, nm = n.NamedChild(0), n.NamedChild(1)
 		}
-		enc := findEnclosingSymIdx(syms, int(n.StartPoint().Row)+1)
-		switch n.Type(lang) {
-		case "declaration_pattern", "parameter":
-			ty, nm := n.ChildByFieldName("type", lang), n.ChildByFieldName("name", lang)
-			if ty == nil && n.Type(lang) == "declaration_pattern" && n.NamedChildCount() >= 2 {
-				ty, nm = n.NamedChild(0), n.NamedChild(1)
-			}
-			if ty != nil && nm != nil {
-				if tName := lastIdentSegment(strings.TrimSpace(ty.Text(src))); isCSharpCustomTypeIdent(tName) {
-					if vName := strings.TrimSpace(nm.Text(src)); vName != "" && vName != "_" {
-						out[scopedVarKey{enc: enc, name: vName}] = tName
-					}
+		if ty != nil && nm != nil {
+			if tName := lastIdentSegment(strings.TrimSpace(ty.Text(src))); isCSharpCustomTypeIdent(tName) {
+				if vName := strings.TrimSpace(nm.Text(src)); vName != "" && vName != "_" {
+					*out = append(*out, csVarTypeDecl{line: line, varName: vName, tyName: tName})
 				}
-			}
-		case "variable_declarator":
-			nm := n.ChildByFieldName("name", lang)
-			if nm == nil && n.NamedChildCount() > 0 && n.NamedChild(0).Type(lang) == "identifier" {
-				nm = n.NamedChild(0)
-			}
-			if nm == nil {
-				return gts.WalkContinue
-			}
-			vName := strings.TrimSpace(nm.Text(src))
-			var tName string
-			// Check ONLY direct initializer expression (never call arguments like `GetCount(new Filter())`!)
-			for i := range n.NamedChildCount() {
-				ch := n.NamedChild(i)
-				if ch == nm {
-					continue
-				}
-				if ch.Type(lang) == "equals_value_clause" && ch.NamedChildCount() > 0 {
-					ch = ch.NamedChild(0)
-				}
-				if ch.Type(lang) == "object_creation_expression" {
-					if ty := ch.ChildByFieldName("type", lang); ty != nil {
-						tName = lastIdentSegment(strings.TrimSpace(ty.Text(src)))
-					}
-				}
-				break
-			}
-			if tName == "" {
-				if p := n.Parent(); p != nil && p.Type(lang) == "variable_declaration" {
-					if ty := p.ChildByFieldName("type", lang); ty != nil {
-						tName = lastIdentSegment(strings.TrimSpace(ty.Text(src)))
-					}
-				}
-			}
-			if isCSharpCustomTypeIdent(tName) && vName != "" && vName != "_" {
-				out[scopedVarKey{enc: enc, name: vName}] = tName
 			}
 		}
-		return gts.WalkContinue
-	})
-	return out
+	case "variable_declarator":
+		nm := n.ChildByFieldName("name", lang)
+		if nm == nil && n.NamedChildCount() > 0 && n.NamedChild(0).Type(lang) == "identifier" {
+			nm = n.NamedChild(0)
+		}
+		if nm == nil {
+			return
+		}
+		vName := strings.TrimSpace(nm.Text(src))
+		if vName == "" || vName == "_" {
+			return
+		}
+		var tName string
+		// Check ONLY direct initializer expression (never call arguments like `GetCount(new Filter())`!)
+		for i := range n.NamedChildCount() {
+			ch := n.NamedChild(i)
+			if ch == nm {
+				continue
+			}
+			if ch.Type(lang) == "equals_value_clause" && ch.NamedChildCount() > 0 {
+				ch = ch.NamedChild(0)
+			}
+			if ch.Type(lang) == "object_creation_expression" {
+				if ty := ch.ChildByFieldName("type", lang); ty != nil {
+					tName = lastIdentSegment(strings.TrimSpace(ty.Text(src)))
+				}
+			}
+			break
+		}
+		if tName == "" {
+			if p := n.Parent(); p != nil && p.Type(lang) == "variable_declaration" {
+				if ty := p.ChildByFieldName("type", lang); ty != nil {
+					tName = lastIdentSegment(strings.TrimSpace(ty.Text(src)))
+				}
+			}
+		}
+		if isCSharpCustomTypeIdent(tName) {
+			*out = append(*out, csVarTypeDecl{line: line, varName: vName, tyName: tName})
+		}
+	}
 }
 
 // csharpDeclHeader returns the declaration line (skipping leading `[Attr]` lines) so `partial class` is preserved.

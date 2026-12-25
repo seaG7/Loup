@@ -41,6 +41,7 @@ function buildOverviewDOM(){
 
   const frameG = svgEl("g", {id:"frames"});
   const hiddenBySub = Object.create(null);
+  const collapsedSubBox = Object.create(null);
   const frameRecords = [];
   (IR.subsystems || []).forEach(sub => {
     const members = (sub.domains || []).map(id => nodeByID[id]).filter(Boolean);
@@ -53,9 +54,10 @@ function buildOverviewDOM(){
     const collapsed = !!state.collapsedSubs[sub.id];
     const pad = 12;
     const fg = svgEl("g");
+    const boxX = minX - pad, boxY = minY - pad - 16, boxW = maxX - minX + pad * 2;
     const boxH = collapsed ? 46 : (maxY - minY + pad * 2 + 16);
     fg.appendChild(svgEl("rect", {
-      x: minX - pad, y: minY - pad - 16, width: maxX - minX + pad * 2, height: boxH, rx: 12,
+      x: boxX, y: boxY, width: boxW, height: boxH, rx: 12,
       fill: cssVar("--frame"), stroke: cssVar("--border"), "stroke-dasharray": collapsed ? "none" : "5 4", "stroke-width": 1.2
     }));
     const hdr = svgEl("text", {
@@ -78,7 +80,8 @@ function buildOverviewDOM(){
     if (collapsed) {
       const totLOC = members.reduce((s, m) => s + (m.total_loc || 0), 0);
       fg.appendChild(svgEl("text", {x: minX - pad + 12, y: minY - pad + 18, fill: cssVar("--muted"), "font-size": "11"}, members.length + " domains collapsed | " + totLOC + " LOC — click header to expand"));
-      members.forEach(m => { hiddenBySub[m.id] = true; });
+      collapsedSubBox[sub.id] = {id: sub.id, label: sub.label, x: boxX, y: boxY, w: boxW, h: boxH, domains: members.map(m => m.id)};
+      members.forEach(m => { hiddenBySub[m.id] = sub.id; });
     }
     frameG.appendChild(fg);
     frameRecords.push({fg, domains: members.map(m => m.id), collapsed});
@@ -89,9 +92,23 @@ function buildOverviewDOM(){
   const primarySet = new Set((IR.edges || []).map(e => e.from + "\0" + e.to));
   const diffAddSet = new Set((IR.diff_added_edges || []).map(p => p[0] + "\0" + p[1]));
   const edgeRecords = [];
+  const superEdgeAgg = Object.create(null);
 
   (IR.all_edges || []).forEach(e => {
-    if (hiddenBySub[e.from] || hiddenBySub[e.to]) return;
+    const srcSub = hiddenBySub[e.from];
+    const dstSub = hiddenBySub[e.to];
+    if (srcSub || dstSub) {
+      const src = srcSub || e.from;
+      const dst = dstSub || e.to;
+      if (src === dst) return;
+      const sKey = src + "\0" + dst;
+      const eKey = e.from + "\0" + e.to;
+      if (!superEdgeAgg[sKey]) {
+        superEdgeAgg[sKey] = {from: src, to: dst, items: []};
+      }
+      superEdgeAgg[sKey].items.push({e, isPrimary: primarySet.has(eKey), isDiffAdd: diffAddSet.has(eKey)});
+      return;
+    }
     const pts = e.points || [];
     if (pts.length < 2) return;
     const d = buildRoundedOrthoPath(pts, 6);
@@ -110,6 +127,37 @@ function buildOverviewDOM(){
     edgeG.appendChild(hit);
     const key = e.from + "\0" + e.to;
     edgeRecords.push({edge: e, path: p, hit, key, isPrimary: primarySet.has(key), isDiffAdd: diffAddSet.has(key)});
+  });
+
+  // Synthesize aggregated super-edges touching collapsed subsystem frames so dependencies stay visible!
+  const superEdgeRecords = [];
+  Object.keys(superEdgeAgg).sort().forEach(sKey => {
+    const agg = superEdgeAgg[sKey];
+    const a = collapsedSubBox[agg.from] || nodeByID[agg.from];
+    const b = collapsedSubBox[agg.to] || nodeByID[agg.to];
+    if (!a || !b) return;
+    const sameRow = Math.abs((a.y + a.h / 2) - (b.y + b.h / 2)) < 4;
+    let pts;
+    if (sameRow) {
+      const x1 = Math.round(a.x + a.w / 2), y1 = Math.round(a.y + a.h);
+      const x2 = Math.round(b.x + b.w / 2), y2 = Math.round(b.y + b.h);
+      const uY = Math.round(Math.max(y1, y2) + 18);
+      pts = [[x1, y1], [x1, uY], [x2, uY], [x2, y2]];
+    } else {
+      const down = (b.y + b.h / 2) >= (a.y + a.h / 2);
+      const x1 = Math.round(a.x + a.w / 2), y1 = Math.round(down ? a.y + a.h : a.y);
+      const x2 = Math.round(b.x + b.w / 2), y2 = Math.round(down ? b.y : b.y + b.h);
+      const midY = Math.round((y1 + y2) / 2);
+      pts = Math.abs(x1 - x2) <= 4 ? [[x1, y1], [x2, y2]] : [[x1, y1], [x1, midY], [x2, midY], [x2, y2]];
+    }
+    const d = buildRoundedOrthoPath(pts, 6);
+    const p = svgEl("path", {d, fill:"none", class:"edge-p"});
+    const fromLbl = (collapsedSubBox[agg.from] && collapsedSubBox[agg.from].label) || agg.from;
+    const toLbl = (collapsedSubBox[agg.to] && collapsedSubBox[agg.to].label) || agg.to;
+    const titleEl = svgEl("title", null, "");
+    p.appendChild(titleEl);
+    edgeG.appendChild(p);
+    superEdgeRecords.push({from: agg.from, to: agg.to, fromLbl, toLbl, items: agg.items, path: p, titleEl});
   });
 
   const diffRemG = svgEl("g", {id:"diffRem"});
@@ -189,7 +237,7 @@ function buildOverviewDOM(){
   const flowBadgeG = svgEl("g", {id:"flowBadges"});
   vp.appendChild(flowBadgeG);
 
-  overviewCache = {vp, markerPaths, frameRecords, edgeRecords, nodeRecords, diffRemG, diffRemRecords, coG, coRecords, flowBadgeG, hiddenBySub, hiddenByFilter: Object.create(null)};
+  overviewCache = {vp, markerPaths, frameRecords, edgeRecords, superEdgeRecords, nodeRecords, diffRemG, diffRemRecords, coG, coRecords, flowBadgeG, hiddenBySub, hiddenByFilter: Object.create(null)};
 }
 
 function updateOverviewStyles(){
@@ -278,6 +326,44 @@ function updateOverviewStyles(){
     rec.path.setAttribute("opacity", String(opacity));
     rec.path.classList.toggle("edge-dim", !!dim && !isSelEdge && !isActiveStep);
     rec.path.classList.toggle("edge-hi", isSelEdge || isActiveStep || inPath);
+  });
+
+  (c.superEdgeRecords || []).forEach(rec => {
+    let activeWeight = 0, activeCount = 0;
+    let activeCycle = false, activeDiffAdd = false, activeFocus = false, activeFlow = false, activeDiffTouch = false;
+    rec.items.forEach(it => {
+      const e = it.e;
+      if (hiddenByFilter[e.from] || hiddenByFilter[e.to]) return;
+      const inFlow = !!(flowSet && flowSet.has(e.from) && flowSet.has(e.to));
+      const inFocus = !!(focusSet && focusSet.has(e.from) && focusSet.has(e.to));
+      const visKind = state.showTransitive || it.isPrimary || inFocus || inFlow || (state.lens === "diff" && it.isDiffAdd);
+      if (!visKind) return;
+      activeCount += 1;
+      activeWeight += (e.weight || 1);
+      if (e.is_cycle) activeCycle = true;
+      if (it.isDiffAdd) activeDiffAdd = true;
+      if (inFocus) activeFocus = true;
+      if (inFlow) activeFlow = true;
+      if ((nodeByID[e.from] && nodeByID[e.from].diff_status) || (nodeByID[e.to] && nodeByID[e.to].diff_status)) activeDiffTouch = true;
+    });
+    const passesWeight = activeWeight >= minW || activeCycle || activeFocus || activeFlow || (state.lens === "diff" && activeDiffAdd);
+    const show = activeCount > 0 && passesWeight;
+    rec.path.style.display = show ? "" : "none";
+    if (!show) return;
+    rec.titleEl.textContent = rec.fromLbl + " -> " + rec.toLbl + " (" + activeCount + " edges, w=" + activeWeight + ")";
+    const hi = activeFocus || activeFlow;
+    let stroke = cssVar("--edge"), marker = "url(#arrow)", dash = "6 3";
+    if (activeCycle) { stroke = cssVar("--danger"); marker = "url(#arrow-cycle)"; }
+    else if (state.lens === "diff" && activeDiffAdd) { stroke = cssVar("--ok"); marker = "url(#arrow-add)"; dash = "none"; }
+    else if (hi) { stroke = cssVar("--accent"); marker = "url(#arrow-hi)"; }
+    const dim = (focusSet && !activeFocus) || (flowSet && !activeFlow) || (state.lens === "diff" && IR.has_diff && !activeDiffAdd && !activeDiffTouch);
+    rec.path.setAttribute("stroke", stroke);
+    rec.path.setAttribute("marker-end", marker);
+    rec.path.setAttribute("stroke-dasharray", dash);
+    rec.path.setAttribute("stroke-width", edgeStrokeWidth(activeWeight, hi || activeCycle).toFixed(2));
+    rec.path.setAttribute("opacity", hi ? "0.95" : "0.78");
+    rec.path.classList.toggle("edge-dim", !!dim);
+    rec.path.classList.toggle("edge-hi", hi);
   });
 
   c.nodeRecords.forEach(rec => {

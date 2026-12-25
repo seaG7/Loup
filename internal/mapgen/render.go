@@ -9,24 +9,45 @@ import (
 	"time"
 )
 
+const maxMapHTMLBytes = 1536 * 1024 // Hard 1.50 MiB end-to-end HTML budget (shell + embedded JSON IR)
+
 // RenderHTML embeds the JSON IR into the self-contained, CSP-hardened, zero-XSS, zero-CDN map.html template.
 func RenderHTML(ir MapIR) (string, error) {
-	rawJSON, err := capMapIRSize(ir, maxMapIRBytes)
+	title := html.EscapeString(cmp.Or(ir.RepoName, "Repository"))
+	css := minifyAssetSafe(embeddedStyleCSS, true)
+	appJS := buildCombinedAppJS()
+
+	shellBytes := len(mapHTMLTemplate) -
+		len("__LOUP_TITLE__") + len(title) -
+		len("__LOUP_STYLE_CSS__") + len(css) -
+		len("__LOUP_APP_JS__") + len(appJS) -
+		len("__LOUP_MAP_JSON__")
+	jsonBudget := max(maxMapHTMLBytes-shellBytes, 0)
+
+	escapeJSLineSeps := func(raw []byte) string {
+		s := strings.ReplaceAll(string(raw), "\u2028", `\u2028`)
+		return strings.ReplaceAll(s, "\u2029", `\u2029`)
+	}
+
+	rawJSON, err := capMapIRSize(ir, jsonBudget)
 	if err != nil {
 		return "", err
 	}
 	// Go's json.Marshal already escapes <, >, & to \u003c, \u003e, \u0026;
 	// additionally escape JS line-separator runes U+2028/U+2029 for strict script-block safety!
-	safeJSON := strings.ReplaceAll(string(rawJSON), "\u2028", `\u2028`)
-	safeJSON = strings.ReplaceAll(safeJSON, "\u2029", `\u2029`)
+	safeJSON := escapeJSLineSeps(rawJSON)
+	if overflow := shellBytes + len(safeJSON) - maxMapHTMLBytes; overflow > 0 && jsonBudget > overflow {
+		if tightened, tErr := capMapIRSize(ir, jsonBudget-overflow); tErr == nil {
+			safeJSON = escapeJSLineSeps(tightened)
+		}
+	}
 
-	title := html.EscapeString(cmp.Or(ir.RepoName, "Repository"))
 	// Single-pass replacement prevents RepoName containing `__LOUP_MAP_JSON__` from hijacking JSON substitution!
 	repl := strings.NewReplacer(
 		"__LOUP_TITLE__", title,
-		"__LOUP_STYLE_CSS__", minifyAssetSafe(embeddedStyleCSS, true),
+		"__LOUP_STYLE_CSS__", css,
 		"__LOUP_MAP_JSON__", safeJSON,
-		"__LOUP_APP_JS__", buildCombinedAppJS(),
+		"__LOUP_APP_JS__", appJS,
 	)
 	return repl.Replace(mapHTMLTemplate), nil
 }

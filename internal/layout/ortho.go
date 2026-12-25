@@ -16,6 +16,18 @@ type orthoInterval struct {
 	x2     float64
 }
 
+func roundTenth(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func roundPts(pts [][2]float64) [][2]float64 {
+	for i := range pts {
+		pts[i][0] = roundTenth(pts[i][0])
+		pts[i][1] = roundTenth(pts[i][1])
+	}
+	return pts
+}
+
 // routeEdgesOrthogonal assigns every layout edge deterministic orthogonal polyline waypoints using:
 //  1. Physical card-side port allocation (top edge vs bottom edge; dedicated bottom ports for same-row U-channels!)
 //  2. Dynamic side-gutter bus routing for multi-layer jumps (`abs(fn.Layer - tn.Layer) > 1`)
@@ -269,60 +281,60 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 
 		// Case 1: Same-row horizontal connection -> crisp bottom U-channel with dedicated bottom ports
 		if g.meta.sameRow {
-			fy := math.Round(fn.Y + fn.H)
-			ty := math.Round(tn.Y + tn.H)
+			fy := roundTenth(fn.Y + fn.H)
+			ty := roundTenth(tn.Y + tn.H)
 			trackY := resolveTrackY(g.chanKey, i*2, g.chanMinY, g.chanMaxY)
-			out[i].Points = [][2]float64{
+			out[i].Points = roundPts([][2]float64{
 				{fx, fy},
 				{fx, trackY},
 				{tx, trackY},
 				{tx, ty},
-			}
+			})
 			continue
 		}
 
 		// Case 2: Multi-layer long-span edge -> dynamic side-gutter bus with Left-Edge coordinated exit/entry arms!
 		if g.meta.useBus {
-			fy := math.Round(fn.Y + fn.H)
-			ty := math.Round(tn.Y)
+			fy := roundTenth(fn.Y + fn.H)
+			ty := roundTenth(tn.Y)
 			if !g.meta.downward {
-				fy = math.Round(fn.Y)
-				ty = math.Round(tn.Y + tn.H)
+				fy = roundTenth(fn.Y)
+				ty = roundTenth(tn.Y + tn.H)
 			}
 			exitY := resolveTrackY(g.exitKey, i*2, g.exitMinY, g.exitMaxY)
 			enterY := resolveTrackY(g.enterKey, i*2+1, g.enterMinY, g.enterMaxY)
-			out[i].Points = [][2]float64{
+			out[i].Points = roundPts([][2]float64{
 				{fx, fy},
 				{fx, exitY},
 				{g.sideX, exitY},
 				{g.sideX, enterY},
 				{tx, enterY},
 				{tx, ty},
-			}
+			})
 			continue
 		}
 
 		// Case 3: Standard adjacent-layer orthogonal polyline
-		fy := math.Round(fn.Y + fn.H)
-		ty := math.Round(tn.Y)
+		fy := roundTenth(fn.Y + fn.H)
+		ty := roundTenth(tn.Y)
 		if !g.meta.downward {
-			fy = math.Round(fn.Y)
-			ty = math.Round(tn.Y + tn.H)
+			fy = roundTenth(fn.Y)
+			ty = roundTenth(tn.Y + tn.H)
 		}
 		if math.Abs(fx-tx) <= 4 {
 			midX := math.Round((fx + tx) / 2)
-			out[i].Points = [][2]float64{
+			out[i].Points = roundPts([][2]float64{
 				{midX, fy},
 				{midX, ty},
-			}
+			})
 		} else {
 			trackY := resolveTrackY(g.chanKey, i*2, g.chanMinY, g.chanMaxY)
-			out[i].Points = [][2]float64{
+			out[i].Points = roundPts([][2]float64{
 				{fx, fy},
 				{fx, trackY},
 				{tx, trackY},
 				{tx, ty},
-			}
+			})
 		}
 	}
 	return out
