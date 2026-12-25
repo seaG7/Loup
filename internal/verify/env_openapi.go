@@ -95,6 +95,7 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 
 	missingByEnvFile := make(map[string][]string)
 	envMetaByFile := make(map[string]cachedEnvTemplate)
+	findingEnvFile := make(map[int]string)
 	for _, p := range pairs {
 		if astcore.IsTestFile(p.Path) || astcore.IsTestHelperFile(p.Path) {
 			continue
@@ -117,19 +118,38 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 				headEnv[k] = true
 			}
 		}
+		var fileMissing []string
 		for k := range headEnv {
 			if baseEnv[k] || isStandardSystemEnv(k) || envKeys[k] {
 				continue
 			}
 			missingByEnvFile[envFile] = append(missingByEnvFile[envFile], k)
+			fileMissing = append(fileMissing, k)
+		}
+		if len(fileMissing) > 0 {
+			slices.Sort(fileMissing)
+			msg := fmt.Sprintf("New environment variable %q is not documented in %s", fileMissing[0], envFile)
+			fixHint := fmt.Sprintf("Add `%s=` to %s so local dev and CI setups stay in sync.", fileMissing[0], envFile)
+			if len(fileMissing) > 1 {
+				shown := fileMissing
+				extra := ""
+				if len(shown) > 4 {
+					extra = fmt.Sprintf(" (+%d more)", len(shown)-4)
+					shown = shown[:4]
+				}
+				msg = fmt.Sprintf("%d new environment variables (%s%s) are not documented in %s", len(fileMissing), strings.Join(shown, ", "), extra, envFile)
+				fixHint = fmt.Sprintf("Add missing keys to %s so local dev and CI setups stay in sync.", envFile)
+			}
+			findingEnvFile[len(findings)] = envFile
 			findings = append(findings, model.Finding{
-				RuleID:   "ENV_VAR_UNDOCUMENTED",
-				Category: "doc-integrity",
-				Severity: model.SevAdvisory,
-				File:     p.Path,
-				Line:     1,
-				Message:  fmt.Sprintf("New environment variable %q is not documented in %s", k, envFile),
-				FixHint:  fmt.Sprintf("Add `%s=` to %s so local dev and CI setups stay in sync.", k, envFile),
+				RuleID:       "ENV_VAR_UNDOCUMENTED",
+				Category:     "doc-integrity",
+				Severity:     model.SevAdvisory,
+				AdvisoryOnly: true,
+				File:         p.Path,
+				Line:         1,
+				Message:      msg,
+				FixHint:      fixHint,
 			})
 		}
 		for k := range baseEnv {
@@ -137,47 +157,47 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 				continue
 			}
 			findings = append(findings, model.Finding{
-				RuleID:   "ENV_VAR_ORPHANED_REMOVAL",
-				Category: "doc-integrity",
-				Severity: model.SevAdvisory,
-				File:     envFile,
-				Line:     1,
-				Message:  fmt.Sprintf("Removed env var %q from %s is still listed in %s", k, p.Path, envFile),
-				FixHint:  fmt.Sprintf("Remove obsolete %s entry from %s if no longer used.", k, envFile),
+				RuleID:       "ENV_VAR_ORPHANED_REMOVAL",
+				Category:     "doc-integrity",
+				Severity:     model.SevAdvisory,
+				AdvisoryOnly: true,
+				File:         envFile,
+				Line:         1,
+				Message:      fmt.Sprintf("Removed env var %q from %s is still listed in %s", k, p.Path, envFile),
+				FixHint:      fmt.Sprintf("Remove obsolete %s entry from %s if no longer used.", k, envFile),
 			})
 		}
 	}
-	// Attach one clean combined pure-insertion TextEdit per env template file (zero overlapping spans!).
+	// Attach one clean combined pure-insertion TextEdit per env template file (exact envFile match, zero collisions!).
 	attachedEnvFix := make(map[string]bool)
 	for i := range findings {
 		if findings[i].RuleID != "ENV_VAR_UNDOCUMENTED" {
 			continue
 		}
-		for envFile, keys := range missingByEnvFile {
-			if attachedEnvFix[envFile] || len(keys) == 0 || !strings.Contains(findings[i].Message, envFile) {
-				continue
-			}
-			meta := envMetaByFile[envFile]
-			slices.Sort(keys)
-			keys = slices.Compact(keys)
-			var ins strings.Builder
-			if meta.normLen > 0 && !meta.endsWithNL {
-				ins.WriteByte('\n')
-			}
-			for _, k := range keys {
-				ins.WriteString(k)
-				ins.WriteString("=\n")
-			}
-			findings[i].Fix = &model.TextEdit{
-				File:        envFile,
-				StartByte:   meta.normLen,
-				EndByte:     meta.normLen,
-				Replacement: ins.String(),
-				RuleID:      "ENV_VAR_UNDOCUMENTED",
-			}
-			attachedEnvFix[envFile] = true
-			break
+		envFile := findingEnvFile[i]
+		keys := missingByEnvFile[envFile]
+		if envFile == "" || attachedEnvFix[envFile] || len(keys) == 0 {
+			continue
 		}
+		meta := envMetaByFile[envFile]
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+		var ins strings.Builder
+		if meta.normLen > 0 && !meta.endsWithNL {
+			ins.WriteByte('\n')
+		}
+		for _, k := range keys {
+			ins.WriteString(k)
+			ins.WriteString("=\n")
+		}
+		findings[i].Fix = &model.TextEdit{
+			File:        envFile,
+			StartByte:   meta.normLen,
+			EndByte:     meta.normLen,
+			Replacement: ins.String(),
+			RuleID:      "ENV_VAR_UNDOCUMENTED",
+		}
+		attachedEnvFix[envFile] = true
 	}
 
 	// 2. OpenAPI diff-delta route drift (monorepo-aware: discovers nearest ancestor openapi.{yaml,yml,json} per file!)
@@ -288,6 +308,9 @@ func resolveNearestEnvTemplate(ctx context.Context, repo *gitrepo.Repo, headRef 
 			if c.file != "" {
 				return c
 			}
+			if dir != "" && isWorkspaceUnitBoundary(ctx, repo, headRef, treeSet, dir) {
+				return cachedEnvTemplate{}
+			}
 			continue
 		}
 		c := loadEnvTemplateInDir(ctx, repo, headRef, treeSet, dir)
@@ -295,8 +318,35 @@ func resolveNearestEnvTemplate(ctx context.Context, repo *gitrepo.Repo, headRef 
 		if c.file != "" {
 			return c
 		}
+		// Stop walking up at nested monorepo package boundaries (package.json / go.mod / pyproject.toml / Cargo.toml)
+		// so standalone packages without their own .env.example don't inherit an unrelated root app's .env.example!
+		if dir != "" && isWorkspaceUnitBoundary(ctx, repo, headRef, treeSet, dir) {
+			return cachedEnvTemplate{}
+		}
 	}
 	return cachedEnvTemplate{}
+}
+
+func isWorkspaceUnitBoundary(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, dir string) bool {
+	for _, mf := range []string{"package.json", "go.mod", "pyproject.toml", "Cargo.toml"} {
+		cand := dir + "/" + mf
+		if treeSet != nil {
+			if treeSet[cand] {
+				return true
+			}
+			continue
+		}
+		if headRef != "" {
+			if raw, err := repo.ShowFile(ctx, headRef, cand); err == nil && len(raw) > 0 {
+				return true
+			}
+		} else {
+			if raw, err := repo.ReadWorkingFile(cand); err == nil && len(raw) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func loadEnvTemplateInDir(ctx context.Context, repo *gitrepo.Repo, headRef string, treeSet map[string]bool, dir string) cachedEnvTemplate {

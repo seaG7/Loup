@@ -109,8 +109,8 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 	var out []model.Finding
 	for _, ch := range changes {
 		p := filepath.ToSlash(ch.Path)
-		if isPolicyFile(p) {
-			continue // already enforced as Tier A RULE_TAMPERING_IN_CODE_COMMIT
+		if isPolicyFile(p) || config.IsVendoredPath(p) {
+			continue // policy files enforced via RULE_TAMPERING_IN_CODE_COMMIT; vendored package.json skipped
 		}
 		isIgnore := isToolchainIgnoreFile(p)
 		isConfig := IsToolchainConfigFile(p, cfg.Verify.ProtectedConfigs)

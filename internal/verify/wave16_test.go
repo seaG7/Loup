@@ -1,11 +1,9 @@
 package verify
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/seaG7/Loup/internal/astcore"
-	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestWave16SecurityTextFalsePositivesAndRecall(t *testing.T) {
@@ -130,27 +128,5 @@ func TestWave16AntiCheatEnumAndFlagExemptions(t *testing.T) {
 		if f.RuleID == "TEST_LITERAL_LEAKED_TO_PROD" {
 			t.Fatalf("unexpected FP on CLI flag / SCREAMING_SNAKE_CASE constant: %+v", f)
 		}
-	}
-}
-
-func TestWave16ComplexityCappedToOnePerFunction(t *testing.T) {
-	p := astcore.NewParser()
-	var sb strings.Builder
-	sb.WriteString("package pkg\nfunc Giant(x int) int {\n")
-	sb.WriteString("  if x > 0 {\n    if x > 1 {\n      if x > 2 {\n        if x > 3 {\n          if x > 4 {\n            if x > 5 {\n")
-	for range 120 {
-		sb.WriteString("              x++\n")
-	}
-	sb.WriteString("            }\n          }\n        }\n      }\n    }\n  }\n  return x\n}\n")
-	head, _ := p.ParseFile("pkg/giant.go", []byte(sb.String()))
-	fs := checkComplexityDelta([]FilePair{{Path: "pkg/giant.go", Head: head}})
-	count := 0
-	for _, f := range fs {
-		if f.Severity == model.SevAdvisory {
-			count++
-		}
-	}
-	if count != 1 || fs[0].RuleID != "DEEP_NESTING_ADDED" {
-		t.Fatalf("expected exactly 1 highest-signal complexity advisory (DEEP_NESTING_ADDED), got %d: %+v", count, fs)
 	}
 }

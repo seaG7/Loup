@@ -51,6 +51,71 @@ func isJSTSLang(l astcore.Language) bool {
 	return l == astcore.LangTypeScript || l == astcore.LangTSX || l == astcore.LangJavaScript
 }
 
+// tsFileStillReExportsSymbol reports whether a refactored TS/JS module still re-exports symName
+// via `export { symName } from './sub'`, `export { x as symName } from './sub'`, or a wildcard
+// `export * from './sub'` whose target module actually exports symName (never matching `export * as ns`,
+// unrelated wildcard barrels, or `export type` for runtime function callers!).
+func tsFileStillReExportsSymbol(head *astcore.FileFacts, symName string, allowTypeOnly bool, headFiles []*astcore.FileFacts, headGraph *graph.Graph) bool {
+	if head == nil || symName == "" {
+		return false
+	}
+	var factsByPath map[string]*astcore.FileFacts
+	targetExportsSym := func(impTarget string) bool {
+		if headGraph == nil || len(headFiles) == 0 {
+			return false
+		}
+		if factsByPath == nil {
+			factsByPath = make(map[string]*astcore.FileFacts, len(headFiles))
+			for _, hf := range headFiles {
+				if hf != nil {
+					factsByPath[filepath.ToSlash(hf.Path)] = hf
+				}
+			}
+		}
+		for _, res := range headGraph.ResolveImportFiles(head.Path, head.Lang, impTarget) {
+			tf := factsByPath[filepath.ToSlash(res)]
+			if tf == nil {
+				continue
+			}
+			for _, s := range tf.Symbols {
+				if s.Exported && s.Name == symName {
+					return true
+				}
+			}
+			for _, ti := range tf.Imports {
+				if !allowTypeOnly && ti.TypeOnly {
+					continue
+				}
+				for _, tb := range ti.Bindings {
+					if tb.IsReExport && tb.LocalName == symName {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	for _, imp := range head.Imports {
+		if !allowTypeOnly && imp.TypeOnly {
+			continue
+		}
+		for _, b := range imp.Bindings {
+			if !b.IsReExport {
+				continue
+			}
+			if b.LocalName == symName && !b.IsNamespace {
+				return true
+			}
+			if b.IsNamespace && b.ImportedName == "*" && b.LocalName == "" {
+				if targetExportsSym(imp.Target) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isSameLangFamily(a, b astcore.Language) bool {
 	if a == b {
 		return true
@@ -116,6 +181,9 @@ func checkDeletedExportedTypes(ctx context.Context, repo *gitrepo.Repo, repoRoot
 		}
 		for _, s := range p.Base.Symbols {
 			if !s.Exported || !isTypeDeclKind(s.Kind) || strings.ContainsRune(s.Name, '.') || len(s.Name) < 3 {
+				continue
+			}
+			if isJSTSLang(p.Base.Lang) && tsFileStillReExportsSymbol(p.Head, s.Name, true, headFiles, headGraph) {
 				continue
 			}
 			if !headTypes[s.Name] && pkgTypeCounts[dir][s.Name] == 0 {
@@ -465,6 +533,210 @@ func checkDeletedTypeMethods(pairs []FilePair, headFiles []*astcore.FileFacts, h
 					}
 				}
 			}
+		}
+	}
+	return findings
+}
+
+func loadMaskedLinesCached(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef, relPath string, cache map[string][]string) []string {
+	key := filepath.ToSlash(relPath)
+	if lines, ok := cache[key]; ok {
+		return lines
+	}
+	var raw []byte
+	var err error
+	if headRef != "" && repo != nil {
+		raw, err = repo.ShowFile(ctx, headRef, relPath)
+	} else if repo != nil {
+		raw, err = repo.ReadWorkingFile(relPath)
+	} else if repoRoot != "" {
+		raw, err = os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(relPath)))
+	}
+	if err != nil || len(raw) == 0 {
+		cache[key] = nil
+		return nil
+	}
+	lines := maskCommentsAndStringsByLine(string(raw), relPath)
+	cache[key] = lines
+	return lines
+}
+
+// maskCommentsAndStringsByLine strips single-line comments (`//`, `#` for py/rb/sh), `/* ... */` block comments,
+// and string literal contents while preserving 1-to-1 line numbering so `// TODO remove foo` never counts as a reference.
+func maskCommentsAndStringsByLine(src, relPath string) []string {
+	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	ext := strings.ToLower(path.Ext(relPath))
+	hashComment := ext == ".py" || ext == ".rb" || ext == ".sh" || ext == ".bash" || ext == ".zsh" || ext == ".yaml" || ext == ".yml" || ext == ".toml"
+	dashComment := ext == ".sql" || ext == ".lua" || ext == ".hs"
+
+	out := make([]string, len(rawLines))
+	inBlockComment := false
+	inBacktick := false
+	for li, line := range rawLines {
+		var b strings.Builder
+		b.Grow(len(line))
+		inQuote := byte(0)
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if inBlockComment {
+				if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+					inBlockComment = false
+					i++
+				}
+				continue
+			}
+			if inBacktick {
+				if c == '`' {
+					inBacktick = false
+					b.WriteByte(' ')
+				}
+				continue
+			}
+			if inQuote != 0 {
+				if c == '\\' && i+1 < len(line) {
+					i++
+					continue
+				}
+				if c == inQuote {
+					inQuote = 0
+					b.WriteByte(' ')
+				}
+				continue
+			}
+			if c == '/' && i+1 < len(line) && line[i+1] == '*' {
+				inBlockComment = true
+				i++
+				b.WriteByte(' ')
+				continue
+			}
+			if !hashComment && c == '/' && i+1 < len(line) && line[i+1] == '/' {
+				break
+			}
+			if hashComment && c == '#' {
+				break
+			}
+			if dashComment && c == '-' && i+1 < len(line) && line[i+1] == '-' {
+				break
+			}
+			if c == '`' {
+				inBacktick = true
+				b.WriteByte(' ')
+				continue
+			}
+			if c == '"' || (c == '\'' && !isRustLifetimeAt(line, i)) {
+				inQuote = c
+				b.WriteByte(' ')
+				continue
+			}
+			b.WriteByte(c)
+		}
+		out[li] = b.String()
+	}
+	return out
+}
+
+func containsWholeWord(line, word string) bool {
+	if word == "" {
+		return false
+	}
+	isWordByte := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	start := 0
+	for {
+		idx := strings.Index(line[start:], word)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || !isWordByte(line[abs-1])
+		rightPos := abs + len(word)
+		rightOK := rightPos >= len(line) || !isWordByte(line[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + len(word)
+	}
+}
+
+// checkDeprecatedSymbolUsage flags newly added AST references targeting `Deprecated == true` symbols
+// strictly scoped to resolved imports or same-package definitions (preventing bare leaf-name FPs!).
+func checkDeprecatedSymbolUsage(pairs []FilePair, headFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
+	depSyms := make(map[string][]string) // symName -> defining file(s)
+	for _, f := range headFiles {
+		if f == nil || astcore.IsTestFile(f.Path) {
+			continue
+		}
+		for _, s := range f.Symbols {
+			if s.Exported && s.Deprecated {
+				depSyms[s.Name] = append(depSyms[s.Name], f.Path)
+				if _, leaf, ok := strings.Cut(s.Name, "."); ok && leaf != "" {
+					depSyms[leaf] = append(depSyms[leaf], f.Path)
+				}
+			}
+		}
+	}
+	if len(depSyms) == 0 {
+		return nil
+	}
+
+	var findings []model.Finding
+	for _, p := range pairs {
+		if p.Head == nil || astcore.IsTestFile(p.Path) {
+			continue
+		}
+		reachable := make(map[string]bool)
+		if headGraph != nil {
+			for _, dep := range headGraph.DirectDependencies(p.Path) {
+				reachable[filepath.ToSlash(dep)] = true
+			}
+		}
+		pDir := path.Dir(filepath.ToSlash(p.Path))
+		baseRefs := make(map[string]int)
+		if p.Base != nil {
+			for _, r := range p.Base.Refs {
+				baseRefs[r.Name]++
+			}
+		}
+		reported := make(map[string]bool)
+		for _, r := range p.Head.Refs {
+			defFiles := depSyms[r.Name]
+			if len(defFiles) == 0 {
+				continue
+			}
+			matchedDef := ""
+			for _, df := range defFiles {
+				normDF := filepath.ToSlash(df)
+				if normDF == filepath.ToSlash(p.Path) {
+					continue
+				}
+				if reachable[normDF] || path.Dir(normDF) == pDir {
+					matchedDef = normDF
+					break
+				}
+			}
+			if matchedDef == "" {
+				continue
+			}
+			if baseRefs[r.Name] > 0 {
+				baseRefs[r.Name]--
+				continue
+			}
+			if reported[r.Name] {
+				continue
+			}
+			reported[r.Name] = true
+			findings = append(findings, model.Finding{
+				RuleID:       "DEPRECATED_SYMBOL_USED",
+				Category:     "code-health",
+				Severity:     model.SevAdvisory,
+				AdvisoryOnly: true,
+				File:         p.Path,
+				Line:         max(1, r.Line),
+				Message:      fmt.Sprintf("Newly added reference to deprecated symbol `%s` (defined in %s)", r.Name, matchedDef),
+				FixHint:      "Migrate to the replacement API documented on the deprecated symbol.",
+			})
 		}
 	}
 	return findings

@@ -274,7 +274,7 @@ func detectUnitAtDir(repoRoot, relDir string, entries []os.DirEntry) (WorkspaceU
 
 	// 1. Unity (ProjectSettings/ProjectVersion.txt OR Assets/ + Packages/manifest.json)
 	if hasFile("ProjectSettings/ProjectVersion.txt") || (hasDir("Assets") && hasFile("Packages/manifest.json")) {
-		vendored := prefixGlobs("Assets/Plugins/**", "Assets/ThirdParty/**")
+		vendored := prefixGlobs("Assets/Plugins/**", "Assets/**/Plugins/**", "Assets/ThirdParty/**", "Assets/**/ThirdParty/**")
 		if !hasLocalUnityAsmdefPackage(absDir) {
 			vendored = append(vendored, prefixGlobs("Packages/**")...)
 		}

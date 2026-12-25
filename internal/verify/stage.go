@@ -310,15 +310,13 @@ func applyStageAndRiskPolicy(findings []model.Finding, stage ExecutionStage, mod
 	out := slices.Clone(findings)
 
 	// StageLocal and StageDraftPR NEVER promote non-core advisories even under verify.mode = "strict"!
+	// StagePR in `mode = "auto"` also NEVER surprise-promotes advisories solely due to risk tier;
+	// reserve auto-promotion strictly for StageMergeQueue / StageRelease or explicit verify.mode = "strict".
 	promoteStrict := mode == "strict" && stage != StageLocal && stage != StageDraftPR
 	if mode == "auto" {
 		switch stage {
 		case StageMergeQueue, StageRelease:
 			promoteStrict = true
-		case StagePR:
-			if risk.Tier == "high" || risk.Tier == "critical" {
-				promoteStrict = true
-			}
 		}
 	}
 

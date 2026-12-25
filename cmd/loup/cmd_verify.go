@@ -714,7 +714,7 @@ func runHistoryAudit(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 	files, g, _ := indexRepo(ctx, repo, parser)
 	totalBlockers, totalAdv := 0, 0
 	for _, c := range commits {
-		if c.ParentSHA == "" {
+		if c.ParentSHA == "" || c.IsMerge {
 			continue
 		}
 		changes, err := repo.DiffRange(ctx, c.ParentSHA, c.SHA)

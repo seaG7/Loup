@@ -20,11 +20,10 @@ func CheckAlgorithmicReviewV2(repoRoot string, pairs []FilePair, repoFiles []*as
 	return CheckAlgorithmicReviewV2AtRef(context.Background(), nil, repoRoot, "", pairs, repoFiles, headGraph)
 }
 
-// CheckAlgorithmicReviewV2AtRef runs Wave 8 structural, call-graph, and complexity gates with strict snapshot accuracy for `--ci`/`A..B`/`--history`:
-// 1. CIRCULAR_DEP_INTRODUCED (HardBlocker): Tarjan SCC Base vs Head at package-directory granularity (skips rebuild if no imports changed, reuses headGraph on working tree!).
+// CheckAlgorithmicReviewV2AtRef runs structural and call-graph gates with strict snapshot accuracy for `--ci`/`A..B`/`--history`:
+// 1. CIRCULAR_DEP_INTRODUCED (Blocker): Tarjan SCC Base vs Head (package-dir Go, asmdef C#, file-level polyglot).
 // 2. PARTIAL_REFACTOR_BROKEN_CALLER: deleted pkg-qualified, same-pkg, or named-imported functions + AdvisoryOnly arity.
-// 3. ORPHANED_NEW_SYMBOL (AdvisoryOnly): newly added unexported function with 0 calls or snapshot-accurate callback references.
-// 4. COGNITIVE_COMPLEXITY_SPIKE / DEEP_NESTING_ADDED / GOD_FUNCTION_GROWTH (strictly AdvisoryOnly, diff-delta, polyglot).
+// 3. DEPRECATED_SYMBOL_USED (AdvisoryOnly): newly added references to deprecated exported symbols.
 func CheckAlgorithmicReviewV2AtRef(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef string, pairs []FilePair, repoFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
 	if len(pairs) == 0 {
 		return nil
@@ -136,8 +135,8 @@ func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, base
 	}
 	baseGraph := graph.NewHistoricalOverlayBuilder(repoRoot, headGraph, nil).OverlayWithDeletes(baseOverrides, addedOnly)
 
-	baseSCCs := graphPkgDirSCCs(baseGraph)
-	headSCCs := graphPkgDirSCCs(headGraph)
+	baseSCCs := graphPkgDirSCCs(baseGraph, baseFiles)
+	headSCCs := graphPkgDirSCCs(headGraph, headFiles)
 
 	isSubsetOfAnyBaseSCC := func(comp []string) bool {
 		for _, bc := range baseSCCs {
@@ -162,7 +161,7 @@ func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, base
 		}
 		blameFile := pairs[0].Path
 		for _, p := range pairs {
-			k := cycleNodeKey(p.Path)
+			k := cycleNodeKey(p.Path, headGraph)
 			if slices.Contains(comp, k) {
 				blameFile = p.Path
 				break
@@ -170,7 +169,10 @@ func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, base
 		}
 		display := make([]string, len(comp))
 		for i, c := range comp {
-			display[i] = strings.TrimPrefix(strings.TrimPrefix(c, "dir:"), "file:")
+			d := strings.TrimPrefix(c, "dir:")
+			d = strings.TrimPrefix(d, "asm:")
+			d = strings.TrimPrefix(d, "file:")
+			display[i] = d
 		}
 		findings = append(findings, model.Finding{
 			RuleID:   "CIRCULAR_DEP_INTRODUCED",
@@ -185,34 +187,82 @@ func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, base
 	return findings
 }
 
-// cycleNodeKey partitions Go at package-dir granularity (compilation unit) and ALL other
-// languages (TS/JS/Python/Rust/Java) at file granularity so acyclic `components/ <-> hooks/`
-// directory cross-imports NEVER false-positive!
-func cycleNodeKey(relPath string) string {
+// cycleNodeKey partitions Go at package-dir granularity, C# at explicit assembly granularity
+// (Unity `.asmdef` or `Assembly-CSharp` via `g.FileExplicitAssembly`, falling back to file granularity
+// for non-Unity C# without explicit assemblies so acyclic folder cross-imports never false-positive!),
+// and other languages (TS/JS/Python/Rust/Java) at file granularity.
+func cycleNodeKey(relPath string, g *graph.Graph) string {
 	norm := filepath.ToSlash(relPath)
-	if strings.HasSuffix(strings.ToLower(norm), ".go") {
+	low := strings.ToLower(norm)
+	if strings.HasSuffix(low, ".go") {
 		return "dir:" + path.Dir(norm)
+	}
+	if strings.HasSuffix(low, ".cs") && g != nil {
+		if asm, ok := g.FileExplicitAssembly(norm); ok && asm != "" {
+			return "asm:" + asm
+		}
 	}
 	return "file:" + norm
 }
 
-func graphPkgDirSCCs(g *graph.Graph) [][]string {
+func graphPkgDirSCCs(g *graph.Graph, files []*astcore.FileFacts) [][]string {
 	if g == nil {
 		return nil
 	}
+	// Track Python files whose ONLY runtime imports are deferred (function-body lazy imports) so
+	// idiomatic Python lazy cycle-breaking does not false-positive without relaxing `allow_type_only` arch rules!
+	pyFactsByPath := make(map[string]*astcore.FileFacts)
+	for _, f := range files {
+		if f != nil && f.Lang == astcore.LangPython {
+			pyFactsByPath[filepath.ToSlash(f.Path)] = f
+		}
+	}
+	pyEdgeIsDeferredOnly := func(fromFile, toFile string) bool {
+		ff := pyFactsByPath[filepath.ToSlash(fromFile)]
+		if ff == nil {
+			return false
+		}
+		matchedDeferred := false
+		for _, imp := range ff.Imports {
+			if imp.TypeOnly {
+				continue
+			}
+			resolved := g.ResolveImportFiles(fromFile, astcore.LangPython, imp.Target)
+			hitsTarget := false
+			for _, rf := range resolved {
+				if filepath.ToSlash(rf) == filepath.ToSlash(toFile) {
+					hitsTarget = true
+					break
+				}
+			}
+			if !hitsTarget {
+				continue
+			}
+			if !imp.Deferred {
+				return false // Has a real module-level runtime import!
+			}
+			matchedDeferred = true
+		}
+		return matchedDeferred
+	}
+
 	nodeSet := make(map[string]bool)
 	edgeWeight := make(map[[2]string]int)
 	for i, n := range g.Nodes {
 		if n.Kind != model.NodeFile || astcore.IsTestFile(n.File) {
 			continue
 		}
-		fromKey := cycleNodeKey(n.File)
+		fromKey := cycleNodeKey(n.File, g)
 		nodeSet[fromKey] = true
 		for _, e := range g.OutEdges(uint32(i), model.EdgeImports) {
 			if int(e.To) >= len(g.Nodes) || g.Nodes[e.To].Kind != model.NodeFile || astcore.IsTestFile(g.Nodes[e.To].File) {
 				continue
 			}
-			toKey := cycleNodeKey(g.Nodes[e.To].File)
+			toFile := g.Nodes[e.To].File
+			if pyEdgeIsDeferredOnly(n.File, toFile) {
+				continue
+			}
+			toKey := cycleNodeKey(toFile, g)
 			nodeSet[toKey] = true
 			if fromKey != toKey {
 				edgeWeight[[2]string{fromKey, toKey}]++
@@ -327,6 +377,9 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 			hSym, existsInFile := headTopFuncs[name]
 			if !existsInFile {
 				if pyDecomposedPkg != "" && pyPackageStillProvidesSymbol(pyDecomposedPkg, name, pkgFuncCounts, headFiles) {
+					continue
+				}
+				if isJSTSLang(p.Base.Lang) && tsFileStillReExportsSymbol(p.Head, name, false, headFiles, headGraph) {
 					continue
 				}
 				if pkgFuncCounts[dir][name] == 0 {
@@ -653,65 +706,6 @@ func readNearestGoModule(repoRoot, pkgDir string) (modPath, modDir string) {
 		dir = next
 	}
 	return "", ""
-}
-
-func checkComplexityDelta(pairs []FilePair) []model.Finding {
-	var findings []model.Finding
-	for _, p := range pairs {
-		if p.Head == nil || astcore.IsTestFile(p.Path) || astcore.IsTestHelperFile(p.Path) {
-			continue
-		}
-		baseSyms := make(map[string]astcore.SymbolDecl)
-		if p.Base != nil {
-			for _, s := range p.Base.Symbols {
-				baseSyms[s.Kind+":"+s.Name] = s
-			}
-		}
-
-		for _, s := range p.Head.Symbols {
-			if !astcore.IsFuncOrMethodKind(s.Kind) {
-				continue
-			}
-			prev, existed := baseSyms[s.Kind+":"+s.Name]
-
-			// Emit at most ONE highest-signal complexity advisory per function (no triple-firing spam!).
-			if s.MaxNesting >= 5 && (!existed || s.MaxNesting > prev.MaxNesting) {
-				findings = append(findings, model.Finding{
-					RuleID:       "DEEP_NESTING_ADDED",
-					Category:     "code-health",
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					File:         p.Path,
-					Line:         s.StartLine,
-					Message:      fmt.Sprintf("Function `%s` reaches nesting depth %d (was %d; complexity=%d, %d LOC)", s.Name, s.MaxNesting, prev.MaxNesting, s.CognitiveComplexity, s.LineCount),
-					FixHint:      "Use guard clauses / early returns instead of deeply nested conditionals.",
-				})
-			} else if s.CognitiveComplexity >= 25 && (!existed || s.CognitiveComplexity >= prev.CognitiveComplexity+5) {
-				findings = append(findings, model.Finding{
-					RuleID:       "COGNITIVE_COMPLEXITY_SPIKE",
-					Category:     "code-health",
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					File:         p.Path,
-					Line:         s.StartLine,
-					Message:      fmt.Sprintf("Function `%s` has high cognitive complexity (%d, was %d; %d LOC)", s.Name, s.CognitiveComplexity, prev.CognitiveComplexity, s.LineCount),
-					FixHint:      "Extract cohesive sub-helpers or flatten early returns to reduce branching depth.",
-				})
-			} else if s.LineCount > 120 && (!existed || s.LineCount >= prev.LineCount+30) {
-				findings = append(findings, model.Finding{
-					RuleID:       "GOD_FUNCTION_GROWTH",
-					Category:     "code-health",
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					File:         p.Path,
-					Line:         s.StartLine,
-					Message:      fmt.Sprintf("Function `%s` grew to %d LOC (was %d LOC)", s.Name, s.LineCount, prev.LineCount),
-					FixHint:      "Split into smaller single-responsibility functions.",
-				})
-			}
-		}
-	}
-	return findings
 }
 
 // pyPackageStillProvidesSymbol checks whether a Python package's `__init__.py` (created by decomposing

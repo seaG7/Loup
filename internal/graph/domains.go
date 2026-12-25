@@ -10,7 +10,26 @@ import (
 	"golang.org/x/mod/modfile"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 )
+
+// FileExplicitAssembly returns the compiler assembly name for relPath when an explicit
+// assembly boundary exists (Unity `.asmdef`/`.asmref`, or Unity's implicit `Assembly-CSharp`
+// assembly for `.cs` files inside a Unity unit without an `.asmdef`).
+// Returns ("", false) for path-only domains in non-Unity C# or other languages.
+func (g *Graph) FileExplicitAssembly(relPath string) (string, bool) {
+	if g == nil || g.domRes == nil {
+		return "", false
+	}
+	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
+	if dom, explicit := g.domRes.resolve(norm); explicit && dom != "" {
+		return dom, true
+	}
+	if u, ok := g.domRes.topo.UnitForPath(norm); ok && u.Kind == config.ArchetypeUnity {
+		return "Assembly-CSharp", true
+	}
+	return "", false
+}
 
 // FileDomain returns the graph's resolved (asmdef / PrimaryRoot / adaptively split) domain for relPath,
 // falling back to the graph's domainResolver or InferDomain when the file is not present in the graph.

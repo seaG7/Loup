@@ -80,11 +80,13 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
 		}
+		negatedByUser := rules.HasNegationMatch(policyCfg.Git.ExcludePaths, ch.Path)
 		excluded := (len(policyCfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(policyCfg.Git.IncludePaths, ch.Path)) ||
-			(len(policyCfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(policyCfg.Git.ExcludePaths, ch.Path))
+			(len(policyCfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(policyCfg.Git.ExcludePaths, ch.Path)) ||
+			(!negatedByUser && config.IsVendoredPath(ch.Path))
 		if excluded {
 			if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
-				if hb, err := repo.ReadWorkingFile(ch.Path); err == nil && len(hb) > 0 && !isBinary(hb) {
+				if hb, err := repo.ReadWorkingFile(ch.Path); err == nil && len(hb) > 0 && !isBinaryForPath(ch.Path, hb) {
 					if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
 						rep.Findings = append(rep.Findings, f)
 					}
@@ -183,7 +185,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 
 		// Lean single-pass Stop text checks: ONE LCS diffAddedLines, zero duplicate lockfile/chatbot emissions,
 		// zero unpooled CST fallback parsing or Advisory-only checks dropped by StageLocal!
-		if ch.Kind != gitrepo.ChangeDeleted && len(headBytes) > 0 && !isBinary(headBytes) {
+		if ch.Kind != gitrepo.ChangeDeleted && len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes) {
 			textFindings, supp := checkStopTextFast(ch.Path, baseBytes, headBytes, policyCfg.Verify.SQLDialect)
 			rep.Findings = append(rep.Findings, textFindings...)
 			for k, v := range supp {

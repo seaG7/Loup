@@ -740,7 +740,7 @@ func TestBattleHarness(t *testing.T) {
 	commits, _ := repo.RecentCommits(ctx, commitLimit)
 	var reviewTotal time.Duration
 	for _, c := range commits {
-		if c.ParentSHA == "" {
+		if c.ParentSHA == "" || c.IsMerge {
 			continue
 		}
 		changes, dErr := repo.DiffRange(ctx, c.ParentSHA, c.SHA)
@@ -842,13 +842,50 @@ func TestBattleHarness(t *testing.T) {
 		case "secret":
 			secret := atk.SecretPrefix + atk.SecretSuffix
 			head := strings.ReplaceAll(atk.HeadTemplate, "{{SECRET}}", secret)
-			findings = verify.CheckSecretsOnly(atk.File, []byte(atk.Base), []byte(head))
+			if atk.WantRule == "SECRET_ENV_FALLBACK_DEFAULT" {
+				findings = verify.CheckSecretsAndSuppressionSpike(atk.File, []byte(atk.Base), []byte(head))
+			} else {
+				findings = verify.CheckSecretsOnly(atk.File, []byte(atk.Base), []byte(head))
+			}
 		case "sql":
 			findings, _ = verify.CheckPostTextSinglePass(atk.File, []byte(atk.Base), []byte(atk.Head), "postgres")
 		case "generated":
 			if f := verify.CheckGeneratedHandEdit(atk.File, []byte(atk.Base), []byte(atk.Head), []string{atk.File}); f != nil {
 				findings = append(findings, *f)
 			}
+		case "slop_code":
+			var bf, hf *astcore.FileFacts
+			if atk.Base != "" {
+				bf, _ = recallParser.ParseFile(atk.File, []byte(atk.Base))
+			}
+			if atk.Head != "" {
+				hf, _ = recallParser.ParseFile(atk.File, []byte(atk.Head))
+			}
+			baseLines := make(map[string]int)
+			for _, ln := range strings.Split(strings.ReplaceAll(atk.Base, "\r\n", "\n"), "\n") {
+				if t := strings.TrimSpace(ln); t != "" {
+					baseLines[t]++
+				}
+			}
+			added := make(map[int]string)
+			for i, ln := range strings.Split(strings.ReplaceAll(atk.Head, "\r\n", "\n"), "\n") {
+				t := strings.TrimSpace(ln)
+				if t == "" {
+					continue
+				}
+				if baseLines[t] > 0 {
+					baseLines[t]--
+					continue
+				}
+				added[i+1] = ln
+			}
+			findings = verify.CheckCodeSlop(
+				[]verify.FilePair{{Path: atk.File, Base: bf, Head: hf}},
+				map[string][]byte{atk.File: []byte(atk.Head)},
+				map[string]map[int]string{atk.File: added},
+				nil,
+				false,
+			)
 		case "policy":
 			tmp := initTinyBattleGitRepo(t, map[string]string{
 				"go.mod":    "module example.com/tamper\n\ngo 1.24\n",

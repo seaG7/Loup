@@ -129,11 +129,16 @@ func TestWave12RiskTierAndStageEnforcement(t *testing.T) {
 		t.Fatalf("Core Integrity TEST_SKIP_ADDED MUST NEVER be downgraded on low-risk PR, got %+v", lowOut[1])
 	}
 
-	// StagePR + high risk: non-AdvisoryOnly advisories promote to Blocker!
+	// StagePR + high risk in mode=auto MUST NOT surprise-promote advisories to Blocker;
+	// non-AdvisoryOnly advisories promote only on StageMergeQueue/StageRelease or explicit mode=strict!
 	highRisk := model.RiskSummary{Score: 70, Tier: "high"}
 	highOut := applyStageAndRiskPolicy(findings, StagePR, "auto", ProfileProduct, highRisk)
-	if highOut[2].Severity != model.SevBlocker {
-		t.Fatalf("expected SILENT_ERROR_FALLBACK promoted to Blocker on high-risk PR, got %+v", highOut[2])
+	if highOut[2].Severity != model.SevAdvisory {
+		t.Fatalf("expected StagePR auto mode NOT to surprise-promote advisory to Blocker, got %+v", highOut[2])
+	}
+	mqOut := applyStageAndRiskPolicy(findings, StageMergeQueue, "auto", ProfileProduct, highRisk)
+	if mqOut[2].Severity != model.SevBlocker {
+		t.Fatalf("expected non-AdvisoryOnly advisory promoted to Blocker on StageMergeQueue, got %+v", mqOut[2])
 	}
 }
 

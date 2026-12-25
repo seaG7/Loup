@@ -56,6 +56,7 @@ type ImportSpec struct {
 	Line     int             `cbor:"3,keyasint"`
 	TypeOnly bool            `cbor:"4,keyasint,omitempty"`
 	Bindings []ImportBinding `cbor:"5,keyasint,omitempty"`
+	Deferred bool            `cbor:"6,keyasint,omitempty"` // Function-body lazy import (Python cycle-breaker, still counts for arch rules!)
 }
 
 // SymbolRef is a compact AST-extracted symbol reference (call, type ref, value ref, extends/implements).

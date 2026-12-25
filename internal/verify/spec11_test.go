@@ -141,6 +141,11 @@ func TestSpec11PRMixedConcernsUndirectedProdCodeOnly(t *testing.T) {
 		{Path: "pkg/d/d.go", Head: files[3]},
 	}
 	cfg := config.Default()
+	// By default PR_MIXED_CONCERNS is opt-in (0); domain spread is shown in `loup review`.
+	if defFindings := CheckPRHygiene(StagePR, cfg, model.RiskSummary{BehavioralLOC: 80}, g, pairs, nil, nil); len(defFindings) != 0 {
+		t.Fatalf("expected 0 default PR_MIXED_CONCERNS findings when max_domains_per_pr=0, got %+v", defFindings)
+	}
+	cfg.Verify.MaxDomainsPerPR = 4
 	findings := CheckPRHygiene(StagePR, cfg, model.RiskSummary{BehavioralLOC: 80}, g, pairs, nil, nil)
 	foundMixed := false
 	for _, f := range findings {
@@ -149,7 +154,7 @@ func TestSpec11PRMixedConcernsUndirectedProdCodeOnly(t *testing.T) {
 		}
 	}
 	if !foundMixed {
-		t.Fatalf("expected PR_MIXED_CONCERNS on 4 disconnected domains, got %+v", findings)
+		t.Fatalf("expected PR_MIXED_CONCERNS on 4 disconnected domains when opted in, got %+v", findings)
 	}
 }
 

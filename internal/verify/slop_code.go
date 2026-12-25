@@ -150,6 +150,7 @@ func CheckCodeSlop(
 		slices.Sort(addedNums)
 
 		// 2a. PROD_STUB_PLACEHOLDER (deferred from PostToolUse to Stop/CI)
+		stubReported := false
 		for _, ln := range addedNums {
 			text := strings.TrimSpace(added[ln])
 			if text == "" || strings.HasPrefix(text, "//") || strings.HasPrefix(text, "#") {
@@ -165,7 +166,33 @@ func CheckCodeSlop(
 					Message:  "Unimplemented stub/placeholder (`todo!`/`NotImplementedError`/\"not implemented\") added to production code",
 					FixHint:  "Implement the behavior or return a typed domain error instead of shipping a placeholder stub.",
 				})
+				stubReported = true
 				break
+			}
+		}
+		if !stubReported && len(p.Head.Symbols) > 0 {
+			baseSyms := make(map[string]bool)
+			if p.Base != nil {
+				for _, bs := range p.Base.Symbols {
+					baseSyms[bs.Kind+":"+bs.ParentSym+":"+bs.Name] = true
+				}
+			}
+			for _, s := range p.Head.Symbols {
+				if baseSyms[s.Kind+":"+s.ParentSym+":"+s.Name] || !astcore.IsFuncOrMethodKind(s.Kind) || s.LineCount < 2 || s.LineCount > 14 {
+					continue
+				}
+				if isNewTrivialTodoStubFunc(p.Path, lines, s, added) {
+					out = append(out, model.Finding{
+						RuleID:   "PROD_STUB_PLACEHOLDER",
+						Category: "prod-integrity",
+						Severity: model.SevBlocker,
+						File:     p.Path,
+						Line:     s.StartLine,
+						Message:  fmt.Sprintf("Newly added production function `%s` is an unimplemented TODO/placeholder stub", s.Name),
+						FixHint:  "Implement the function body or return a typed domain error instead of shipping a placeholder stub.",
+					})
+					break
+				}
 			}
 		}
 
@@ -450,4 +477,183 @@ func buildRemoveLineEdit(relPath, norm string, lineNum int, ruleID string) *mode
 		Replacement: "",
 		RuleID:      ruleID,
 	}
+}
+
+var (
+	todoStubTagRe  = model.NewLazyRegexp(`(?i)\b(?:todo|fixme)\b`)
+	todoStubWordRe = model.NewLazyRegexp(`(?i)\b(?:implement|placeholder|stub|unimplemented)\b`)
+)
+
+func isNewTrivialTodoStubFunc(relPath string, lines []string, sym astcore.SymbolDecl, added map[int]string) bool {
+	if sym.StartLine <= 0 || sym.EndLine < sym.StartLine || sym.StartLine > len(lines) {
+		return false
+	}
+	endLn := min(sym.EndLine, len(lines))
+	isPy := strings.HasSuffix(strings.ToLower(relPath), ".py")
+	bodyStart := findFuncBodyStartLine(lines, sym.StartLine, endLn, isPy)
+	if bodyStart > endLn {
+		return false
+	}
+
+	touched := false
+	hasTodoStubComment := false
+	execStmts := 0
+	inBlockCmt := false
+
+	for ln := bodyStart; ln <= endLn; ln++ {
+		if _, ok := added[ln]; ok {
+			touched = true
+		}
+		raw := strings.TrimSpace(lines[ln-1])
+		if raw == "" || raw == "{" || raw == "}" || raw == "};" {
+			continue
+		}
+		codePart, commentPart, nextInBlock := splitLineCodeAndComments(raw, isPy, inBlockCmt)
+		inBlockCmt = nextInBlock
+		if commentPart != "" && todoStubTagRe.MatchString(commentPart) && todoStubWordRe.MatchString(commentPart) {
+			hasTodoStubComment = true
+		}
+		codePart = strings.TrimSpace(codePart)
+		if codePart == "" || codePart == "{" || codePart == "}" || codePart == "};" {
+			continue
+		}
+		// Skip single-line Python docstring at top of function body.
+		if isPy && execStmts == 0 && ((strings.HasPrefix(codePart, `"""`) && strings.HasSuffix(codePart, `"""`) && len(codePart) >= 6) ||
+			(strings.HasPrefix(codePart, `'''`) && strings.HasSuffix(codePart, `'''`) && len(codePart) >= 6)) {
+			continue
+		}
+		execStmts++
+		if execStmts > 1 || !isTrivialStubReturnStmt(codePart) {
+			return false
+		}
+	}
+	return touched && hasTodoStubComment
+}
+
+// findFuncBodyStartLine advances past multi-line function signatures (`{` for brace languages,
+// depth-0 `:` for Python) so parameter lines are never mistaken for body statements.
+func findFuncBodyStartLine(lines []string, startLn, endLn int, isPy bool) int {
+	if isPy {
+		depth := 0
+		for ln := startLn; ln <= endLn; ln++ {
+			code := stripLineCommentsPreservingStrings(lines[ln-1], true, false)
+			inQ := byte(0)
+			for i := 0; i < len(code); i++ {
+				c := code[i]
+				if inQ != 0 {
+					if c == '\\' && i+1 < len(code) {
+						i++
+						continue
+					}
+					if c == inQ {
+						inQ = 0
+					}
+					continue
+				}
+				switch c {
+				case '"', '\'':
+					inQ = c
+				case '(', '[', '{':
+					depth++
+				case ')', ']', '}':
+					if depth > 0 {
+						depth--
+					}
+				case ':':
+					if depth == 0 {
+						return ln + 1
+					}
+				}
+			}
+		}
+		return startLn + 1
+	}
+	for ln := startLn; ln <= endLn; ln++ {
+		code := stripLineCommentsPreservingStrings(lines[ln-1], false, false)
+		inQ := byte(0)
+		for i := 0; i < len(code); i++ {
+			c := code[i]
+			if inQ != 0 {
+				if c == '\\' && inQ != '`' && i+1 < len(code) {
+					i++
+					continue
+				}
+				if c == inQ {
+					inQ = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' || c == '`' {
+				inQ = c
+				continue
+			}
+			if c == '{' {
+				return ln + 1
+			}
+		}
+	}
+	return startLn + 1
+}
+
+// splitLineCodeAndComments separates executable code from line/block comments on a single line
+// so `/* TODO: implement */ return compute(x)` preserves `return compute(x)`!
+func splitLineCodeAndComments(line string, isPy, inBlock bool) (codeOut, cmtOut string, nextInBlock bool) {
+	var code, cmt strings.Builder
+	inQ := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inBlock {
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				inBlock = false
+				i++
+				cmt.WriteByte(' ')
+				continue
+			}
+			cmt.WriteByte(c)
+			continue
+		}
+		if inQ != 0 {
+			code.WriteByte(c)
+			if c == '\\' && inQ != '`' && i+1 < len(line) {
+				i++
+				code.WriteByte(line[i])
+				continue
+			}
+			if c == inQ {
+				inQ = 0
+			}
+			continue
+		}
+		if isPy && c == '#' {
+			cmt.WriteString(line[i+1:])
+			break
+		}
+		if !isPy && c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			cmt.WriteString(line[i+2:])
+			break
+		}
+		if !isPy && c == '/' && i+1 < len(line) && line[i+1] == '*' {
+			inBlock = true
+			i++
+			continue
+		}
+		if c == '"' || c == '\'' || (!isPy && c == '`') {
+			inQ = c
+		}
+		code.WriteByte(c)
+	}
+	return code.String(), cmt.String(), inBlock
+}
+
+func isTrivialStubReturnStmt(stmt string) bool {
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
+	switch s {
+	case "pass", "...", "return", "return nil", "return null", "return None", "return undefined",
+		`return ""`, `return ''`, "return 0", "return false", "return true",
+		"return {}", "return []", "return nil, nil", `return "", nil`, "return 0, nil",
+		"return false, nil", "return Ok(())", "return Default::default()", "return default",
+		"Ok(())", "None", "Default::default()":
+		return true
+	}
+	return false
 }

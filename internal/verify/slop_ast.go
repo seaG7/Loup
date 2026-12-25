@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -69,19 +70,31 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 		}
 		return false
 	}
+	spanHasRemoved := func(startLn, endLn int) bool {
+		if endLn < startLn {
+			endLn = startLn
+		}
+		for ln := startLn; ln <= endLn; ln++ {
+			if removed[ln] {
+				return true
+			}
+		}
+		return false
+	}
 	emit := func(startLn, endLn int, msg string) {
 		if startLn <= 0 || seenLine[startLn] || !spanTouched(startLn, endLn) {
 			return
 		}
 		seenLine[startLn] = true
 		findings = append(findings, model.Finding{
-			RuleID:   "SILENT_ERROR_FALLBACK",
-			Category: "prod-integrity",
-			Severity: model.SevAdvisory,
-			File:     relPath,
-			Line:     startLn,
-			Message:  msg,
-			FixHint:  "Handle, propagate, or explicitly log the error instead of silently swallowing it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
+			RuleID:       "SILENT_ERROR_FALLBACK",
+			Category:     "prod-integrity",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			File:         relPath,
+			Line:         startLn,
+			Message:      msg,
+			FixHint:      "Handle, propagate, or explicitly log the error instead of silently swallowing it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
 		})
 	}
 
@@ -126,14 +139,16 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 					}
 				}
 			}
-			if body != nil && cstBlockIsEmpty(body, tsLang) {
+			if body != nil && cstBlockIsEmpty(body, tsLang) && (spanHasRemoved(ln, endLn) || !hasSubstantiveCatchRationale(body, tsLang, src)) {
 				emit(ln, endLn, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
 			}
 
 		case "except_clause":
-			// Python: `except ...: pass` or `except ...: ...`
+			// Python: flag bare `except:` / broad `except Exception:` / `except BaseException:` with pass/...
+			// Exempt narrow typed ignores (e.g. `except OSError: pass`, `except sqlite3.Error: pass`) and
+			// substantive rationale comments (unless the existing except body was gutted!).
 			body := findPyExceptBody(node, tsLang)
-			if body != nil && pyBlockIsPassOnly(body, tsLang, src) {
+			if body != nil && pyBlockIsPassOnly(body, tsLang, src) && !pyExceptIsNarrowTyped(node, tsLang, src) && (spanHasRemoved(ln, endLn) || !hasSubstantiveCatchRationale(body, tsLang, src)) {
 				emit(ln, endLn, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
 			}
 
@@ -207,13 +222,14 @@ func checkGoSilentErrAST(relPath string, src []byte, added map[int]string, remov
 		}
 		seen[ln] = true
 		findings = append(findings, model.Finding{
-			RuleID:   "SILENT_ERROR_FALLBACK",
-			Category: "prod-integrity",
-			Severity: model.SevAdvisory,
-			File:     relPath,
-			Line:     ln,
-			Message:  "Empty `if err != nil {}` block silently swallows errors",
-			FixHint:  "Return, wrap, or explicitly handle the error instead of ignoring it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
+			RuleID:       "SILENT_ERROR_FALLBACK",
+			Category:     "prod-integrity",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			File:         relPath,
+			Line:         ln,
+			Message:      "Empty `if err != nil {}` block silently swallows errors",
+			FixHint:      "Return, wrap, or explicitly handle the error instead of ignoring it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
 		})
 		return true
 	})
@@ -254,7 +270,7 @@ func isGoEmptyOrDiscardErrBody(body *ast.BlockStmt) bool {
 	return ok1 && ok2 && lhs.Name == "_" && (rhs.Name == "err" || strings.HasSuffix(rhs.Name, "Err"))
 }
 
-// cstBlockIsEmpty returns true when a catch/block has zero executable statements (comments require explicit loup:allow!).
+// cstBlockIsEmpty returns true when a catch/block has zero executable statements.
 func cstBlockIsEmpty(block *gts.Node, lang *gts.Language) bool {
 	for i := range block.NamedChildCount() {
 		ch := block.NamedChild(i)
@@ -265,6 +281,126 @@ func cstBlockIsEmpty(block *gts.Node, lang *gts.Language) bool {
 		return false
 	}
 	return true
+}
+
+// hasSubstantiveCatchRationale returns true ONLY when a catch/except block contains a real
+// explanatory comment (>= 3 unique meaningful non-boilerplate words), rejecting trivial AI bypasses
+// like `// ignore`, `// just ignore this for now`, `// nothing to do here`, or `// foo foo foo`.
+func hasSubstantiveCatchRationale(block *gts.Node, lang *gts.Language, src []byte) bool {
+	if block == nil {
+		return false
+	}
+	seen := make(map[string]bool)
+	for i := range block.NamedChildCount() {
+		ch := block.NamedChild(i)
+		ck := ch.Type(lang)
+		if ck != "comment" && ck != "line_comment" && ck != "block_comment" {
+			continue
+		}
+		txt := strings.TrimSpace(ch.Text(src))
+		txt = strings.TrimPrefix(txt, "//")
+		txt = strings.TrimPrefix(txt, "#")
+		txt = strings.TrimPrefix(txt, "/*")
+		txt = strings.TrimSuffix(txt, "*/")
+		for tok := range strings.FieldsSeq(strings.ToLower(txt)) {
+			w := strings.Trim(tok, ".,:;!?()[]{}\"'`-*_/")
+			if len(w) < 3 || !containsLetterRune(w) {
+				continue
+			}
+			switch w {
+			case "ignore", "ignored", "ignoring", "noop", "pass", "todo", "fixme",
+				"silence", "silenced", "silent", "silently", "swallow", "swallowed",
+				"empty", "skip", "skipped", "suppress", "suppressed", "discard", "discarded",
+				"error", "errors", "err", "exception", "exceptions", "catch", "caught",
+				"fail", "failed", "failure", "failures", "intentionally", "intentional",
+				"just", "this", "that", "these", "those", "for", "now", "not", "the", "and", "but",
+				"with", "from", "into", "here", "there", "nothing", "safe", "safely", "fine", "okay",
+				"needed", "matter", "matters", "expected", "already", "handled", "dont", "care",
+				"never", "mind", "whatever", "temporary", "temp", "will", "fix", "later":
+				continue
+			}
+			seen[w] = true
+			if len(seen) >= 3 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pyExceptIsNarrowTyped inspects the CST children of a Python `except_clause` before its `block`
+// (immune to `except (Exception)as e:`, nested parens, newlines, and inline comments) and returns
+// true ONLY when every caught exception type is a specific narrow type (never bare `except:`,
+// `Exception`, or `BaseException`).
+func pyExceptIsNarrowTyped(exceptNode *gts.Node, lang *gts.Language, src []byte) bool {
+	if exceptNode == nil {
+		return false
+	}
+	narrowCount := 0
+	hasBroadOrUnknown := false
+	var inspectType func(n *gts.Node)
+	inspectType = func(n *gts.Node) {
+		if n == nil || hasBroadOrUnknown {
+			return
+		}
+		k := n.Type(lang)
+		switch k {
+		case "comment":
+			return
+		case "as_pattern":
+			// First named child of `as_pattern` is the exception type expression; second is the `as_pattern_target`.
+			if n.NamedChildCount() > 0 {
+				inspectType(n.NamedChild(0))
+			} else {
+				hasBroadOrUnknown = true
+			}
+		case "tuple", "parenthesized_expression":
+			foundAny := false
+			for i := range n.NamedChildCount() {
+				ch := n.NamedChild(i)
+				if ch.Type(lang) == "comment" {
+					continue
+				}
+				foundAny = true
+				inspectType(ch)
+			}
+			if !foundAny {
+				hasBroadOrUnknown = true
+			}
+		case "identifier", "attribute":
+			name := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(n.Text(src)), " ", ""), "\t", "")
+			if name == "" || name == "Exception" || name == "BaseException" ||
+				strings.HasSuffix(name, ".Exception") || strings.HasSuffix(name, ".BaseException") {
+				hasBroadOrUnknown = true
+				return
+			}
+			narrowCount++
+		default:
+			hasBroadOrUnknown = true
+		}
+	}
+
+	for i := range exceptNode.NamedChildCount() {
+		ch := exceptNode.NamedChild(i)
+		ck := ch.Type(lang)
+		if ck == "block" {
+			break
+		}
+		if ck == "comment" {
+			continue
+		}
+		inspectType(ch)
+	}
+	return !hasBroadOrUnknown && narrowCount > 0
+}
+
+func containsLetterRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func findPyExceptBody(exceptNode *gts.Node, lang *gts.Language) *gts.Node {

@@ -10,61 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 )
 
 func TestWave4CloneReuseHintAndSilentFallbacks(t *testing.T) {
-	p := astcore.NewParser()
-
-	existingSrc := []byte(`package util
-
-func NormalizeEmail(raw string) string {
-	s := raw
-	if len(s) == 0 {
-		return ""
-	}
-	var out []byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != ' ' && c != '\t' && c != '\n' {
-			out = append(out, c)
-		}
-	}
-	return string(out)
-}
-`)
-	dupSrc := []byte(`package billing
-
-func CleanAddr(input string) string {
-	v := input
-	if len(v) == 0 {
-		return ""
-	}
-	var buf []byte
-	for i := 0; i < len(v); i++ {
-		ch := v[i]
-		if ch >= 'A' && ch <= 'Z' {
-			ch += 'a' - 'A'
-		}
-		if ch != ' ' && ch != '\t' && ch != '\n' {
-			buf = append(buf, ch)
-		}
-	}
-	return string(buf)
-}
-`)
-	exFacts, _ := p.ParseFile("internal/util/email.go", existingSrc)
-	dupFacts, _ := p.ParseFile("internal/billing/clean.go", dupSrc)
-
-	cloneFindings := CheckCloneReuseHints([]FilePair{{Path: "internal/billing/clean.go", Head: dupFacts}}, []*astcore.FileFacts{exFacts})
-	if len(cloneFindings) != 1 || cloneFindings[0].RuleID != "DUPLICATE_HELPER_REUSE" || !strings.Contains(cloneFindings[0].FixHint, "internal/util/email.go:3") {
-		t.Fatalf("expected DUPLICATE_HELPER_REUSE pointing to internal/util/email.go:3, got %+v", cloneFindings)
-	}
-
 	// Silent fallbacks across TS, Go, Python, Rust
 	for _, tc := range []struct {
 		name string
@@ -74,10 +23,12 @@ func CleanAddr(input string) string {
 	}{
 		{"ts_empty_catch", "src/app.ts", "try { run(); } catch (e) {}\n", true},
 		{"ts_multiline_empty_catch", "src/app.ts", "try { run(); } catch (e) {\n}\n", true},
-		{"ts_commented_catch_still_flagged", "src/app.ts", "try { run(); } catch (e) {\n  // intentional best-effort cleanup\n}\n", true},
+		{"ts_trivial_comment_still_flagged", "src/app.ts", "try { run(); } catch (e) {\n  // ignore\n}\n", true},
+		{"ts_substantive_rationale_exempt", "src/app.ts", "try { run(); } catch (e) {\n  // best effort cleanup when socket already closed\n}\n", false},
 		{"go_empty_if_err", "pkg/run.go", "package pkg\nfunc f() {\n\tif err != nil {}\n}\n", true},
 		{"py_except_pass", "app/run.py", "try:\n    run()\nexcept Exception:\n    pass\n", true},
-		{"py_except_commented_still_flagged", "app/run.py", "try:\n    run()\nexcept FileNotFoundError:\n    # ok if missing\n    pass\n", true},
+		{"py_broad_except_trivial_comment_still_flagged", "app/run.py", "try:\n    run()\nexcept Exception:\n    # ignore\n    pass\n", true},
+		{"py_narrow_typed_except_exempt", "app/run.py", "try:\n    run()\nexcept FileNotFoundError:\n    # ok if missing\n    pass\n", false},
 		{"rust_empty_err_arm", "src/lib.rs", "match res { Ok(v) => v, Err(_) => {} }\n", true},
 	} {
 		fs := CheckSilentFallbacks(tc.path, nil, []byte(tc.head))

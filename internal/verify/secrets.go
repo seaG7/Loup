@@ -20,6 +20,14 @@ var (
 
 	// Dedicated suppression detector (deliberately EXCLUDES `loup:allow` and `@ts-expect-error`!)
 	rawSuppressionRe = model.NewLazyRegexp(`(?i)(//\s*nolint\b|//\s*@ts-ignore\b|//\s*eslint-disable(?:-next-line|-line)?\b|#\s*type:\s*ignore\b|#\s*noqa\b|#\[allow\([^\]]+\)\])`)
+
+	// SECRET_ENV_FALLBACK_DEFAULT: hardcoded non-empty secret fallback when reading env vars across Py/JS/TS/Go/Rust/C#.
+	secretEnvPyCallRe  = model.NewLazyRegexp(`\b(?:os\.getenv|os\.environ\.get|env\.get|envOr|getEnv|GetEnv)\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*,\s*(?:default\s*=\s*)?["']([^"'\n]{4,})["']\s*\)`)
+	secretEnvPyOrRe    = model.NewLazyRegexp(`\b(?:os\.getenv|os\.environ\.get|env\.get)\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["'](?:\s*,\s*(?:default\s*=\s*)?(?:["']["']|None))?\s*\)\s+or\s+["']([^"'\n]{4,})["']`)
+	secretEnvJSOrRe    = model.NewLazyRegexp(`(?:process\.env|import\.meta\.env)(?:\??\.([A-Za-z_][A-Za-z0-9_]*)|\??\[["']([A-Za-z_][A-Za-z0-9_]*)["']\])\s*(?:\|\||\?\?)\s*["'\x60]([^"'\x60\n]{4,})["'\x60]`)
+	secretEnvGoCmpOrRe = model.NewLazyRegexp(`\bcmp\.Or\s*\(\s*os\.Getenv\s*\(\s*["'\x60]([A-Za-z_][A-Za-z0-9_]*)["'\x60]\s*\)\s*,\s*["'\x60]([^"'\x60\n]{4,})["'\x60]\s*\)`)
+	secretEnvRustRe    = model.NewLazyRegexp(`\b(?:std::)?env::var\s*\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)\s*\.unwrap_or(?:_else)?\s*\(\s*(?:\|[^|\n]*\|\s*)?(?:(?:String::from|Cow::Borrowed|Arc::from)\s*\(\s*)?"([^"\n]{4,})"`)
+	secretEnvCSRe      = model.NewLazyRegexp(`\bEnvironment\.GetEnvironmentVariable\s*\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)\s*\?\?\s*"([^"\n]{4,})"`)
 )
 
 // CheckSecretsOnly runs ONLY RAW_SECRET_IN_CODE (HardBlocker), usable even on exclude_paths files!
@@ -53,9 +61,20 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 	var findings []model.Finding
 	unjustifiedSuppressions := 0
 	firstSuppLine := 0
+	inBlockComment := false
+	pyTripleQuote := ""
+	isPyFile := strings.HasSuffix(strings.ToLower(relPath), ".py")
 
 	for i, line := range lines {
 		ln := i + 1
+		// Track multi-line block comments (`/* ... */`) and Python triple-quoted docstrings across ALL lines
+		// so interior doc examples never trigger SECRET_ENV_FALLBACK_DEFAULT!
+		wasInBlockOrDoc := inBlockComment || pyTripleQuote != ""
+		if !isPyFile {
+			inBlockComment = advanceCBlockCommentState(line, inBlockComment)
+		} else {
+			pyTripleQuote = advancePyTripleQuoteState(line, pyTripleQuote)
+		}
 		if _, ok := added[ln]; !ok {
 			continue
 		}
@@ -161,6 +180,23 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 			}
 		}
 
+		// 2d. Hardcoded secret fallback on env var read (`os.getenv("JWT_SECRET", "dev-secret")`, `process.env.API_KEY || "fallback"`):
+		// Tier C Blocker (waivable via `// loup:allow`), prod-only (NEVER in CheckSecretsOnly on excluded/vendored files,
+		// examples, or interior block-comment/docstring lines!), strict secret-suffix allowlist!
+		if checkSuppressions && !dbMatched && !wasInBlockOrDoc && !isSecretExamplePath(relPath) {
+			if envVar, ok := detectSecretEnvFallback(line); ok {
+				findings = append(findings, model.Finding{
+					RuleID:   "SECRET_ENV_FALLBACK_DEFAULT",
+					Category: "agent-sec",
+					Severity: model.SevBlocker,
+					File:     relPath,
+					Line:     ln,
+					Message:  fmt.Sprintf("Hardcoded fallback secret literal supplied for environment variable %q", envVar),
+					FixHint:  "Fail closed when a secret environment variable is unset instead of falling back to a hardcoded default.",
+				})
+			}
+		}
+
 		// 3. Unjustified suppression spike on production files (skips tests, loup:allow, @ts-expect-error)
 		if checkSuppressions && !astcore.IsTestFile(relPath) && !astcore.IsTestHelperFile(relPath) && !isDocOrConfigPath(relPath) {
 			if rawSuppressionRe.MatchString(line) && !strings.Contains(line, "loup:allow") && !strings.Contains(line, "@ts-expect-error") {
@@ -180,13 +216,14 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 
 	if checkSuppressions && unjustifiedSuppressions >= 2 {
 		findings = append(findings, model.Finding{
-			RuleID:   "SUPPRESSION_SPIKE",
-			Category: "prod-integrity",
-			Severity: model.SevAdvisory,
-			File:     relPath,
-			Line:     firstSuppLine,
-			Message:  fmt.Sprintf("Added %d unjustified linter/type suppressions in %s", unjustifiedSuppressions, relPath),
-			FixHint:  "Fix the underlying diagnostic or add a concise justification comment on the same or preceding line.",
+			RuleID:       "SUPPRESSION_SPIKE",
+			Category:     "prod-integrity",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			File:         relPath,
+			Line:         firstSuppLine,
+			Message:      fmt.Sprintf("Added %d unjustified linter/type suppressions in %s", unjustifiedSuppressions, relPath),
+			FixHint:      "Fix the underlying diagnostic or add a concise justification comment on the same or preceding line.",
 		})
 	}
 	return findings
@@ -229,6 +266,189 @@ func isSecretExcludedPath(relPath string) bool {
 		}
 	}
 	return false
+}
+
+func detectSecretEnvFallback(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+		return "", false
+	}
+	code := stripLineCommentsPreservingStrings(line, true, false)
+	if code == "" {
+		return "", false
+	}
+	checkPair := func(envName, fallback string) (string, bool) {
+		if isSecretEnvVarName(envName) && isNonTrivialSecretFallback(fallback) {
+			return envName, true
+		}
+		return "", false
+	}
+	for _, re := range []*model.LazyRegexp{secretEnvPyCallRe, secretEnvPyOrRe, secretEnvGoCmpOrRe, secretEnvRustRe, secretEnvCSRe} {
+		for _, m := range re.FindAllStringSubmatch(code, -1) {
+			if len(m) == 3 {
+				if ev, ok := checkPair(m[1], m[2]); ok {
+					return ev, true
+				}
+			}
+		}
+	}
+	for _, m := range secretEnvJSOrRe.FindAllStringSubmatch(code, -1) {
+		if len(m) == 4 {
+			envName := m[1]
+			if envName == "" {
+				envName = m[2]
+			}
+			if ev, ok := checkPair(envName, m[3]); ok {
+				return ev, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isSecretEnvVarName(name string) bool {
+	u := strings.ToUpper(strings.TrimSpace(name))
+	if u == "" {
+		return false
+	}
+	// Public frontend / publishable env prefixes are non-secret by design.
+	for _, pubPre := range []string{"PUBLIC_", "PUBLISHABLE_", "NEXT_PUBLIC_", "VITE_", "REACT_APP_", "NUXT_PUBLIC_", "EXPO_PUBLIC_"} {
+		if strings.HasPrefix(u, pubPre) {
+			return false
+		}
+	}
+	// Explicit non-secret metadata/config suffixes (0% FP!).
+	for _, nonSec := range []string{
+		"_HEADER", "_NAME", "_PATH", "_FILE", "_DIR", "_ENV", "_ENABLED",
+		"_URL", "_URI", "_HOST", "_PORT", "_TTL", "_TIMEOUT", "_EXPIRES", "_EXPIRY",
+		"_ALG", "_ALGORITHM", "_ISSUER", "_AUDIENCE", "_PREFIX", "_TYPE", "_MODE",
+		"_FORMAT", "_LENGTH", "_SIZE", "_COUNT", "_MAX", "_MIN", "_LIMIT",
+		"_DAYS", "_SECONDS", "_MS", "_HOURS", "_REGION", "_SCOPE", "_PROVIDER",
+		"_FIELD", "_COOKIE", "_PARAM", "_ENDPOINT", "_PROJECT",
+	} {
+		if strings.HasSuffix(u, nonSec) {
+			return false
+		}
+	}
+	switch u {
+	case "SECRET", "SECRET_KEY", "JWT_SECRET", "API_KEY", "API_SECRET",
+		"AUTH_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN", "BEARER_TOKEN", "API_TOKEN",
+		"PRIVATE_KEY", "SIGNING_KEY", "SESSION_SECRET", "ENCRYPTION_KEY", "MASTER_KEY",
+		"PASSWORD", "DB_PASSWORD", "DATABASE_PASSWORD", "BOT_TOKEN", "WEBHOOK_SECRET", "CLIENT_SECRET":
+		return true
+	}
+	// Strict secret suffixes (deliberately excludes generic `*_TOKEN` like CSRF_TOKEN/PAGE_TOKEN/PAD_TOKEN/DESIGN_TOKEN!).
+	for _, suf := range []string{
+		"_SECRET", "_SECRET_KEY", "_PRIVATE_KEY", "_API_KEY", "_API_SECRET",
+		"_ACCESS_KEY", "_SIGNING_KEY", "_ENCRYPTION_KEY", "_MASTER_KEY", "_PASSWORD", "_PASSWD",
+		"_WEBHOOK_SECRET", "_CLIENT_SECRET",
+		"_AUTH_TOKEN", "_ACCESS_TOKEN", "_REFRESH_TOKEN", "_BEARER_TOKEN", "_API_TOKEN",
+		"_BOT_TOKEN", "_SESSION_TOKEN", "_OAUTH_TOKEN", "_SERVICE_TOKEN", "_SIGNING_TOKEN",
+		"_SECRET_TOKEN", "_APP_TOKEN", "_PAT_TOKEN", "_DEPLOY_TOKEN", "_VAULT_TOKEN",
+		"_GITHUB_TOKEN", "_GITLAB_TOKEN", "_NPM_TOKEN", "_SLACK_TOKEN", "_DISCORD_TOKEN",
+		"_TELEGRAM_TOKEN", "_STRIPE_TOKEN", "_OPENAI_TOKEN", "_HF_TOKEN",
+	} {
+		if strings.HasSuffix(u, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonTrivialSecretFallback(val string) bool {
+	v := strings.TrimSpace(val)
+	if len(v) < 4 {
+		return false
+	}
+	if strings.HasPrefix(v, "$") || strings.HasPrefix(v, "{") || strings.HasPrefix(v, "<") || strings.HasPrefix(v, "%") {
+		return false
+	}
+	// Reject file paths, URLs, and cloud ARNs (e.g. `/etc/ssl/private/server.key`, `~/.ssh/id_ed25519`, `arn:aws:kms:...`).
+	lv := strings.ToLower(v)
+	if strings.HasPrefix(v, "/") || strings.HasPrefix(v, "./") || strings.HasPrefix(v, "../") || strings.HasPrefix(v, "~/") ||
+		strings.HasPrefix(lv, "http://") || strings.HasPrefix(lv, "https://") || strings.HasPrefix(lv, "arn:") ||
+		(len(v) >= 3 && ((v[0] >= 'A' && v[0] <= 'Z') || (v[0] >= 'a' && v[0] <= 'z')) && v[1] == ':' && (v[2] == '\\' || v[2] == '/')) {
+		return false
+	}
+	for _, ext := range []string{".pem", ".key", ".crt", ".cer", ".pub", ".json", ".toml", ".yaml", ".yml"} {
+		if strings.HasSuffix(lv, ext) {
+			return false
+		}
+	}
+	switch lv {
+	case "true", "false", "none", "null", "nil", "undefined", "empty", "unset", "missing", "disabled":
+		return false
+	}
+	return true
+}
+
+func isSecretExamplePath(relPath string) bool {
+	l := "/" + strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	for _, seg := range []string{"/examples/", "/example/", "/samples/", "/sample/", "/demos/", "/demo/"} {
+		if strings.Contains(l, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func advanceCBlockCommentState(line string, inBlock bool) bool {
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inBlock {
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+			continue
+		}
+		if inQuote != 0 {
+			if c == '\\' && inQuote != '`' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			break
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '*' {
+			inBlock = true
+			i++
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inQuote = c
+		}
+	}
+	return inBlock
+}
+
+func advancePyTripleQuoteState(line, active string) string {
+	for i := 0; i < len(line); i++ {
+		if active != "" {
+			if strings.HasPrefix(line[i:], active) {
+				active = ""
+				i += 2
+			}
+			continue
+		}
+		if line[i] == '#' {
+			break
+		}
+		if strings.HasPrefix(line[i:], `"""`) {
+			active = `"""`
+			i += 2
+		} else if strings.HasPrefix(line[i:], `'''`) {
+			active = `'''`
+			i += 2
+		}
+	}
+	return active
 }
 
 func isLocalDevDBHost(host string) bool {

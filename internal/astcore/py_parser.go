@@ -18,6 +18,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			Target:   target,
 			Line:     line,
 			TypeOnly: isInsidePyTypeChecking(node, lang, src),
+			Deferred: isInsidePyFunctionBody(node, lang),
 			Bindings: parsePyImportBindings(text),
 		})
 
@@ -53,8 +54,8 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(node.Text(src), LangPython)
 			}
 		}
-		if isHelper || isTest {
-			sym.HelperFailCalls = countPyASTAssertions(node, lang, src)
+		if (isHelper || (isTest && clsName == "")) && kind == "function_definition" {
+			sym.HelperFailCalls = countPyHelperAssertions(node, lang, src)
 		}
 		facts.Symbols = append(facts.Symbols, sym)
 
@@ -116,7 +117,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				if shouldFlag && strings.Contains(callee, "monkeypatch.setattr") {
 					lowT := strings.ToLower(target)
 					if lowT != "sut" && !strings.HasPrefix(lowT, "sut.") {
-						if isPythonExternalMockTarget(attrName) || !pyMonkeypatchMocksSUTItself(node, lang, src, target, attrName) {
+						if isPythonExternalMockTarget(attrName) || !pyMonkeypatchMocksSUTItself(node, lang, src, target, attrName, facts) {
 							shouldFlag = false
 						}
 					}
@@ -460,6 +461,41 @@ func enclosingPyClass(node *gts.Node, lang *gts.Language, src []byte) string {
 	return ""
 }
 
+func countPyHelperAssertions(root *gts.Node, lang *gts.Language, src []byte) int {
+	n := 0
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		k := node.Type(lang)
+		if k == "comment" || k == "string" {
+			return gts.WalkSkipChildren
+		}
+		if k == "assert_statement" {
+			n++
+		} else if k == "raise_statement" {
+			if strings.Contains(node.Text(src), "AssertionError") {
+				n++
+			}
+		} else if k == "call" {
+			if fn := node.ChildByFieldName("function", lang); fn != nil {
+				c := fn.Text(src)
+				if strings.HasPrefix(c, "self.assert") || c == "self.fail" || c == "pytest.fail" || c == "pytest.raises" {
+					n++
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return n
+}
+
+func isInsidePyFunctionBody(node *gts.Node, lang *gts.Language) bool {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "function_definition" {
+			return true
+		}
+	}
+	return false
+}
+
 func countPyASTAssertions(root *gts.Node, lang *gts.Language, src []byte) int {
 	n := 0
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
@@ -603,12 +639,20 @@ func isPythonExternalMockTarget(target string) bool {
 	if t == "" {
 		return false
 	}
+	// Strip ` import ...` / ` as ...` tail so `pathlib import Path` or `unittest.mock import MagicMock`
+	// inspects ONLY the module path before checking dotted segments!
+	if fields := strings.Fields(t); len(fields) > 0 {
+		t = fields[0]
+	}
 	// Check EVERY dotted segment so idiomatic `@patch("myapp.service.requests.get")` is recognized as external!
 	for seg := range strings.SplitSeq(t, ".") {
 		switch seg {
 		case "os", "sys", "time", "datetime", "builtins", "io", "json", "random", "uuid",
 			"logging", "pathlib", "shutil", "tempfile", "subprocess", "socket", "ssl", "urllib",
 			"http", "smtplib", "email", "mailer", "asyncio", "threading", "multiprocessing",
+			"unittest", "mock", "pytest", "types", "typing", "dataclasses", "contextlib",
+			"functools", "itertools", "collections", "re", "math", "decimal", "copy",
+			"inspect", "importlib", "enum", "abc", "pydantic", "attrs", "freezegun", "responses", "respx",
 			"requests", "httpx", "aiohttp", "urllib3", "boto3", "botocore", "stripe",
 			"redis", "psycopg", "psycopg2", "asyncpg", "pymongo", "sqlalchemy", "django",
 			"flask", "fastapi", "starlette", "celery", "kafka", "pika", "grpc", "db", "cache",
@@ -619,11 +663,12 @@ func isPythonExternalMockTarget(target string) bool {
 	return false
 }
 
-// pyMonkeypatchMocksSUTItself distinguishes legitimate pytest dependency stubbing
-// (`monkeypatch.setattr(gw, "_fetch_broker", fake)` followed by calling real `gw.run_decision_cycle()`)
+// pyMonkeypatchMocksSUTItself distinguishes legitimate pytest dependency stubbing & transparent spy wrappers
+// (`monkeypatch.setattr(gw, "_fetch_broker", fake)` followed by calling real `gw.run_decision_cycle()`,
+// direct SUT imports, or CLI/HTTP test harnesses like `runner.invoke` / `client.get`)
 // from real SUT sabotage (calling the exact patched method `target.attr(...)` directly OR calling
-// ZERO non-patched methods on `target` inside the enclosing test function).
-func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []byte, target, attrName string) bool {
+// ZERO non-patched SUT methods inside the enclosing test function).
+func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []byte, target, attrName string, facts *FileFacts) bool {
 	if target == "" {
 		return true
 	}
@@ -642,18 +687,73 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 	if fnNode == nil {
 		return true // Module-level monkeypatch outside a test function: fail closed!
 	}
+
+	// Identify the exact replacement argument passed to THIS `monkeypatch.setattr(...)` call
+	// so transparent spy verification ONLY trusts delegation inside the actual replacement wrapper!
+	var replNode *gts.Node
+	replName := ""
+	if args := callNode.ChildByFieldName("arguments", lang); args != nil {
+		posNodes := collectPyPositionalArgNodes(args, lang)
+		if len(posNodes) >= 3 {
+			replNode = posNodes[2]
+		} else if len(posNodes) == 2 {
+			replNode = posNodes[1]
+		}
+		if replNode != nil && replNode.Type(lang) == "identifier" {
+			replName = strings.TrimSpace(replNode.Text(src))
+		}
+	}
+
+	// Collect locally imported non-external symbols in the test file so calling an imported SUT
+	// function while monkeypatching a collaborator module (`monkeypatch.setattr(mod, "dep", fake)`) is recognized.
+	localImportSyms := make(map[string]bool)
+	if facts != nil {
+		for _, imp := range facts.Imports {
+			if isPythonExternalMockTarget(imp.Target) {
+				continue
+			}
+			for _, b := range imp.Bindings {
+				if b.LocalName != "" && !isPythonExternalMockTarget(b.LocalName) {
+					localImportSyms[b.LocalName] = true
+				}
+			}
+		}
+	}
+
 	patchedAttrs := make(map[string]bool)
 	if attrName != "" {
 		patchedAttrs[attrName] = true
 	}
+	savedOrigVars := make(map[string]bool) // exact `orig = target.attr` for transparent spy detection
+	var wrapperNodes []*gts.Node
+	if replNode != nil && replNode.Type(lang) == "lambda" {
+		wrapperNodes = append(wrapperNodes, replNode)
+	}
 	calledPatched := false
 	calledOther := false
+
 	var walk func(n *gts.Node)
 	walk = func(n *gts.Node) {
 		if n == nil {
 			return
 		}
-		if n.Type(lang) == "call" {
+		switch n.Type(lang) {
+		case "function_definition":
+			if n != fnNode && replName != "" {
+				if nm := n.ChildByFieldName("name", lang); nm != nil && strings.TrimSpace(nm.Text(src)) == replName {
+					wrapperNodes = append(wrapperNodes, n)
+				}
+			}
+		case "assignment":
+			lhs := n.ChildByFieldName("left", lang)
+			rhs := n.ChildByFieldName("right", lang)
+			if lhs != nil && rhs != nil && lhs.Type(lang) == "identifier" {
+				rt := strings.TrimSpace(rhs.Text(src))
+				if rt == fullTarget || (attrName != "" && rt == rootObj+"."+attrName) {
+					savedOrigVars[strings.TrimSpace(lhs.Text(src))] = true
+				}
+			}
+		case "call":
 			if fn := n.ChildByFieldName("function", lang); fn != nil {
 				ct := strings.TrimSpace(fn.Text(src))
 				if strings.Contains(ct, "monkeypatch.setattr") {
@@ -685,13 +785,18 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 					} else if !patchedAttrs[meth] {
 						calledOther = true
 					}
-				} else if rootObj != target {
-					if after, ok := strings.CutPrefix(ct, rootObj+"."); ok {
-						meth, _, _ := strings.Cut(after, ".")
-						if !patchedAttrs[meth] {
-							calledOther = true
-						}
+				} else if rootObj != target && strings.HasPrefix(ct, rootObj+".") {
+					after := strings.TrimPrefix(ct, rootObj+".")
+					meth, _, _ := strings.Cut(after, ".")
+					if !patchedAttrs[meth] {
+						calledOther = true
 					}
+				} else if ct != target && ct != attrName && localImportSyms[ct] && !patchedAttrs[ct] {
+					// Direct call to another locally imported SUT function (e.g. `run_sync()`).
+					calledOther = true
+				} else if isPythonTestHarnessCall(ct) {
+					// CLI / HTTP integration harness (`runner.invoke(...)`, `client.get/post(...)`).
+					calledOther = true
 				}
 			}
 		}
@@ -700,10 +805,101 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 		}
 	}
 	walk(fnNode)
+	if len(savedOrigVars) > 0 && len(wrapperNodes) > 0 {
+		for _, wn := range wrapperNodes {
+			if pySubtreeCallsAnyVarLive(wn, lang, src, savedOrigVars) {
+				return false // Transparent spy wrapper that genuinely delegates to saved original!
+			}
+		}
+	}
 	if calledPatched {
 		return true
 	}
 	return !calledOther
+}
+
+func collectPyPositionalArgNodes(args *gts.Node, lang *gts.Language) []*gts.Node {
+	if args == nil {
+		return nil
+	}
+	n := int(args.NamedChildCount())
+	out := make([]*gts.Node, 0, n)
+	for i := 0; i < n; i++ {
+		ch := args.NamedChild(i)
+		if ch == nil || ch.Type(lang) == "keyword_argument" {
+			continue
+		}
+		out = append(out, ch)
+	}
+	return out
+}
+
+// pySubtreeCallsAnyVarLive reports whether root contains a reachable call to any identifier in vars
+// (skipping dead `if False:` / `if 0:` branches so trivial spy-bypass stubs cannot hide).
+func pySubtreeCallsAnyVarLive(root *gts.Node, lang *gts.Language, src []byte, vars map[string]bool) bool {
+	found := false
+	var walk func(n *gts.Node)
+	walk = func(n *gts.Node) {
+		if n == nil || found {
+			return
+		}
+		k := n.Type(lang)
+		if k == "if_statement" {
+			if cond := n.ChildByFieldName("condition", lang); cond != nil {
+				ct := strings.TrimSpace(strings.Trim(cond.Text(src), "()"))
+				if ct == "False" || ct == "0" || ct == "None" {
+					// Skip dead consequence, still allow else/elif clauses.
+					for _, ch := range n.Children() {
+						if ch != n.ChildByFieldName("consequence", lang) {
+							walk(ch)
+						}
+					}
+					return
+				}
+			}
+		}
+		if k == "call" {
+			if fn := n.ChildByFieldName("function", lang); fn != nil {
+				if vars[strings.TrimSpace(fn.Text(src))] {
+					found = true
+					return
+				}
+			}
+		}
+		for _, ch := range n.Children() {
+			walk(ch)
+		}
+	}
+	walk(root)
+	return found
+}
+
+func isPythonTestHarnessCall(callee string) bool {
+	dot := strings.LastIndexByte(callee, '.')
+	if dot <= 0 || dot >= len(callee)-1 {
+		return false
+	}
+	recv := callee[:dot]
+	if prevDot := strings.LastIndexByte(recv, '.'); prevDot >= 0 {
+		recv = recv[prevDot+1:]
+	}
+	recv = strings.ToLower(strings.TrimSpace(recv))
+	meth := strings.ToLower(strings.TrimSpace(callee[dot+1:]))
+	if meth == "invoke" {
+		switch recv {
+		case "runner", "cli_runner", "cli", "app_runner":
+			return true
+		}
+		return false
+	}
+	switch meth {
+	case "get", "post", "put", "delete", "patch", "request":
+		switch recv {
+		case "client", "test_client", "api_client", "http_client", "async_client", "session", "app", "http":
+			return true
+		}
+	}
+	return false
 }
 
 // collectPyPositionalArgs extracts trimmed positional arguments from a Python argument_list,

@@ -41,10 +41,11 @@ type Options struct {
 	HotspotScoreByFile  map[string]float64   // Optional analytics HotspotScore per file (passed by Layer 8)
 	TrustedPolicyLoaded bool                 // true when caller already loaded Config from BaseRef (skips duplicate git show!)
 	TrustedParserLoaded bool                 // true when caller already loaded parser from BaseRef (skips duplicate git ls-tree!)
-	ExternalFindings    []model.Finding      // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
+	ExternalFindings     []model.Finding      // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
 	SupersededRules      map[string][]string  // Built-in rule ID -> optional scope globs (empty = repo-wide) cleanly superseded by healthy adapters
 	IngestScope          string               // "" | "diff" (default) | "file" | "repo"
 	DemotedAdvisoryRules []string             // Optional explicit auto-demoted advisory rule IDs (never suppresses blockers!)
+	IsMergeCommit        bool                 // True for multi-parent merge commits (guards PR_BLOAT_EXCEEDED)
 }
 
 // Report is the structured output of `loup check`.
@@ -144,8 +145,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	rep.Findings = append(rep.Findings, CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, policyCfg.Verify.BaselinePath)...)
 
-	// Filter by trusted include/exclude paths, while STILL running RULES_FILE_BACKDOOR on excluded text files!
+	// Filter by trusted include/exclude paths, vendored third-party paths, and archetype excludes,
+	// while STILL running RULES_FILE_BACKDOOR, secrets & lockfile checks on excluded text files!
 	// Skip binary/media/Unity serialized assets BEFORE git show / LCS so 1,000-file asset commits finish in <100ms!
+	repoRoot := ""
+	if repo != nil {
+		repoRoot = repo.TopLevel
+	}
+	arch := config.DetectArchetype(repoRoot)
+	// SECURITY P0: Derive archetype exclude/vendored globs strictly from BaseRef markers (never untrusted working tree!).
+	archExcludeGlobs := trustedArchetypeExcludeGlobs(ctx, repo, opts.BaseRef, config.DiscoverWorkspace(repoRoot))
+
 	filtered := make([]gitrepo.FileChange, 0, len(changes))
 	changedPaths := make([]string, 0, len(changes))
 	var excludedTextChanges []gitrepo.FileChange
@@ -153,8 +163,11 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		if isNonCodeBinaryOrAssetPath(ch.Path) && (ch.OldPath == "" || isNonCodeBinaryOrAssetPath(ch.OldPath)) {
 			continue
 		}
+		negatedByUser := rules.HasNegationMatch(policyCfg.Git.ExcludePaths, ch.Path)
 		excluded := (len(policyCfg.Git.IncludePaths) > 0 && !rules.MatchAnyGlob(policyCfg.Git.IncludePaths, ch.Path)) ||
-			(len(policyCfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(policyCfg.Git.ExcludePaths, ch.Path))
+			(len(policyCfg.Git.ExcludePaths) > 0 && rules.MatchAnyGlob(policyCfg.Git.ExcludePaths, ch.Path)) ||
+			(!negatedByUser && config.IsVendoredPath(ch.Path)) ||
+			(!negatedByUser && len(archExcludeGlobs) > 0 && rules.MatchAnyGlob(archExcludeGlobs, ch.Path))
 		if excluded {
 			if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
 				excludedTextChanges = append(excludedTextChanges, ch)
@@ -189,7 +202,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			} else {
 				hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
 			}
-			if len(hb) == 0 || isBinary(hb) {
+			if len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
 				continue
 			}
 			if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
@@ -303,13 +316,13 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 		} else {
 			deletedFiles[ch.Path] = true
-			if len(baseBytes) > 0 && !isBinary(baseBytes) {
+			if len(baseBytes) > 0 && !isBinaryForPath(ch.Path, baseBytes) {
 				baseRawByPath[ch.Path] = baseBytes
 			}
 		}
 
 		headNorm := ""
-		if len(headBytes) > 0 && !isBinary(headBytes) {
+		if len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes) {
 			if len(baseBytes) > 0 {
 				baseRawByPath[ch.Path] = baseBytes
 			}
@@ -335,7 +348,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		ch := lc.ch
 		baseBytes := lc.baseBytes
 		headBytes := lc.headBytes
-		if len(headBytes) > 0 && !isBinary(headBytes) {
+		if len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes) {
 			headNorm := lc.headNorm
 			added := addedLinesByPath[ch.Path]
 			removed := removedLinesByPath[ch.Path]
@@ -484,10 +497,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			rep.AddedLinesByPath[filepath.ToSlash(rel)] = ls
 		}
 	}
-	repoRoot := ""
-	if repo != nil {
-		repoRoot = repo.TopLevel
-	}
 	// In --ci / A..B commit-range mode, overlay HeadRef changed files onto Graph so working-tree edits never leak!
 	evalGraph := buildHeadRefOverlayGraph(repoRoot, opts.HeadRef, opts.Graph, astPairs)
 	// Assign trusted BaseRef policyCfg and compute ExecutionStage BEFORE full-stack/PR checks so
@@ -497,6 +506,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Stage = stage
 	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, opts.HeadRef, astPairs, opts.RepoFiles, evalGraph)...)
 	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, opts.HeadRef, astPairs, opts.RepoFiles)...)
+	rep.Findings = append(rep.Findings, CheckLockfileManifestDesync(ctx, repo, opts.BaseRef, changes, filtered, baseRawByPath, headRawByPath, opts.WorkingFiles)...)
 	// Spec 13D: Cross-route authz middleware consistency & full-stack frontend/backend route contract drift
 	rep.Findings = append(rep.Findings, CheckRouteMissingAuthz(astPairs, headRawByPath)...)
 	if len(deletedRoutes) > 0 {
@@ -655,7 +665,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		numStat = repo.DiffNumStatByFile(ctx, opts.BaseRef, opts.HeadRef)
 	}
 	rep.NumStatByFile = numStat
-	arch := config.DetectArchetype(repoRoot)
 	risk := graph.AssessDiffRisk(graph.RiskInput{
 		Graph:                   evalGraph,
 		RepoFiles:               opts.RepoFiles,
@@ -668,7 +677,12 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Stage = stage
 	rep.Profile = profile
 	rep.Risk = risk
-	rep.Findings = append(rep.Findings, CheckPRHygiene(stage, policyCfg, risk, evalGraph, astPairs, addedLinesByPath, numStat)...)
+	prCfg := policyCfg
+	inPREvent := os.Getenv("GITHUB_BASE_REF") != "" || os.Getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") != ""
+	if prCfg.Verify.MaxBehavioralLOC > 0 && (opts.IsMergeCommit || (!inPREvent && opts.HeadRef != "" && repo != nil && repo.IsMergeCommit(ctx, opts.HeadRef))) {
+		prCfg.Verify.MaxBehavioralLOC = 0
+	}
+	rep.Findings = append(rep.Findings, CheckPRHygiene(stage, prCfg, risk, evalGraph, astPairs, addedLinesByPath, numStat)...)
 
 	// Optional diff-scoped micro-mutation check (explicit --mutate, opt-in verify.mutate_on_release, or opt-in verify.auto_mutate_high_risk)
 	explicitMutate := opts.Mutate || (stage == StageRelease && policyCfg.Verify.MutateOnRelease)
@@ -877,6 +891,65 @@ func hasActiveSASTCoverageForPath(relPath string, superseded map[string][]string
 	return false
 }
 
+// trustedArchetypeExcludeGlobs returns unit-scoped ExcludeGlobs/VendoredGlobs ONLY for game-engine
+// units whose canonical project marker file already existed in BaseRef (preventing untrusted working-tree
+// injection of `project.godot` or `ProjectSettings/ProjectVersion.txt` from disabling verification).
+func trustedArchetypeExcludeGlobs(ctx context.Context, repo *gitrepo.Repo, baseRef string, arch config.WorkspaceTopology) []string {
+	if repo == nil || baseRef == "" || len(arch.Units) == 0 {
+		return nil
+	}
+	type unitCheck struct {
+		unit    config.WorkspaceUnit
+		markers []string
+	}
+	var checks []unitCheck
+	var specs []string
+	for _, u := range arch.Units {
+		if len(u.ExcludeGlobs) == 0 && len(u.VendoredGlobs) == 0 {
+			continue
+		}
+		var ms []string
+		pfx := ""
+		if u.Root != "" {
+			pfx = u.Root + "/"
+		}
+		switch u.Kind {
+		case config.ArchetypeUnity:
+			ms = []string{pfx + "ProjectSettings/ProjectVersion.txt", pfx + "Packages/manifest.json"}
+		case config.ArchetypeGodot:
+			ms = []string{pfx + "project.godot"}
+		default:
+			continue
+		}
+		checks = append(checks, unitCheck{unit: u, markers: ms})
+		for _, m := range ms {
+			specs = append(specs, baseRef+":"+m)
+		}
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+	blobs, err := repo.BatchShowFiles(ctx, specs)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, uc := range checks {
+		trusted := false
+		for _, m := range uc.markers {
+			if len(blobs[baseRef+":"+m]) > 0 {
+				trusted = true
+				break
+			}
+		}
+		if trusted {
+			out = append(out, uc.unit.ExcludeGlobs...)
+			out = append(out, uc.unit.VendoredGlobs...)
+		}
+	}
+	return out
+}
+
 // isNonCodeBinaryOrAssetPath returns true for binary media, compiled artifacts, and Unity serialized
 // asset files (.meta, .prefab, .unity, .asset, .mat, etc.) that cannot contain source code, SQL, or lockfiles.
 // Skipping them before git show / LCS prevents multi-minute stalls on 1,000-file Unity scene/asset commits.
@@ -885,8 +958,9 @@ func isNonCodeBinaryOrAssetPath(relPath string) bool {
 	switch ext {
 	case ".meta", ".prefab", ".unity", ".asset", ".mat", ".anim", ".controller", ".overridecontroller",
 		".rendertexture", ".lighting", ".cubemap", ".physicmaterial", ".physicsmaterial2d", ".flare",
-		".fontsettings", ".guiskin", ".mixer", ".terrainlayer", ".brush", ".mask", ".playable",
-		".signal", ".spriteatlas", ".shadervariants", ".mesh",
+		".fontsettings", ".guiskin", ".mixer", ".terrainlayer", ".terrain", ".brush", ".mask", ".playable",
+		".signal", ".spriteatlas", ".shadervariants", ".mesh", ".raw", ".r16", ".dds", ".ktx", ".ktx2", ".astc",
+		".bank", ".fsb", ".bytes",
 		".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".psd", ".tif", ".tiff", ".webp", ".ico", ".exr", ".hdr",
 		".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".mp4", ".mov", ".avi", ".webm",
 		".fbx", ".obj", ".blend", ".dae", ".3ds", ".glb", ".gltf",

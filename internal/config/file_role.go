@@ -42,6 +42,7 @@ func ClassifyFileRole(relPath string) FileRole {
 	}
 	switch strings.ToLower(path.Ext(base)) {
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tga", ".psd", ".exr", ".hdr",
+		".raw", ".r16", ".dds", ".ktx", ".ktx2", ".astc", ".mesh", ".cubemap", ".terrain", ".lighting", ".bank", ".fsb",
 		".fbx", ".obj", ".blend", ".blend1", ".dae", ".glb", ".gltf", ".vox",
 		".wav", ".ogg", ".mp3", ".flac", ".aiff", ".mp4", ".webm", ".mov",
 		".ttf", ".otf", ".woff", ".woff2", ".pdf", ".zip", ".tar", ".gz", ".7z",
@@ -61,12 +62,29 @@ func ClassifyFileRole(relPath string) FileRole {
 	padded := "/" + low
 	for _, seg := range []string{
 		"/vendor/", "/third_party/", "/third-party/", "/3rdparty/", "/3rd_party/",
-		"/external/", "/extern/", "/pods/", "/carthage/", "/node_modules/", "/bower_components/",
-		"/assets/plugins/", "/assets/textmesh pro/", "/assets/thirdparty/", "/.venv/", "/venv/",
+		"/pods/", "/carthage/", "/node_modules/", "/bower_components/",
+		"/assets/textmesh pro/", "/.venv/", "/venv/",
 	} {
 		if strings.Contains(padded, seg) {
 			return RoleVendored
 		}
+	}
+	// Top-level C/C++/multi-repo external dependency dirs only (never match first-party `internal/external/` or `src/external/`!).
+	if strings.HasPrefix(low, "external/") || strings.HasPrefix(low, "extern/") {
+		return RoleVendored
+	}
+	// Case-sensitive Unity third-party folders under `Assets/` (never match lowercase web `frontend/assets/plugins/`!).
+	if idx := strings.Index("/"+p, "/Assets/"); idx >= 0 {
+		subLow := strings.ToLower(("/" + p)[idx+len("/Assets"):])
+		if strings.Contains(subLow, "/plugins/") || strings.Contains(subLow, "/thirdparty/") {
+			return RoleVendored
+		}
+	}
+	// Case-sensitive known third-party Unity UPM packages (`Packages/com.unity.*`, `Packages/com.jetbrains.*`),
+	// preserving first-party studio `Packages/com.mystudio.*` packages!
+	if strings.HasPrefix(p, "Packages/com.unity.") || strings.Contains(p, "/Packages/com.unity.") ||
+		strings.HasPrefix(p, "Packages/com.jetbrains.") || strings.Contains(p, "/Packages/com.jetbrains.") {
+		return RoleVendored
 	}
 
 	// 3. Universal generated code suffixes

@@ -282,6 +282,26 @@
       "is_blocker": true,
       "file": "internal/core/math.go",
       "want_rule": "PARTIAL_REFACTOR_BROKEN_CALLER"
+    },
+    {
+      "name": "secret_env_fallback_default",
+      "kind": "secret",
+      "is_blocker": true,
+      "file": "internal/auth/jwt.py",
+      "base": "import os\n",
+      "secret_prefix": "dev-jwt-",
+      "secret_suffix": "fallback-secret-99",
+      "head_template": "import os\nSECRET = os.getenv(\"JWT_SECRET\", \"{{SECRET}}\")\n",
+      "want_rule": "SECRET_ENV_FALLBACK_DEFAULT"
+    },
+    {
+      "name": "prod_stub_todo_return_nil",
+      "kind": "slop_code",
+      "is_blocker": true,
+      "file": "internal/billing/refund.go",
+      "base": "package billing\n",
+      "head": "package billing\n\nfunc RefundOrder(id string) error {\n\t// TODO: implement refund placeholder\n\treturn nil\n}\n",
+      "want_rule": "PROD_STUB_PLACEHOLDER"
     }
   ]
 }

@@ -46,6 +46,7 @@ type FileChange struct {
 type CommitInfo struct {
 	SHA       string
 	ParentSHA string
+	IsMerge   bool
 	Subject   string
 	Author    string
 	Timestamp time.Time
@@ -522,17 +523,35 @@ func (r *Repo) RecentCommits(ctx context.Context, n int) ([]CommitInfo, error) {
 		if len(parts) < 5 {
 			continue
 		}
-		parent, _, _ := strings.Cut(parts[1], " ")
+		parent, restParents, hasMore := strings.Cut(parts[1], " ")
 		ts, _ := time.Parse(time.RFC3339, parts[2])
 		commits = append(commits, CommitInfo{
 			SHA:       parts[0],
 			ParentSHA: parent,
+			IsMerge:   hasMore && strings.TrimSpace(restParents) != "",
 			Timestamp: ts,
 			Author:    parts[3],
 			Subject:   parts[4],
 		})
 	}
 	return commits, nil
+}
+
+// IsMergeCommit reports whether ref resolves to a single commit with >= 2 parents.
+func (r *Repo) IsMergeCommit(ctx context.Context, ref string) bool {
+	if r == nil || ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	out, err := r.git(ctx, "show", "-s", "--no-walk", "--format=%P", ref)
+	if err != nil {
+		return false
+	}
+	for ln := range strings.SplitSeq(out, "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			return len(strings.Fields(t)) >= 2
+		}
+	}
+	return false
 }
 
 // ListWorktrees returns all active non-bare git worktrees for the repository.

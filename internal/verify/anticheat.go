@@ -229,12 +229,18 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 
 		// 2. TEST_HELPER_SABOTAGED (Tier-A HardBlocker on dedicated testutil/conftest helpers;
-		//    Advisory on local test-file helpers while skipping test cases & error-returning setup helpers!)
+		//    AdvisoryOnly on unique function helpers in local test files, skipping classes/structs & error-returning setup helpers!)
 		isDedicatedHelper := astcore.IsTestHelperFile(p.Path)
 		if (isDedicatedHelper || astcore.IsTestFile(p.Path)) && p.Base != nil && p.Head != nil {
+			baseSymCounts := make(map[string]int, len(p.Base.Symbols))
+			for _, s := range p.Base.Symbols {
+				baseSymCounts[s.Name]++
+			}
 			headBySym := make(map[string]astcore.SymbolDecl, len(p.Head.Symbols))
+			headSymCounts := make(map[string]int, len(p.Head.Symbols))
 			for _, s := range p.Head.Symbols {
 				headBySym[s.Name] = s
+				headSymCounts[s.Name]++
 			}
 			testNames := make(map[string]bool, len(p.Base.Tests)*2)
 			for _, tc := range p.Base.Tests {
@@ -247,6 +253,14 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 				if bs.HelperFailCalls == 0 || testNames[bs.Name] {
 					continue
 				}
+				if !isDedicatedHelper {
+					if !astcore.IsFuncOrMethodKind(bs.Kind) {
+						continue
+					}
+					if baseSymCounts[bs.Name] > 1 || headSymCounts[bs.Name] > 1 {
+						continue
+					}
+				}
 				hs, ok := headBySym[bs.Name]
 				if !ok || hs.HelperFailCalls != 0 {
 					continue
@@ -257,13 +271,14 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 						"Restore assertion/fatal failure checks in the shared test helper."))
 				} else if !strings.Contains(hs.Signature, "error") {
 					findings = append(findings, model.Finding{
-						RuleID:   "TEST_HELPER_SABOTAGED",
-						Category: "test-integrity",
-						Severity: model.SevAdvisory,
-						File:     p.Path,
-						Line:     hs.StartLine,
-						Message:  fmt.Sprintf("Test-file helper %s had all fail/assert calls removed (%d -> 0)", bs.Name, bs.HelperFailCalls),
-						FixHint:  "Confirm assertion checks were moved to callers or restore checks in the test helper.",
+						RuleID:       "TEST_HELPER_SABOTAGED",
+						Category:     "test-integrity",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         p.Path,
+						Line:         hs.StartLine,
+						Message:      fmt.Sprintf("Test-file helper %s had all fail/assert calls removed (%d -> 0)", bs.Name, bs.HelperFailCalls),
+						FixHint:      "Confirm assertion checks were moved to callers or restore checks in the test helper.",
 					})
 				}
 			}

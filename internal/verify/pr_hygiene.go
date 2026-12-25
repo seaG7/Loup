@@ -47,12 +47,10 @@ func CheckPRHygiene(
 		}
 	}
 
-	// 2. PR_MIXED_CONCERNS (strictly prod code files present as NodeFile vertices in evalGraph, undirected components!)
+	// 2. PR_MIXED_CONCERNS: opt-in only (`verify.max_domains_per_pr > 0` in loup.toml);
+	// by default, domain spread is surfaced in `loup review` rather than consuming loup check's advisory budget!
 	domLimit := cfg.Verify.MaxDomainsPerPR
-	if domLimit >= 0 && evalGraph != nil {
-		if domLimit == 0 {
-			domLimit = 4
-		}
+	if domLimit > 0 && evalGraph != nil {
 		var prodFiles []string
 		domSet := make(map[string]bool)
 		for _, p := range pairs {

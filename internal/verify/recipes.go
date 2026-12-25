@@ -18,6 +18,7 @@ var blockerRecipes = map[string]BlockerRecipe{
 	// Secrets & PII
 	"RAW_SECRET_IN_CODE":           {Action: "Remove the hardcoded secret, load it from an environment variable or secret manager, and rotate the exposed credential."},
 	"GENERIC_HARDCODED_SECRET":     {Action: "Replace the literal credential/token with an environment variable lookup and rotate the value if real."},
+	"SECRET_ENV_FALLBACK_DEFAULT":  {Action: "Remove the hardcoded fallback secret from the env lookup and fail closed when the environment variable is unset."},
 	"ENV_SECRET_EXPOSED_TO_CLIENT": {Action: "Move this secret read to server-only code and remove the public client prefix (NEXT_PUBLIC_/VITE_/REACT_APP_)."},
 	"HARDCODED_HOME_PATH":          {Action: "Replace the machine-specific home directory path with os.UserHomeDir(), a relative path, or a configurable env var."},
 

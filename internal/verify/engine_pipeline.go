@@ -2,6 +2,7 @@ package verify
 
 import (
 	"cmp"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -769,6 +771,52 @@ func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath
 			out = append(out, uf)
 		}
 	}
+	// Group active (non-overridden) SILENT_ERROR_FALLBACK advisories to at most 1 per file AFTER inline
+	// waiver matching so per-line `// loup:allow` and `UNUSED_LOUP_ALLOW` stay 100% accurate!
+	return groupActiveSilentFallbacks(out)
+}
+
+func groupActiveSilentFallbacks(in []model.Finding) []model.Finding {
+	byFile := make(map[string][]int)
+	for i, f := range in {
+		if f.RuleID == "SILENT_ERROR_FALLBACK" && f.OverriddenBy == "" {
+			byFile[f.File] = append(byFile[f.File], i)
+		}
+	}
+	if len(byFile) == 0 {
+		return in
+	}
+	drop := make(map[int]bool)
+	extraFor := make(map[int]int)
+	for _, idxs := range byFile {
+		if len(idxs) <= 1 {
+			continue
+		}
+		slices.SortFunc(idxs, func(a, b int) int {
+			if c := cmp.Compare(in[a].Line, in[b].Line); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		keep := idxs[0]
+		extraFor[keep] = len(idxs) - 1
+		for _, idx := range idxs[1:] {
+			drop[idx] = true
+		}
+	}
+	if len(drop) == 0 {
+		return in
+	}
+	out := make([]model.Finding, 0, len(in)-len(drop))
+	for i, f := range in {
+		if drop[i] {
+			continue
+		}
+		if n := extraFor[i]; n > 0 {
+			f.Message = fmt.Sprintf("%s (+%d more in file)", f.Message, n)
+		}
+		out = append(out, f)
+	}
 	return out
 }
 
@@ -834,11 +882,79 @@ func IsBinary(b []byte) bool {
 }
 
 func isBinary(b []byte) bool {
-	limit := min(len(b), 8000)
+	limit := min(len(b), 8192)
 	for i := range limit {
 		if b[i] == 0 {
 			return true
 		}
+	}
+	return false
+}
+
+// isBinaryForPath classifies binary files safely without allowing control-byte / encoding
+// bypasses on known source, config, documentation, lockfile, or AI-instruction files.
+//   - Any NUL byte (0x00) in the first 8 KB is always binary.
+//   - Fuzzy >20% invalid-UTF-8 / control-byte detection applies ONLY to unknown/unrecognized
+//     extensions (e.g. raw heightmaps/data blobs without NUL bytes), NEVER to known text/code/policy paths.
+func isBinaryForPath(relPath string, b []byte) bool {
+	if isBinary(b) {
+		return true
+	}
+	if isKnownTextOrSecurityPath(relPath) {
+		return false
+	}
+	limit := min(len(b), 8192)
+	if limit < 64 {
+		return false
+	}
+	sample := b[:limit]
+	bad := 0
+	for i := 0; i < len(sample); {
+		c := sample[i]
+		if c < 0x80 {
+			if c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v' && c != 0x1b {
+				bad++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(sample[i:])
+		if r == utf8.RuneError && size == 1 {
+			if i+4 >= len(sample) && len(b) > limit {
+				break
+			}
+			bad++
+		}
+		i += size
+	}
+	return bad*5 > limit
+}
+
+func isKnownTextOrSecurityPath(relPath string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
+	if norm == "" {
+		return true
+	}
+	if isPolicyFile(norm) || isAIInstructionFile(norm) {
+		return true
+	}
+	base := filepath.Base(norm)
+	if isLockfileName(base) || base == ".env" || strings.HasPrefix(base, ".env.") ||
+		base == "makefile" || base == "gnumakefile" || base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") ||
+		base == "gemfile" || base == "rakefile" || base == "justfile" || base == "cmakelists.txt" {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(base)) {
+	case ".go", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+		".py", ".pyi", ".rs", ".cs", ".csx", ".java", ".kt", ".kts", ".scala",
+		".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".m", ".mm",
+		".rb", ".php", ".swift", ".dart", ".lua", ".zig", ".ex", ".exs", ".erl", ".hs", ".ml", ".mli", ".fs", ".fsx",
+		".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd",
+		".sql", ".graphql", ".gql", ".proto", ".prisma", ".tf", ".hcl", ".nix", ".bzl",
+		".html", ".htm", ".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".astro", ".xml", ".svg", ".xaml", ".uxml", ".uss",
+		".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".env",
+		".md", ".mdx", ".txt", ".rst", ".adoc", ".csv", ".tsv", ".lock", ".sum", ".mod", ".csproj", ".sln", ".gradle", ".cmake":
+		return true
 	}
 	return false
 }

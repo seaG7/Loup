@@ -32,6 +32,9 @@ var homePlaceholders = map[string]bool{
 
 // CheckTextFile runs language-agnostic security & integrity checks on any modified text file.
 func CheckTextFile(path string, baseSrc, headSrc []byte) (findings []model.Finding, suppressions map[string]int) {
+	if isBinaryForPath(path, headSrc) {
+		return nil, nil
+	}
 	headNorm := strings.ReplaceAll(string(headSrc), "\r\n", "\n")
 	baseNorm := strings.ReplaceAll(string(baseSrc), "\r\n", "\n")
 	return checkTextFileWithAdded(path, headNorm, diffAddedLines(baseNorm, headNorm))

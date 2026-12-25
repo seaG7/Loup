@@ -1,9 +1,7 @@
 package verify
 
 import (
-	"fmt"
 	"path/filepath"
-
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -25,151 +23,6 @@ var (
 	rustEmptyErrArmRe  = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*(?:\{\s*\}|\(\s*\))`)
 	rustEmptyErrOpenRe = model.NewLazyRegexp(`\bErr\s*\(\s*_[A-Za-z0-9_]*\s*\)\s*=>\s*\{\s*$`)
 )
-
-// CheckCloneReuseHints compares newly added/rewritten production functions (>=12 LOC)
-// against existing repository functions AND within-commit peers using a 16-band x 4-lane LSH index
-// over 64-lane MinHash signatures (O(N+M), 99.98% recall at 0.80 Jaccard).
-func CheckCloneReuseHints(pairs []FilePair, repoFiles []*astcore.FileFacts) []model.Finding {
-	type helperEntry struct {
-		path string
-		sym  *astcore.SymbolDecl
-	}
-	type bandKey struct {
-		band uint8
-		h    [4]uint32
-	}
-
-	var existing []helperEntry
-	lsh := make(map[bandKey][]int)
-	addEntry := func(p string, s *astcore.SymbolDecl) {
-		if s.BodySig == nil {
-			return
-		}
-		idx := len(existing)
-		existing = append(existing, helperEntry{path: p, sym: s})
-		for band := range 16 {
-			off := band * 4
-			k := bandKey{band: uint8(band), h: [4]uint32{s.BodySig[off], s.BodySig[off+1], s.BodySig[off+2], s.BodySig[off+3]}}
-			lsh[k] = append(lsh[k], idx)
-		}
-	}
-
-	seenInRepo := make(map[string]bool)
-	for _, rf := range repoFiles {
-		if rf == nil || astcore.IsTestFile(rf.Path) || astcore.IsTestHelperFile(rf.Path) {
-			continue
-		}
-		if role := config.ClassifyFileRole(rf.Path); role == config.RoleVendored || role == config.RoleGenerated {
-			continue
-		}
-		for i := range rf.Symbols {
-			s := &rf.Symbols[i]
-			if isCloneCandidateSym(s) {
-				key := fmt.Sprintf("%s:%s:%d", rf.Path, s.Name, s.StartLine)
-				if !seenInRepo[key] {
-					seenInRepo[key] = true
-					addEntry(rf.Path, s)
-				}
-			}
-		}
-	}
-
-	var findings []model.Finding
-	reportedPair := make(map[string]bool)
-	for _, pair := range pairs {
-		if pair.Head == nil || astcore.IsTestFile(pair.Path) || astcore.IsTestHelperFile(pair.Path) {
-			continue
-		}
-		baseSyms := make(map[string]astcore.SymbolDecl)
-		if pair.Base != nil {
-			for _, s := range pair.Base.Symbols {
-				baseSyms[s.Kind+":"+s.Name] = s
-			}
-		}
-		for i := range pair.Head.Symbols {
-			hs := &pair.Head.Symbols[i]
-			if !isCloneCandidateSym(hs) {
-				continue
-			}
-			// Only check newly added functions OR substantially rewritten functions (body similarity < 0.70 to base).
-			if bs, existed := baseSyms[hs.Kind+":"+hs.Name]; existed && bs.HasBodySig {
-				if astcore.Jaccard(bs.BodySig, hs.BodySig) >= 0.70 {
-					continue
-				}
-			}
-
-			// O(1) LSH candidate lookup across 16 bands x 4 lanes!
-			checked := make(map[int]bool)
-			bestSim := 0.0
-			var best helperEntry
-			for band := range 16 {
-				off := band * 4
-				k := bandKey{band: uint8(band), h: [4]uint32{hs.BodySig[off], hs.BodySig[off+1], hs.BodySig[off+2], hs.BodySig[off+3]}}
-				for _, idx := range lsh[k] {
-					if checked[idx] {
-						continue
-					}
-					checked[idx] = true
-					ex := existing[idx]
-					if ex.path == pair.Path && ex.sym.Name == hs.Name {
-						continue
-					}
-					// Length-ratio guard (>= 0.60) prevents unrelated short helpers colliding with larger functions!
-					loLOC, hiLOC := min(hs.LineCount, ex.sym.LineCount), max(hs.LineCount, ex.sym.LineCount)
-					if hiLOC == 0 || loLOC*10 < hiLOC*6 {
-						continue
-					}
-					sim := astcore.Jaccard(hs.BodySig, ex.sym.BodySig)
-					if sim > bestSim {
-						bestSim = sim
-						best = ex
-					}
-				}
-			}
-			if bestSim >= 0.80 {
-				// Avoid symmetric double-reporting when two identical helpers are added in the same commit
-				aID := fmt.Sprintf("%s:%d", pair.Path, hs.StartLine)
-				bID := fmt.Sprintf("%s:%d", best.path, best.sym.StartLine)
-				pairKey := aID + "<->" + bID
-				if aID > bID {
-					pairKey = bID + "<->" + aID
-				}
-				if !reportedPair[pairKey] {
-					reportedPair[pairKey] = true
-					findings = append(findings, model.Finding{
-						RuleID:       "DUPLICATE_HELPER_REUSE",
-						Category:     "code-health",
-						Severity:     model.SevAdvisory,
-						AdvisoryOnly: true,
-						File:         pair.Path,
-						Line:         hs.StartLine,
-						EndLine:      hs.EndLine,
-						Message:      fmt.Sprintf("Function %q duplicates existing helper %s:%d (%s) (MinHash similarity %.0f%%)", hs.Name, best.path, best.sym.StartLine, best.sym.Name, bestSim*100),
-						FixHint:      fmt.Sprintf("Reuse existing helper %s:%d (%s) instead of duplicating logic.", best.path, best.sym.StartLine, best.sym.Name),
-					})
-				}
-			}
-			// Index newly added functions so within-commit duplicates are also caught even if repoFiles was base-scoped!
-			selfKey := fmt.Sprintf("%s:%s:%d", pair.Path, hs.Name, hs.StartLine)
-			if !seenInRepo[selfKey] {
-				seenInRepo[selfKey] = true
-				addEntry(pair.Path, hs)
-			}
-		}
-	}
-	return findings
-}
-
-func isCloneCandidateSym(s *astcore.SymbolDecl) bool {
-	if s == nil || s.LineCount < 12 || !s.HasBodySig || s.BodySig == nil {
-		return false
-	}
-	switch s.Kind {
-	case "func", "method", "function", "const":
-		return true
-	}
-	return false
-}
 
 // CheckSilentFallbacks runs an LCS-diff-scoped detector on newly added production lines for silent error swallowing:
 // empty `catch {}` / `.catch(() => {})`, Go empty `if err != nil {}` / `if err := f(); err != nil {}`,
@@ -213,13 +66,14 @@ func checkSilentFallbacksWithContext(path, headStr string, added map[int]string,
 		}
 		seenLine[lineNum] = true
 		findings = append(findings, model.Finding{
-			RuleID:   "SILENT_ERROR_FALLBACK",
-			Category: "prod-integrity",
-			Severity: model.SevAdvisory, // Promoted to blocker under verify.blockers = "strict"; inline // loup:allow supported with reason.
-			File:     path,
-			Line:     lineNum,
-			Message:  msg,
-			FixHint:  "Log, handle, or propagate the error explicitly instead of silently swallowing it (or document with `// loup:allow SILENT_ERROR_FALLBACK <reason>`).",
+			RuleID:       "SILENT_ERROR_FALLBACK",
+			Category:     "prod-integrity",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			File:         path,
+			Line:         lineNum,
+			Message:      msg,
+			FixHint:      "Log, handle, or propagate the error explicitly instead of silently swallowing it (or document with `// loup:allow SILENT_ERROR_FALLBACK <reason>`).",
 		})
 	}
 

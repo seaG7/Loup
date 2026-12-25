@@ -65,7 +65,7 @@ func CheckDesignTokenDrift(
 		}
 		slices.Sort(lineNums)
 
-		exemptRawColor := isNonCSSVarRendererFile(rel)
+		exemptRawColor := isNonCSSVarRendererFile(rel) || isDocOrGuideHTML(rel)
 		exemptSpectral := isChartOrVizFile(rel)
 		headNorm := ""
 		if raw := headRawByPath[rel]; len(raw) > 0 {
@@ -365,6 +365,16 @@ func isNonCSSVarRendererFile(rel string) bool {
 	return strings.Contains(p, "/emails/") || strings.Contains(p, "/email/") ||
 		strings.Contains(p, "opengraph-image") || strings.Contains(p, "twitter-image") ||
 		strings.Contains(p, "pdf") || strings.Contains(p, "canvas")
+}
+
+func isDocOrGuideHTML(rel string) bool {
+	p := "/" + strings.ToLower(strings.ReplaceAll(filepath.ToSlash(rel), `\`, "/"))
+	if !strings.HasSuffix(p, ".html") && !strings.HasSuffix(p, ".htm") {
+		return false
+	}
+	base := filepath.Base(p)
+	return strings.HasSuffix(base, "_guide.html") || strings.HasSuffix(base, "-guide.html") ||
+		strings.Contains(p, "/docs/") || strings.Contains(p, "/doc/")
 }
 
 func isChartOrVizFile(rel string) bool {
