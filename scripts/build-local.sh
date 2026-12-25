@@ -9,7 +9,15 @@ BUILD_TAGS=$(tr -d '\r\n' < "${REPO_ROOT}/scripts/build-tags.txt")
 mkdir -p "$(dirname -- "${OUT_PATH}")"
 (
   cd "${REPO_ROOT}"
-  CGO_ENABLED=0 go build -tags "${BUILD_TAGS}" -trimpath -ldflags="-s -w -buildid= -X main.version=dev" -o "${OUT_PATH}" ./cmd/loup
+  CGO_ENABLED=0 go build -tags "${BUILD_TAGS}" -trimpath \
+    -gcflags="github.com/seaG7/Loup/...=-l" \
+    -gcflags="net/...=-l" \
+    -gcflags="crypto/...=-l" \
+    -gcflags="vendor/...=-l" \
+    -gcflags="encoding/...=-l" \
+    -gcflags="go/...=-l" \
+    -gcflags="github.com/yuin/...=-l" \
+    -ldflags="-s -w -buildid= -X main.version=dev" -o "${OUT_PATH}" ./cmd/loup
 )
 
 SIZE_BYTES=$(wc -c < "${OUT_PATH}" | tr -d ' ')

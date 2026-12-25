@@ -19,7 +19,15 @@ if ($OutDir -and -not (Test-Path $OutDir)) {
 Push-Location $RepoRoot
 try {
     $env:CGO_ENABLED = "0"
-    go build -tags $BuildTags -trimpath -ldflags="-s -w -buildid=" -o $OutExe ./cmd/loup
+    go build -tags $BuildTags -trimpath `
+        -gcflags="github.com/seaG7/Loup/...=-l" `
+        -gcflags="net/...=-l" `
+        -gcflags="crypto/...=-l" `
+        -gcflags="vendor/...=-l" `
+        -gcflags="encoding/...=-l" `
+        -gcflags="go/...=-l" `
+        -gcflags="github.com/yuin/...=-l" `
+        -ldflags="-s -w -buildid=" -o $OutExe ./cmd/loup
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

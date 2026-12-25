@@ -469,24 +469,26 @@ func cmdWrap(ctx context.Context, args []string) int {
 		logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
 	}
 
-	if !shortLog {
-		if cacheDir != "" && len(brief.Failures) > 0 {
-			if loopBroken {
-				rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
-				if pivot := buildStrike3PivotBrief(repoTop, cacheDir, brief); pivot != "" {
-					rendered += pivot
-				}
-			} else if hint := buildStrike1MiniBrief(repoTop, cacheDir, brief); hint != "" {
+	pivotSuffix := ""
+	if cacheDir != "" && len(brief.Failures) > 0 {
+		if loopBroken {
+			// Strike-3 Pivot Brief ALWAYS fires even on short failing logs (<= 30 lines) to break agent thrash loops!
+			pivotSuffix = buildStrike3PivotBrief(repoTop, cacheDir, brief)
+			if !shortLog {
+				rendered += "\n" + digest.WrapThrashDiagnostic + "\n" + pivotSuffix
+			}
+		} else if !shortLog {
+			if hint := buildStrike1MiniBrief(repoTop, cacheDir, brief); hint != "" {
 				rendered += "\n" + hint
 			} else if nudge := buildWrapImpactNudge(cacheDir, brief); nudge != "" {
 				rendered += "\n" + nudge
 			}
 		}
-		if logID != "" {
-			rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
-		}
 	}
-	rendered, _ = applyZeroInflationFailure(cleanRaw, cleanLines, rendered, loopBroken)
+	if !shortLog && logID != "" {
+		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
+	}
+	rendered, _ = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
 	if brief.RawLines < rawLines {
 		brief.RawLines = rawLines
 	}

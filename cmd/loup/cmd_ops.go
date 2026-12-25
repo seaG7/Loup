@@ -209,7 +209,11 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 	}
 	runM := analytics.AggregateRuns(events, customIDs, now)
 	trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
-	gain := analytics.BuildGainSummaryWithTrace(events, trace, runWindowDays)
+	stopBudgetMs := 150
+	if len(files) > 50000 {
+		stopBudgetMs = 300
+	}
+	gain := analytics.BuildGainSummaryWithOptions(events, trace, runWindowDays, stopBudgetMs)
 	hotspots := analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
 	knowledge := analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
 
@@ -342,7 +346,7 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 				if runtime.GOOS == "windows" {
 					buildScript = "scripts/install-local.ps1"
 				}
-				msg += " — rebuild slim 15-grammar binary via " + buildScript + " for faster hook spawn"
+				msg += " — rebuild slim 12-grammar binary via " + buildScript + " for faster hook spawn"
 			}
 			out = append(out, setup.DoctorItem{Status: st, Check: "binary_size", Message: msg})
 		}

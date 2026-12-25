@@ -229,6 +229,10 @@ func cmdTest(ctx context.Context, args []string) int {
 		if cleanLines == 0 {
 			rendered = fmt.Sprintf("loup test: command exited with code %d: %s\n", exitCode, cmdStr)
 		}
+		pivotSuffix := ""
+		if loopBroken && cacheDir != "" && len(brief.Failures) > 0 {
+			pivotSuffix = buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief)
+		}
 		if !shortLog {
 			brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
 			rendered = brief.FormatTextWithBudget(*budget)
@@ -238,10 +242,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			}
 			if cacheDir != "" && len(brief.Failures) > 0 {
 				if loopBroken {
-					rendered += "\n" + digest.WrapThrashDiagnostic + "\n"
-					if pivot := buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief); pivot != "" {
-						rendered += pivot
-					}
+					rendered += "\n" + digest.WrapThrashDiagnostic + "\n" + pivotSuffix
 				} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
 					rendered += "\n" + mini
 				}
@@ -250,7 +251,7 @@ func cmdTest(ctx context.Context, args []string) int {
 				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
 			}
 		}
-		rendered, _ = applyZeroInflationFailure(cleanRaw, cleanLines, rendered, loopBroken)
+		rendered, _ = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
 		if brief.RawLines < rawLines {
 			brief.RawLines = rawLines
 		}

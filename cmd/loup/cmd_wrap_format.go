@@ -41,9 +41,13 @@ func applyZeroInflationPass(cleanRaw string, _ int, rendered string, _ bool) (st
 
 // applyZeroInflationFailure enforces the North Star Zero-Inflation Contract on non-zero exit:
 //   - If cleanLines <= 30, skips Repair Brief framing completely and returns cleanRaw
-//     (appending only a 1-line Strike-3 pivot diagnostic if loopBroken).
+//     (appending only the Strike-3 pivot diagnostic if loopBroken).
 //   - If cleanLines > 30, falls back to cleanRaw whenever rendered >= cleanRaw bytes.
 func applyZeroInflationFailure(cleanRaw string, cleanLines int, rendered string, loopBroken bool) (string, bool) {
+	return applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, "")
+}
+
+func applyZeroInflationFailureWithPivot(cleanRaw string, cleanLines int, rendered string, loopBroken bool, pivotSuffix string) (string, bool) {
 	if cleanRaw == "" {
 		return rendered, false
 	}
@@ -51,6 +55,9 @@ func applyZeroInflationFailure(cleanRaw string, cleanLines int, rendered string,
 		out := cleanRaw
 		if loopBroken {
 			out += "\n" + digest.WrapThrashDiagnostic + "\n"
+			if pivotSuffix != "" {
+				out += pivotSuffix
+			}
 		}
 		return out, true
 	}

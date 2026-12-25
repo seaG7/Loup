@@ -54,7 +54,15 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
-          go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o loup ./cmd/loup
+          go build -tags "$BUILD_TAGS" -trimpath \
+            -gcflags="github.com/seaG7/Loup/...=-l" \
+            -gcflags="net/...=-l" \
+            -gcflags="crypto/...=-l" \
+            -gcflags="vendor/...=-l" \
+            -gcflags="encoding/...=-l" \
+            -gcflags="go/...=-l" \
+            -gcflags="github.com/yuin/...=-l" \
+            -ldflags="-s -w -buildid= -X main.version=ci" -o loup ./cmd/loup
           ls -lh loup
           SIZE_BYTES=$(stat -c%s loup)
           MAX_BYTES=28311552

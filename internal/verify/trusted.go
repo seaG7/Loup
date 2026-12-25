@@ -73,10 +73,7 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var c cachedHeadLangs
 			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
-				if len(c.Toml) == 0 && len(c.Scm) == 0 {
-					return astcore.NewParser()
-				}
-				return astcore.NewParserFromBlobs(c.Toml, c.Scm)
+				return astcore.NewParserFromBlobsForRepo(repo.TopLevel, c.Toml, c.Scm)
 			}
 		}
 	}
@@ -175,7 +172,7 @@ func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, 
 			scmBlobs[rel] = raw
 		}
 	}
-	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobsForRepo(repo.TopLevel, tomlBlobs, scmBlobs)
 }
 
 // loadTrustedAstGrepRules reads .loup/sg-rules/*.yml from BaseRef (never untrusted HEAD!).

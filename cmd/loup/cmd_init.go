@@ -127,7 +127,7 @@ func cmdInit(ctx context.Context, args []string) int {
 
 	if *localOnly {
 		arch := config.DetectArchetype(repo.TopLevel)
-		localFiles, lErr := setup.InitLocalWithOptions(repo.CacheDir(), hookProf, arch.HasCLITestRunner, *dryRun)
+		localFiles, lErr := setup.InitLocalWithOptions(repo.CacheDir(), hookProf, *autoWrapFlag, *dryRun)
 		if lErr != nil {
 			fmt.Fprintf(os.Stderr, "loup init --local: %v\n", lErr)
 			return model.ExitRuntimeError

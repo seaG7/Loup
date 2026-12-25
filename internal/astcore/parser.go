@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 // DefaultParser is Loup's unified 3-layer universal parser:
@@ -163,6 +164,9 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 	if p.isUnity && (ext == ".uxml" || ext == ".uss") {
 		return Language(strings.TrimPrefix(ext, ".")), true
 	}
+	if ext == ".vue" || ext == ".svelte" {
+		return LangTypeScript, true
+	}
 	if cl, ok := p.customByExt[ext]; ok {
 		return Language(strings.ToLower(cl.spec.Name)), true
 	}
@@ -200,6 +204,27 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 	if p.isUnity && (ext == ".uxml" || ext == ".uss") {
 		return parseUnityUIFile(path, ext, src), nil
 	}
+	if ext == ".vue" || ext == ".svelte" {
+		scriptSrc, scriptLang := extractSFCScriptBlock(src)
+		if len(scriptSrc) == 0 {
+			return &FileFacts{
+				SchemaVersion: model.CacheSchemaVersion,
+				Path:          filepath.ToSlash(path),
+				Lang:          scriptLang,
+				LineCount:     strings.Count(string(src), "\n") + 1,
+				DeclaredConst: make(map[string]bool),
+			}, nil
+		}
+		ff, err = parseTreeSitterFile(path, scriptLang, scriptSrc)
+		if ff != nil {
+			ff.LineCount = strings.Count(string(src), "\n") + 1
+			enrichSymbolMetrics(ff, scriptSrc)
+			enrichRefsAndMeta(ff, scriptSrc)
+			extractCodeInvariants(src, ff)
+			extractFrameworkRoutes(ff, scriptSrc)
+		}
+		return ff, err
+	}
 	if cl, ok := p.customByExt[ext]; ok {
 		ff, err = parseCustomLanguageFile(path, cl, src)
 		if ff != nil {
@@ -223,6 +248,131 @@ func (p *DefaultParser) ParseFile(path string, src []byte) (*FileFacts, error) {
 		extractFrameworkRoutes(ff, src)
 	}
 	return ff, err
+}
+
+// asciiLowerString returns an ASCII-only lowercased copy of s with guaranteed len(out) == len(s)
+// so byte indices from low safely slice s even when s contains UTF-8 characters like İ, K, or ẞ.
+func asciiLowerString(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
+// findHTMLTagClose scans from start to the unquoted `>` that terminates an HTML start tag,
+// safely ignoring `>` inside single/double quotes (e.g. Vue 3.3 `generic="T extends Array<string>"`).
+func findHTMLTagClose(s string, start int) int {
+	var quote byte
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '>' {
+			return i
+		}
+	}
+	return -1
+}
+
+// extractSFCScriptBlock extracts `<script ...>...</script>` blocks from `.vue` / `.svelte` single-file
+// components with exact 1-based line-offset padding so existing TS/JS AST parsing works with 0 extra grammar weight!
+func extractSFCScriptBlock(src []byte) ([]byte, Language) {
+	s := string(src)
+	low := asciiLowerString(s)
+	lang := LangJavaScript
+	var out strings.Builder
+	curLine := 1
+	pos := 0
+	found := false
+	for pos < len(s) {
+		lt := strings.IndexByte(low[pos:], '<')
+		if lt < 0 {
+			break
+		}
+		idx := pos + lt
+		// Skip HTML comments (`<!-- ... -->`) so commented-out `<script>` blocks are ignored.
+		if strings.HasPrefix(low[idx:], "<!--") {
+			endComment := strings.Index(low[idx+4:], "-->")
+			if endComment < 0 {
+				break
+			}
+			pos = idx + 4 + endComment + 3
+			continue
+		}
+		if !strings.HasPrefix(low[idx:], "<script") {
+			pos = idx + 1
+			continue
+		}
+		// Ensure tag boundary (`<script>`, `<script `, `<script\t`, `<script\n`, `<script\r`, `<script/`)
+		afterTag := idx + len("<script")
+		if afterTag >= len(s) {
+			break
+		}
+		ch := s[afterTag]
+		if ch != '>' && ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '/' {
+			pos = afterTag
+			continue
+		}
+		gtIdx := findHTMLTagClose(s, afterTag)
+		if gtIdx < 0 {
+			break
+		}
+		// Skip self-closing `<script src="..." />` tags.
+		trimmedBeforeGT := strings.TrimSpace(s[afterTag:gtIdx])
+		if strings.HasSuffix(trimmedBeforeGT, "/") {
+			pos = gtIdx + 1
+			continue
+		}
+		tagHeader := low[idx : gtIdx+1]
+		if strings.Contains(tagHeader, `lang="tsx"`) || strings.Contains(tagHeader, `lang='tsx'`) {
+			lang = LangTSX
+		} else if lang != LangTSX && (strings.Contains(tagHeader, `lang="ts"`) || strings.Contains(tagHeader, `lang='ts'`)) {
+			lang = LangTypeScript
+		}
+		bodyStart := gtIdx + 1
+		// Locate closing `</script...>` tag.
+		closeRel := strings.Index(low[bodyStart:], "</script")
+		if closeRel < 0 {
+			break
+		}
+		bodyEnd := bodyStart + closeRel
+		closeGT := findHTMLTagClose(s, bodyEnd+len("</script"))
+		if closeGT < 0 {
+			break
+		}
+		targetLine := strings.Count(s[:bodyStart], "\n") + 1
+		if found && curLine == targetLine {
+			// Two `<script>` blocks on the exact same line: separate statements without shifting line numbers!
+			out.WriteString("; ")
+		} else {
+			for curLine < targetLine {
+				out.WriteByte('\n')
+				curLine++
+			}
+		}
+		body := s[bodyStart:bodyEnd]
+		out.WriteString(body)
+		curLine += strings.Count(body, "\n")
+		found = true
+		pos = closeGT + 1
+	}
+	if !found {
+		return nil, lang
+	}
+	return []byte(out.String()), lang
 }
 
 // extractLineDirectives extracts `loup:allow` directives strictly from language-appropriate comments

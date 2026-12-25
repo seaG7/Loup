@@ -269,9 +269,20 @@ func BuildGainSummary(events []model.CommitRunEvent) GainSummary {
 // BuildGainSummaryWithTrace enriches GainSummary with microsecond-accurate per-phase hook traces
 // (including silent no-op hooks, auto-wraps, and compaction restores) and top triggered rule health.
 func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSummary, days int) GainSummary {
+	return BuildGainSummaryWithOptions(events, trace, days, 150)
+}
+
+// BuildGainSummaryWithOptions is BuildGainSummaryWithTrace with an explicit Stop hook p95 latency budget
+// (North Star §7: 150ms for <10k-file repos, 300ms for >50k-file repos).
+func BuildGainSummaryWithOptions(events []model.CommitRunEvent, trace HookTraceSummary, days, stopP95BudgetMs int) GainSummary {
 	byCls := make(map[string]*GainClassRow)
 	var sum GainSummary
 	sum.WindowDays = days
+	if stopP95BudgetMs > 0 {
+		sum.StopP95BudgetMs = stopP95BudgetMs
+	} else {
+		sum.StopP95BudgetMs = 150
+	}
 	var hookLatUs []int
 	phaseDursUs := make(map[string][]int)
 
@@ -314,7 +325,7 @@ func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSum
 			a.TokensSaved += ev.TokensSavedEst
 			sum.TokensSaved += ev.TokensSavedEst
 			sum.TotalRuns++
-			if ev.TokensInjectedEst > 0 {
+			if ev.TokensInjectedEst > 0 && ev.LoopBreaks == 0 {
 				sum.WrapInflations++
 				sum.WrapInflationTokens += ev.TokensInjectedEst
 			}
@@ -351,6 +362,9 @@ func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSum
 	sum.JITMultiTurnCostEst = sum.JITTokensInjected * defaultJITMultiTurnFactor
 	sum.TokensInjected = sum.JITTokensInjected + sum.TokensRecalled + sum.WrapInflationTokens
 	sum.NetTokenDelta = sum.NetCompressionTokens - sum.JITTokensInjected
+	if sum.StopP95BudgetMs <= 0 {
+		sum.StopP95BudgetMs = 150
+	}
 	populateGainHookStats(&sum, trace, hookLatUs, phaseDursUs)
 	sum.ROIVerdict = computeGainROIVerdict(sum)
 
@@ -531,6 +545,8 @@ func computeGainROIVerdict(s GainSummary) string {
 		if s.NetTokenDelta < 0 {
 			return "OVERHEAD WARNING (net negative tokens with 0 catches — check wrap recalls or enable auto_wrap)"
 		}
+	} else if s.JITTokensInjected > 0 && s.JITMultiTurnCostEst > s.NetCompressionTokens+s.PreCICatches*1500 {
+		return "OVERHEAD WARNING (JIT multi-turn token cost heavily exceeds compression savings + catch value — trim JIT notes)"
 	}
 	if s.NetTokenDelta > 0 {
 		return "NET POSITIVE"

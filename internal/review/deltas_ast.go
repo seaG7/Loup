@@ -143,7 +143,7 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 			hStr = string(headRaw[norm])
 		}
 
-		if hStr == "" {
+		if hStr == "" || bStr == hStr {
 			continue
 		}
 

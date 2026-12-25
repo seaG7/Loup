@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
@@ -108,17 +109,52 @@ func cmdCtx(ctx context.Context, args []string) int {
 				}
 				return model.ExitOK
 			}
-			if fl, ok := parseFileLineTarget(repo.TopLevel, posArgs[0]); ok {
-				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, []string{fl.RelFile})
-				out, rawBytes, rawLines, outLines, fErr := renderFileLineTarget(repo.TopLevel, localFiles, fl, *maxLinesFlag)
-				if fErr != nil {
-					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", fErr)
-					return model.ExitRuntimeError
+		}
+		// Support 1..N `file:line` targets in the surgical fast path (zero full-repo indexRepo()!).
+		if len(posArgs) >= 1 {
+			flTargets := make([]fileLineTarget, 0, len(posArgs))
+			relPaths := make([]string, 0, len(posArgs))
+			seenRel := make(map[string]bool, len(posArgs))
+			allFileLines := true
+			for _, a := range posArgs {
+				if fl, ok := parseFileLineTarget(repo.TopLevel, a); ok {
+					flTargets = append(flTargets, fl)
+					if !seenRel[fl.RelFile] {
+						seenRel[fl.RelFile] = true
+						relPaths = append(relPaths, fl.RelFile)
+					}
+				} else {
+					allFileLines = false
+					break
 				}
-				fmt.Print(out)
+			}
+			if allFileLines && len(flTargets) > 0 {
+				localFiles := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, relPaths)
+				var combined strings.Builder
+				totalRawBytes, totalRawLines, totalOutLines := 0, 0, 0
+				countedFile := make(map[string]bool, len(relPaths))
+				for i, fl := range flTargets {
+					out, rawBytes, rawLines, outLines, fErr := renderFileLineTarget(repo.TopLevel, localFiles, fl, *maxLinesFlag)
+					if fErr != nil {
+						fmt.Fprintf(os.Stderr, "loup ctx: %v\n", fErr)
+						return model.ExitRuntimeError
+					}
+					if i > 0 {
+						combined.WriteByte('\n')
+					}
+					combined.WriteString(out)
+					if !countedFile[fl.RelFile] {
+						countedFile[fl.RelFile] = true
+						totalRawBytes += rawBytes
+						totalRawLines += rawLines
+					}
+					totalOutLines += outLines
+				}
+				outStr := combined.String()
+				fmt.Print(outStr)
 				if cfg.Analytics.Enabled {
 					headSHA, _ := repo.HeadSHA(ctx)
-					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_line", rawBytes, rawLines, out, outLines, fl.Line)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_line", totalRawBytes, totalRawLines, outStr, totalOutLines, flTargets[0].Line)
 				}
 				return model.ExitOK
 			}
@@ -144,6 +180,16 @@ func cmdCtx(ctx context.Context, args []string) int {
 		if iErr != nil {
 			fmt.Fprintf(os.Stderr, "loup ctx --impact: %v\n", iErr)
 			return model.ExitRuntimeError
+		}
+		if *budget > 0 && len(out) > *budget*4 {
+			cut := *budget * 4
+			for cut > 0 && !utf8.RuneStart(out[cut]) {
+				cut--
+			}
+			if nl := strings.LastIndexByte(out[:cut], '\n'); nl > cut/2 {
+				cut = nl
+			}
+			out = out[:cut] + fmt.Sprintf("\n... (truncated to --budget %d tok; re-run with higher --budget for full impact)\n", *budget)
 		}
 		fmt.Print(out)
 		var bareTargets []string

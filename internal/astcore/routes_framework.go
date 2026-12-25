@@ -77,9 +77,9 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 
 	switch ff.Lang {
 	case LangTypeScript, LangTSX, LangJavaScript:
-		// 1. Next.js App Router (`app/api/**/route.{ts,js}`): exported GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS
+		// 1. Next.js App Router (`app/api/**/route.{ts,js}`): strip route groups `(group)` and emit exported HTTP verbs
 		if m := nextAppRoutePathRe.FindStringSubmatch(normPath); len(m) >= 2 {
-			routePath := "/" + strings.TrimPrefix(m[1], "/")
+			routePath := stripNextJSRouteGroups("/" + strings.TrimPrefix(m[1], "/"))
 			for _, sym := range ff.Symbols {
 				if !sym.Exported {
 					continue
@@ -142,16 +142,17 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 		}
 
 	case "c_sharp", "csharp":
+		controllerSlug := inferASPNetControllerSlug(ff)
 		base := ""
 		for i, raw := range lines {
 			code := stripFrameworkLineComment(ff.Lang, raw)
 			if bm := aspnetRouteRe.FindStringSubmatch(code); len(bm) >= 2 {
-				base = bm[1]
+				base = replaceControllerToken(bm[1], controllerSlug)
 			}
 			if vm := aspnetVerbRe.FindStringSubmatch(code); len(vm) >= 2 {
 				sub := ""
 				if len(vm) >= 3 {
-					sub = vm[2]
+					sub = replaceControllerToken(vm[2], controllerSlug)
 				}
 				addRoute(vm[1], joinRoutePaths(base, sub), i+1)
 			}
@@ -166,6 +167,58 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 			}
 		}
 	}
+}
+
+func stripNextJSRouteGroups(p string) string {
+	parts := strings.Split(p, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if len(seg) >= 3 && seg[0] == '(' && seg[len(seg)-1] == ')' {
+			continue
+		}
+		out = append(out, seg)
+	}
+	res := strings.Join(out, "/")
+	if res == "" {
+		return "/"
+	}
+	return res
+}
+
+func replaceControllerToken(s, slug string) string {
+	if slug == "" || !strings.Contains(s, "[") {
+		return s
+	}
+	const token = "[controller]"
+	low := asciiLowerString(s)
+	idx := strings.Index(low, token)
+	if idx < 0 {
+		return s
+	}
+	var b strings.Builder
+	pos := 0
+	for {
+		rel := strings.Index(low[pos:], token)
+		if rel < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		b.WriteString(s[pos : pos+rel])
+		b.WriteString(slug)
+		pos += rel + len(token)
+	}
+	return b.String()
+}
+
+func inferASPNetControllerSlug(ff *FileFacts) string {
+	if ff != nil {
+		for _, s := range ff.Symbols {
+			if (s.Kind == "class" || s.Kind == "type") && strings.HasSuffix(s.Name, "Controller") && len(s.Name) > len("Controller") {
+				return strings.ToLower(strings.TrimSuffix(s.Name, "Controller"))
+			}
+		}
+	}
+	return ""
 }
 
 func joinRoutePaths(base, sub string) string {

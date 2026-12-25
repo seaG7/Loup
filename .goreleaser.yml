@@ -23,11 +23,15 @@ builds:
       - grammar_subset_c
       - grammar_subset_cpp
       - grammar_subset_sql
-      - grammar_subset_bash
-      - grammar_subset_dockerfile
-      - grammar_subset_powershell
     flags:
       - -trimpath
+      - -gcflags=github.com/seaG7/Loup/...=-l
+      - -gcflags=net/...=-l
+      - -gcflags=crypto/...=-l
+      - -gcflags=vendor/...=-l
+      - -gcflags=encoding/...=-l
+      - -gcflags=go/...=-l
+      - -gcflags=github.com/yuin/...=-l
     ldflags:
       - -s -w -buildid= -X main.version={{ .Version }}
     goos:
