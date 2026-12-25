@@ -10,7 +10,7 @@ deny_targets = [
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**"
 ]
 max_hops = 1
 severity = "blocker"
@@ -34,7 +34,7 @@ id = "dag-layer5-verify-isolation"
 description = "Layer 5 internal/verify must not import presentation layout, sibling Layer 5, or higher layers"
 kind = "boundary_deny"
 scope = ["internal/verify/**"]
-deny_targets = ["internal/layout/**", "internal/view/**", "internal/mapgen/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
+deny_targets = ["internal/layout/**", "internal/view/**", "internal/mapgen/**", "internal/docs/**", "internal/review/**", "internal/digest/**", "internal/worktree/**", "internal/analytics/**", "internal/setup/**", "internal/hooks/**"]
 max_hops = 1
 severity = "blocker"
 message = "Layer 5 packages must stay mutually independent and never depend on internal/layout or Layers 6-7"
@@ -63,7 +63,7 @@ id = "dag-layer5-docs-review-digest-isolation"
 description = "Layer 5 docs/review/digest/view/worktree must stay mutually independent"
 kind = "boundary_deny"
 scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/mapgen/**", "internal/worktree/**"]
-deny_targets = ["internal/verify/**", "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**"]
+deny_targets = ["internal/verify/**", "internal/analytics/**", "internal/setup/**", "internal/hooks/**"]
 max_hops = 1
 severity = "blocker"
 message = "Layer 5 packages cannot import verify or higher Layers 6-7"
@@ -83,13 +83,13 @@ should_match = false
 
 [[rules]]
 id = "dag-hooks-isolation"
-description = "Layer 6 internal/hooks must not import setup, tune, analytics, or cmd"
+description = "Layer 6 internal/hooks must not import setup, analytics, or cmd"
 kind = "boundary_deny"
 scope = ["internal/hooks/**"]
-deny_targets = ["internal/setup/**", "internal/tune/**", "internal/analytics/**", "cmd/**"]
+deny_targets = ["internal/setup/**", "internal/analytics/**", "cmd/**"]
 max_hops = 1
 severity = "blocker"
-message = "internal/hooks must stay fast and decoupled from setup/tune/analytics/cmd"
+message = "internal/hooks must stay fast and decoupled from setup/analytics/cmd"
 origin = "init:dag"
 
 [[rules.tests]]
@@ -113,7 +113,7 @@ deny_targets = [
   "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/tune/**", "internal/setup/**",
+  "internal/analytics/**", "internal/setup/**",
   "internal/hooks/**", "cmd/**"
 ]
 max_hops = 1
@@ -143,7 +143,7 @@ deny_targets = [
   "internal/graph/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
 ]
 max_hops = 1
 severity = "blocker"
@@ -170,7 +170,7 @@ scope = ["internal/mapgen/**"]
 deny_targets = [
   "internal/view/**", "internal/docs/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/tune/**", "internal/setup/**",
+  "internal/analytics/**", "internal/setup/**",
   "internal/hooks/**", "cmd/**"
 ]
 max_hops = 1
@@ -200,7 +200,7 @@ deny_targets = [
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/tune/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
 ]
 max_hops = 1
 severity = "blocker"
