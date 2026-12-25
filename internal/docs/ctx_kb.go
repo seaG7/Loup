@@ -57,9 +57,14 @@ func loadDocsOnDemand(repoRoot string, workingFiles, kbDirs []string) ([]model.K
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		// Deduplicate mirrored KB/rule files (`.claude/rules/*.md` <-> `.agents/rules/*.md`) by content hash
-		// without suppressing unrelated package READMEs or letting non-KB files shadow KB notes.
-		isKBOrRule := docindex.IsKBPath(rel, kbDirs)
+		// Deduplicate mirrored KB/rule files (`.claude/rules/*.md` <-> `.agents/rules/*.md` <-> `.cursor/rules/*.md`)
+		// by content hash without suppressing unrelated package READMEs or letting non-KB files shadow KB notes.
+		normLower := strings.ToLower(filepath.ToSlash(rel))
+		isKBOrRule := docindex.IsKBPath(rel, kbDirs) ||
+			strings.HasPrefix(normLower, ".claude/rules/") ||
+			strings.HasPrefix(normLower, ".agents/rules/") ||
+			strings.HasPrefix(normLower, ".cursor/rules/") ||
+			strings.HasPrefix(normLower, ".windsurf/rules/")
 		if isKBOrRule {
 			normRaw := bytes.TrimSpace(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
 			if len(normRaw) > 0 {

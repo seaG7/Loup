@@ -274,3 +274,24 @@ func TestWave12AuditContextFilesDetectsBloatStaleAndRedundantProse(t *testing.T)
 		}
 	}
 }
+
+func TestLoadDocsOnDemandDedupsMirroredAgentRules(t *testing.T) {
+	dir := t.TempDir()
+	body := "---\ndescription: Coding standards\n---\n\n# Coding Standards\n- Never swallow errors.\n"
+	for _, rel := range []string{".claude/rules/25-coding-standards.md", ".agents/rules/25-coding-standards.md"} {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notes, _ := loadDocsOnDemand(dir, []string{".agents/rules/25-coding-standards.md", ".claude/rules/25-coding-standards.md"}, []string{"docs/kb"})
+	if len(notes) != 1 {
+		t.Fatalf("expected 1 deduplicated rule note, got %d: %+v", len(notes), notes)
+	}
+	if notes[0].File != ".claude/rules/25-coding-standards.md" {
+		t.Fatalf("expected canonical .claude/rules/ winner, got %q", notes[0].File)
+	}
+}
