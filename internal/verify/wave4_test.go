@@ -199,9 +199,9 @@ func TestWave4RedTeamRegressionsLockfilesMutationsSilentAndSSRF(t *testing.T) {
 	}
 
 	// 2. P0-12: JS/TS `===` and `!==` MUST mutate cleanly to `!==`/`===`, NEVER `=!=` or `!!=`!
-	tsMut := GenerateDiffMutants("src/a.ts", nil, []byte("export function eq(a: number, b: number) {\n  return a === b;\n}\n"), 4)
-	if len(tsMut) != 1 || tsMut[0].Mutated != "return a !== b;" {
-		t.Fatalf("expected `return a !== b;`, got %+v", tsMut)
+	tsMut := GenerateASTDiffMutants("src/a.ts", nil, []byte("export function eq(a: number, b: number) {\n  return a === b;\n}\n"), 4)
+	if len(tsMut) != 1 || !strings.Contains(string(tsMut[0].MutatedSrc), "return a !== b;") {
+		t.Fatalf("expected `return a !== b;` in MutatedSrc, got %+v", tsMut)
 	}
 
 	// 3. P0-6: go.sum duplicate-line injection, package-lock stripped integrity & swapped resolved host, pnpm-lock, poetry.lock, uv.lock, and `/localhost/` URL bypass!

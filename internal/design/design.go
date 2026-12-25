@@ -201,11 +201,15 @@ func Discover(files map[string][]byte, treePaths []string, explicitDesignMD stri
 			continue
 		}
 
-		// 1. Optional DESIGN.md
-		if low == "design.md" || low == "docs/design.md" || (normExplicit != "" && strings.EqualFold(rel, normExplicit)) {
-			p.HasDESIGNMD = true
-			addSource(rel)
-			parseDesignMD(&p, string(body), colorSeen, fontSeen, radiiSeen, brandSeen)
+		// 1. Optional DESIGN.md: only activate HasDESIGNMD when explicitly configured via verify.design_system_path
+		// OR when the file contains Loup design-system YAML frontmatter (prevents plain architecture docs from enabling UI slop!).
+		isExplicit := normExplicit != "" && strings.EqualFold(rel, normExplicit)
+		if low == "design.md" || low == "docs/design.md" || isExplicit {
+			hasFM := parseDesignMD(&p, string(body), colorSeen, fontSeen, radiiSeen, brandSeen)
+			if isExplicit || hasFM {
+				p.HasDESIGNMD = true
+				addSource(rel)
+			}
 			continue
 		}
 
@@ -461,17 +465,18 @@ func truncateDesignUTF8(s string, maxBytes int) string {
 	return s[:i]
 }
 
-func parseDesignMD(p *model.DesignProfile, body string, colorSeen, fontSeen, radiiSeen, brandSeen map[string]bool) {
+func parseDesignMD(p *model.DesignProfile, body string, colorSeen, fontSeen, radiiSeen, brandSeen map[string]bool) bool {
 	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	if !strings.HasPrefix(strings.TrimLeft(norm, " \t"), "---\n") {
-		return
+		return false
 	}
 	rest := strings.TrimPrefix(strings.TrimLeft(norm, " \t"), "---\n")
 	end := strings.Index(rest, "\n---")
 	if end < 0 {
-		return
+		return false
 	}
 	fm := rest[:end]
+	hasRecognizedKey := false
 	curList := ""
 	for line := range strings.SplitSeq(fm, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -521,18 +526,21 @@ func parseDesignMD(p *model.DesignProfile, body string, colorSeen, fontSeen, rad
 		val := strings.TrimSpace(v)
 		switch key {
 		case "strict_tokens":
+			hasRecognizedKey = true
 			if strings.EqualFold(val, "true") {
 				p.StrictTokens = true
 				p.HasSemanticTokens = true
 			}
 			curList = ""
 		case "primitives_dir":
+			hasRecognizedKey = true
 			clean := sanitizeShortText(strings.Trim(val, `"'`), 128)
 			if clean != "" && safePathRe.MatchString(clean) {
 				p.PrimitivesDir = strings.Trim(strings.ReplaceAll(clean, `\`, "/"), "/")
 			}
 			curList = ""
 		case "brand_colors", "colors", "fonts", "radii", "anti_patterns":
+			hasRecognizedKey = true
 			curList = key
 			if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
 				for part := range strings.SplitSeq(val[1:len(val)-1], ",") {
@@ -575,6 +583,7 @@ func parseDesignMD(p *model.DesignProfile, body string, colorSeen, fontSeen, rad
 			curList = ""
 		}
 	}
+	return hasRecognizedKey
 }
 
 func parseTailwindV3Config(p *model.DesignProfile, text string, colorSeen map[string]bool) bool {

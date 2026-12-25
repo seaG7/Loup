@@ -42,10 +42,11 @@ var symbolStopList = map[string]bool{
 func IsExcludedDocPath(relPath string) bool {
 	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
 	base := filepath.Base(p)
-	if base == "changelog.md" || strings.HasPrefix(base, "migration") || strings.HasPrefix(base, "loup-") {
+	if base == "changelog.md" || strings.HasPrefix(base, "migration") || strings.HasPrefix(base, "loup-") ||
+		strings.HasSuffix(base, "-spec.md") || strings.HasSuffix(base, "-rfc.md") {
 		return true
 	}
-	for _, seg := range []string{"docs/adr/", "docs/rfcs/", "docs/archive/", "docs/loup/", ".loup/"} {
+	for _, seg := range []string{"docs/adr/", "docs/rfcs/", "docs/specs/", "docs/proposals/", "docs/archive/", "docs/loup/", ".loup/"} {
 		if strings.HasPrefix(p, seg) || strings.Contains(p, "/"+seg) {
 			return true
 		}

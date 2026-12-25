@@ -334,11 +334,17 @@ func TestSpec15_UniversalHookAdaptersRoundTrip(t *testing.T) {
 		"app.go": "package app\n\nfunc Run() {}\n",
 	})
 
-	// 1. Install all 5 universal harnesses (gemini, antigravity, windsurf, grok, cursor) in repo scope
-	for _, ag := range []string{"gemini", "antigravity", "windsurf", "grok", "cursor"} {
+	// 1. Install Tier-1 native harnesses (claude, codex, antigravity, cursor) in repo scope
+	for _, ag := range []string{"claude", "codex", "antigravity", "cursor"} {
 		res, err := hooks.InstallWithProfile(dir, ag, "repo", "minimal", false)
 		if err != nil || len(res.Files) != 1 {
 			t.Fatalf("InstallWithProfile(%s) failed: res=%+v err=%v", ag, res, err)
+		}
+	}
+	// Tier-2 agents (gemini, windsurf, grok, opencode) are no longer generated as native hooks (use SKILL.md + CLI)
+	for _, ag := range []string{"gemini", "windsurf", "grok", "opencode"} {
+		if _, err := hooks.InstallWithProfile(dir, ag, "repo", "minimal", false); err == nil {
+			t.Fatalf("expected Tier-2 agent %q to be rejected by InstallWithProfile", ag)
 		}
 	}
 
@@ -413,13 +419,15 @@ func TestSpec15_UniversalHookAdaptersRoundTrip(t *testing.T) {
 		}
 	}
 
-	// 3. Clean uninstall removes all empty hook files cleanly!
-	for _, ag := range []string{"gemini", "antigravity", "windsurf", "grok", "cursor"} {
+	// 3. Clean uninstall removes Tier-1 AND legacy Tier-2 hook files cleanly!
+	_ = os.MkdirAll(filepath.Join(dir, ".opencode", "plugins"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, ".opencode", "plugins", "loup-hook.js"), []byte("// legacy"), 0o644)
+	for _, ag := range []string{"claude", "codex", "antigravity", "cursor", "opencode"} {
 		if _, err := hooks.UninstallWithScope(dir, ag, "repo"); err != nil {
 			t.Fatalf("UninstallWithScope(%s) failed: %v", ag, err)
 		}
 	}
-	for _, rel := range []string{".gemini/settings.json", ".agents/hooks.json", ".windsurf/hooks.json", ".grok/hooks/loup.json", ".cursor/hooks.json"} {
+	for _, rel := range []string{".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json", ".cursor/hooks.json", ".opencode/plugins/loup-hook.js"} {
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
 			t.Fatalf("uninstall did not remove %s", rel)
 		}

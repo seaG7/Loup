@@ -145,37 +145,6 @@ export function Sloppy() {
 	}
 }
 
-func TestSpec12CopySlopENRUAndZeroFPOnCleanProse(t *testing.T) {
-	copyPack, ok := rules.GetPack("copy-slop")
-	if !ok {
-		t.Fatal("copy-slop pack missing")
-	}
-
-	// 1. Must catch Cyrillic `Ё/ё` with `×`, while allowing `1920×1080`, `width × height`, and `<button aria-label="Close">×</button>`
-	slopMD := []byte("Надёжность × Лёгкость для продакшена.\n\nЭто не просто инструмент — а революционный прорыв, который выступает в качестве бесшовного решения.")
-	cleanMD := []byte("Canvas 1920×1080 (width × height) and <button aria-label=\"Close\">×</button>.\nLoup runs locally in pure Go — fast and robust.\n```ts\n// Скорость × Качество inside code block is ignored\n```\n")
-
-	slopFindings := rules.Evaluate(copyPack.Rules, rules.EvalContext{
-		ChangedFiles: []string{"docs/pitch.md"},
-		RawByPath:    map[string][]byte{"docs/pitch.md": slopMD},
-	})
-	seenSlop := make(map[string]bool)
-	for _, f := range slopFindings {
-		seenSlop[f.RuleID] = true
-	}
-	if !seenSlop["COPY_PROSE_TIMES_SIGN"] || !seenSlop["COPY_SLOP_CLUSTER"] {
-		t.Fatalf("expected COPY_PROSE_TIMES_SIGN and COPY_SLOP_CLUSTER on EN/RU slop, got %+v", slopFindings)
-	}
-
-	cleanFindings := rules.Evaluate(copyPack.Rules, rules.EvalContext{
-		ChangedFiles: []string{"docs/clean.md"},
-		RawByPath:    map[string][]byte{"docs/clean.md": cleanMD},
-	})
-	if len(cleanFindings) != 0 {
-		t.Fatalf("expected 0 copy-slop findings on clean prose/dimensions/code block, got %+v", cleanFindings)
-	}
-}
-
 func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 	// CLI `cmd/` files must be exempt from PROD_DEBUG_LEFTOVER
 	cliCode := []byte("package main\nfunc main() {\n\tfmt.Println(\"DEBUG starting\")\n}\n")
@@ -195,7 +164,7 @@ func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 		"src/service.ts":   splitAddedMap(string(libCode)),
 	}
 
-	findings := verify.CheckCodeSlop(pairs, nil, raws, added, nil, false)
+	findings := verify.CheckCodeSlop(pairs, raws, added, nil, false)
 	hasChatbot := false
 	hasDebugFix := false
 	for _, f := range findings {
@@ -224,7 +193,7 @@ func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 	}
 	// Smoke check verify.Run with packs active flows cleanly into VerificationReceipt.PacksActive
 	cfg := config.Default()
-	cfg.Verify.Packs = []string{"ui-slop", "copy-slop"}
+	cfg.Verify.Packs = []string{"ui-slop"}
 	rep, err := verify.Run(context.Background(), nil, astcore.NewParser(), nil, verify.Options{
 		Config: cfg,
 	})
@@ -232,8 +201,45 @@ func TestSpec12CodeSlopChatbotStubDebugAndZeroFPOnCLIAndTDD(t *testing.T) {
 		t.Fatalf("verify.Run with packs failed: %v", err)
 	}
 	rec := verify.BuildVerificationReceipt(rep, "test", "a", "b", "c", nil)
-	if strings.Join(rec.PacksActive, ",") != "ui-slop,copy-slop" {
-		t.Fatalf("expected VerificationReceipt.PacksActive=[ui-slop copy-slop], got %v", rec.PacksActive)
+	if strings.Join(rec.PacksActive, ",") != "ui-slop" {
+		t.Fatalf("expected VerificationReceipt.PacksActive=[ui-slop], got %v", rec.PacksActive)
+	}
+}
+
+func TestWave2B_CopySlopRemoved(t *testing.T) {
+	cases := []struct {
+		pack string
+		want bool
+	}{
+		{"copy-slop", false},
+		{"ui-slop", true},
+	}
+	prose := []byte("# Notes\n\nIt's not just fast — it's reliable.\n")
+	for _, tc := range cases {
+		t.Run(tc.pack, func(t *testing.T) {
+			pk, ok := rules.GetPack(tc.pack)
+			if ok != tc.want {
+				t.Fatalf("GetPack(%q) ok=%v, want %v", tc.pack, ok, tc.want)
+			}
+			if !ok {
+				if got := rules.Evaluate(pk.Rules, rules.EvalContext{
+					ChangedFiles: []string{"README.md"},
+					RawByPath:    map[string][]byte{"README.md": prose},
+				}); len(got) != 0 {
+					t.Fatalf("expected 0 copy-slop findings after Wave 2B removal, got %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestWave2B_PlaceholderUniversal(t *testing.T) {
+	added := map[string]map[int]string{
+		"src/profile.ts": {4: `export const demoUser = "Sarah Chen";`},
+	}
+	findings := verify.CheckCodeSlop(nil, nil, added, nil, false)
+	if len(findings) != 1 || findings[0].RuleID != "PLACEHOLDER_PERSONA_IN_PROD" {
+		t.Fatalf("expected universal PLACEHOLDER_PERSONA_IN_PROD in CheckCodeSlop, got %+v", findings)
 	}
 }
 

@@ -56,9 +56,8 @@ type schemataSpan struct {
 	canSchemata bool // true for boolean expressions eligible for (__loupMut("id") && (mut)) || (!__loupMut("id") && (orig))
 }
 
-// GenerateASTDiffMutants produces AST-valid diff mutants for Go via `go/ast` (skipping const declarations,
-// imports, comments, and strings; supporting relational, logical, arithmetic, bool-literal, and return-guard mutations),
-// falling back cleanly to line-aware `GenerateDiffMutants` for non-Go files.
+// GenerateASTDiffMutants produces AST-valid diff mutants for Go via `go/ast` and for JS/TS/Python/Rust/C#
+// via tree-sitter CST (skipping const declarations, imports, comments, and strings; zero regex mutation).
 func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) []Mutant {
 	relPath = filepath.ToSlash(relPath)
 	if limit <= 0 {
@@ -68,10 +67,7 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 		return nil
 	}
 	if strings.ToLower(filepath.Ext(relPath)) != ".go" {
-		if cstMuts := generateCSTDiffMutants(relPath, baseSrc, headSrc, limit); len(cstMuts) > 0 {
-			return cstMuts
-		}
-		return GenerateDiffMutants(relPath, baseSrc, headSrc, limit)
+		return generateCSTDiffMutants(relPath, baseSrc, headSrc, limit)
 	}
 	if !goFileMatchesCurrentHost(relPath, headSrc) {
 		return nil
@@ -86,7 +82,7 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, relPath, src, 0)
 	if err != nil || file == nil {
-		return GenerateDiffMutants(relPath, baseSrc, headSrc, limit)
+		return nil
 	}
 
 	// Collect byte ranges of ALL `const (...)` declarations (both package-level AND function-local DeclStmt!)
@@ -166,8 +162,14 @@ func GenerateASTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 			}
 			switch x := n.(type) {
 			case *ast.CallExpr:
-				// Skip equivalent logging/printing calls (`log.*`, `fmt.Print*`, `fmt.Fprintf`)!
+				// Arid-node pruning: skip logging, error-formatting, and telemetry calls!
 				if isGoLoggingCall(x) {
+					return false
+				}
+			case *ast.IfStmt:
+				// Arid-node pruning: skip debug/verbose/trace-only guard branches ONLY when there is no
+				// production `else` branch and no side-effecting `init` statement!
+				if x.Else == nil && x.Init == nil && isGoDebugIfCond(x.Cond) {
 					return false
 				}
 			case *ast.BinaryExpr:

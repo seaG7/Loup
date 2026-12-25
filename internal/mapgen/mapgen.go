@@ -40,16 +40,7 @@ type Input struct {
 	ReworkByDomain map[string]float64  // domain -> 14d rework ratio [0..1]
 	BusFactorByDom map[string]int      // domain -> bus factor (>=1)
 	HiddenCoChange []CoChangeArc
-	Health         *StudioHealth // Optional unified Studio KPIs + tuning proposals (populated by Layer 8)
-}
-
-// StudioProposal is a plain serializable tuning proposal card for Lens 3 of map.html.
-type StudioProposal struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	Title    string `json:"title"`
-	Evidence string `json:"evidence,omitempty"`
-	ApplyCmd string `json:"apply_cmd,omitempty"`
+	Health         *StudioHealth // Optional unified Studio KPIs (populated by Layer 8)
 }
 
 // StudioWeekPoint is one weekly ROI bucket for the 8-week sparkline in map.html#metrics.
@@ -97,7 +88,6 @@ type StudioHealth struct {
 	FailureTaxonomy     []StudioCountItem  `json:"failure_taxonomy,omitempty"`
 	SuppressionPressure []StudioCountItem  `json:"suppression_pressure,omitempty"`
 	RuleHealth          []StudioRuleHealth `json:"rule_health,omitempty"`
-	Proposals           []StudioProposal   `json:"proposals,omitempty"`
 }
 
 // CoChangeArc is a non-import temporal coupling pair shown on the Health & Hotspots lens.

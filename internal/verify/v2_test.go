@@ -258,7 +258,7 @@ func TestV2DeletedExportedTypesAndGoTestCallers(t *testing.T) {
 
 func TestV2MutateRoundRobinAndSafeRelational(t *testing.T) {
 	src := []byte("package a\nfunc Check(x int, ch chan int) bool {\n\tch <- x\n\treturn x < 10\n}\n")
-	muts := GenerateDiffMutants("a.go", nil, src, 8)
+	muts := GenerateASTDiffMutants("a.go", nil, src, 8)
 	if len(muts) != 1 || muts[0].Line != 4 || muts[0].Description != "< -> <=" {
 		t.Fatalf("expected single safe `< -> <=` mutant on line 4 (skipping `ch <- x`), got: %+v", muts)
 	}

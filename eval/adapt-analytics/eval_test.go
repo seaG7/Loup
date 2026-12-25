@@ -14,7 +14,6 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/mapgen"
 	"github.com/seaG7/Loup/internal/model"
-	"github.com/seaG7/Loup/internal/tune"
 )
 
 // TestEvalAdaptAnalyticsStrictGates enforces all v7 acceptance gates for Modules 5 & 6:
@@ -168,40 +167,11 @@ func TestEvalAdaptAnalyticsStrictGates(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(agentsMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	activeRules := []model.RuleSpec{
-		{ID: "dag-layer-zero", Kind: model.RuleBoundaryDeny, Scope: []string{"internal/model/**"}, DenyTargets: []string{"internal/verify/**"}, Severity: model.SevBlocker},
-		{ID: "unused-legacy-rule", Kind: model.RulePathGuard, Scope: []string{"old/**"}, Severity: model.SevAdvisory},
-	}
-
 	fullRep := &analytics.FullReport{
 		RepoName: "eval-repo",
 		Survival: &analytics.SurvivalReport{CommitsScanned: 60, OverallReworkRate: 0.18},
 		Entropy:  &analytics.EntropyReport{HiddenCoChanges: pairs, CommitsAnalyzed: analyzed},
 		Runs:     runMetrics,
-	}
-	props := tune.GenerateProposals(dir, fullRep, activeRules, now)
-
-	kinds := make(map[string]bool)
-	for _, p := range props {
-		kinds[p.Kind] = true
-		if p.Kind == "add_co_change" && (p.RulePatch == nil || len(p.RulePatch.Tests) < 2) {
-			t.Errorf("expected auto-generated co_change_guard RulePatch to include >= 2 embedded test fixtures")
-		}
-	}
-	for _, want := range []string{"fix_flaky_harness", "prune_dead_rule", "add_co_change", "prune_redundant_prose"} {
-		if !kinds[want] {
-			t.Errorf("missing expected proposal kind %q in %+v", want, props)
-		}
-	}
-
-	if err := tune.Dismiss(dir, "fix-flaky-harness", "runner upgrade scheduled", 30); err != nil {
-		t.Fatal(err)
-	}
-	propsAfter := tune.GenerateProposals(dir, fullRep, activeRules, now)
-	for _, p := range propsAfter {
-		if p.ID == "fix-flaky-harness" {
-			t.Fatalf("dismissed proposal reappeared!")
-		}
 	}
 
 	// --- Gate 5: 4x4 LSH MinHash Clone Detection ---
@@ -224,25 +194,11 @@ func TestEvalAdaptAnalyticsStrictGates(t *testing.T) {
 	}
 
 	// --- Gate 6: Unified Standalone Studio HTML (`map.html#metrics`, < 64 KB, 0 external CDNs, XSS-safe, file:// copy fallback) ---
-	fullRep.Proposals = propsAfter
 	sh := &mapgen.StudioHealth{
 		FirstGreenRate:    fullRep.Runs.FirstGreenRate,
 		TotalSessions:     fullRep.Runs.TotalSessions,
 		OverallReworkRate: fullRep.Survival.OverallReworkRate,
 		ASTCloneRatio:     entRep.ASTCloneRatio,
-	}
-	for _, p := range propsAfter {
-		applyCmd := ""
-		if p.Applicable {
-			applyCmd = "loup tune --apply " + p.ID
-		}
-		sh.Proposals = append(sh.Proposals, mapgen.StudioProposal{
-			ID:       p.ID,
-			Kind:     p.Kind,
-			Title:    p.Title,
-			Evidence: p.Evidence.MetricsSummary,
-			ApplyCmd: applyCmd,
-		})
 	}
 	htmlPath := filepath.Join(dir, ".git", "loup", "map.html")
 	ir := mapgen.BuildIR(mapgen.Input{RepoName: "eval-repo", Health: sh})
@@ -265,6 +221,6 @@ func TestEvalAdaptAnalyticsStrictGates(t *testing.T) {
 	if !strings.Contains(string(rawHTML), `execCommand("copy")`) || !strings.Contains(string(rawHTML), `addEventListener("click"`) || !strings.Contains(string(rawHTML), "Content-Security-Policy") || !strings.Contains(string(rawHTML), "#metrics") {
 		t.Errorf("map.html missing file://-safe copy fallback, CSP, #metrics tab, or addEventListener!")
 	}
-	t.Logf("eval/adapt-analytics PASS: hidden_pairs=%d, real_git_rework=%d, lsh_clones=%d/%d, proposals=%d, dashboard=%d bytes",
-		len(pairs), survRep.Modules[0].RewrittenIn14d, entRep.ClonedFunctions, entRep.TotalFunctions, len(props), len(rawHTML))
+	t.Logf("eval/adapt-analytics PASS: hidden_pairs=%d, real_git_rework=%d, lsh_clones=%d/%d, dashboard=%d bytes",
+		len(pairs), survRep.Modules[0].RewrittenIn14d, entRep.ClonedFunctions, entRep.TotalFunctions, len(rawHTML))
 }

@@ -32,7 +32,7 @@ type EvalContext struct {
 	ChangedFiles     []string
 	ChangedExports   map[string]bool               // file path -> true if exported signatures changed
 	SchemaChanged    map[string]bool               // file path -> true if SQL/OpenAPI/Proto/GraphQL changed
-	RawByPath        map[string][]byte             // head source bytes for native ast_pattern / ui_slop / text_slop rules
+	RawByPath        map[string][]byte             // head source bytes for native ast_pattern / ui_slop rules
 	CSTByPath        map[string]*astcore.ParsedCST // optional pre-parsed pooled CSTs (single-parse verify pipeline!)
 	AddedLinesByPath map[string]map[int]bool       // optional diff-added lines (nil in `loup rule test` -> whole-file!)
 	Design           *model.DesignProfile          // optional discovered design system profile (Spec 12 Layer 4)
@@ -62,7 +62,7 @@ var knownRuleFields = []string{
 	"max_hops", "target", "trigger", "severity", "message", "fix_hint", "origin",
 	"mode", "signals", "min_score", "min_families", "advisory_only", "exempt_paths", "tests",
 	"family", "weight", "cap", "match_class_any", "match_element_classes_all", "match_element_any",
-	"match_phrases", "match_regex", "min_words", "max_density",
+	"match_phrases", "match_regex",
 	"name", "changed_files", "changed_exports", "from_file", "imports", "code", "should_match",
 }
 
@@ -203,6 +203,11 @@ func Validate(r model.RuleSpec) error {
 		if len(r.Target) == 0 {
 			return errors.New("co_change_guard requires target")
 		}
+		switch strings.TrimSpace(r.Trigger) {
+		case "", "exported_signature", "schema", "any":
+		default:
+			return fmt.Errorf("co_change_guard unsupported trigger %q (expected exported_signature | schema | any)", r.Trigger)
+		}
 	case model.RulePathGuard:
 		if len(r.Scope) == 0 {
 			return errors.New("scope globs are required")
@@ -235,21 +240,8 @@ func Validate(r model.RuleSpec) error {
 				}
 			}
 		}
-	case model.RuleTextSlop:
-		switch strings.ToLower(strings.TrimSpace(r.SlopMode)) {
-		case "", "cluster", "prose_times_sign", "heading_emoji_spam":
-		default:
-			return fmt.Errorf("unsupported text_slop mode %q", r.SlopMode)
-		}
-		for _, sig := range r.Signals {
-			if sig.MatchRegex != "" {
-				if _, err := regexp.Compile(sig.MatchRegex); err != nil {
-					return fmt.Errorf("text_slop signal %q invalid regex: %w", sig.Family, err)
-				}
-			}
-		}
 	default:
-		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, boundary_allow, layers, independence, public_interface, co_change_guard, path_guard, ast_pattern, ui_slop, text_slop)", r.Kind)
+		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, boundary_allow, layers, independence, public_interface, co_change_guard, path_guard, ast_pattern, ui_slop)", r.Kind)
 	}
 	if r.Severity != model.SevBlocker && r.Severity != model.SevAdvisory {
 		return fmt.Errorf("invalid severity %q", r.Severity)
@@ -354,9 +346,6 @@ func Evaluate(specs []model.RuleSpec, ctx EvalContext) []model.Finding {
 
 		case model.RuleUISlop:
 			findings = append(findings, evalUISlop(r, ctx)...)
-
-		case model.RuleTextSlop:
-			findings = append(findings, evalTextSlop(r, ctx)...)
 		}
 	}
 	return findings
@@ -493,13 +482,6 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 	case model.RuleUISlop:
 		rel := cmp.Or(tc.FromFile, "fixture.tsx")
 		fs := evalUISlop(r, EvalContext{
-			ChangedFiles: []string{rel},
-			RawByPath:    map[string][]byte{rel: []byte(tc.Code)},
-		})
-		return len(fs) > 0
-	case model.RuleTextSlop:
-		rel := cmp.Or(tc.FromFile, "fixture.md")
-		fs := evalTextSlop(r, EvalContext{
 			ChangedFiles: []string{rel},
 			RawByPath:    map[string][]byte{rel: []byte(tc.Code)},
 		})

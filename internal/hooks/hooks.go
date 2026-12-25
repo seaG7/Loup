@@ -137,10 +137,6 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				var jitParts []string
 				totalLen := 0
 				for _, rel := range rels {
-					if wtWarn := checkSiblingWorktreeCollision(ctx, repo, rel); wtWarn != "" {
-						jitParts = append(jitParts, wtWarn)
-						totalLen += len(wtWarn)
-					}
 					if len(jitParts) >= 3 || totalLen >= maxPreToolJITChars {
 						break
 					}

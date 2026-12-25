@@ -86,6 +86,19 @@ func generateCSTDiffMutants(relPath string, baseSrc, headSrc []byte, limit int) 
 			"type_annotation", "type_alias_declaration", "interface_declaration":
 			return gts.WalkSkipChildren
 		}
+		// 0. Arid-node pruning BEFORE line-added check so multi-line arid calls
+		// (`logger.info(\n  x > 0\n)`) and debug-only if-blocks (no else!) are skipped cleanly.
+		switch k {
+		case "call_expression", "call", "invocation_expression", "method_invocation", "macro_invocation":
+			if isCSTAridCall(n.Text(src)) {
+				return gts.WalkSkipChildren
+			}
+		case "if_statement", "if_expression":
+			if isCSTDebugOnlyIf(n, lang, src) {
+				return gts.WalkSkipChildren
+			}
+		}
+
 		ln := int(n.StartPoint().Row) + 1
 		if _, isAdded := added[ln]; !isAdded {
 			return gts.WalkContinue
@@ -235,15 +248,101 @@ func isGoLoggingCall(c *ast.CallExpr) bool {
 	if !ok {
 		return false
 	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok {
+	var recvName string
+	switch rx := sel.X.(type) {
+	case *ast.Ident:
+		recvName = strings.ToLower(rx.Name)
+	case *ast.SelectorExpr:
+		recvName = strings.ToLower(rx.Sel.Name)
+	default:
 		return false
 	}
-	switch id.Name {
-	case "log", "slog", "zap", "zerolog":
+	switch recvName {
+	case "log", "slog", "zap", "zerolog", "logger", "metrics", "telemetry", "otel", "trace", "debug":
 		return true
 	case "fmt":
-		return strings.HasPrefix(sel.Sel.Name, "Print") || strings.HasPrefix(sel.Sel.Name, "Fprint")
+		// Keep fmt.Sprint* unpruned because string formatting frequently carries domain logic (cache keys, URLs).
+		return strings.HasPrefix(sel.Sel.Name, "Print") || strings.HasPrefix(sel.Sel.Name, "Fprint") ||
+			sel.Sel.Name == "Errorf"
+	case "errors":
+		return sel.Sel.Name == "New"
+	}
+	return false
+}
+
+func isGoDebugIfCond(cond ast.Expr) bool {
+	if cond == nil {
+		return false
+	}
+	isDebugIdent := func(name string) bool {
+		switch strings.ToLower(name) {
+		case "debug", "verbose", "trace", "isdebug", "debugmode", "debuglog":
+			return true
+		}
+		return false
+	}
+	switch c := cond.(type) {
+	case *ast.Ident:
+		return isDebugIdent(c.Name)
+	case *ast.SelectorExpr:
+		return isDebugIdent(c.Sel.Name)
+	}
+	return false
+}
+
+func isCSTDebugOnlyIf(n *gts.Node, lang *gts.Language, src []byte) bool {
+	if n == nil {
+		return false
+	}
+	if n.ChildByFieldName("alternative", lang) != nil {
+		return false
+	}
+	// Check for Python/JS/C#/Rust else/elif child without relying solely on field name.
+	for i := 0; i < int(n.ChildCount()); i++ {
+		ch := n.Child(i)
+		if ch == nil {
+			continue
+		}
+		ck := ch.Type(lang)
+		if ck == "else_clause" || ck == "elif_clause" {
+			return false
+		}
+	}
+	cond := n.ChildByFieldName("condition", lang)
+	if cond == nil {
+		return false
+	}
+	txt := strings.TrimSpace(strings.Trim(cond.Text(src), "() \t\r\n"))
+	if txt == "" {
+		return false
+	}
+	// Require a plain identifier or dotted member path (NEVER prune `!cfg.debug`, `not self.debug`, or `isAdmin || cfg.debug`!).
+	for _, r := range txt {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.') {
+			return false
+		}
+	}
+	if idx := strings.LastIndex(txt, "."); idx >= 0 {
+		txt = txt[idx+1:]
+	}
+	switch strings.ToLower(txt) {
+	case "debug", "verbose", "trace", "isdebug", "debugmode", "debug_mode", "is_debug":
+		return true
+	}
+	return false
+}
+
+func isCSTAridCall(callText string) bool {
+	low := strings.ToLower(strings.TrimSpace(callText))
+	for _, pref := range []string{
+		"console.", "logger.", "this.logger.", "self.logger.", "this.log.", "self.log.",
+		"logging.", "log.", "slog.", "debug.", "trace.",
+		"log::", "tracing::", "metrics.", "telemetry.", "statsd.", "prometheus.",
+		"print(", "println!", "eprintln!", "dbg!",
+	} {
+		if strings.HasPrefix(low, pref) {
+			return true
+		}
 	}
 	return false
 }

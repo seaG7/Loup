@@ -117,17 +117,21 @@ type HookPhaseStats struct {
 
 // HookTraceSummary aggregates all hook invocations from hook-trace.tsv (including silent no-op hooks!).
 type HookTraceSummary struct {
-	TotalCalls  int              `json:"total_calls"`
-	NoOpCalls   int              `json:"noop_calls,omitzero"`
-	AutoWraps   int              `json:"autowraps,omitzero"`
-	Restores    int              `json:"restores,omitzero"`
-	Timeouts    int              `json:"timeouts,omitzero"`
-	ByPhase     []HookPhaseStats `json:"by_phase,omitzero"`
-	ByAgent     map[string]int   `json:"by_agent,omitzero"`
-	OverallP50  int              `json:"overall_p50_ms"`
-	OverallP95  int              `json:"overall_p95_ms"`
-	PreP95Ms    int              `json:"pre_p95_ms,omitzero"`
-	TotalWallUs int64            `json:"total_wall_us,omitzero"`
+	TotalCalls   int              `json:"total_calls"`
+	NoOpCalls    int              `json:"noop_calls,omitzero"`
+	AutoWraps    int              `json:"autowraps,omitzero"`
+	Restores     int              `json:"restores,omitzero"`
+	Timeouts     int              `json:"timeouts,omitzero"`
+	ByPhase      []HookPhaseStats `json:"by_phase,omitzero"`
+	ByAgent      map[string]int   `json:"by_agent,omitzero"`
+	OverallP50   int              `json:"overall_p50_ms"`
+	OverallP95   int              `json:"overall_p95_ms"`
+	PreCalls     int              `json:"pre_calls,omitzero"`
+	PreP95Ms     int              `json:"pre_p95_ms,omitzero"`
+	StopCalls    int              `json:"stop_calls,omitzero"`
+	StopTimeouts int              `json:"stop_timeouts,omitzero"`
+	StopP95Ms    int              `json:"stop_p95_ms,omitzero"`
+	TotalWallUs  int64            `json:"total_wall_us,omitzero"`
 }
 
 // AppendHookTrace appends a ~35-byte TSV line via atomic O_APPEND (<0.15ms, zero JSON, zero lock, zero rotation on hot path!).
@@ -271,7 +275,13 @@ func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 		pa.st.P50Ms = p50Us / 1000
 		pa.st.P95Ms = p95Us / 1000
 		if pa.st.Phase == "pre" {
+			sum.PreCalls = pa.st.Calls
 			sum.PreP95Ms = pa.st.P95Ms
+		}
+		if pa.st.Phase == "stop" {
+			sum.StopCalls = pa.st.Calls
+			sum.StopTimeouts = pa.st.Timeout
+			sum.StopP95Ms = pa.st.P95Ms
 		}
 		rows = append(rows, pa.st)
 	}

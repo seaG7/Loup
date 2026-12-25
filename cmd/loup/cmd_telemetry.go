@@ -41,7 +41,7 @@ func resolveTelemetryBranch(repo *gitrepo.Repo) string {
 // recordVerifyTelemetry records unified, honest verification telemetry across `loup check`, `loup ci`,
 // early tampering/fixture blocks, and MCP `loup_verify`:
 //   - Counts overridden blockers in BOTH `FindingsByRule` AND `OverridesByRule` so `OverriddenCount <= FiredCount`
-//     and noisy rules are never falsely marked Dead>90d or invisible to `loup tune`!
+//     and noisy rules are never falsely marked Dead>90d!
 //   - Tracks advisory triggers in `AdvisoriesByRule` so active advisory/tuned rules update `FiredCount`/`LastFired`
 //     without inflating `TotalIntegrityBlocks`!
 //   - Preserves pre-fix blockers when `--fix` resolved issues cleanly (so `--fix` never erases `PreCICatches`
@@ -136,6 +136,14 @@ func recordVerifyTelemetry(
 	if wErr := analytics.AppendRunEvent(runsDir, buildEvent(finalRep, now, appliedFixes)); wErr != nil && logErrors {
 		fmt.Fprintf(os.Stderr, "loup %s --record: %v\n", src, wErr)
 	}
+	demotePath := runsDir + "/" + model.DemotedAdvisoriesFileName
+	staleDemote := false
+	if info, sErr := os.Stat(demotePath); sErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+		staleDemote = true
+	}
+	if len(finalRep.Findings) > 0 || staleDemote {
+		_, _ = analytics.RefreshDemotedAdvisories(runsDir, now)
+	}
 }
 
 // recordDigestEventFast writes wrap/test/digest telemetry reusing an already-opened repo/cfg/headSHA/branch
@@ -213,10 +221,10 @@ func recordDigestEventFast(
 // recordContextStatsSavings records honest token savings for `loup ctx` (file/dir, --task, --diff, concept)
 // and MCP `loup_context` strictly from the exact files actually selected and skeletonized by ContextSliceMulti!
 func recordContextStatsSavings(runsDir, branch, headSHA, source, cmdClass string, stats docs.ContextStats, rendered string) {
-	if runsDir == "" || len(rendered) == 0 || stats.SelectedRawLines <= 0 {
+	if runsDir == "" || len(rendered) == 0 || stats.SelectedRawBytes <= 0 {
 		return
 	}
-	rawTok := stats.SelectedRawLines * 10
+	rawTok := stats.SelectedRawBytes / 4
 	outTok := max(1, (len(rendered)+3)/4)
 	saved := max(0, rawTok-outTok)
 	_ = analytics.AppendRunEvent(runsDir, model.CommitRunEvent{

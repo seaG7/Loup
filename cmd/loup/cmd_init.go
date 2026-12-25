@@ -135,7 +135,7 @@ func cmdInit(ctx context.Context, args []string) int {
 		if hMode != "none" {
 			var agents []string
 			if hMode == "all" {
-				agents = []string{"claude", "codex", "cursor", "opencode", "gemini", "antigravity", "windsurf", "grok"}
+				agents = []string{"claude", "codex", "cursor", "antigravity"}
 			} else {
 				// Repo-first selection: if the repo already configures specific agent dirs (e.g. .codex),
 				// avoid polluting it with unrelated globally installed CLIs!
@@ -499,7 +499,7 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 			fmt.Printf("Design System: %d semantic color tokens, %d UI primitives (DESIGN.md=%t) — %s\n",
 				len(dp.Colors), len(dp.Primitives), dp.HasDESIGNMD, capStatus)
 			if len(cfg.Verify.Packs) == 0 {
-				fmt.Println("  Anti-Slop Packs: add `packs = [\"ui-slop\", \"copy-slop\"]` under `[verify]` in loup.toml (or run `loup rule pack list`)")
+				fmt.Println("  Anti-Slop Packs: add `packs = [\"ui-slop\"]` under `[verify]` in loup.toml (or run `loup rule pack list`)")
 			}
 		}
 	}

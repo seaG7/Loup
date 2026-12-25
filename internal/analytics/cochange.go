@@ -320,7 +320,7 @@ func MineHiddenCoChanges(changesets []Changeset, g *graph.Graph, opts CoChangeOp
 		}
 		a, b := pair[0], pair[1]
 		if g != nil {
-			// Skip deleted files no longer present in the live graph so `loup tune` never proposes dead co_change_guard rules!
+			// Skip deleted files no longer present in the live graph so hidden co-change reports only live edges!
 			if _, okA := g.FileNodeID(a); !okA {
 				continue
 			}

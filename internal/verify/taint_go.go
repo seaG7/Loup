@@ -17,7 +17,6 @@ import (
 // strictly on newly added/modified production code (<15ms, 0 external deps):
 //   - `TAINT_SQL_OR_CMD_INJECTION` (SevBlocker): direct HTTP request input flowing via string concat /
 //     fmt.Sprintf / template literal into SQL 1st arg or shell command with ZERO true sanitizer or switch allowlist!
-//   - `TAINT_FLOW_ADVISORY` (SevAdvisory, AdvisoryOnly: true): indirect/CLI/SSRF/path-traversal flows.
 func CheckIntrafileTaint(relPath string, baseBytes, headBytes []byte) []model.Finding {
 	return checkIntrafileTaintWithCST(relPath, baseBytes, headBytes, nil)
 }
@@ -49,7 +48,7 @@ func checkIntrafileTaintWithAdded(relPath, headNorm string, added map[int]string
 }
 
 type taintInfo struct {
-	source   string // "http" | "cli"
+	source   string // "http"
 	direct   bool   // true = direct HTTP input without true sanitizer / switch allowlist
 	builtStr bool   // true = passed through string concat / fmt.Sprintf / template literal
 }
@@ -348,9 +347,6 @@ func evalGoExprTaint(expr ast.Expr, tainted map[string]taintInfo, allowlisted ma
 				return ti, true
 			}
 		}
-		if callee == "os.Getenv" || callee == "flag.Arg" {
-			return taintInfo{source: "cli", direct: false}, true
-		}
 		if callee == "fmt.Sprintf" || callee == "strings.Join" || callee == "strings.ReplaceAll" {
 			for _, arg := range e.Args {
 				if ti, ok := evalGoExprTaint(arg, tainted, allowlisted); ok {
@@ -358,10 +354,6 @@ func evalGoExprTaint(expr ast.Expr, tainted map[string]taintInfo, allowlisted ma
 					return ti, true
 				}
 			}
-		}
-	case *ast.IndexExpr:
-		if sel, ok := e.X.(*ast.SelectorExpr); ok && goTaintCallee(sel) == "os.Args" {
-			return taintInfo{source: "cli", direct: false}, true
 		}
 	}
 	return taintInfo{}, false
@@ -398,10 +390,6 @@ func checkGoCallSink(fset *token.FileSet, expr ast.Expr, tainted map[string]tain
 				emit(ln, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,
 					fmt.Sprintf("Direct HTTP input flows into dynamic SQL query via `%s` without parameterization", callee),
 					"Use parameterized placeholders ($1 / ?) instead of string concatenation or fmt.Sprintf.")
-			} else {
-				emit(ln, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-					fmt.Sprintf("Dynamic SQL query in `%s` uses tainted input (%s)", callee, ti.source),
-					"Prefer parameterized SQL placeholders.")
 			}
 			return
 		}
@@ -419,10 +407,6 @@ func checkGoCallSink(fset *token.FileSet, expr ast.Expr, tainted map[string]tain
 					emit(ln, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,
 						fmt.Sprintf("Direct HTTP input controls executable name in `%s(...)`", callee),
 						"Use a fixed allowlisted executable path instead of user-controlled command names.")
-				} else {
-					emit(ln, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-						fmt.Sprintf("Tainted input controls executable name in `%s(...)`", callee),
-						"Validate executable name against an allowlist.")
 				}
 				return
 			}
@@ -438,32 +422,9 @@ func checkGoCallSink(fset *token.FileSet, expr ast.Expr, tainted map[string]tain
 						emit(ln, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,
 							fmt.Sprintf("Direct HTTP input flows into shell execution `%s(%q, %q, ...)`", callee, binLit, flagLit),
 							"Pass arguments directly to exec.Command without invoking a shell (`sh -c`).")
-					} else {
-						emit(ln, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-							fmt.Sprintf("Tainted input flows into shell execution `%s(%q, %q, ...)`", callee, binLit, flagLit),
-							"Avoid shell interpolation; pass fixed binary and arg slice directly.")
 					}
 					return
 				}
-			}
-		}
-	}
-
-	if callee == "http.Get" || callee == "http.Post" {
-		if len(call.Args) > 0 {
-			if ti, ok := evalGoExprTaint(call.Args[0], tainted, allowlisted); ok {
-				emit(ln, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-					fmt.Sprintf("Tainted %s input flows into outbound HTTP request `%s` (potential SSRF)", ti.source, callee),
-					"Validate destination host against an allowlist and block private/link-local IPs.")
-			}
-		}
-	}
-	if callee == "os.ReadFile" || callee == "os.Open" || callee == "os.WriteFile" {
-		if len(call.Args) > 0 {
-			if ti, ok := evalGoExprTaint(call.Args[0], tainted, allowlisted); ok && ti.source == "http" {
-				emit(ln, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-					fmt.Sprintf("HTTP input flows into filesystem call `%s` (potential path traversal)", callee),
-					"Confine filesystem access with `os.OpenRoot` or validate with `filepath.IsLocal`.")
 			}
 		}
 	}

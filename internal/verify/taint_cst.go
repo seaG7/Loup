@@ -13,7 +13,6 @@ import (
 
 var (
 	cstDirectHTTPSourceRe = model.NewLazyRegexp(`\b(?:req\.(?:query|body|params|headers)|request\.(?:args|form|values|json|get_json|GET|POST|data|getParameter|getHeader|Query|Form)|ctx\.query|c\.query|searchParams\.get|HttpContext\.Request)\b`)
-	cstCLISourceRe        = model.NewLazyRegexp(`\b(?:process\.argv|sys\.argv|os\.environ|os\.getenv|env::var|env::args|System\.getenv|Environment\.GetEnvironmentVariable)\b`)
 	// Only TRUE type-conversion/escaping/sanitizing primitives clear taint (NO `"validate"` substring bypass!)
 	cstTrueSanitizerRe = model.NewLazyRegexp(`\b(?:parseInt|Number|Boolean|encodeURIComponent|escapeHtml|shlex\.quote|html\.escape|filepath\.Base|path\.basename|os\.path\.basename|Path\.GetFileName|UUID\.fromString|int|float)\s*\(`)
 )
@@ -221,17 +220,13 @@ func evalCSTExprTaint(expr *gts.Node, lang *gts.Language, src []byte, tainted ma
 		if nk == "string_literal" || nk == "raw_string_literal" || nk == "string_fragment" || nk == "string_content" || nk == "comment" {
 			return gts.WalkSkipChildren
 		}
-		// Check direct HTTP / CLI source expressions on leaf/member/call/subscript nodes only (not whole outer concat!)
+		// Check direct HTTP source expressions on leaf/member/call/subscript nodes only (not whole outer concat!)
 		if nk == "member_expression" || nk == "attribute" || nk == "subscript_expression" || nk == "subscript" || nk == "call_expression" || nk == "call" || nk == "field_expression" {
 			nt := n.Text(src)
 			if cstDirectHTTPSourceRe.MatchString(nt) && !strings.ContainsAny(nt, "+") {
 				found = taintInfo{source: "http", direct: true, builtStr: dyn}
 				ok = true
 				return gts.WalkStop
-			}
-			if !ok && cstCLISourceRe.MatchString(nt) && !strings.ContainsAny(nt, "+") {
-				found = taintInfo{source: "cli", direct: false, builtStr: dyn}
-				ok = true
 			}
 		}
 		if nk == "identifier" {
@@ -383,10 +378,6 @@ func checkCSTCallSink(
 				emit(startLn, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,
 					fmt.Sprintf("Direct HTTP input flows into shell execution `%s(...)`", callee),
 					"Avoid shell execution; use execFile/spawn/subprocess with shell=False and an explicit argument array.")
-			} else {
-				emit(startLn, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-					fmt.Sprintf("Tainted %s input flows into shell command `%s(...)`", ti.source, callee),
-					"Prefer argument-array process invocation without shell interpolation.")
 			}
 		}
 		return
@@ -417,30 +408,8 @@ func checkCSTCallSink(
 				emit(startLn, "TAINT_SQL_OR_CMD_INJECTION", model.SevBlocker, false,
 					fmt.Sprintf("Direct HTTP input flows into dynamic SQL query via `%s` without parameterization", callee),
 					"Use parameterized placeholders ($1 / ?) instead of string interpolation or concatenation.")
-			} else {
-				emit(startLn, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-					fmt.Sprintf("Dynamic SQL query in `%s` uses tainted %s input", callee, ti.source),
-					"Prefer parameterized SQL queries.")
 			}
 			return
-		}
-	}
-
-	// 3. Advisory-only Path Traversal & SSRF Sinks
-	switch leaf {
-	case "readFile", "readFileSync", "writeFile", "writeFileSync", "open", "sendFile", "ReadAllText":
-		if ti, ok := evalCSTExprTaint(firstArg, lang, src, tainted); ok && ti.source == "http" {
-			emit(startLn, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-				fmt.Sprintf("HTTP input flows into filesystem call `%s` (potential path traversal)", callee),
-				"Resolve against a fixed root directory and reject `..` traversal or use basename.")
-		}
-	case "fetch", "get", "post", "request", "urlopen":
-		if callee == "fetch" || strings.HasPrefix(callee, "axios.") || strings.HasPrefix(callee, "requests.") || strings.Contains(callee, "urlopen") {
-			if ti, ok := evalCSTExprTaint(firstArg, lang, src, tainted); ok {
-				emit(startLn, "TAINT_FLOW_ADVISORY", model.SevAdvisory, true,
-					fmt.Sprintf("Tainted %s input flows into outbound HTTP request `%s` (potential SSRF)", ti.source, callee),
-					"Validate destination host against an explicit allowlist and block private IPs.")
-			}
 		}
 	}
 }

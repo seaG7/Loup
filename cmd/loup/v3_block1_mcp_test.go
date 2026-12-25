@@ -82,7 +82,7 @@ func TestV3Block1MicroMCPv2ToolsAndSecurity(t *testing.T) {
 	if strings.Contains(roByID[10], `"auto_fix"`) {
 		t.Fatalf("read-only MCP tools/list must omit auto_fix property: %s", roByID[10])
 	}
-	if !strings.Contains(roByID[11], `"isError":true`) || !strings.Contains(roByID[11], "--allow-autofix") {
+	if !strings.Contains(roByID[11], `"isError":true`) || !strings.Contains(roByID[11], "read-only") {
 		t.Fatalf("read-only MCP must refuse loup_verify(auto_fix:true), got: %s", roByID[11])
 	}
 	if !strings.Contains(roByID[12], `\"verdict\"`) {

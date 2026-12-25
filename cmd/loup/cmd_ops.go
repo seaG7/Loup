@@ -21,7 +21,6 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/setup"
-	"github.com/seaG7/Loup/internal/tune"
 )
 
 func cmdStats(ctx context.Context, args []string) int {
@@ -172,100 +171,6 @@ func cmdStats(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-func cmdTune(ctx context.Context, args []string) int {
-	if len(args) > 0 && args[0] == "rule" {
-		return cmdTuneRule(ctx, args[1:])
-	}
-
-	fs := flag.NewFlagSet("tune", flag.ContinueOnError)
-	_ = fs.Bool("proposals", false, "List active deterministic tuning proposals (default)")
-	applyID := fs.String("apply", "", "Apply proposal ID into .loup/rules/tuned.toml")
-	dryRun := fs.Bool("dry-run", false, "Preview --apply diff/TOML without writing")
-	forceApply := fs.Bool("force", false, "Override auto-backtest safety gate (>20% historical hit rate) when using --apply")
-	dismissID := fs.String("dismiss", "", "Dismiss proposal ID into .loup/tuning-state.toml")
-	reason := fs.String("reason", "declined by maintainer", "Reason when using --dismiss")
-	format := fs.String("format", "text", "Output format: text | json")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
-	}
-	if err := validateFormat(*format, "text", "json"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup tune: %v\n", err)
-		return model.ExitRuntimeError
-	}
-
-	repo, _, err := openRepoAndConfig(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup tune: %v\n", err)
-		return model.ExitRuntimeError
-	}
-	if _, stateErr := tune.LoadState(repo.TopLevel); stateErr != nil {
-		fmt.Fprintf(os.Stderr, "loup tune: %v\n", stateErr)
-		return model.ExitRuntimeError
-	}
-
-	if *dismissID != "" {
-		if err := tune.Dismiss(repo.TopLevel, *dismissID, *reason, 90); err != nil {
-			fmt.Fprintf(os.Stderr, "loup tune --dismiss: %v\n", err)
-			return model.ExitRuntimeError
-		}
-		fmt.Printf("loup tune: dismissed %q for 90 days in %s\n", *dismissID, tune.TuningStateFile)
-		return model.ExitOK
-	}
-
-	fullRep, _, g, _ := buildFullAnalyticsReport(ctx, repo, 104)
-	if *applyID != "" {
-		for _, p := range fullRep.Proposals {
-			if p.ID == *applyID {
-				if *dryRun {
-					preview, pErr := tune.PreviewApplyProposal(p)
-					if pErr != nil {
-						fmt.Fprintf(os.Stderr, "loup tune --apply --dry-run: %v\n", pErr)
-						return model.ExitRuntimeError
-					}
-					fmt.Print(preview)
-					return model.ExitOK
-				}
-				// Auto-backtest gate (C3): replay proposed rule over last 30 commits; refuse if >20% hit rate unless --force!
-				if p.RulePatch != nil && !*forceApply {
-					if bt, bErr := tune.BacktestRules(ctx, repo, g, []model.RuleSpec{*p.RulePatch}, 30); bErr == nil && len(bt) > 0 && bt[0].CommitsChecked >= 5 {
-						hitRate := float64(bt[0].Hits) / float64(bt[0].CommitsChecked)
-						if hitRate > 0.20 {
-							fmt.Fprintf(os.Stderr, "loup tune --apply: refused %q — backtest hit %.0f%% (%d/%d commits > 20%% noise threshold). Re-run with --force to override.\n",
-								p.ID, hitRate*100, bt[0].Hits, bt[0].CommitsChecked)
-							return model.ExitBlocker
-						}
-					}
-				}
-				target, err := tune.ApplyProposal(repo.TopLevel, p)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "loup tune --apply: %v\n", err)
-					return model.ExitRuntimeError
-				}
-				fmt.Printf("loup tune: applied %q to %s\n", p.ID, target)
-				return model.ExitOK
-			}
-		}
-		fmt.Fprintf(os.Stderr, "loup tune --apply: proposal %q not found\n", *applyID)
-		return model.ExitRuntimeError
-	}
-
-	if *format == "json" {
-		if err := writeJSON(fullRep.Proposals); err != nil {
-			return model.ExitRuntimeError
-		}
-		return model.ExitOK
-	}
-	if len(fullRep.Proposals) == 0 {
-		fmt.Println("loup tune: 0 active proposals (rules and codebase look clean)")
-		return model.ExitOK
-	}
-	fmt.Printf("=== LOUP ZERO-RULE TUNING PROPOSALS (%d) ===\n", len(fullRep.Proposals))
-	for _, p := range fullRep.Proposals {
-		fmt.Printf("  [%s] %s — %s\n    evidence: %s\n    action:   %s\n", p.Kind, p.ID, p.Title, p.Evidence.MetricsSummary, p.HumanAction)
-	}
-	return model.ExitOK
-}
-
 func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
 	return buildFullAnalyticsReportWithWindow(ctx, repo, days, 0)
 }
@@ -317,7 +222,6 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 		Gain:       &gain,
 		HookTrace:  &trace,
 	}
-	rep.Proposals = tune.GenerateProposalsWithGraph(repo.TopLevel, rep, activeRules, g, workingFiles, now)
 	return rep, files, g, workingFiles
 }
 

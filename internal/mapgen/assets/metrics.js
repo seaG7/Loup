@@ -1,15 +1,4 @@
-// Metrics & Tuning Dashboard (pure DOM APIs, map-linked tuning proposals).
-function findLinkedDomain(text){
-  if (!text) return null;
-  const low = String(text).toLowerCase();
-  const cands = allNodes.map(n => n.id).filter(id => id && id !== "." && id.length >= 2).sort((a, b) => b.length - a.length);
-  for (let i = 0; i < cands.length; i++) {
-    const esc = cands[i].toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp("(?:^|[\\s/(`'\":,])" + esc + "(?:$|[\\s/)`'\",.:;])");
-    if (re.test(low)) return cands[i];
-  }
-  return null;
-}
+// Metrics Dashboard (pure DOM APIs).
 
 function renderMetricsPanel(){
   const panel = document.getElementById("metricsPanel");
@@ -105,8 +94,6 @@ function renderMetricsPanel(){
   row1.appendChild(taxCard);
   panel.appendChild(row1);
 
-  const row2 = el("div", "m-two");
-
   const rhCard = el("div", "m-card");
   rhCard.appendChild(el("h3", null, "Rule Health"));
   const rh = h.rule_health || [];
@@ -124,7 +111,7 @@ function renderMetricsPanel(){
       rtr.appendChild(el("td", null, String(r.fixed || 0)));
       rtr.appendChild(el("td", null, String(r.overridden || 0)));
       const stTd = el("td");
-      const cls = r.status && r.status.indexOf("Noisy") >= 0 ? "badge danger" : (r.status && r.status.indexOf("Dead") >= 0 ? "badge warn" : "badge");
+      const cls = r.status && (r.status.indexOf("Noisy") >= 0 || r.status.indexOf("AUTO_DEMOTE") >= 0) ? "badge danger" : (r.status && r.status.indexOf("Dead") >= 0 ? "badge warn" : "badge");
       stTd.appendChild(el("span", cls, r.status || "Healthy"));
       rtr.appendChild(stTd);
       tbody.appendChild(rtr);
@@ -134,43 +121,5 @@ function renderMetricsPanel(){
   } else {
     rhCard.appendChild(el("div", "muted", "No rule telemetry recorded yet."));
   }
-  row2.appendChild(rhCard);
-
-  const propCard = el("div", "m-card");
-  propCard.appendChild(el("h3", null, "Self-Tuning Proposals (" + (h.proposals ? h.proposals.length : 0) + ")"));
-  const props = h.proposals || [];
-  if (props.length) {
-    props.forEach(p => {
-      const it = el("div", "item");
-      it.appendChild(el("strong", null, p.title || p.id));
-      if (p.evidence) it.appendChild(el("div", "muted", p.evidence));
-      const row = el("div", "btn-row");
-      const domLink = findLinkedDomain((p.title || "") + " " + (p.evidence || ""));
-      if (domLink) {
-        const viewBtn = el("button", null, "Focus " + domLink);
-        viewBtn.addEventListener("click", () => {
-          clearSelection();
-          state.lens = "health";
-          state.healthView = "graph";
-          state.drillDomain = null;
-          state.selectedID = domLink;
-          overviewCache = null;
-          render();
-          fitView();
-        });
-        row.appendChild(viewBtn);
-      }
-      if (p.apply_cmd) {
-        const btn = el("button", null, "Copy: " + p.apply_cmd);
-        btn.addEventListener("click", () => { copyText(p.apply_cmd); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy: " + p.apply_cmd; }, 1200); });
-        row.appendChild(btn);
-      }
-      if (row.childNodes.length) it.appendChild(row);
-      propCard.appendChild(it);
-    });
-  } else {
-    propCard.appendChild(el("div", "muted", "No active tuning proposals — harness is clean."));
-  }
-  row2.appendChild(propCard);
-  panel.appendChild(row2);
+  panel.appendChild(rhCard);
 }

@@ -21,28 +21,23 @@ func TestSpec13C_MultiAgentMCPConfigsInstallAndSurgicalUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallMCPConfigs: %v", err)
 	}
-	if len(written) != 3 {
-		t.Fatalf("expected 3 MCP config files written (no .mcp.json without .claude/), got %v", written)
+	if len(written) != 2 {
+		t.Fatalf("expected 2 Tier-1 MCP config files written (.cursor + .codex; no .mcp.json/opencode), got %v", written)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".mcp.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected .mcp.json NOT to be created in non-Claude repo")
 	}
 
-	// Once .claude/ exists, all 4 MCP configs are written!
+	// Once .claude/ exists, all 3 Tier-1 MCP configs are written!
 	_ = os.MkdirAll(filepath.Join(dir, ".claude"), 0o755)
-	written4, err := InstallMCPConfigs(dir, false)
+	written3, err := InstallMCPConfigs(dir, false)
 	if err != nil {
 		t.Fatalf("InstallMCPConfigs with .claude: %v", err)
 	}
-	if len(written4) != 4 {
-		t.Fatalf("expected 4 MCP config files written with .claude/, got %v", written4)
+	if len(written3) != 3 {
+		t.Fatalf("expected 3 Tier-1 MCP config files written with .claude/, got %v", written3)
 	}
 
-	// Verify OpenCode uses `mcp.loup` and Codex preserves comments + `[mcp_servers.other] # sibling server`!
-	ocRaw, _ := os.ReadFile(filepath.Join(dir, "opencode.json"))
-	if !strings.Contains(string(ocRaw), `"mcp"`) || !strings.Contains(string(ocRaw), `"local"`) {
-		t.Fatalf("unexpected opencode.json:\n%s", string(ocRaw))
-	}
 	codexAfter, _ := os.ReadFile(filepath.Join(dir, ".codex", "config.toml"))
 	if !strings.Contains(string(codexAfter), "# My custom codex settings") ||
 		!strings.Contains(string(codexAfter), "[mcp_servers.other] # sibling server") ||
@@ -55,8 +50,8 @@ func TestSpec13C_MultiAgentMCPConfigsInstallAndSurgicalUninstall(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, ".codex", "config.toml"),
 		append(codexAfter, []byte("\n[model] # keep me\nprovider = \"openai\"\n")...), 0o644)
 	removed := UninstallSkillAndMCP(dir)
-	if len(removed) < 4 {
-		t.Fatalf("expected all 4 MCP server entries removed, got %v", removed)
+	if len(removed) < 3 {
+		t.Fatalf("expected all 3 MCP server entries removed, got %v", removed)
 	}
 	codexCleaned, _ := os.ReadFile(filepath.Join(dir, ".codex", "config.toml"))
 	if strings.Contains(string(codexCleaned), "[mcp_servers.loup]") {

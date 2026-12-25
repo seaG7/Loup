@@ -25,6 +25,8 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 
 	deletedExportedProdSyms := make(map[string]bool)
 	addedExportedProdSyms := make(map[string]bool)
+	deletedLocalProdSymsByDir := make(map[string]map[string]bool)
+	addedLocalProdSymsByDir := make(map[string]map[string]bool)
 	baseProdLiterals := make(map[string]bool)
 	baseTestLiterals := make(map[string]bool)
 	helperFuncsWithAsserts := make(map[string]bool)
@@ -98,12 +100,20 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		isTest := astcore.IsTestFile(p.Path)
 		hasTests := isTest || (p.Base != nil && len(p.Base.Tests) > 0) || (p.Head != nil && len(p.Head.Tests) > 0)
 		if !isTest {
+			dir := path.Dir(p.Path)
 			headSyms := make(map[string]bool)
+			headLocalSyms := make(map[string]bool)
 			if p.Head != nil {
 				for _, s := range p.Head.Symbols {
 					if s.Exported {
 						headSyms[s.Name] = true
 						addedExportedProdSyms[s.Name] = true
+					} else {
+						headLocalSyms[s.Name] = true
+						if addedLocalProdSymsByDir[dir] == nil {
+							addedLocalProdSymsByDir[dir] = make(map[string]bool)
+						}
+						addedLocalProdSymsByDir[dir][s.Name] = true
 					}
 				}
 			}
@@ -111,6 +121,11 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 				for _, s := range p.Base.Symbols {
 					if s.Exported && !headSyms[s.Name] {
 						deletedExportedProdSyms[s.Name] = true
+					} else if !s.Exported && !headLocalSyms[s.Name] {
+						if deletedLocalProdSymsByDir[dir] == nil {
+							deletedLocalProdSymsByDir[dir] = make(map[string]bool)
+						}
+						deletedLocalProdSymsByDir[dir][s.Name] = true
 					}
 				}
 				for _, b := range p.Base.ProdBranches {
@@ -141,6 +156,13 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 	// Subtract commit-wide addedExportedProdSyms so moving a symbol from file A to file B NEVER excuses deleting its tests!
 	for sym := range addedExportedProdSyms {
 		delete(deletedExportedProdSyms, sym)
+	}
+	for dir, addedLocal := range addedLocalProdSymsByDir {
+		if delLocal := deletedLocalProdSymsByDir[dir]; delLocal != nil {
+			for sym := range addedLocal {
+				delete(delLocal, sym)
+			}
+		}
 	}
 
 	// Track per-package added table-driven subcases AND their called symbols (prevents dummy padding in unrelated tests!).
@@ -279,8 +301,8 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 							renamedBaseByHeadName[moved.Name] = btc
 							htc = moved
 						} else {
-							if !calledDeletedProdSym(btc, deletedExportedProdSyms) {
-								dir := path.Dir(p.Path)
+							dir := path.Dir(p.Path)
+							if !calledDeletedProdSym(btc, deletedExportedProdSyms) && !calledDeletedProdSym(btc, deletedLocalProdSymsByDir[dir]) {
 								deletedTests = append(deletedTests, deletedTestInfo{path: p.Path, dir: dir, tc: btc})
 								deletedByDir[dir]++
 							}

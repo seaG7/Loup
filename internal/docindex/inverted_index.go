@@ -54,9 +54,8 @@ type CodeSearchHit struct {
 
 // SearchOptions configures query-time code search behavior.
 type SearchOptions struct {
-	TopK          int
-	IncludeTests  bool
-	ExtraRankings [][]string // e.g. opt-in local embedding cosine ranking fused via RRF(k=60)
+	TopK         int
+	IncludeTests bool
 }
 
 // BuildCodeSearchIndex constructs a compact single-representation inverted BM25F + packed trigram index
@@ -437,17 +436,12 @@ func (idx *CodeSearchIndex) SearchWithOptions(query string, opts SearchOptions) 
 		}
 	}
 
-	rankings := make([][]string, 0, 2+len(opts.ExtraRankings))
+	rankings := make([][]string, 0, 2)
 	if len(bm25Paths) > 0 {
 		rankings = append(rankings, bm25Paths)
 	}
 	if len(triPaths) > 0 {
 		rankings = append(rankings, triPaths)
-	}
-	for _, er := range opts.ExtraRankings {
-		if len(er) > 0 {
-			rankings = append(rankings, er)
-		}
 	}
 	fused := ReciprocalRankFusion(60.0, rankings...)
 	// Apply gentle test-tier post-scale so prod files beat equally-ranked tests unless IncludeTests=true.

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -401,7 +402,21 @@ func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec c
 		}
 	}
 	out.findings = append(out.findings, parsed...)
-	out.supersedes = spec.Supersedes
+	out.supersedes = slices.Clone(spec.Supersedes)
+	// When an external SAST adapter exits cleanly, automatically supersede opt-in built-in taint for its scope.
+	isSAST := strings.EqualFold(strings.TrimSpace(spec.Domain), "sast")
+	if !isSAST {
+		lowName := strings.ToLower(strings.TrimSpace(spec.Name))
+		for _, tok := range []string{"semgrep", "opengrep", "gosec", "codeql"} {
+			if strings.Contains(lowName, tok) || (len(spec.Command) > 0 && strings.Contains(strings.ToLower(spec.Command[0]), tok)) {
+				isSAST = true
+				break
+			}
+		}
+	}
+	if isSAST {
+		out.supersedes = append(out.supersedes, "TAINT_SQL_OR_CMD_INJECTION")
+	}
 	return out
 }
 

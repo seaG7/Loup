@@ -83,13 +83,12 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 		if r, _, oErr := gitrepo.OpenFast(context.Background(), repoRoot); oErr == nil && r != nil {
 			commonGitDir = r.CommonDir
 			trackedLocal = batchGitTracked(repoRoot,
-				".claude/settings.local.json", ".codex/hooks.json", ".cursor/hooks.json", ".opencode/plugins/loup-hook.js",
-				".gemini/settings.json", ".agents/hooks.json", ".windsurf/hooks.json", ".grok/hooks/loup.json",
+				".claude/settings.local.json", ".codex/hooks.json", ".cursor/hooks.json", ".agents/hooks.json",
 			)
 		}
 	}
 
-	binCmd, rawBin := ResolveHookBinary(sc)
+	binCmd, _ := ResolveHookBinary(sc)
 	res := &InstallResult{}
 	var localExcludes []string
 	for _, a := range targets {
@@ -166,51 +165,6 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 					localExcludes = append(localExcludes, rel)
 				}
 			}
-		case "opencode":
-			rel := ".opencode/plugins/loup-hook.js"
-			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-			if sc == "global" {
-				rel = filepath.Join(baseDir, ".config", "opencode", "plugins", "loup-hook.js")
-				full = rel
-			} else if sc == "local" && trackedLocal[rel] {
-				res.Skipped = append(res.Skipped, SkippedHook{
-					Agent:        "opencode",
-					Path:         rel,
-					Reason:       "tracked team file (not overwritten in --local mode)",
-					SuggestedCmd: "loup hook install --agent opencode --scope global",
-				})
-				continue
-			}
-			if !dryRun {
-				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-					return nil, err
-				}
-				if err := os.WriteFile(full, []byte(renderOpenCodePluginJS(rawBin, prof)), 0o644); err != nil {
-					return nil, err
-				}
-			}
-			res.Files = append(res.Files, rel)
-			if sc == "local" {
-				localExcludes = append(localExcludes, rel)
-			}
-		case "gemini":
-			rel := ".gemini/settings.json"
-			if sc == "local" && trackedLocal[rel] {
-				res.Skipped = append(res.Skipped, SkippedHook{Agent: "gemini", Path: rel, Reason: "tracked team file", SuggestedCmd: "loup hook install --agent gemini --scope global"})
-				continue
-			}
-			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeGeminiHooks(full, binCmd, prof, dryRun); err != nil {
-				return nil, err
-			}
-			if sc == "global" {
-				res.Files = append(res.Files, full)
-			} else {
-				res.Files = append(res.Files, rel)
-				if sc == "local" {
-					localExcludes = append(localExcludes, rel)
-				}
-			}
 		case "antigravity":
 			rel := ".agents/hooks.json"
 			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
@@ -228,41 +182,6 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 			if sc == "local" {
 				localExcludes = append(localExcludes, rel)
 			}
-		case "windsurf":
-			rel := ".windsurf/hooks.json"
-			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-			if sc == "global" {
-				rel = filepath.Join(baseDir, ".codeium", "windsurf", "hooks.json")
-				full = rel
-			} else if sc == "local" && trackedLocal[rel] {
-				res.Skipped = append(res.Skipped, SkippedHook{Agent: "windsurf", Path: rel, Reason: "tracked team file", SuggestedCmd: "loup hook install --agent windsurf --scope global"})
-				continue
-			}
-			if err := mergeWindsurfHooks(full, binCmd, prof, dryRun); err != nil {
-				return nil, err
-			}
-			res.Files = append(res.Files, rel)
-			if sc == "local" {
-				localExcludes = append(localExcludes, rel)
-			}
-		case "grok":
-			rel := ".grok/hooks/loup.json"
-			if sc == "local" && trackedLocal[rel] {
-				res.Skipped = append(res.Skipped, SkippedHook{Agent: "grok", Path: rel, Reason: "tracked team file", SuggestedCmd: "loup hook install --agent grok --scope global"})
-				continue
-			}
-			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeGrokHooks(full, binCmd, prof, dryRun); err != nil {
-				return nil, err
-			}
-			if sc == "global" {
-				res.Files = append(res.Files, full)
-			} else {
-				res.Files = append(res.Files, rel)
-				if sc == "local" {
-					localExcludes = append(localExcludes, rel)
-				}
-			}
 		}
 	}
 	if !dryRun && sc == "local" && commonGitDir != "" && len(localExcludes) > 0 {
@@ -276,9 +195,10 @@ func Uninstall(repoRoot, agent string) (*InstallResult, error) {
 	return UninstallWithScope(repoRoot, agent, "repo")
 }
 
-// UninstallWithScope removes Loup hook entries for the given scope (`local`, `repo`, or `global`).
+// UninstallWithScope removes Loup hook entries for the given scope (`local`, `repo`, or `global`),
+// including legacy Tier-2 configs (`opencode`, `gemini`, `windsurf`, `grok`) for clean migration.
 func UninstallWithScope(repoRoot, agent, scope string) (*InstallResult, error) {
-	targets, err := resolveAgents(agent)
+	targets, err := resolveUninstallAgents(agent)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +220,24 @@ func UninstallWithScope(repoRoot, agent, scope string) (*InstallResult, error) {
 		baseDir = home
 	}
 	res := &InstallResult{}
+	var tracked map[string]bool
+	if sc == "local" && repoRoot != "" {
+		tracked = batchGitTracked(repoRoot,
+			".codex/hooks.json",
+			".cursor/hooks.json",
+			".agents/hooks.json",
+			".opencode/plugins/loup-hook.js",
+			".gemini/settings.json",
+			".windsurf/hooks.json",
+			".grok/hooks/loup.json",
+		)
+	}
+	reportPath := func(rel, full string) string {
+		if sc == "global" {
+			return full
+		}
+		return rel
+	}
 	for _, a := range targets {
 		switch a {
 		case "claude":
@@ -308,75 +246,98 @@ func UninstallWithScope(repoRoot, agent, scope string) (*InstallResult, error) {
 				rels = []string{".claude/settings.local.json"}
 			}
 			for _, rel := range rels {
-				if changed, err := stripLoupHooksJSON(filepath.Join(baseDir, filepath.FromSlash(rel))); err != nil {
+				full := filepath.Join(baseDir, filepath.FromSlash(rel))
+				if changed, err := stripLoupHooksJSON(full); err != nil {
 					return nil, err
 				} else if changed {
-					res.Files = append(res.Files, rel)
+					res.Files = append(res.Files, reportPath(rel, full))
 				}
 			}
 		case "codex":
 			rel := ".codex/hooks.json"
-			if changed, err := stripLoupHooksJSON(filepath.Join(baseDir, filepath.FromSlash(rel))); err != nil {
+			if sc == "local" && tracked[rel] {
+				continue
+			}
+			full := filepath.Join(baseDir, filepath.FromSlash(rel))
+			if changed, err := stripLoupHooksJSON(full); err != nil {
 				return nil, err
 			} else if changed {
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		case "cursor":
 			rel := ".cursor/hooks.json"
-			if changed, err := stripLoupHooksJSON(filepath.Join(baseDir, filepath.FromSlash(rel))); err != nil {
+			if sc == "local" && tracked[rel] {
+				continue
+			}
+			full := filepath.Join(baseDir, filepath.FromSlash(rel))
+			if changed, err := stripLoupHooksJSON(full); err != nil {
 				return nil, err
 			} else if changed {
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		case "opencode":
 			rel := ".opencode/plugins/loup-hook.js"
+			if sc == "local" && tracked[rel] {
+				continue
+			}
 			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 			if sc == "global" {
 				full = filepath.Join(baseDir, ".config", "opencode", "plugins", "loup-hook.js")
-				rel = full
 			}
 			if err := os.Remove(full); err == nil {
 				removeDirIfEmpty(filepath.Dir(full))
 				removeDirIfEmpty(filepath.Dir(filepath.Dir(full)))
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		case "gemini":
 			rel := ".gemini/settings.json"
-			if changed, err := stripLoupHooksJSON(filepath.Join(baseDir, filepath.FromSlash(rel))); err != nil {
+			if sc == "local" && tracked[rel] {
+				continue
+			}
+			full := filepath.Join(baseDir, filepath.FromSlash(rel))
+			if changed, err := stripLoupHooksJSON(full); err != nil {
 				return nil, err
 			} else if changed {
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		case "antigravity":
 			rel := ".agents/hooks.json"
+			if sc == "local" && tracked[rel] {
+				continue
+			}
 			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 			if sc == "global" {
 				full = filepath.Join(baseDir, ".gemini", "config", "hooks.json")
-				rel = full
 			}
 			if changed, err := stripAntigravityHooksJSON(full); err != nil {
 				return nil, err
 			} else if changed {
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		case "windsurf":
 			rel := ".windsurf/hooks.json"
+			if sc == "local" && tracked[rel] {
+				continue
+			}
 			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 			if sc == "global" {
 				full = filepath.Join(baseDir, ".codeium", "windsurf", "hooks.json")
-				rel = full
 			}
 			if changed, err := stripLoupHooksJSON(full); err != nil {
 				return nil, err
 			} else if changed {
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		case "grok":
 			rel := ".grok/hooks/loup.json"
-			if changed, err := stripLoupHooksJSON(filepath.Join(baseDir, filepath.FromSlash(rel))); err != nil {
+			if sc == "local" && tracked[rel] {
+				continue
+			}
+			full := filepath.Join(baseDir, filepath.FromSlash(rel))
+			if changed, err := stripLoupHooksJSON(full); err != nil {
 				return nil, err
 			} else if changed {
-				res.Files = append(res.Files, rel)
+				res.Files = append(res.Files, reportPath(rel, full))
 			}
 		}
 	}
@@ -428,16 +389,27 @@ func InstallGitHook(commonGitDir string, dryRun bool) (string, error) {
 
 func resolveAgents(agent string) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "", "all":
-		return []string{"claude", "codex", "cursor", "opencode"}, nil
-	case "every":
-		return []string{"claude", "codex", "cursor", "opencode", "gemini", "antigravity", "windsurf", "grok"}, nil
-	case "claude", "codex", "cursor", "opencode", "gemini", "antigravity", "windsurf", "grok":
+	case "", "all", "every":
+		return []string{"claude", "codex", "cursor", "antigravity"}, nil
+	case "claude", "codex", "cursor", "antigravity":
 		return []string{strings.ToLower(strings.TrimSpace(agent))}, nil
 	case "agy":
 		return []string{"antigravity"}, nil
 	default:
-		return nil, fmt.Errorf("unsupported agent %q (expected claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok | all)", agent)
+		return nil, fmt.Errorf("unsupported Tier-1 native hook agent %q (supported: claude | codex | cursor | antigravity | all; other agents use .agents/skills/loup/SKILL.md + CLI)", agent)
+	}
+}
+
+func resolveUninstallAgents(agent string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "", "all", "every":
+		return []string{"claude", "codex", "cursor", "antigravity", "opencode", "gemini", "windsurf", "grok"}, nil
+	case "claude", "codex", "cursor", "antigravity", "opencode", "gemini", "windsurf", "grok":
+		return []string{strings.ToLower(strings.TrimSpace(agent))}, nil
+	case "agy":
+		return []string{"antigravity"}, nil
+	default:
+		return nil, fmt.Errorf("unsupported agent %q (expected claude | codex | cursor | antigravity | all)", agent)
 	}
 }
 

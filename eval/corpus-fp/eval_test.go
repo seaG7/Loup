@@ -344,26 +344,6 @@ func TestCorpusFP_SecurityRejections(t *testing.T) {
 	if err != nil || extFixRes.AppliedEdits != 0 || extFixRes.SkippedEdits != 2 {
 		t.Fatalf("expected 0 applied and 2 skipped edits, got %+v err=%v", extFixRes, err)
 	}
-
-	// SSRF defense: repo-committed loup.toml MUST NEVER populate Search.EmbedURL (strictly rejected at parse time!),
-	// and metadata IPs MUST fail loopback check!
-	_ = os.WriteFile(filepath.Join(dir, "loup.toml"), []byte("version = 1\n[search]\nembed_url = \"http://169.254.169.254/latest/meta-data\"\n"), 0o644)
-	loadedCfg, err := config.Load(dir)
-	if err == nil || !strings.Contains(err.Error(), "local.toml") {
-		t.Fatalf("SECURITY FAILURE: expected strict rejection with local.toml hint for [search] in loup.toml, got cfg=%+v err=%v", loadedCfg, err)
-	}
-	if loadedCfg.Search.EmbedURL != "" {
-		t.Fatalf("SECURITY FAILURE: repo-committed loup.toml populated Search.EmbedURL=%q", loadedCfg.Search.EmbedURL)
-	}
-	if err := docindex.VerifyLoopbackEmbedURL(context.Background(), "http://127.0.0.1:11434/api/embed"); err != nil {
-		t.Fatalf("expected 127.0.0.1 loopback accepted, got: %v", err)
-	}
-	if err := docindex.VerifyLoopbackEmbedURL(context.Background(), "http://169.254.169.254/latest/meta-data"); err == nil {
-		t.Fatalf("SECURITY FAILURE: non-loopback metadata IP accepted")
-	}
-	if err := docindex.VerifyLoopbackEmbedURL(context.Background(), "http://[::ffff:169.254.169.254]/"); err == nil {
-		t.Fatalf("SECURITY FAILURE: IPv4-mapped non-loopback IP accepted")
-	}
 }
 
 // 6. AST-anchored self-verifying memory: param rename = 0% FP, type change = MEMORY_ANCHOR_STALE + [STALE] tag in ctx!

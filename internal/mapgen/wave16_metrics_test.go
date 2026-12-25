@@ -31,10 +31,6 @@ func TestWave16UnifiedStudioMetricsTab(t *testing.T) {
 				{RuleID: "CUSTOM:no-db-in-ui", Fired: 6, Fixed: 2, Overridden: 4, Status: "Noisy (>=50% override)"},
 				{RuleID: "CUSTOM:old-guard", Fired: 0, Status: "Dead >90d"},
 			},
-			Proposals: []StudioProposal{
-				{ID: "prop-1", Kind: "add_boundary", Title: "Add boundary", ApplyCmd: "loup tune --apply prop-1"},
-				{ID: "prop-manual", Kind: "rework_hotspot", Title: "Manual review", ApplyCmd: ""},
-			},
 		},
 	})
 	html, err := RenderHTML(ir)
@@ -55,7 +51,6 @@ func TestWave16UnifiedStudioMetricsTab(t *testing.T) {
 		`Noisy (\u003e=50% override)`,
 		`Dead \u003e90d`,
 		"@ts-ignore",
-		"loup tune --apply prop-1",
 		"renderMetricsPanel",
 	} {
 		if !strings.Contains(html, want) {

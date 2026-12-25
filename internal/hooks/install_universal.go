@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,57 +117,6 @@ func isLoupBinaryToken(tok string) bool {
 	return base == "loup" || base == "loup.exe"
 }
 
-// mergeGeminiHooks installs native Gemini CLI hooks (`BeforeTool`, `AfterTool`, `PreCompress`, `SessionStart`)
-// into `.gemini/settings.json` (or `~/.gemini/settings.json`), preserving all sibling settings & hooks!
-func mergeGeminiHooks(filePath, binCmd, profile string, dryRun bool) error {
-	doc, err := readJSONObject(filePath)
-	if err != nil {
-		return err
-	}
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-	desired := map[string]map[string]any{
-		"BeforeTool": {
-			"matcher": "write_file|replace|run_shell_command",
-			"hooks":   []any{map[string]any{"name": "loup-pre", "type": "command", "command": binCmd + " hook pre --agent gemini"}},
-		},
-		"AfterAgent": {
-			"hooks": []any{map[string]any{"name": "loup-stop", "type": "command", "command": binCmd + " hook stop --agent gemini"}},
-		},
-		"PreCompress": {
-			"hooks": []any{map[string]any{"name": "loup-pre-compact", "type": "command", "command": binCmd + " hook pre-compact --agent gemini"}},
-		},
-		"SessionStart": {
-			"hooks": []any{map[string]any{"name": "loup-session-start", "type": "command", "command": binCmd + " hook session-start --agent gemini"}},
-		},
-	}
-	if profile == "standard" || profile == "full" {
-		desired["AfterTool"] = map[string]any{
-			"matcher": "write_file|replace",
-			"hooks":   []any{map[string]any{"name": "loup-post", "type": "command", "command": binCmd + " hook post --agent gemini"}},
-		}
-	}
-	for _, ev := range []string{"BeforeTool", "AfterTool", "AfterAgent", "PreCompress", "SessionStart"} {
-		existing, _ := hooksObj[ev].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[ev]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[ev] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, ev)
-		} else {
-			hooksObj[ev] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
-	if dryRun {
-		return nil
-	}
-	return writeJSONObject(filePath, doc)
-}
-
 // mergeAntigravityHooks installs native Google Antigravity (`agy` / IDE) hooks under top-level key `"loup"`
 // in `.agents/hooks.json` (or `~/.gemini/config/hooks.json`), following strict protojson rules:
 //   - `PreToolUse` / `PostToolUse`: grouped with `matcher` + inner `hooks` array
@@ -224,87 +172,6 @@ func stripAntigravityHooksJSON(filePath string) (bool, error) {
 	return true, writeJSONObject(filePath, doc)
 }
 
-// mergeWindsurfHooks installs native Windsurf Cascade hooks (`pre_write_code`, `pre_run_command`, optional `post_write_code`)
-// into `.windsurf/hooks.json` (or `~/.codeium/windsurf/hooks.json`).
-func mergeWindsurfHooks(filePath, binCmd, profile string, dryRun bool) error {
-	doc, err := readJSONObject(filePath)
-	if err != nil {
-		return err
-	}
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-	desired := map[string]map[string]any{
-		"pre_write_code":  {"name": "loup-pre-write", "command": binCmd + " hook pre --agent windsurf", "show_output": true},
-		"pre_run_command": {"name": "loup-pre-cmd", "command": binCmd + " hook pre --agent windsurf", "show_output": true},
-	}
-	if profile == "standard" || profile == "full" {
-		desired["post_write_code"] = map[string]any{"name": "loup-post-write", "command": binCmd + " hook post --agent windsurf", "show_output": true}
-	}
-	for _, ev := range []string{"pre_write_code", "pre_run_command", "post_write_code"} {
-		existing, _ := hooksObj[ev].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[ev]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[ev] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, ev)
-		} else {
-			hooksObj[ev] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
-	if dryRun {
-		return nil
-	}
-	return writeJSONObject(filePath, doc)
-}
-
-// mergeGrokHooks installs native Grok Build hooks into `.grok/hooks/loup.json` (or `~/.grok/hooks/loup.json`).
-func mergeGrokHooks(filePath, binCmd, profile string, dryRun bool) error {
-	doc, err := readJSONObject(filePath)
-	if err != nil {
-		return err
-	}
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-	desired := map[string]map[string]any{
-		"PreToolUse": {
-			"matcher": "Bash|Edit|Write|MultiEdit|shell|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent grok", "timeout": 15}},
-		},
-		"Stop": {
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook stop --agent grok", "timeout": 30}},
-		},
-	}
-	if profile == "standard" || profile == "full" {
-		desired["PostToolUse"] = map[string]any{
-			"matcher": "Edit|Write|MultiEdit|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook post --agent grok", "timeout": 15}},
-		}
-	}
-	for _, ev := range []string{"PreToolUse", "PostToolUse", "Stop"} {
-		existing, _ := hooksObj[ev].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[ev]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[ev] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, ev)
-		} else {
-			hooksObj[ev] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
-	if dryRun {
-		return nil
-	}
-	return writeJSONObject(filePath, doc)
-}
-
 func removeDirIfEmpty(dir string) {
 	if dir == "" || dir == "." || dir == "/" {
 		return
@@ -313,114 +180,6 @@ func removeDirIfEmpty(dir string) {
 	if err == nil && len(entries) == 0 {
 		_ = os.Remove(dir)
 	}
-}
-
-func renderOpenCodePluginJS(rawBin, profile string) string {
-	enablePost := "true"
-	if profile == "minimal" {
-		enablePost = "false"
-	}
-	if strings.TrimSpace(rawBin) == "" {
-		rawBin = "loup"
-	}
-	binJSON, _ := json.Marshal(rawBin)
-	return `// Auto-generated by loup hook install (thin async bridge to pure-Go loup binary, $0 LLM).
-import { spawn } from "node:child_process";
-
-const LOUP_BIN = ` + string(binJSON) + `;
-const SHELL_TOOLS = new Set(["bash", "shell", "exec", "exec_command", "terminal"]);
-const EDIT_TOOLS = new Set(["edit", "write", "multiedit", "apply_patch", "patch", "notebookedit"]);
-const MAX_PENDING_JIT = 64;
-const ENABLE_POST_HOOK = ` + enablePost + `;
-
-function runLoupHook(phase, payload, cwd) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
-    const timeoutMs = phase === "stop" ? 30000 : 15000;
-    const child = spawn(LOUP_BIN, ["hook", phase, "--agent", "opencode"], {
-      cwd: cwd || undefined,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => { try { child.kill(); } catch (err) { void err; } done({ blocked: false, out: null, stderr: "" }); }, timeoutMs);
-    child.stdout?.on("data", (d) => { stdout += d.toString("utf8"); });
-    child.stderr?.on("data", (d) => { stderr += d.toString("utf8"); });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      console.error("[loup-hook] unable to invoke loup binary on PATH:", err.message);
-      done({ blocked: false, out: null, stderr: "" });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 2) return done({ blocked: true, out: null, stderr: (stderr || "Blocked by loup hook").trim() });
-      if (stdout.trim().startsWith("{")) {
-        try { return done({ blocked: false, out: JSON.parse(stdout), stderr: "" }); } catch (err) { void err; }
-      }
-      done({ blocked: false, out: null, stderr: "" });
-    });
-    try { child.stdin?.end(JSON.stringify(payload)); } catch (err) { void err; }
-  });
-}
-
-export const LoupPlugin = async (pluginCtx = {}) => {
-  const workDir = pluginCtx?.worktree || pluginCtx?.directory || undefined;
-  const pendingJIT = new Map();
-  const stopRanSessions = new Set();
-
-  return {
-    "tool.execute.before": async (input, output) => {
-      const tool = String(input?.tool ?? "").toLowerCase();
-      if (!SHELL_TOOLS.has(tool) && !EDIT_TOOLS.has(tool)) return;
-      const sid = input?.sessionID || "default";
-      const res = await runLoupHook("pre", { session_id: sid, tool_name: tool, tool_input: output?.args ?? input?.args ?? {} }, workDir);
-      if (res.blocked) throw new Error(res.stderr);
-      const updatedCmd = res.out?.hookSpecificOutput?.updatedInput?.command ?? res.out?.hookSpecificOutput?.updatedInput?.cmd;
-      if (updatedCmd && output?.args) {
-        if (typeof output.args.command === "string") output.args.command = updatedCmd;
-        else if (typeof output.args.cmd === "string") output.args.cmd = updatedCmd;
-      }
-      const ctx = res.out?.hookSpecificOutput?.additionalContext;
-      if (ctx && typeof ctx === "string" && EDIT_TOOLS.has(tool)) {
-        const key = sid + ":" + (input?.callID ?? tool);
-        if (pendingJIT.size >= MAX_PENDING_JIT) pendingJIT.delete(pendingJIT.keys().next().value);
-        pendingJIT.set(key, ctx);
-      }
-    },
-    "tool.execute.after": async (input, output) => {
-      const tool = String(input?.tool ?? "").toLowerCase();
-      const sid = input?.sessionID || "default";
-      if (SHELL_TOOLS.has(tool) || EDIT_TOOLS.has(tool)) stopRanSessions.delete(sid);
-      if (!EDIT_TOOLS.has(tool)) return;
-      const key = sid + ":" + (input?.callID ?? tool);
-      const preCtx = pendingJIT.get(key) || "";
-      pendingJIT.delete(key);
-      let postCtx = "";
-      if (ENABLE_POST_HOOK) {
-        const res = await runLoupHook("post", { session_id: sid, tool_name: tool, tool_input: input?.args ?? output?.args ?? {} }, workDir);
-        if (res.blocked) throw new Error(res.stderr);
-        postCtx = res.out?.hookSpecificOutput?.additionalContext || "";
-      }
-      const notes = [preCtx, postCtx].filter(Boolean).join("\n\n");
-      if (notes && output && typeof output.output === "string") output.output = output.output + "\n\n" + notes;
-    },
-    "event": async ({ event }) => {
-      if (event?.type !== "session.idle") return;
-      const sid = event?.properties?.sessionID || event?.sessionID || "default";
-      if (stopRanSessions.has(sid)) return;
-      stopRanSessions.add(sid);
-      const res = await runLoupHook("stop", { hook_event_name: "Stop", session_id: sid, stop_hook_active: false }, workDir);
-      if (res.blocked && res.stderr) {
-        if (typeof pluginCtx?.client?.session?.prompt === "function") {
-          try { await pluginCtx.client.session.prompt({ path: { id: sid }, body: { parts: [{ type: "text", text: res.stderr }] } }); return; } catch (err) { void err; }
-        }
-        console.error(res.stderr);
-      }
-    },
-  };
-};
-`
 }
 
 func addLocalHookExcludes(commonGitDir string, relPaths []string) error {
@@ -479,7 +238,7 @@ func IsFileGitTracked(repoRoot, relPath string) bool {
 	return tracked[filepath.ToSlash(strings.TrimSpace(relPath))]
 }
 
-// HasGlobalHookInstalled reports whether Loup is already configured in the user's global hook file for agent.
+// HasGlobalHookInstalled reports whether Loup is already configured in the user's global hook file for a Tier-1 agent.
 func HasGlobalHookInstalled(agent string) bool {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -493,16 +252,8 @@ func HasGlobalHookInstalled(agent string) bool {
 		target = filepath.Join(home, ".codex", "hooks.json")
 	case "cursor":
 		target = filepath.Join(home, ".cursor", "hooks.json")
-	case "opencode":
-		target = filepath.Join(home, ".config", "opencode", "plugins", "loup-hook.js")
-	case "gemini":
-		target = filepath.Join(home, ".gemini", "settings.json")
-	case "antigravity":
+	case "antigravity", "agy":
 		target = filepath.Join(home, ".gemini", "config", "hooks.json")
-	case "windsurf":
-		target = filepath.Join(home, ".codeium", "windsurf", "hooks.json")
-	case "grok":
-		target = filepath.Join(home, ".grok", "hooks", "loup.json")
 	default:
 		return false
 	}
@@ -512,8 +263,7 @@ func HasGlobalHookInstalled(agent string) bool {
 	}
 	low := strings.ToLower(string(raw))
 	return strings.Contains(low, "loup hook") || strings.Contains(low, `loup" hook`) ||
-		strings.Contains(low, "loup.exe hook") || strings.Contains(low, `loup.exe" hook`) ||
-		(strings.EqualFold(agent, "opencode") && strings.Contains(string(raw), "LoupPlugin"))
+		strings.Contains(low, "loup.exe hook") || strings.Contains(low, `loup.exe" hook`)
 }
 
 func parseLocalExcludeEntries(src string) []string {

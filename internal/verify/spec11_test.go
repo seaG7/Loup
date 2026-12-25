@@ -164,7 +164,7 @@ func TestSpec11AgentFixPacketAndReceiptDeterministicHash(t *testing.T) {
 		BlockerCount:  1,
 		AdvisoryCount: 1,
 		ExitCode:      model.ExitBlocker,
-		ActivePacks:   []string{"ui-slop", "copy-slop"},
+		ActivePacks:   []string{"ui-slop"},
 		Findings: []model.Finding{
 			{RuleID: "TEST_DELETED", Category: "test-integrity", Severity: model.SevBlocker, NoInlineWaiver: true, File: "a_test.go", Line: 10, Message: "deleted", FixHint: "restore"},
 			{RuleID: "UI_SLOP_SIGNATURE", Category: "slop-guard", Severity: model.SevAdvisory, File: "page.tsx", Line: 5, Message: "slop"},
@@ -180,7 +180,7 @@ func TestSpec11AgentFixPacketAndReceiptDeterministicHash(t *testing.T) {
 		t.Fatalf("expected deterministic 64-hex policy hash, got %q vs %q", h1, h2)
 	}
 	rec := BuildVerificationReceipt(rep, "test", "aaa", "bbb", h1, []string{"gitleaks"})
-	if rec.Verdict != "block" || len(rec.PacksActive) != 2 || len(rec.AdaptersRun) != 1 {
+	if rec.Verdict != "block" || len(rec.PacksActive) != 1 || len(rec.AdaptersRun) != 1 {
 		t.Fatalf("unexpected VerificationReceipt: %+v", rec)
 	}
 }

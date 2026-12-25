@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,12 +19,17 @@ const RunsFileName = "runs.jsonl"
 
 // RuleHealth tracks brutal, ungameable signal-to-noise for a single rule.
 type RuleHealth struct {
-	RuleID              string    `json:"rule_id"`
-	FiredCount          int       `json:"fired_count"`
-	FixedInNextCommit   int       `json:"fixed_in_next_commit"`
-	OverriddenCount     int       `json:"overridden_count"`
-	LastFired           time.Time `json:"last_fired,omitzero"`
-	DeadFor90Days       bool      `json:"dead_for_90_days,omitzero"`
+	RuleID                string    `json:"rule_id"`
+	FiredCount            int       `json:"fired_count"`
+	FixedInNextCommit     int       `json:"fixed_in_next_commit"`
+	OverriddenCount       int       `json:"overridden_count"`
+	AdvisoryFired30d      int       `json:"advisory_fired_30d,omitzero"`
+	AdvisoryFixed30d      int       `json:"advisory_fixed_30d,omitzero"`
+	AdvisoryOverridden30d int       `json:"advisory_overridden_30d,omitzero"`
+	AutoDemote            bool      `json:"auto_demote,omitzero"`
+	Status                string    `json:"status,omitzero"`
+	LastFired             time.Time `json:"last_fired,omitzero"`
+	DeadFor90Days         bool      `json:"dead_for_90_days,omitzero"`
 }
 
 // WeeklyBucket aggregates real weekly ROI metrics (last 8 ISO weeks) for trend sparklines.
@@ -358,12 +364,16 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 	lastDigestByTarget := make(map[string]model.CommitRunEvent)
 	pendingHookRulesByBranch := make(map[string]map[string]bool)
 	creditedLocalFixes := make(map[string]bool)
+	creditedAdvFixes := make(map[string]bool)
+	blockerRules := make(map[string]bool)
+	cutoff30 := now.Add(-30 * 24 * time.Hour)
 
 	for _, ev := range sorted {
 		branch := cmp.Or(ev.Branch, "default")
 		src := ev.Source
 		isCheckEvent := src == "" || src == "check" || src == "ci" || src == "mcp_verify"
 		isDigestEvent := src == "" || src == "digest" || src == "wrap" || src == "test"
+		inLast30d := !ev.Timestamp.IsZero() && !ev.Timestamp.Before(cutoff30)
 
 		if src == "wrap" || src == "digest" || src == "test" {
 			m.WrapRuns++
@@ -372,17 +382,27 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			m.MemoryStaleCount = ev.MemoryStaleCount
 		}
 
-		// Aggregate honest ROI proof: tokens saved (never synthesize legacy *12 on modern wrap/test/digest/ctx/mcp!),
-		// tokens injected, and pre-CI catches!
+		prevCheck, hadPrevCheck := lastCheckByBranch[branch]
+		dupSameCheckState := isCheckEvent && hadPrevCheck &&
+			ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
+			ev.Source == prevCheck.Source &&
+			ev.LinesChanged == prevCheck.LinesChanged &&
+			ev.Passed == prevCheck.Passed &&
+			maps.Equal(ev.FindingsByRule, prevCheck.FindingsByRule) &&
+			maps.Equal(ev.AdvisoriesByRule, prevCheck.AdvisoriesByRule) &&
+			maps.Equal(ev.OverridesByRule, prevCheck.OverridesByRule)
+
+		// Aggregate honest ROI proof from measured byte savings only (zero synthetic multipliers!).
+		// Exclude exit-2 hook block messages from TokensInjected so preventing defects never penalizes balance.
 		if ev.TokensSavedEst > 0 {
 			m.TotalTokensSaved += ev.TokensSavedEst
-		} else if src == "" && ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
-			m.TotalTokensSaved += (ev.DigestRawLines - ev.DigestOutLines) * 12
 		}
-		m.TokensInjected += ev.TokensInjectedEst
+		if ev.HookBlocked == 0 {
+			m.TokensInjected += ev.TokensInjectedEst
+		}
 		if ev.HookBlocked > 0 {
 			m.PreCICatches += ev.HookBlocked
-		} else if (src == "check" || src == "mcp_verify") && !ev.Passed {
+		} else if !dupSameCheckState && (src == "check" || src == "mcp_verify") && !ev.Passed {
 			m.PreCICatches++
 		}
 
@@ -413,25 +433,51 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			}
 			for ruleID := range ev.FindingsByRule {
 				pendingHookRulesByBranch[branch][ruleID] = true
+				blockerRules[ruleID] = true
 			}
 		}
 
-		prevCheck, hadPrevCheck := lastCheckByBranch[branch]
 		if isCheckEvent {
-			if hadPrevCheck && !prevCheck.Passed {
+			if hadPrevCheck && !dupSameCheckState {
 				sameSHA := prevCheck.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA
 				localCheckLoop := (src == "check" || src == "mcp_verify") && (prevCheck.Source == "check" || prevCheck.Source == "mcp_verify") && ev.Timestamp.After(prevCheck.Timestamp)
 				if !sameSHA || localCheckLoop {
-					for ruleID := range prevCheck.FindingsByRule {
-						if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
-							if sameSHA {
-								key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
-								if creditedLocalFixes[key] {
-									continue
+					if !prevCheck.Passed {
+						for ruleID := range prevCheck.FindingsByRule {
+							if ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
+								if sameSHA {
+									key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
+									if creditedLocalFixes[key] {
+										continue
+									}
+									creditedLocalFixes[key] = true
 								}
-								creditedLocalFixes[key] = true
+								ensureRule(ruleID).FixedInNextCommit++
 							}
-							ensureRule(ruleID).FixedInNextCommit++
+						}
+					}
+					// Credit advisory fixes strictly when causality holds:
+					// - local check/mcp_verify: ONLY within the same working-tree SHA (so committing an ignored
+					//   advisory and editing an unrelated file later NEVER gives fake ~100% fix_rate!)
+					// - CI PR checks (src == "ci"): cross-SHA on the PR branch (base..HEAD still spans prior commits).
+					canCreditAdvisoryFix := (sameSHA && localCheckLoop) || (!sameSHA && src == "ci" && prevCheck.Source == "ci")
+					if canCreditAdvisoryFix {
+						prevInLast30d := !prevCheck.Timestamp.IsZero() && !prevCheck.Timestamp.Before(cutoff30)
+						for ruleID := range prevCheck.AdvisoriesByRule {
+							if ev.AdvisoriesByRule[ruleID] == 0 && ev.FindingsByRule[ruleID] == 0 && ev.OverridesByRule[ruleID] == 0 {
+								if sameSHA {
+									key := branch + "\x00" + ev.CommitSHA + "\x00" + ruleID
+									if creditedAdvFixes[key] {
+										continue
+									}
+									creditedAdvFixes[key] = true
+								}
+								rh := ensureRule(ruleID)
+								rh.FixedInNextCommit++
+								if prevInLast30d {
+									rh.AdvisoryFixed30d++
+								}
+							}
 						}
 					}
 				}
@@ -452,15 +498,15 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		}
 
 		// Strictly partition TotalRuns, FirstGreenRate & AvgFailToGreenCycles to check/ci/mcp_verify events.
-		// Deduplicate consecutive identical-state PASS runs on the same (branch, CommitSHA, Source, LinesChanged, BlastRadius)
-		// so re-running `loup check` repeatedly on a clean OR unchanged dirty passing tree NEVER inflates FirstGreenRate!
+		// Deduplicate consecutive identical-state runs on the same (branch, CommitSHA, Source, LinesChanged)
+		// so re-running `loup check` on an unchanged tree never inflates FirstGreenRate or FiredCount!
 		if isCheckEvent {
 			dupSamePass := ev.Passed && hadPrevCheck && prevCheck.Passed &&
 				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
 				ev.Source == prevCheck.Source &&
 				ev.LinesChanged == prevCheck.LinesChanged &&
 				ev.BlastRadiusNodes == prevCheck.BlastRadiusNodes
-			if !dupSamePass {
+			if !dupSamePass && !dupSameCheckState {
 				m.TotalRuns++
 				if ev.Passed {
 					m.RecentPassSeries = append(m.RecentPassSeries, 100)
@@ -480,34 +526,44 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			}
 		}
 
-		for fc, cnt := range ev.FailureClasses {
-			m.FailureTaxonomy[fc] += cnt
-			totalFailures += cnt
-		}
-		for ruleID, cnt := range ev.FindingsByRule {
-			h := ensureRule(ruleID)
-			h.FiredCount += cnt
-			if ev.Timestamp.After(h.LastFired) {
-				h.LastFired = ev.Timestamp
+		if !dupSameCheckState {
+			for fc, cnt := range ev.FailureClasses {
+				m.FailureTaxonomy[fc] += cnt
+				totalFailures += cnt
 			}
-			m.TotalIntegrityBlocks += cnt
-		}
-		for ruleID, cnt := range ev.AdvisoriesByRule {
-			h := ensureRule(ruleID)
-			h.FiredCount += cnt
-			if ev.Timestamp.After(h.LastFired) {
-				h.LastFired = ev.Timestamp
+			for ruleID, cnt := range ev.FindingsByRule {
+				blockerRules[ruleID] = true
+				h := ensureRule(ruleID)
+				h.FiredCount += cnt
+				if ev.Timestamp.After(h.LastFired) {
+					h.LastFired = ev.Timestamp
+				}
+				m.TotalIntegrityBlocks += cnt
 			}
-		}
-		for ruleID, cnt := range ev.OverridesByRule {
-			h := ensureRule(ruleID)
-			h.OverriddenCount += cnt
-			if ev.Timestamp.After(h.LastFired) {
-				h.LastFired = ev.Timestamp
+			for ruleID, cnt := range ev.AdvisoriesByRule {
+				h := ensureRule(ruleID)
+				h.FiredCount += cnt
+				// Per-run units match AdvisoryFixed30d / AdvisoryOverridden30d so multi-finding PRs don't skew fix_rate.
+				if inLast30d && cnt > 0 {
+					h.AdvisoryFired30d++
+				}
+				if ev.Timestamp.After(h.LastFired) {
+					h.LastFired = ev.Timestamp
+				}
 			}
-		}
-		for k, cnt := range ev.SuppressionPressure {
-			m.SuppressionPressure[k] += cnt
+			for ruleID, cnt := range ev.OverridesByRule {
+				h := ensureRule(ruleID)
+				h.OverriddenCount += cnt
+				if inLast30d && cnt > 0 && ev.AdvisoriesByRule[ruleID] > 0 && ev.FindingsByRule[ruleID] == 0 {
+					h.AdvisoryOverridden30d++
+				}
+				if ev.Timestamp.After(h.LastFired) {
+					h.LastFired = ev.Timestamp
+				}
+			}
+			for k, cnt := range ev.SuppressionPressure {
+				m.SuppressionPressure[k] += cnt
+			}
 		}
 		m.LoopBreaks += ev.LoopBreaks
 		m.AutofixesApplied += ev.AutofixesApplied
@@ -553,6 +609,24 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		totalFires := max(h.FiredCount, h.OverriddenCount)
 		if (totalFires == 0 && has90dHistory) || (totalFires > 0 && !h.LastFired.IsZero() && h.LastFired.Before(cutoff90)) {
 			h.DeadFor90Days = true
+		}
+		// North Star §7 AUTO_DEMOTE: strictly for advisory-only rules (NEVER any rule that ever fired as a blocker!).
+		if !blockerRules[h.RuleID] && h.AdvisoryFired30d >= 20 {
+			lowFixRate := h.AdvisoryFixed30d*10 < h.AdvisoryFired30d           // fix_rate < 10%
+			highOverrideRate := h.AdvisoryOverridden30d*4 > h.AdvisoryFired30d // override_rate > 25%
+			if lowFixRate || highOverrideRate {
+				h.AutoDemote = true
+			}
+		}
+		switch {
+		case h.AutoDemote:
+			h.Status = "AUTO_DEMOTE"
+		case h.DeadFor90Days:
+			h.Status = "Dead >90d"
+		case totalFires >= 5 && h.OverriddenCount*2 >= totalFires:
+			h.Status = "Noisy"
+		default:
+			h.Status = "Healthy"
 		}
 		m.RuleHealth = append(m.RuleHealth, *h)
 	}
@@ -632,15 +706,24 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 			}
 		}
 
+		dupSameCheck := false
 		if isCheck {
 			prevCheck, hadPrev := lastCheckByBranch[branch]
 			lastCheckByBranch[branch] = ev
+			dupSameCheck = hadPrev &&
+				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
+				ev.Source == prevCheck.Source &&
+				ev.LinesChanged == prevCheck.LinesChanged &&
+				ev.Passed == prevCheck.Passed &&
+				maps.Equal(ev.FindingsByRule, prevCheck.FindingsByRule) &&
+				maps.Equal(ev.AdvisoriesByRule, prevCheck.AdvisoriesByRule) &&
+				maps.Equal(ev.OverridesByRule, prevCheck.OverridesByRule)
 			dupSamePass := ev.Passed && hadPrev && prevCheck.Passed &&
 				ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
 				ev.Source == prevCheck.Source &&
 				ev.LinesChanged == prevCheck.LinesChanged &&
 				ev.BlastRadiusNodes == prevCheck.BlastRadiusNodes
-			if !dupSamePass {
+			if !dupSamePass && !dupSameCheck {
 				if ev.Passed {
 					if inWindow {
 						a.runs++
@@ -663,12 +746,10 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 		}
 		if ev.TokensSavedEst > 0 {
 			a.tokens += ev.TokensSavedEst
-		} else if src == "" && ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
-			a.tokens += (ev.DigestRawLines - ev.DigestOutLines) * 12
 		}
 		if ev.HookBlocked > 0 {
 			a.catches += ev.HookBlocked
-		} else if (src == "check" || src == "mcp_verify") && !ev.Passed {
+		} else if !dupSameCheck && (src == "check" || src == "mcp_verify") && !ev.Passed {
 			a.catches++
 		}
 	}
@@ -786,4 +867,57 @@ func MergeRunFiles(destCacheDir string, srcPaths []string) (int, error) {
 		mergedCount = len(toAppend)
 	})
 	return mergedCount, mergeErr
+}
+
+// SyncDemotedAdvisories persists advisory-only rules flagged with AutoDemote under North Star §7
+// to `<cacheDir>/advisory-demoted.json`. Removes the file when no advisories qualify.
+func SyncDemotedAdvisories(cacheDir string, health []RuleHealth, now time.Time) ([]string, error) {
+	if cacheDir == "" {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var demoted []string
+	for _, h := range health {
+		if h.AutoDemote && h.RuleID != "" {
+			demoted = append(demoted, h.RuleID)
+		}
+	}
+	slices.Sort(demoted)
+	demoted = slices.Compact(demoted)
+
+	dst := filepath.Join(cacheDir, model.DemotedAdvisoriesFileName)
+	if len(demoted) == 0 {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	payload, err := json.MarshalIndent(model.DemotedAdvisories{
+		SchemaVersion: 1,
+		UpdatedAt:     now.UTC(),
+		Rules:         demoted,
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := model.AtomicWriteFile(dst, append(payload, '\n'), 0o644); err != nil {
+		return nil, err
+	}
+	return demoted, nil
+}
+
+// RefreshDemotedAdvisories reloads `<cacheDir>/runs.jsonl`, evaluates 30-day advisory health,
+// and updates `<cacheDir>/advisory-demoted.json`.
+func RefreshDemotedAdvisories(cacheDir string, now time.Time) ([]string, error) {
+	if cacheDir == "" {
+		return nil, nil
+	}
+	events, err := LoadRunEvents(cacheDir)
+	if err != nil || len(events) == 0 {
+		return nil, err
+	}
+	m := AggregateRuns(events, nil, now)
+	return SyncDemotedAdvisories(cacheDir, m.RuleHealth, now)
 }

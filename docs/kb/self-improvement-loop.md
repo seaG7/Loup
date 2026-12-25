@@ -20,9 +20,8 @@ After every meaningful change to Loup:
    - `loup docs audit` — `Grade A` (`0` startup tokens in root AI context files).
    - `loup kb check` & `loup remember --list` — `0` broken KB anchors, `0` `[STALE]` memory anchors.
    - `loup check --explain --no-record` & `loup review --budget 200` — inspect real risk score, advisories, and triage calibration on our own diff.
-3. **Inspect telemetry & self-tune periodically:**
-   - `loup stats --gain` — verify `ROI Verdict` is `NET POSITIVE`, `PreToolUse p95 <= 25ms`, and cumulative hook wall-time stays negligible.
-   - `loup tune --proposals` — review evidence-backed proposals surfaced from our own sessions.
+3. **Inspect telemetry & auto-demotion periodically:**
+   - `loup stats --gain` — verify `ROI Verdict` is `NET POSITIVE`, `PreToolUse p95 <= 25ms`, `Stop` timeouts `< 1%`, and advisory `AUTO_DEMOTE` status stays clean.
 
 ## Root-Cause Rule
 Any false positive, noisy advisory, cry-wolf review triage, slow hook, or wasted token injection observed while developing Loup is a **product bug in Loup** — fix the underlying algorithm or calibration rather than adding waivers or ignoring it.

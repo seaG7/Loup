@@ -221,7 +221,7 @@ ALTER TABLE users
 		t.Fatalf("P0-4 regression: Python function complexity/nesting was not computed: %+v", pf)
 	}
 	pyMutSrc := []byte("x = get_val()  # default true\n")
-	if muts := GenerateDiffMutants("pkg/logic.py", nil, pyMutSrc, 4); len(muts) != 0 {
+	if muts := GenerateASTDiffMutants("pkg/logic.py", nil, pyMutSrc, 4); len(muts) != 0 {
 		t.Fatalf("P1-7 regression: Python # comment was mutated: %+v", muts)
 	}
 }

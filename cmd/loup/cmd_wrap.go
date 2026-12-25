@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/digest"
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -502,7 +503,7 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	repo, _, err := gitrepo.OpenFast(ctx, cwd)
+	repo, headSHA, err := gitrepo.OpenFast(ctx, cwd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
@@ -526,6 +527,26 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	if len(out) > 0 {
+		cfg, _ := config.Load(repo.TopLevel)
+		if os.Getenv("CI") == "" {
+			config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+		}
+		config.NormalizeAndApplyEnv(&cfg)
+		if cfg.Analytics.Enabled {
+			_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
+				SchemaVersion:     1,
+				Timestamp:         time.Now().UTC(),
+				Branch:            resolveTelemetryBranch(repo),
+				CommitSHA:         headSHA,
+				Source:            "wrap_recall",
+				CmdClass:          "wrap_recall",
+				Passed:            true,
+				DigestOutLines:    max(1, strings.Count(out, "\n")),
+				TokensInjectedEst: max(1, (len(out)+3)/4),
+			})
+		}
 	}
 	fmt.Print(out)
 	return model.ExitOK

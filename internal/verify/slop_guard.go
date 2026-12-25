@@ -725,6 +725,31 @@ func isPyBroadFallbackExcept(lines []string, lineNum int) bool {
 	return sawFallbackRet
 }
 
+func stripPythonHashComment(line string) string {
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			continue
+		}
+		if c == '#' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
 func isRustExemptPath(relPath string) bool {
 	l := strings.ToLower(strings.ReplaceAll(relPath, `\`, "/"))
 	base := filepath.Base(l)

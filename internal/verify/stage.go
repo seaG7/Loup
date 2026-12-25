@@ -356,10 +356,16 @@ type inlineAllowKey struct {
 // detectUnusedInlineAllows emits Ruff-RUF100-style `UNUSED_LOUP_ALLOW` findings for stale
 // `// loup:allow <RULE>` directives in changed files that did not match any finding,
 // attaching a safe deterministic line-removal TextEdit when the directive occupies its own line.
-func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte, matched map[inlineAllowKey]bool, stage ExecutionStage) []model.Finding {
+func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte, matched map[inlineAllowKey]bool, stage ExecutionStage, demotedRules []string) []model.Finding {
 	sev := model.SevAdvisory
 	if stage == StageMergeQueue || stage == StageRelease {
 		sev = model.SevBlocker
+	}
+	demoted := make(map[string]bool, len(demotedRules))
+	for _, id := range demotedRules {
+		if id != "" {
+			demoted[strings.ToUpper(id)] = true
+		}
 	}
 	var out []model.Finding
 	for _, p := range pairs {
@@ -374,7 +380,11 @@ func detectUnusedInlineAllows(pairs []FilePair, headRawByPath map[string][]byte,
 			if d.Kind != "allow" || d.Reason == "" {
 				continue
 			}
-			k := inlineAllowKey{file: p.Path, line: d.Line, ruleID: strings.ToUpper(d.RuleID)}
+			upperRule := strings.ToUpper(d.RuleID)
+			if demoted[upperRule] {
+				continue
+			}
+			k := inlineAllowKey{file: p.Path, line: d.Line, ruleID: upperRule}
 			if !matched[k] {
 				out = append(out, model.Finding{
 					RuleID:       "UNUSED_LOUP_ALLOW",

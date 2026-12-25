@@ -21,7 +21,6 @@ func formatUnifiedSearchOutput(
 	repoRoot, query string,
 	limit int,
 	includeTests bool,
-	extraRankings [][]string,
 	searchIdx *docindex.CodeSearchIndex,
 	docSearchIdx *docindex.DocSearchIndex,
 	filesByPath map[string]*astcore.FileFacts,
@@ -33,9 +32,8 @@ func formatUnifiedSearchOutput(
 
 	if searchIdx != nil {
 		codeHits := searchIdx.SearchWithOptions(query, docindex.SearchOptions{
-			TopK:          limit,
-			IncludeTests:  includeTests,
-			ExtraRankings: extraRankings,
+			TopK:         limit,
+			IncludeTests: includeTests,
 		})
 		if len(codeHits) > 0 {
 			b.WriteString("[Code Files]\n")
@@ -120,11 +118,7 @@ func cmdSearch(ctx context.Context, args []string) int {
 			byPath[f.Path] = f
 		}
 	}
-	var extraRankings [][]string
-	if emb := docindex.RankByLocalEmbeddings(ctx, cfg, repo.CacheDir(), searchIdx, files, query, lim); len(emb) > 0 {
-		extraRankings = append(extraRankings, emb)
-	}
-	fmt.Print(formatUnifiedSearchOutput(repo.TopLevel, query, lim, *includeTests, extraRankings, searchIdx, nil, byPath, notes, sections))
+	fmt.Print(formatUnifiedSearchOutput(repo.TopLevel, query, lim, *includeTests, searchIdx, nil, byPath, notes, sections))
 	return model.ExitOK
 }
 

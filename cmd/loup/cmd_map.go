@@ -20,7 +20,6 @@ import (
 	"github.com/seaG7/Loup/internal/mapgen"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
-	"github.com/seaG7/Loup/internal/tune"
 	"github.com/seaG7/Loup/internal/view"
 )
 
@@ -400,8 +399,7 @@ func cmdMap(ctx context.Context, args []string) int {
 		Gain:      &gain,
 		HookTrace: &trace,
 	}
-	props := tune.GenerateProposalsWithGraph(repo.TopLevel, fullRep, activeRules, g, workingFiles, time.Now().UTC())
-	studioHealth = buildStudioHealth(fullRep, events, props)
+	studioHealth = buildStudioHealth(fullRep, events)
 
 	var impactedTests []string
 	if len(changedFiles) > 0 && headGraph != nil {
@@ -458,8 +456,8 @@ func cmdMap(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-// buildStudioHealth projects FullReport + gain summary + proposals into plain serializable mapgen.StudioHealth (0 DAG violations!).
-func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEvent, props []model.TuningProposal) *mapgen.StudioHealth {
+// buildStudioHealth projects FullReport + gain summary into plain serializable mapgen.StudioHealth (0 DAG violations!).
+func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEvent) *mapgen.StudioHealth {
 	sh := &mapgen.StudioHealth{}
 	var gain analytics.GainSummary
 	if fullRep != nil && fullRep.Gain != nil {
@@ -519,12 +517,16 @@ func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEv
 				return cmp.Compare(a.Label, b.Label)
 			})
 			for _, rh := range runM.RuleHealth {
-				status := "Healthy"
-				denom := max(rh.FiredCount, rh.OverriddenCount)
-				if rh.DeadFor90Days {
+				status := cmp.Or(rh.Status, "Healthy")
+				if rh.AutoDemote {
+					status = "AUTO_DEMOTE"
+				} else if rh.DeadFor90Days {
 					status = "Dead >90d"
-				} else if denom >= 5 && rh.OverriddenCount*2 >= denom {
-					status = "Noisy (>=50% override)"
+				} else {
+					denom := max(rh.FiredCount, rh.OverriddenCount)
+					if denom >= 5 && rh.OverriddenCount*2 >= denom {
+						status = "Noisy (>=50% override)"
+					}
 				}
 				sh.RuleHealth = append(sh.RuleHealth, mapgen.StudioRuleHealth{
 					RuleID:     rh.RuleID,
@@ -542,19 +544,6 @@ func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEv
 		if fullRep.Entropy != nil {
 			sh.ASTCloneRatio = fullRep.Entropy.ASTCloneRatio
 		}
-	}
-	for _, p := range props {
-		applyCmd := ""
-		if p.Applicable {
-			applyCmd = "loup tune --apply " + p.ID
-		}
-		sh.Proposals = append(sh.Proposals, mapgen.StudioProposal{
-			ID:       p.ID,
-			Kind:     p.Kind,
-			Title:    p.Title,
-			Evidence: p.Evidence.MetricsSummary,
-			ApplyCmd: applyCmd,
-		})
 	}
 	return sh
 }
@@ -590,10 +579,6 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 			}
 		}
 	}
-	var props []model.TuningProposal
-	if fullRep != nil {
-		props = fullRep.Proposals
-	}
 	var busByDom map[string]int
 	if fullRep != nil && fullRep.Knowledge != nil {
 		busByDom = fullRep.Knowledge.BusFactorByDomain
@@ -613,7 +598,7 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 		ReworkByDomain: reworkByDom,
 		BusFactorByDom: busByDom,
 		HiddenCoChange: coArcs,
-		Health:         buildStudioHealth(fullRep, events, props),
+		Health:         buildStudioHealth(fullRep, events),
 	})
 	outPath := filepath.Join(repo.CacheDir(), "map.html")
 	if err := mapgen.WriteFile(outPath, ir); err != nil {

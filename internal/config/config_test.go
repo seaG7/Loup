@@ -130,15 +130,7 @@ func TestSpec13C_StrictUnknownFieldsEmptySlicesAndLocalValidation(t *testing.T) 
 		t.Fatalf("expected did-you-mean error for bloockers, got: %v", err)
 	}
 
-	// 2. [search] in committed loup.toml gets dedicated local.toml hint
-	dirSearch := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dirSearch, DefaultFileName), []byte("version = 1\n[search]\nembed_url = \"http://127.0.0.1:11434\"\n"), 0o644)
-	_, err = Load(dirSearch)
-	if err == nil || !strings.Contains(err.Error(), "local.toml") {
-		t.Fatalf("expected local.toml hint for [search] in loup.toml, got: %v", err)
-	}
-
-	// 3. Explicit empty slices (`sources = []`, `kb_dirs = []`) are preserved (NOT overwritten by defaults!)
+	// 2. Explicit empty slices (`sources = []`, `kb_dirs = []`) are preserved (NOT overwritten by defaults!)
 	dirEmpty := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dirEmpty, DefaultFileName), []byte("version = 1\n[docs]\nsources = []\nkb_dirs = []\n"), 0o644)
 	cfg, err := Load(dirEmpty)

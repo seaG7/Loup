@@ -27,7 +27,6 @@ type Config struct {
 	Adapters  []AdapterSpec          `toml:"adapters,omitempty"`
 	Scopes    map[string]ScopeConfig `toml:"scopes,omitempty"`
 	Domains   map[string]DomainMeta  `toml:"domains,omitempty"`
-	Search    SearchConfig           `toml:"-"` // SECURITY: strictly loaded from <cacheDir>/local.toml or LOUP_EMBED_* env vars, NEVER repo loup.toml!
 }
 
 // AdapterSpec configures an opt-in external linter/scanner integrated into Loup's Verification Control Plane.
@@ -43,13 +42,6 @@ type AdapterSpec struct {
 	TimeoutSec      int      `toml:"timeout_sec,omitempty"`      // default 30, max 300
 	Optional        bool     `toml:"optional,omitempty"`         // true => missing binary emits AdvisoryOnly ADAPTER_SKIPPED instead of Blocker
 	PromoteWarnings bool     `toml:"promote_warnings,omitempty"` // default false: warnings stay AdvisoryOnly so strict stage never surprise-blocks
-}
-
-// SearchConfig holds local-only opt-in semantic embedding settings (NEVER parsed from repo-committed loup.toml!).
-type SearchConfig struct {
-	EmbedURL       string `toml:"embed_url,omitempty"`
-	EmbedModel     string `toml:"embed_model,omitempty"`
-	EmbedTimeoutMs int    `toml:"embed_timeout_ms,omitempty"`
 }
 
 type GitConfig struct {
@@ -76,6 +68,7 @@ type VerifyConfig struct {
 	AutoMutateHighRisk   bool     `toml:"auto_mutate_high_risk,omitempty"`   // opt-in budgeted (<=5 mutants, 20s) mutation on High-Risk diffs
 	ZeroWaiversOnRelease bool     `toml:"zero_waivers_on_release,omitempty"` // opt-in reject inline waivers on Stage 3 tags
 	PhantomPackageCheck  bool     `toml:"phantom_package_check"`
+	BuiltinTaint         bool     `toml:"builtin_taint,omitempty"`           // opt-in (default false, 60d Kill Switch): intraprocedural taint; auto-suppressed when Semgrep/gosec/CodeQL adapter active
 	DisabledRules        []string `toml:"disabled_rules"`
 	SQLDialect           string   `toml:"sql_dialect,omitempty"`           // "" | "postgres" | "mysql" | "sqlite"
 	MutateCmd            string   `toml:"mutate_cmd,omitempty"`            // Optional custom test runner command for --mutate
@@ -84,7 +77,7 @@ type VerifyConfig struct {
 	MaxBehavioralLOC     int      `toml:"max_behavioral_loc,omitempty"`     // 0 => default 600 (Advisory); >0 => explicit threshold (Blocker on StagePR+); <0 => disabled
 	MaxDomainsPerPR      int      `toml:"max_domains_per_pr,omitempty"`     // 0 => default 4 (Advisory); >0 => custom threshold; <0 => disabled
 	MaxWaiversPerPR      *int     `toml:"max_waivers_per_pr,omitempty"`     // nil => default 5; 0 => disabled; <0 => invalid
-	Packs                []string `toml:"packs,omitempty"`                  // Opt-in anti-slop packs: ui-slop | copy-slop | code-slop-strict (Seam S1 / Spec 12)
+	Packs                []string `toml:"packs,omitempty"`                  // Opt-in anti-slop packs: ui-slop | code-slop-strict
 	DesignSystemPath     string   `toml:"design_system_path,omitempty"`     // Optional repo-relative DESIGN.md path (Seam S1 / Spec 12)
 }
 
@@ -228,15 +221,8 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("LOUP_OFFLINE")); v == "1" || strings.EqualFold(v, "true") {
 		cfg.Offline = true
 	}
-	if u := strings.TrimSpace(os.Getenv("LOUP_EMBED_URL")); u != "" {
-		cfg.Search.EmbedURL = u
-	}
-	if m := strings.TrimSpace(os.Getenv("LOUP_EMBED_MODEL")); m != "" {
-		cfg.Search.EmbedModel = m
-	}
 	if cfg.Offline {
 		cfg.Verify.PhantomPackageCheck = false
-		cfg.Search.EmbedURL = ""
 	}
 }
 
@@ -298,9 +284,9 @@ func (c Config) Validate() error {
 	}
 	for _, pk := range c.Verify.Packs {
 		switch strings.ToLower(strings.TrimSpace(pk)) {
-		case "ui-slop", "copy-slop", "code-slop-strict":
+		case "ui-slop", "code-slop-strict":
 		default:
-			return fmt.Errorf("invalid verify.packs entry %q (expected ui-slop | copy-slop | code-slop-strict)", pk)
+			return fmt.Errorf("invalid verify.packs entry %q (expected ui-slop | code-slop-strict)", pk)
 		}
 	}
 	if err := validateRepoRelDir("verify.design_system_path", c.Verify.DesignSystemPath); err != nil {
@@ -416,7 +402,6 @@ type localOverridesSchema struct {
 		StopTimeoutMs    int    `toml:"stop_timeout_ms"`
 		JITDesignCapsule *bool  `toml:"jit_design_capsule"`
 	} `toml:"hooks"`
-	Search  SearchConfig          `toml:"search"`
 	Domains map[string]DomainMeta `toml:"domains"`
 }
 
@@ -470,17 +455,6 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if local.Hooks.JITDesignCapsule != nil {
 		v := *local.Hooks.JITDesignCapsule
 		cfg.Hooks.JITDesignCapsule = &v
-	}
-	if !cfg.Offline {
-		if cfg.Search.EmbedURL == "" && strings.TrimSpace(local.Search.EmbedURL) != "" {
-			cfg.Search.EmbedURL = strings.TrimSpace(local.Search.EmbedURL)
-		}
-		if cfg.Search.EmbedModel == "" && strings.TrimSpace(local.Search.EmbedModel) != "" {
-			cfg.Search.EmbedModel = strings.TrimSpace(local.Search.EmbedModel)
-		}
-		if cfg.Search.EmbedTimeoutMs == 0 && local.Search.EmbedTimeoutMs > 0 {
-			cfg.Search.EmbedTimeoutMs = local.Search.EmbedTimeoutMs
-		}
 	}
 	if len(local.Domains) > 0 {
 		if cfg.Domains == nil {
@@ -537,7 +511,7 @@ var knownConfigKeys = map[string][]string{
 	"":          {"version", "offline", "git", "docs", "verify", "view", "analytics", "hooks", "adapters", "scopes", "domains"},
 	"git":       {"default_branch", "include_paths", "exclude_paths"},
 	"docs":      {"sources", "kb_dirs", "output_mode", "startup_token_budget", "sync_agent_rules", "tier2_docs_mode"},
-	"verify":    {"mode", "profile", "blockers", "baseline_path", "mutate_on_release", "auto_mutate_high_risk", "zero_waivers_on_release", "phantom_package_check", "disabled_rules", "sql_dialect", "mutate_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs", "design_system_path"},
+	"verify":    {"mode", "profile", "blockers", "baseline_path", "mutate_on_release", "auto_mutate_high_risk", "zero_waivers_on_release", "phantom_package_check", "builtin_taint", "disabled_rules", "sql_dialect", "mutate_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs", "design_system_path"},
 	"view":      {"output_dir", "max_nodes", "max_edges"},
 	"analytics": {"enabled", "storage"},
 	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "jit_context", "jit_heuristics", "stop_timeout_ms", "jit_design_capsule"},
@@ -552,10 +526,6 @@ func enrichStrictTOMLError(err error, candidatesBySection map[string][]string) e
 	var parts []string
 	for _, e := range strictErr.Errors {
 		keyPath := strings.Join(e.Key(), ".")
-		if keyPath == "search" || strings.HasPrefix(keyPath, "search.") {
-			parts = append(parts, fmt.Sprintf("unknown field %q ([search] belongs in <git-dir>/loup/local.toml or LOUP_EMBED_URL env var, not committed loup.toml)", keyPath))
-			continue
-		}
 		sec := ""
 		leaf := keyPath
 		if len(e.Key()) >= 2 {

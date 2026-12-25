@@ -3,6 +3,8 @@ package verify
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -40,8 +42,9 @@ type Options struct {
 	TrustedPolicyLoaded bool                 // true when caller already loaded Config from BaseRef (skips duplicate git show!)
 	TrustedParserLoaded bool                 // true when caller already loaded parser from BaseRef (skips duplicate git ls-tree!)
 	ExternalFindings    []model.Finding      // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
-	SupersededRules     map[string][]string  // Built-in rule ID -> optional scope globs (empty = repo-wide) cleanly superseded by healthy adapters
-	IngestScope         string               // "" | "diff" (default) | "file" | "repo"
+	SupersededRules      map[string][]string  // Built-in rule ID -> optional scope globs (empty = repo-wide) cleanly superseded by healthy adapters
+	IngestScope          string               // "" | "diff" (default) | "file" | "repo"
+	DemotedAdvisoryRules []string             // Optional explicit auto-demoted advisory rule IDs (never suppresses blockers!)
 }
 
 // Report is the structured output of `loup check`.
@@ -315,8 +318,10 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 			// Wave 4/14: diff-scoped silent error fallback & frontier slop detector (production code only)
 			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, headNorm, added, removed, sharedCST)...)
-			// Loup v3: precision-gated intraprocedural taint analysis on added/modified functions (reusing precomputed added lines!)
-			rep.Findings = append(rep.Findings, checkIntrafileTaintWithAdded(ch.Path, headNorm, added, sharedCST)...)
+			// Opt-in intraprocedural taint (default false, 60d Kill Switch; auto-suppressed ONLY when active SAST adapter ran or ingested SAST covers file!)
+			if policyCfg.Verify.BuiltinTaint && !hasActiveSASTCoverageForPath(ch.Path, opts.SupersededRules, opts.ExternalFindings) {
+				rep.Findings = append(rep.Findings, checkIntrafileTaintWithAdded(ch.Path, headNorm, added, sharedCST)...)
+			}
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
@@ -495,12 +500,15 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		})...)
 	}
 
-	// Spec 12 Layers 2 & 3: Anti-AI-Slop universal code/UI mechanics + project-anchored design-token drift!
+	// Spec 12 Layers 2 & 3: Anti-AI-Slop universal code mechanics + opt-in UI/design-token checks (60d Kill Switch)!
 	hasStrictCodeSlop := strings.EqualFold(strings.TrimSpace(policyCfg.Verify.Profile), "platform")
-	hasAnyPack := len(policyCfg.Verify.Packs) > 0
+	hasUISlopPack := false
 	for _, pk := range policyCfg.Verify.Packs {
-		if strings.EqualFold(strings.TrimSpace(pk), "code-slop-strict") {
+		low := strings.ToLower(strings.TrimSpace(pk))
+		if low == "code-slop-strict" {
 			hasStrictCodeSlop = true
+		} else if low == "ui-slop" {
+			hasUISlopPack = true
 		}
 	}
 	rep.ActivePacks = slices.Clone(policyCfg.Verify.Packs)
@@ -513,13 +521,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 	}
 	var designProf model.DesignProfile
-	if hasUIChange || hasAnyPack {
+	if hasUIChange || hasUISlopPack {
 		designProf = loadSplitTrustDesignProfile(ctx, repo, opts.BaseRef, opts.HeadRef, policyCfg, opts.WorkingFiles, headRawByPath)
 	}
-	rep.Findings = append(rep.Findings, CheckCodeSlop(astPairs, baseRawByPath, headRawByPath, addedLinesByPath, cstByPath, hasStrictCodeSlop)...)
-	rep.Findings = append(rep.Findings, CheckUIMechanics(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
-	if hasUIChange && designProf.HasSemanticTokens {
-		rep.Findings = append(rep.Findings, CheckDesignTokenDrift(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
+	rep.Findings = append(rep.Findings, CheckCodeSlop(astPairs, headRawByPath, addedLinesByPath, cstByPath, hasStrictCodeSlop)...)
+	// Opt-in UI/design checks: ONLY run when DESIGN.md / verify.design_system_path / packs=["ui-slop"] is opted in!
+	uiDesignOptIn := designProf.HasDESIGNMD || strings.TrimSpace(policyCfg.Verify.DesignSystemPath) != "" || hasUISlopPack
+	if uiDesignOptIn && hasUIChange {
+		rep.Findings = append(rep.Findings, CheckUIMechanics(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
+		if designProf.HasSemanticTokens {
+			rep.Findings = append(rep.Findings, CheckDesignTokenDrift(headRawByPath, addedLinesByPath, cstByPath, designProf)...)
+		}
 	}
 
 	// Declarative custom rules (.loup/rules/*.toml) + BaseRef opt-in Anti-AI-Slop packs (verify.packs):
@@ -667,7 +679,18 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		rep.Findings = mergeExternalFindings(rep.Findings, opts.ExternalFindings, opts.SupersededRules, opts.IngestScope, rep.AddedLinesByPath, removedLinesByPath, changedPaths)
 	}
 
-	// Apply Stage + Risk-Tiered enforcement policy, then trusted BaseRef baseline ratchet, then FinalizeFindings (+ UNUSED_LOUP_ALLOW)!
+	// Apply auto-demoted noisy advisories BEFORE Stage/Risk policy so:
+	//   1. Original SevBlocker rules (including workflow-hygiene blockers downgraded on StageLocal) can NEVER be demoted!
+	//   2. Auto-demoted advisories cannot be re-promoted to SevBlocker on StageMergeQueue/StageRelease!
+	//   3. CI runs (opts.CI) never read local untracked .git/loup/advisory-demoted.json!
+	var activeDemoted map[string]bool
+	rep.Findings, activeDemoted = applyDemotedAdvisories(repo, opts.CI, opts.DemotedAdvisoryRules, rep.Findings)
+	if len(activeDemoted) > 0 && len(opts.DemotedAdvisoryRules) == 0 {
+		for id := range activeDemoted {
+			opts.DemotedAdvisoryRules = append(opts.DemotedAdvisoryRules, id)
+		}
+		slices.Sort(opts.DemotedAdvisoryRules)
+	}
 	rep.Findings = applyStageAndRiskPolicy(rep.Findings, stage, mode, profile, risk)
 	if baseBL, bErr := LoadBaselineFromRef(ctx, repo, opts.BaseRef, policyCfg.Verify.BaselinePath); bErr == nil && baseBL != nil {
 		lazyLoad := func(rel string) []byte {
@@ -737,4 +760,90 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		rep.ExitCode = model.ExitOK
 	}
 	return rep, nil
+}
+
+// applyDemotedAdvisories suppresses locally auto-demoted noisy advisory rules (North Star §7).
+// SECURITY INVARIANT: Runs BEFORE Stage/Risk downgrades, skips disk read in CI mode, and NEVER suppresses
+// any SevBlocker, HardBlocker, NoInlineWaiver, External, Core Integrity, or Workflow-Hygiene Blocker rule!
+func applyDemotedAdvisories(repo *gitrepo.Repo, ciMode bool, explicit []string, findings []model.Finding) ([]model.Finding, map[string]bool) {
+	if len(findings) == 0 {
+		return findings, nil
+	}
+	demoted := make(map[string]bool, len(explicit))
+	for _, id := range explicit {
+		if id != "" {
+			demoted[id] = true
+		}
+	}
+	if len(demoted) == 0 && !ciMode && repo != nil {
+		for _, dir := range []string{
+			filepath.Join(repo.CommonDir, "loup"),
+			repo.CacheDir(),
+		} {
+			if dir == "" || dir == "loup" {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, model.DemotedAdvisoriesFileName))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			var doc model.DemotedAdvisories
+			if json.Unmarshal(raw, &doc) == nil {
+				for _, id := range doc.Rules {
+					if id != "" {
+						demoted[id] = true
+					}
+				}
+				break
+			}
+		}
+	}
+	if len(demoted) == 0 {
+		return findings, nil
+	}
+	kept := make([]model.Finding, 0, len(findings))
+	for _, f := range findings {
+		if f.Severity != model.SevAdvisory || f.HardBlocker || f.NoInlineWaiver || f.External ||
+			isCoreIntegrityBlocker(f) || isWorkflowHygieneBlocker(f.RuleID) {
+			kept = append(kept, f)
+			continue
+		}
+		if demoted[f.RuleID] {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept, demoted
+}
+
+func matchAnyScopeGlob(scopes []string, relPath string) bool {
+	for _, sc := range scopes {
+		if graph.MatchGlobPath(sc, relPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasActiveSASTCoverageForPath reports whether an external SAST scanner ACTUALLY executed and superseded
+// TAINT_SQL_OR_CMD_INJECTION for relPath (via opts.SupersededRules) or ingested a SAST finding for relPath/same language.
+// Unexecuted or failed [[adapters]] entries NEVER silence opt-in built-in taint!
+func hasActiveSASTCoverageForPath(relPath string, superseded map[string][]string, extFindings []model.Finding) bool {
+	if scopes, ok := superseded["TAINT_SQL_OR_CMD_INJECTION"]; ok {
+		if len(scopes) == 0 || matchAnyScopeGlob(scopes, relPath) {
+			return true
+		}
+	}
+	relExt := strings.ToLower(filepath.Ext(relPath))
+	relNorm := filepath.ToSlash(relPath)
+	for _, ef := range extFindings {
+		if !strings.EqualFold(ef.DedupDomain, "sast") && !strings.EqualFold(ef.Category, "tool:sast") {
+			continue
+		}
+		efNorm := filepath.ToSlash(ef.File)
+		if efNorm == relNorm || (relExt != "" && strings.EqualFold(filepath.Ext(efNorm), relExt)) {
+			return true
+		}
+	}
+	return false
 }

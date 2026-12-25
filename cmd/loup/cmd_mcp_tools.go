@@ -12,16 +12,11 @@ import (
 	"github.com/seaG7/Loup/internal/gitrepo"
 )
 
-func mcpToolSchemas(allowAutofix bool) []map[string]any {
+func mcpToolSchemas() []map[string]any {
 	ro := map[string]any{"readOnlyHint": true, "idempotentHint": true, "destructiveHint": false}
-	verifyAnn := ro
 	verifyProps := map[string]any{
 		"stage": map[string]any{"type": "string", "enum": []string{"local", "pr"}},
 		"base":  map[string]any{"type": "string"},
-	}
-	if allowAutofix {
-		verifyAnn = map[string]any{"readOnlyHint": false, "idempotentHint": true, "destructiveHint": false}
-		verifyProps["auto_fix"] = map[string]any{"type": "boolean"}
 	}
 	return []map[string]any{
 		{
@@ -52,8 +47,8 @@ func mcpToolSchemas(allowAutofix bool) []map[string]any {
 		},
 		{
 			"name":        "loup_verify",
-			"description": "Run Loup commit integrity gate returning compact AgentFixPacket JSON.",
-			"annotations": verifyAnn,
+			"description": "Run Loup read-only commit integrity gate returning compact AgentFixPacket JSON.",
+			"annotations": ro,
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": verifyProps,
@@ -180,9 +175,6 @@ func runMCPContext(ctx context.Context, rawArgs json.RawMessage, cache *mcpSessi
 		Hotspots:       cachedHotspots,
 		TaskQuery:      args.Task,
 	})
-	if wtWarns := formatOverlappingWorktreeLeases(snap.repo, cleanTargets); len(wtWarns) > 0 {
-		out += "\n=== WORKTREE COLLISION WARNING ===\n" + strings.Join(wtWarns, "\n") + "\n"
-	}
 	if snap.cfg.Analytics.Enabled {
 		mcpClass := "mcp_context"
 		if args.Diff {

@@ -451,7 +451,7 @@ func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath
 	}
 	// Ruff-RUF100-style stale inline waiver detection (skip on secondary partial passes; honor scopes & LOUP_ALLOW_ONCE!).
 	if !opts.SkipUnusedAllow && !disabled["UNUSED_LOUP_ALLOW"] {
-		for _, uf := range detectUnusedInlineAllows(pairs, headRawByPath, matchedAllows, stage) {
+		for _, uf := range detectUnusedInlineAllows(pairs, headRawByPath, matchedAllows, stage, opts.DemotedAdvisoryRules) {
 			if scopeMode := matchScopeEnforcement(opts.Config.Scopes, uf.File); scopeMode == "advisory" {
 				uf.Severity = model.SevAdvisory
 			}

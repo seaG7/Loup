@@ -657,7 +657,7 @@ Deprecated legacy rule referencing internal/auth/token.go.
 		t.Fatalf("expected HandlePost to block SQL_DESTRUCTIVE_DROP, got: %+v", decSQL)
 	}
 
-	// 7. Install generates Cursor preToolUse/timeout, Codex exec_command, and OpenCode tool allowlist + session.idle!
+	// 7. Install generates Tier-1 hooks (Claude, Codex, Cursor preToolUse/timeout, Antigravity)!
 	if _, err := Install(dir, "all", false); err != nil {
 		t.Fatal(err)
 	}
@@ -665,9 +665,9 @@ Deprecated legacy rule referencing internal/auth/token.go.
 	if !strings.Contains(string(cursorRaw), `"preToolUse"`) || !strings.Contains(string(cursorRaw), `"timeout"`) {
 		t.Fatalf("Cursor hooks.json missing preToolUse or timeout:\n%s", string(cursorRaw))
 	}
-	ocRaw, _ := os.ReadFile(filepath.Join(dir, ".opencode", "plugins", "loup-hook.js"))
-	if !strings.Contains(string(ocRaw), "SHELL_TOOLS") || !strings.Contains(string(ocRaw), "session.idle") || !strings.Contains(string(ocRaw), "pendingJIT") || !strings.Contains(string(ocRaw), "worktree") {
-		t.Fatalf("OpenCode plugin missing allowlist / pendingJIT / session.idle / cwd:\n%s", string(ocRaw))
+	agyRaw, _ := os.ReadFile(filepath.Join(dir, ".agents", "hooks.json"))
+	if !strings.Contains(string(agyRaw), `"PreToolUse"`) || !strings.Contains(string(agyRaw), `"Stop"`) {
+		t.Fatalf("Antigravity hooks.json missing PreToolUse or Stop:\n%s", string(agyRaw))
 	}
 
 	// 8. Wave 9 Red-Team regressions:

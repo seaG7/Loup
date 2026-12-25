@@ -75,7 +75,7 @@ func TestStageA_MultiAgentExcludeMergeAndWindowsPowerShellGuards(t *testing.T) {
 
 func TestPreToolUseMatchersExcludeReadTools(t *testing.T) {
 	dir := t.TempDir()
-	for _, agent := range []string{"claude", "cursor", "gemini"} {
+	for _, agent := range []string{"claude", "cursor", "antigravity"} {
 		if _, err := InstallWithProfile(dir, agent, "repo", "minimal", false); err != nil {
 			t.Fatalf("InstallWithProfile(%s) failed: %v", agent, err)
 		}
@@ -87,7 +87,7 @@ func TestPreToolUseMatchersExcludeReadTools(t *testing.T) {
 	}{
 		{".claude/settings.json", "Read|", "Bash|Edit|Write"},
 		{".cursor/hooks.json", "Read|", "Shell|Bash|Terminal|Write|Edit"},
-		{".gemini/settings.json", "read_file|", "write_file|replace|run_shell_command"},
+		{".agents/hooks.json", "read_file|", "run_command|write_file|edit_file"},
 	}
 	for _, tc := range checks {
 		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.rel)))

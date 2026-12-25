@@ -136,15 +136,9 @@ func TestRunsSelfAuditPIIScrubbingAnd90DayRuleHealth(t *testing.T) {
 		}
 	}
 
-	// Verify CLI + Markdown report rendering cleanly without panicking on special chars!
+	// Verify CLI + Markdown report rendering cleanly without panicking!
 	rep := &FullReport{
 		RepoName: "demo",
-		Proposals: []model.TuningProposal{{
-			ID:         "bad'id\"alert(1)",
-			Kind:       "test",
-			Title:      "Test <script>",
-			Applicable: true,
-		}},
 	}
 	if cli := rep.FormatCLI(); !strings.Contains(cli, "LOUP BRUTAL ANALYTICS: demo") {
 		t.Errorf("unexpected FormatCLI output:\n%s", cli)

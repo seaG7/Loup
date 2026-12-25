@@ -12,7 +12,6 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/design"
 	"github.com/seaG7/Loup/internal/model"
-	"github.com/seaG7/Loup/internal/rules"
 )
 
 var (
@@ -30,21 +29,10 @@ var (
 		"--mui-", "--bs-", "--antd-", "--recharts-", "--sonner-", "--cmdk-",
 		"--vaul-", "--tiptap-", "--xterm-", "--font-",
 	}
-	placeholderPersonaAC = rules.NewAhoCorasick([]string{
-		"sarah chen",
-		"marcus vance",
-		"elena rostova",
-		"alex rivera",
-		"jane doe",
-		"acme corp",
-		"techcorp",
-		"example@acme.com",
-		"lorem ipsum",
-	})
 )
 
-// CheckUIMechanics runs Spec 12 Layer 2 zero-config universal UI, accessibility, and placeholder checks
-// strictly on diff-added lines of UI files (and placeholder personas across prod files).
+// CheckUIMechanics runs opt-in UI/accessibility mechanical checks (activated via DESIGN.md,
+// verify.design_system_path, or `packs = ["ui-slop"]`) strictly on diff-added lines of UI files.
 // Uses pooled gotreesitter CST for multi-line JSX elements so Prettier formatting yields 0% FP!
 func CheckUIMechanics(
 	headRawByPath map[string][]byte,
@@ -69,24 +57,6 @@ func CheckUIMechanics(
 			lineNums = append(lineNums, ln)
 		}
 		slices.Sort(lineNums)
-
-		// 1. PLACEHOLDER_PERSONA_IN_PROD (any prod code/UI file; exempts tests, stories, fixtures, docs)
-		if !isSlopTestOrFixture(rel) && !isMarkdownDocPath(rel) {
-			for _, ln := range lineNums {
-				if hit, ok := placeholderPersonaAC.ContainsAny(added[ln]); ok {
-					out = append(out, model.Finding{
-						RuleID:   "PLACEHOLDER_PERSONA_IN_PROD",
-						Category: "slop-guard",
-						Severity: model.SevBlocker, // downgraded to Advisory on StageLocal/StageDraftPR via isWorkflowHygieneBlocker
-						File:     rel,
-						Line:     ln,
-						Message:  fmt.Sprintf("LLM placeholder persona/dummy copy (%q) found in production file", hit),
-						FixHint:  "Replace dummy placeholder names/copy with real domain data or move fixtures under `fixtures/` or `*.test.*`.",
-					})
-					break
-				}
-			}
-		}
 
 		if !design.IsUIFile(rel) || isSlopTestOrFixture(rel) {
 			continue

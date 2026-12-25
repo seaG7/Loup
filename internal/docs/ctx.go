@@ -3,6 +3,7 @@ package docs
 import (
 	"cmp"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -50,11 +51,12 @@ func ContextSliceWithOptions(repoRoot string, g *graph.Graph, files []*astcore.F
 	return ContextSliceMulti(repoRoot, g, files, workingFiles, opts)
 }
 
-// ContextStats reports exact file/line counts selected by ContextSliceMultiWithStats
+// ContextStats reports exact file/line/byte counts selected by ContextSliceMultiWithStats
 // for honest `loup stats --gain` telemetry across file, directory, `--diff`, `--task`, and concept queries.
 type ContextStats struct {
 	SelectedFiles    []string
 	SelectedRawLines int
+	SelectedRawBytes int
 }
 
 // ContextSliceMulti returns 1-shot structured context for one or more targets (or concept queries via BM25):
@@ -547,6 +549,11 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		stats.SelectedFiles = append(stats.SelectedFiles, sp)
 		if f := byFileMap[sp]; f != nil && f.LineCount > 0 {
 			stats.SelectedRawLines += f.LineCount
+		}
+		if repoRoot != "" {
+			if info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(sp))); err == nil && !info.IsDir() && info.Size() > 0 {
+				stats.SelectedRawBytes += int(info.Size())
+			}
 		}
 	}
 	return out, stats

@@ -142,7 +142,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		{"baseline", "tighten"},
 		{"review", "--format", "json", "HEAD"},
 		{"stats", "--record", "--format", "markdown"},
-		{"tune", "--proposals", "--format", "json"},
+		{"stats", "--gain", "--format", "json"},
 		{"rule", "test"},
 	} {
 		if code := run(ctx, cmdArgs); code != model.ExitOK {

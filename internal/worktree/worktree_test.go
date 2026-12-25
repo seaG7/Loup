@@ -148,21 +148,21 @@ func TestCheckConflictsBidirectionalSemanticAndCoChange(t *testing.T) {
 	}
 }
 
-func TestSpec13A_WithLeasesLockFailsClosedWhenBusy(t *testing.T) {
-	dir := t.TempDir()
-	lockPath := filepath.Join(dir, leasesLockName)
-	if err := os.WriteFile(lockPath, []byte("busy"), 0o600); err != nil {
+func TestWave2A_CheckConflictsWithExportsReadOnlyOnCleanTree(t *testing.T) {
+	mainDir := t.TempDir()
+	runGitWT(t, mainDir, "init", "-b", "main")
+	writeWTFile(t, mainDir, "go.mod", "module example.com/wt\n\ngo 1.24\n")
+	runGitWT(t, mainDir, "add", ".")
+	runGitWT(t, mainDir, "commit", "-m", "init")
+	curRepo, err := gitrepo.Open(t.Context(), mainDir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	ran := false
-	err := withLeasesLock(dir, func() error {
-		ran = true
-		return nil
-	})
-	if err == nil {
-		t.Fatalf("expected error when leases.lock is held, got nil")
+	conflicts, err := CheckConflictsWithExports(t.Context(), curRepo, "main", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("CheckConflictsWithExports failed on clean single worktree: %v", err)
 	}
-	if ran {
-		t.Fatalf("SECURITY/DATA-LOSS BUG: withLeasesLock executed fn() unlocked while lock was held!")
+	if len(conflicts) != 0 {
+		t.Fatalf("expected 0 conflicts on clean single worktree, got %+v", conflicts)
 	}
 }

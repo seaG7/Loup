@@ -91,10 +91,9 @@ func WriteCacheManifest(cacheDir, mode string, files []string) error {
 	return os.WriteFile(filepath.Join(cacheDir, cacheManifestFile), append(raw, '\n'), 0o644)
 }
 
-// DetectGlobalAgents detects hook-capable AI coding agents installed on the developer's machine
-// via home directories (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`, `~/.gemini`,
-// `~/.gemini/antigravity-cli`, `~/.codeium/windsurf`, `~/.grok`) OR executables on `PATH`.
-// Skill-only CLIs (kimi, aider, etc.) are intentionally excluded here so callers can pass results directly to `hooks.Install*`.
+// DetectGlobalAgents detects Tier-1 native-hook AI coding agents installed on the developer's machine
+// (`claude`, `codex`, `cursor`, `antigravity`). All other agents (Cline, OpenCode, Gemini CLI, Windsurf,
+// Grok, Aider, etc.) use the open `.agents/skills/loup/SKILL.md` + CLI + git pre-commit contour.
 func DetectGlobalAgents() []string {
 	found := make(map[string]bool)
 	if home, err := os.UserHomeDir(); err == nil {
@@ -105,11 +104,7 @@ func DetectGlobalAgents() []string {
 			{"claude", filepath.Join(home, ".claude")},
 			{"codex", filepath.Join(home, ".codex")},
 			{"cursor", filepath.Join(home, ".cursor")},
-			{"opencode", filepath.Join(home, ".config", "opencode")},
-			{"gemini", filepath.Join(home, ".gemini")},
 			{"antigravity", filepath.Join(home, ".gemini", "antigravity-cli")},
-			{"windsurf", filepath.Join(home, ".codeium", "windsurf")},
-			{"grok", filepath.Join(home, ".grok")},
 		}
 		for _, c := range checks {
 			if dirExists(c.dir) {
@@ -121,14 +116,10 @@ func DetectGlobalAgents() []string {
 		}
 	}
 	binMap := map[string]string{
-		"claude":   "claude",
-		"codex":    "codex",
-		"cursor":   "cursor",
-		"opencode": "opencode",
-		"gemini":   "gemini",
-		"agy":      "antigravity",
-		"windsurf": "windsurf",
-		"grok":     "grok",
+		"claude": "claude",
+		"codex":  "codex",
+		"cursor": "cursor",
+		"agy":    "antigravity",
 	}
 	for bin, agent := range binMap {
 		if _, err := exec.LookPath(bin); err == nil {

@@ -29,7 +29,7 @@ func cmdHook(ctx context.Context, args []string) int {
 	switch args[0] {
 	case "install":
 		fs := flag.NewFlagSet("hook install", flag.ContinueOnError)
-		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok | all")
+		agent := fs.String("agent", "all", "Target Tier-1 agent: claude | codex | cursor | antigravity | all")
 		scope := fs.String("scope", "local", "Config scope: local | repo | global")
 		profile := fs.String("profile", "minimal", "Hook profile: minimal (PreToolUse+Stop) | standard | full")
 		dryRun := fs.Bool("dry-run", false, "Preview files without writing")
@@ -64,7 +64,7 @@ func cmdHook(ctx context.Context, args []string) int {
 
 	case "uninstall":
 		fs := flag.NewFlagSet("hook uninstall", flag.ContinueOnError)
-		agent := fs.String("agent", "all", "Target agent: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok | all")
+		agent := fs.String("agent", "all", "Target Tier-1 agent: claude | codex | cursor | antigravity | all")
 		scope := fs.String("scope", "local", "Config scope: local | repo | global")
 		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
@@ -119,7 +119,7 @@ func cmdHook(ctx context.Context, args []string) int {
 // North Star §3/§7) and strictly diff-only Stop verification (North Star §4: zero full-repo indexing).
 func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) (exitCode int) {
 	fs := flag.NewFlagSet("hook "+phase, flag.ContinueOnError)
-	agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok")
+	agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | antigravity")
 	_ = fs.Parse(flagArgs)
 
 	startTime := time.Now()

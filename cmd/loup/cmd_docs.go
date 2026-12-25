@@ -296,7 +296,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		activeRules, _ := rules.LoadDir(repo.TopLevel)
 		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-		out, iErr := renderImpactReport(repo, repo.TopLevel, g, files, workingFiles, activeRules, memRecs, posArgs)
+		out, iErr := renderImpactReport(repo.TopLevel, g, files, workingFiles, activeRules, memRecs, posArgs)
 		if iErr != nil {
 			fmt.Fprintf(os.Stderr, "loup ctx --impact: %v\n", iErr)
 			return model.ExitRuntimeError
@@ -670,4 +670,98 @@ func isBulkSkippedPath(rel string) bool {
 		return true
 	}
 	return strings.HasSuffix(l, ".pb.go") || strings.HasSuffix(l, ".gen.go") || strings.HasSuffix(l, ".min.js")
+}
+
+func renderImpactReport(
+	repoRoot string,
+	g *graph.Graph,
+	files []*astcore.FileFacts,
+	workingFiles []string,
+	activeRules []model.RuleSpec,
+	memRecords []model.MemoryRecord,
+	paths []string,
+) (string, error) {
+	var rels []string
+	var symTargets [][2]string
+	for _, p := range paths {
+		if len(rels) >= 50 {
+			break
+		}
+		filePart, symPart, hasSym := strings.Cut(p, "#")
+		if rel := gitrepo.ToRepoRel(repoRoot, filePart); rel != "" {
+			rels = append(rels, rel)
+			if hasSym && strings.TrimSpace(symPart) != "" {
+				symTargets = append(symTargets, [2]string{rel, strings.TrimSpace(symPart)})
+			}
+		}
+	}
+	if len(rels) == 0 {
+		return "", fmt.Errorf("no valid repository-local paths provided")
+	}
+	blast1 := g.RankedBlastRadius(rels, 1)
+	blast2 := g.RankedBlastRadius(rels, 2)
+	paired := graph.FindPairedTests(g, files, workingFiles, rels)
+	cmds := graph.InferTestCommands(repoRoot, paired)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== LOUP IMPACT (%d target(s)) ===\n", len(rels))
+	fmt.Fprintf(&b, "Targets: %s\n", strings.Join(rels, ", "))
+	for _, st := range symTargets {
+		callers := g.CallersOfSymbol(st[0], st[1])
+		fmt.Fprintf(&b, "Symbol Callers (%s#%s, %d):", st[0], st[1], len(callers))
+		for i, c := range callers[:min(8, len(callers))] {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, " %s:%d", c.CallerFile, c.Line)
+		}
+		b.WriteByte('\n')
+	}
+	if len(blast1) > 0 {
+		fmt.Fprintf(&b, "Direct Callers (1-hop, %d): %s\n", len(blast1), strings.Join(blast1[:min(12, len(blast1))], ", "))
+	}
+	if len(blast2) > len(blast1) {
+		fmt.Fprintf(&b, "2-Hop Blast Radius: %d file(s)\n", len(blast2))
+	}
+	if len(paired) > 0 {
+		fmt.Fprintf(&b, "Paired Tests: %s\n", strings.Join(paired[:min(8, len(paired))], ", "))
+	}
+	if len(cmds) > 0 {
+		fmt.Fprintf(&b, "Run Commands: %s\n", strings.Join(cmds, " ; "))
+	}
+	for _, r := range activeRules {
+		for _, sc := range r.Scope {
+			matched := false
+			for _, rp := range rels {
+				if graph.MatchGlobPath(sc, rp) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				fmt.Fprintf(&b, "Rule [%s]: %s\n", r.ID, cmp.Or(r.Message, r.Description))
+				break
+			}
+		}
+	}
+	relSet := make(map[string]bool, len(rels))
+	for _, rp := range rels {
+		relSet[rp] = true
+	}
+	for _, f := range files {
+		if f != nil && relSet[f.Path] {
+			for _, inv := range f.Invariants {
+				fmt.Fprintf(&b, "Invariant (%s:%d): %s\n", f.Path, inv.Line, inv.Text)
+			}
+		}
+	}
+	for _, m := range docindex.SortMemoriesBySpecificity(memRecords) {
+		for _, rp := range rels {
+			if docindex.MemoryScopeMatchesPath(rp, m.Scope) {
+				fmt.Fprintf(&b, "Memory [%s:%s]: %s\n", m.Kind, m.Scope, m.Text)
+				break
+			}
+		}
+	}
+	return b.String(), nil
 }

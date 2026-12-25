@@ -18,10 +18,9 @@ type FullReport struct {
 	Entropy    *EntropyReport         `json:"entropy"`
 	Hotspots   *HotspotReport         `json:"hotspots,omitzero"`
 	Knowledge  *KnowledgeReport       `json:"knowledge,omitzero"`
-	Runs       *RunMetrics            `json:"runs"`
-	Gain       *GainSummary           `json:"gain,omitzero"`
-	HookTrace  *HookTraceSummary      `json:"hook_trace,omitzero"`
-	Proposals  []model.TuningProposal `json:"proposals,omitzero"`
+	Runs       *RunMetrics       `json:"runs"`
+	Gain       *GainSummary      `json:"gain,omitzero"`
+	HookTrace  *HookTraceSummary `json:"hook_trace,omitzero"`
 }
 
 // Sparkline renders a compact Unicode sparkline (`▁▂▃▄▅▆▇█`) for terminal KPIs and METRICS.md.
@@ -106,6 +105,10 @@ func (r *FullReport) FormatCLI() string {
 		}
 		fmt.Fprintf(&b, "  Net Token Balance: %s%d tok (saved ~%d | injected ~%d) | Pre-CI Catches: %d | Loop-Breaks: %d | Autofixes: %d\n",
 			netSign, r.Runs.NetTokenDelta, r.Runs.TotalTokensSaved, r.Runs.TokensInjected, r.Runs.PreCICatches, r.Runs.LoopBreaks, r.Runs.AutofixesApplied)
+		if r.Gain != nil && r.Gain.ROIVerdict != "" {
+			fmt.Fprintf(&b, "  ROI Verdict: %s (recalled ~%d tok | wrap inflations=%d)\n",
+				r.Gain.ROIVerdict, r.Gain.TokensRecalled, r.Gain.WrapInflations)
+		}
 		fmt.Fprintf(&b, "  Integrity Blocks: %d | Digest 1-Shot Fix Rate: %.1f%% (%d/%d) | Wrapped/Test Runs: %d\n",
 			r.Runs.TotalIntegrityBlocks, r.Runs.Digest1ShotFixRate*100, r.Runs.Digest1ShotFixed, r.Runs.DigestRuns, r.Runs.WrapRuns)
 		if r.Runs.MemoryStaleCount > 0 {
@@ -115,8 +118,8 @@ func (r *FullReport) FormatCLI() string {
 			fmt.Fprintf(&b, "  Hook Activity (%d calls: noop=%d autowrap=%d restores=%d timeouts=%d | overall p50=%dms p95=%dms):\n",
 				r.HookTrace.TotalCalls, r.HookTrace.NoOpCalls, r.HookTrace.AutoWraps, r.HookTrace.Restores, r.HookTrace.Timeouts, r.HookTrace.OverallP50, r.HookTrace.OverallP95)
 			for _, ph := range r.HookTrace.ByPhase {
-				fmt.Fprintf(&b, "    • %-13s calls=%-4d p50=%dms p95=%dms (noop=%d jit=%d wrap=%d blk=%d)\n",
-					ph.Phase, ph.Calls, ph.P50Ms, ph.P95Ms, ph.NoOp, ph.JIT, ph.AutoWrap, ph.Blocked)
+				fmt.Fprintf(&b, "    • %-13s calls=%-4d p50=%dms p95=%dms (noop=%d jit=%d wrap=%d blk=%d to=%d)\n",
+					ph.Phase, ph.Calls, ph.P50Ms, ph.P95Ms, ph.NoOp, ph.JIT, ph.AutoWrap, ph.Blocked, ph.Timeout)
 			}
 		} else if r.Gain != nil && r.Gain.HookSamples > 0 {
 			fmt.Fprintf(&b, "  Hook Latency: p50=%dms p95=%dms (n=%d)\n", r.Gain.HookP50Ms, r.Gain.HookP95Ms, r.Gain.HookSamples)
@@ -164,12 +167,18 @@ func (r *FullReport) FormatCLI() string {
 		if len(topRules) > 0 {
 			b.WriteString("  Rule Health (top triggered):\n")
 			for _, rh := range topRules {
-				status := "ok"
-				denom := max(rh.FiredCount, rh.OverriddenCount)
-				if rh.DeadFor90Days {
+				status := cmp.Or(rh.Status, "ok")
+				if status == "Healthy" {
+					status = "ok"
+				} else if rh.AutoDemote {
+					status = "AUTO_DEMOTE"
+				} else if rh.DeadFor90Days {
 					status = "dead>90d"
-				} else if denom >= 5 && rh.OverriddenCount*2 >= denom {
-					status = "NOISY"
+				} else {
+					denom := max(rh.FiredCount, rh.OverriddenCount)
+					if denom >= 5 && rh.OverriddenCount*2 >= denom {
+						status = "NOISY"
+					}
 				}
 				fmt.Fprintf(&b, "    • %-32s fired=%-4d fixed=%-4d overridden=%-4d [%s]\n",
 					rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, rh.OverriddenCount, status)
@@ -208,28 +217,50 @@ type GainClassRow struct {
 	TokensSaved int    `json:"tokens_saved"`
 }
 
-// GainSummary is the transparent Net-Token Balance Sheet for `loup stats --gain`.
+// defaultJITMultiTurnFactor estimates multi-turn KV input re-read cost for persistent JIT context injections (North Star §3).
+const defaultJITMultiTurnFactor = 10
+
+// GainSummary is the transparent 3-Pillar Net-Token Balance Sheet for `loup stats --gain`:
+//   1. Compression Efficiency (TokensSaved - TokensRecalled - WrapInflationTokens)
+//   2. JIT Context Cost (JITTokensInjected + multi-turn estimate, excluding exit-2 blocks)
+//   3. Guardrail Value (PreCICatches, BlockTokensExcluded, LoopBreaks, AutofixesApplied)
 type GainSummary struct {
-	WindowDays       int               `json:"window_days,omitzero"`
-	TotalRuns        int               `json:"total_runs"`
-	TokensSaved      int               `json:"tokens_saved"`
-	TokensInjected   int               `json:"tokens_injected"`
-	NetTokenDelta    int               `json:"net_token_delta"`
-	ROIVerdict       string            `json:"roi_verdict,omitzero"`
-	PreCICatches     int               `json:"pre_ci_catches"`
-	LoopBreaks       int               `json:"loop_breaks"`
-	AutofixesApplied int               `json:"autofixes_applied"`
-	HookSamples      int               `json:"hook_samples"`
-	HookP50Ms        int               `json:"hook_p50_ms"`
-	HookP95Ms        int               `json:"hook_p95_ms"`
-	HookTotalWallMs  int               `json:"hook_total_wall_ms,omitzero"`
-	HookByPhase      []HookPhaseStats  `json:"hook_by_phase,omitzero"`
-	HookTrace        *HookTraceSummary `json:"hook_trace,omitzero"`
-	TopRules         []RuleHealth      `json:"top_rules,omitzero"`
-	ByClass          []GainClassRow    `json:"by_class,omitzero"`
+	WindowDays int `json:"window_days,omitzero"`
+	TotalRuns  int `json:"total_runs"`
+
+	// Pillar 1: Compression Efficiency
+	TokensSaved          int `json:"tokens_saved"`
+	TokensRecalled       int `json:"tokens_recalled,omitzero"`
+	WrapInflations       int `json:"wrap_inflations,omitzero"`
+	WrapInflationTokens  int `json:"wrap_inflation_tokens,omitzero"`
+	NetCompressionTokens int `json:"net_compression_tokens"`
+
+	// Pillar 2: JIT Context Cost (excludes exit 2 block messages)
+	JITTokensInjected   int `json:"jit_tokens_injected"`
+	JITMultiTurnCostEst int `json:"jit_multiturn_cost_est,omitzero"`
+
+	// Combined token balance (NetCompressionTokens - JITTokensInjected)
+	TokensInjected int    `json:"tokens_injected"`
+	NetTokenDelta  int    `json:"net_token_delta"`
+	ROIVerdict     string `json:"roi_verdict,omitzero"`
+
+	// Pillar 3: Guardrail Value (Prevented Defects)
+	PreCICatches        int               `json:"pre_ci_catches"`
+	BlockTokensExcluded int               `json:"block_tokens_excluded,omitzero"`
+	LoopBreaks          int               `json:"loop_breaks"`
+	AutofixesApplied    int               `json:"autofixes_applied"`
+	HookSamples         int               `json:"hook_samples"`
+	HookP50Ms           int               `json:"hook_p50_ms"`
+	HookP95Ms           int               `json:"hook_p95_ms"`
+	StopP95BudgetMs     int               `json:"stop_p95_budget_ms,omitzero"`
+	HookTotalWallMs     int               `json:"hook_total_wall_ms,omitzero"`
+	HookByPhase         []HookPhaseStats  `json:"hook_by_phase,omitzero"`
+	HookTrace           *HookTraceSummary `json:"hook_trace,omitzero"`
+	TopRules            []RuleHealth      `json:"top_rules,omitzero"`
+	ByClass             []GainClassRow    `json:"by_class,omitzero"`
 }
 
-// BuildGainSummary computes the honest Net-Token Balance Sheet (`TokensSaved - TokensInjected`)
+// BuildGainSummary computes the honest 3-pillar Net-Token Balance Sheet
 // plus pre-CI catches and hook latency percentiles from recorded CommitRunEvents.
 func BuildGainSummary(events []model.CommitRunEvent) GainSummary {
 	return BuildGainSummaryWithTrace(events, HookTraceSummary{}, 0)
@@ -245,7 +276,6 @@ func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSum
 	phaseDursUs := make(map[string][]int)
 
 	for _, ev := range events {
-		sum.TokensInjected += ev.TokensInjectedEst
 		sum.LoopBreaks += ev.LoopBreaks
 		sum.AutofixesApplied += ev.AutofixesApplied
 		if ev.HookBlocked > 0 {
@@ -267,28 +297,60 @@ func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSum
 				}
 			}
 		}
-		if ev.Source == "wrap" || ev.Source == "test" || ev.Source == "digest" || ev.Source == "ctx" || ev.Source == "mcp" {
+
+		switch ev.Source {
+		case "wrap_recall":
+			sum.TokensRecalled += ev.TokensInjectedEst
+		case "wrap", "test", "digest":
 			cls := cmp.Or(ev.CmdClass, ev.Source)
 			a := byCls[cls]
 			if a == nil {
 				a = &GainClassRow{Class: cls}
 				byCls[cls] = a
 			}
-			saved := ev.TokensSavedEst
 			a.Runs++
 			a.RawLines += ev.DigestRawLines
 			a.OutLines += ev.DigestOutLines
-			a.TokensSaved += saved
-			sum.TokensSaved += saved
-			sum.TotalRuns++
-		} else if ev.TokensSavedEst > 0 {
+			a.TokensSaved += ev.TokensSavedEst
 			sum.TokensSaved += ev.TokensSavedEst
-		} else if ev.Source == "" && ev.DigestRawLines > ev.DigestOutLines && ev.DigestOutLines > 0 {
-			sum.TokensSaved += (ev.DigestRawLines - ev.DigestOutLines) * 12
+			sum.TotalRuns++
+			if ev.TokensInjectedEst > 0 {
+				sum.WrapInflations++
+				sum.WrapInflationTokens += ev.TokensInjectedEst
+			}
+		case "ctx", "mcp":
+			cls := cmp.Or(ev.CmdClass, ev.Source)
+			a := byCls[cls]
+			if a == nil {
+				a = &GainClassRow{Class: cls}
+				byCls[cls] = a
+			}
+			a.Runs++
+			a.RawLines += ev.DigestRawLines
+			a.OutLines += ev.DigestOutLines
+			a.TokensSaved += ev.TokensSavedEst
+			sum.TokensSaved += ev.TokensSavedEst
+			sum.TotalRuns++
+			if ev.TokensInjectedEst > 0 {
+				sum.JITTokensInjected += ev.TokensInjectedEst
+			}
+		default:
+			if ev.TokensSavedEst > 0 {
+				sum.TokensSaved += ev.TokensSavedEst
+			}
+			if ev.HookBlocked > 0 {
+				// Pillar 3: exit-2 block messages are guardrail catches, NOT JIT overhead!
+				sum.BlockTokensExcluded += ev.TokensInjectedEst
+			} else if ev.TokensInjectedEst > 0 {
+				sum.JITTokensInjected += ev.TokensInjectedEst
+			}
 		}
 	}
 
-	sum.NetTokenDelta = sum.TokensSaved - sum.TokensInjected
+	sum.NetCompressionTokens = sum.TokensSaved - sum.TokensRecalled - sum.WrapInflationTokens
+	sum.JITMultiTurnCostEst = sum.JITTokensInjected * defaultJITMultiTurnFactor
+	sum.TokensInjected = sum.JITTokensInjected + sum.TokensRecalled + sum.WrapInflationTokens
+	sum.NetTokenDelta = sum.NetCompressionTokens - sum.JITTokensInjected
 	populateGainHookStats(&sum, trace, hookLatUs, phaseDursUs)
 	sum.ROIVerdict = computeGainROIVerdict(sum)
 
@@ -349,7 +411,15 @@ func FormatGainSummaryCLI(s GainSummary) string {
 	if s.ROIVerdict != "" {
 		fmt.Fprintf(&b, "  ROI Verdict:       %s\n", s.ROIVerdict)
 	}
-	fmt.Fprintf(&b, "  Pre-CI Catches:    %d  (loop breaks=%d | autofixes=%d) | Hook latency: %s\n",
+	compSign := "+"
+	if s.NetCompressionTokens < 0 {
+		compSign = ""
+	}
+	fmt.Fprintf(&b, "  [1. Compression]   %s%d tok  (saved ~%d | recalled ~%d | inflations=%d)\n",
+		compSign, s.NetCompressionTokens, s.TokensSaved, s.TokensRecalled, s.WrapInflations)
+	fmt.Fprintf(&b, "  [2. JIT Cost]      ~%d tok  (multi-turn est ~%d tok; exit-2 blocks excluded: ~%d tok)\n",
+		s.JITTokensInjected, s.JITMultiTurnCostEst, s.BlockTokensExcluded)
+	fmt.Fprintf(&b, "  [3. Guardrails]    Pre-CI Catches: %d  (loop breaks=%d | autofixes=%d) | Hook latency: %s\n",
 		s.PreCICatches, s.LoopBreaks, s.AutofixesApplied, hookLatStr)
 	if s.HookTrace != nil && s.HookTrace.TotalCalls > 0 {
 		noopPct := float64(s.HookTrace.NoOpCalls) / float64(s.HookTrace.TotalCalls) * 100
@@ -378,8 +448,9 @@ func FormatGainSummaryCLI(s GainSummary) string {
 	if len(s.TopRules) > 0 {
 		b.WriteString("  Top Triggered Rules:\n")
 		for _, rh := range s.TopRules {
-			fmt.Fprintf(&b, "    %-32s fired=%-4d fixed=%-4d overridden=%-4d\n",
-				rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, rh.OverriddenCount)
+			st := cmp.Or(rh.Status, "Healthy")
+			fmt.Fprintf(&b, "    %-32s fired=%-4d fixed=%-4d overridden=%-4d [%s]\n",
+				rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, rh.OverriddenCount, st)
 		}
 	}
 	return b.String()
@@ -395,8 +466,10 @@ func FormatGainSummaryMarkdown(s GainSummary) string {
 	var b strings.Builder
 	b.WriteString("## Loup Net-Token Balance Sheet\n\n")
 	b.WriteString("| Metric | Value |\n| :--- | ---: |\n")
-	fmt.Fprintf(&b, "| Tokens Saved (`wrap` / `test` / `digest` / `ctx` / `mcp`) | ~%d |\n", s.TokensSaved)
-	fmt.Fprintf(&b, "| Tokens Injected (JIT / Design Capsule / Restore / Hooks) | ~%d |\n", s.TokensInjected)
+	fmt.Fprintf(&b, "| Compression Saved (`wrap` / `test` / `digest` / `ctx` / `mcp`) | ~%d |\n", s.TokensSaved)
+	fmt.Fprintf(&b, "| Wrap Recalled (`wrap recall`) / Inflations | ~%d / %d |\n", s.TokensRecalled, s.WrapInflations)
+	fmt.Fprintf(&b, "| Net Compression Tokens | ~%d |\n", s.NetCompressionTokens)
+	fmt.Fprintf(&b, "| JIT Context Cost (multi-turn est) | ~%d (~%d) |\n", s.JITTokensInjected, s.JITMultiTurnCostEst)
 	sign := "+"
 	if s.NetTokenDelta < 0 {
 		sign = ""
@@ -405,7 +478,7 @@ func FormatGainSummaryMarkdown(s GainSummary) string {
 	if s.ROIVerdict != "" {
 		fmt.Fprintf(&b, "| **ROI Verdict** | %s |\n", s.ROIVerdict)
 	}
-	fmt.Fprintf(&b, "| Pre-CI Catches | %d |\n", s.PreCICatches)
+	fmt.Fprintf(&b, "| Pre-CI Catches (exit-2 block tokens excluded) | %d (~%d tok) |\n", s.PreCICatches, s.BlockTokensExcluded)
 	fmt.Fprintf(&b, "| Loop Breaks / Autofixes | %d / %d |\n", s.LoopBreaks, s.AutofixesApplied)
 	if s.HookSamples > 0 {
 		fmt.Fprintf(&b, "| Hook Latency (p50 / p95 / wall) | %dms / %dms / %s (n=%d) |\n", s.HookP50Ms, s.HookP95Ms, formatWallMs(s.HookTotalWallMs), s.HookSamples)
@@ -416,11 +489,43 @@ func FormatGainSummaryMarkdown(s GainSummary) string {
 }
 
 func computeGainROIVerdict(s GainSummary) string {
-	if s.NetTokenDelta < 0 && s.HookSamples >= 5 {
-		return "OVERHEAD WARNING (net negative tokens — trim JIT notes or enable auto_wrap)"
+	stopBudgetMs := cmp.Or(s.StopP95BudgetMs, 150)
+	var preCalls, preP95Ms, stopCalls, stopTimeouts, stopP95Ms int
+	if s.HookTrace != nil && s.HookTrace.TotalCalls > 0 {
+		preCalls = s.HookTrace.PreCalls
+		preP95Ms = s.HookTrace.PreP95Ms
+		stopCalls = s.HookTrace.StopCalls
+		stopTimeouts = s.HookTrace.StopTimeouts
+		stopP95Ms = s.HookTrace.StopP95Ms
+	} else {
+		for _, ph := range s.HookByPhase {
+			switch ph.Phase {
+			case "pre":
+				preCalls = ph.Calls
+				preP95Ms = ph.P95Ms
+			case "stop":
+				stopCalls = ph.Calls
+				stopTimeouts = ph.Timeout
+				stopP95Ms = ph.P95Ms
+			}
+		}
 	}
-	if s.HookTrace != nil && s.HookTrace.PreP95Ms > 25 && s.HookSamples >= 10 {
+	if stopCalls > 0 {
+		if stopTimeouts > 0 && stopTimeouts*100 >= stopCalls {
+			return "DEGRADED (Stop timeout rate >= 1% — check hook trace)"
+		}
+		if stopP95Ms > stopBudgetMs {
+			return fmt.Sprintf("DEGRADED (Stop p95 > %dms — check hook trace)", stopBudgetMs)
+		}
+	}
+	if s.WrapInflations > 0 {
+		return "INFLATION WARNING (wrap expanded short output — check Zero-Inflation Contract)"
+	}
+	if preCalls >= 5 && preP95Ms > 25 {
 		return "LATENCY WARNING (PreToolUse p95 > 25ms — check hook trace)"
+	}
+	if s.NetTokenDelta < 0 && s.PreCICatches == 0 {
+		return "OVERHEAD WARNING (net negative tokens with 0 catches — trim JIT notes or enable auto_wrap)"
 	}
 	if s.NetTokenDelta > 0 {
 		return "NET POSITIVE"

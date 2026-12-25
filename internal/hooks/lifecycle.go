@@ -658,6 +658,10 @@ func sanitizeUntrustedContextLine(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
+func writeHookTempAtomic(path string, data []byte) {
+	writeHookFilePrivateAtomic(path, data)
+}
+
 func writeHookFilePrivateAtomic(path string, data []byte) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "loup-sec-*.tmp")

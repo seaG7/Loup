@@ -18,14 +18,11 @@ type PackMeta struct {
 }
 
 var builtinPackRuleIDs = map[string]bool{
-	"UI_SLOP_SIGNATURE":       true,
-	"UI_MICRO_PILL_BADGE":     true,
-	"UI_EMOJI_AS_ICON":        true,
-	"UI_TRANSITION_ALL":       true,
+	"UI_SLOP_SIGNATURE":        true,
+	"UI_MICRO_PILL_BADGE":      true,
+	"UI_EMOJI_AS_ICON":         true,
+	"UI_TRANSITION_ALL":        true,
 	"UI_GRADIENT_TEXT_HEADING": true,
-	"COPY_PROSE_TIMES_SIGN":   true,
-	"COPY_HEADING_EMOJI_SPAM": true,
-	"COPY_SLOP_CLUSTER":       true,
 }
 
 // canonicalRuleID emits built-in pack IDs (and ejected overrides of pack IDs) WITHOUT `CUSTOM:`,
@@ -40,7 +37,6 @@ func canonicalRuleID(r model.RuleSpec) string {
 // BuiltinPacks returns all built-in opt-in Anti-AI-Slop packs in deterministic order.
 func BuiltinPacks() []PackMeta {
 	uiScope := []string{"**/*.tsx", "**/*.jsx", "**/*.vue", "**/*.svelte", "**/*.astro", "**/*.html"}
-	copyScope := []string{"**/*.md", "**/*.mdx", "**/*.tsx", "**/*.jsx", "**/locales/**/*.json", "**/i18n/**/*.json"}
 	return []PackMeta{
 		{
 			Name:        "ui-slop",
@@ -145,85 +141,9 @@ func BuiltinPacks() []PackMeta {
 			},
 		},
 		{
-			Name:        "copy-slop",
-			Kind:        "declarative",
-			Description: "EN+RU AI copy-slop detector (decorative Word × Word, heading emoji spam, multi-family cliché/parallelism/em-dash cluster) — Advisory by default",
-			Rules: []model.RuleSpec{
-				{
-					ID:           "COPY_PROSE_TIMES_SIGN",
-					Description:  "Decorative multiplication sign '×' (U+00D7) between prose words (exempts 1920×1080, width × height, and close buttons)",
-					Kind:         model.RuleTextSlop,
-					SlopMode:     "prose_times_sign",
-					Scope:        copyScope,
-					ExcludeTests: true,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Avoid decorative multiplication sign '×' between prose words",
-					FixHint:      "Use plain conjunctions or natural separators instead of '×'.",
-					Origin:       "pack:copy-slop",
-					Tests: []model.RuleTestFixture{
-						{
-							Name:        "catches_russian_times_sign",
-							FromFile:    "README.md",
-							Code:        "Скорость × Качество для вашей команды",
-							ShouldMatch: true,
-						},
-						{
-							Name:        "allows_dimensions_and_close_button",
-							FromFile:    "README.md",
-							Code:        "Canvas 1920×1080 (width × height) and <button aria-label=\"Close\">×</button>",
-							ShouldMatch: false,
-						},
-					},
-				},
-				{
-					ID:           "COPY_HEADING_EMOJI_SPAM",
-					Description:  "Decorative emoji spam at the start of Markdown headings (>=2) or bullets (>=3)",
-					Kind:         model.RuleTextSlop,
-					SlopMode:     "heading_emoji_spam",
-					Scope:        []string{"**/*.md", "**/*.mdx"},
-					ExcludeTests: true,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Decorative emoji spam in Markdown headings or bullet lists",
-					FixHint:      "Remove decorative emojis from headings and list items.",
-					Origin:       "pack:copy-slop",
-				},
-				{
-					ID:           "COPY_SLOP_CLUSTER",
-					Description:  "Composite EN+RU AI prose cluster (score >= 3.0 across >= 2 families; never fires on a single word or single em-dash)",
-					Kind:         model.RuleTextSlop,
-					SlopMode:     "cluster",
-					Scope:        copyScope,
-					ExcludeTests: true,
-					MinScore:     3.0,
-					MinFamilies:  2,
-					Severity:     model.SevAdvisory,
-					AdvisoryOnly: true,
-					Message:      "Copy exhibits multi-family AI writing slop cluster",
-					FixHint:      "Replace generic AI clichés, negative parallelism, bold-lead walls, and dense em-dashes with concrete facts.",
-					Origin:       "pack:copy-slop",
-					Tests: []model.RuleTestFixture{
-						{
-							Name:        "catches_multi_family_ai_prose",
-							FromFile:    "docs/intro.md",
-							Code:        "This is not just a tool — it's a game-changer that serves as a seamless integration to supercharge your workflow.",
-							ShouldMatch: true,
-						},
-						{
-							Name:        "allows_single_em_dash_and_clean_prose",
-							FromFile:    "docs/intro.md",
-							Code:        "Loup runs locally in pure Go — zero background daemons and robust deterministic checks.",
-							ShouldMatch: false,
-						},
-					},
-				},
-			},
-		},
-		{
 			Name:        "code-slop-strict",
 			Kind:        "preset",
-			Description: "Built-in Go threshold preset enabling NARRATING_COMMENT_SLOP & TRIVIAL_PASSTHROUGH_WRAPPER and tightening DIFF_CHURN_BLOAT (>60%) & PROD_DEBUG_LEFTOVER",
+			Description: "Built-in Go threshold preset promoting PROD_DEBUG_LEFTOVER to blocker on production code",
 		},
 	}
 }
@@ -276,7 +196,7 @@ func ResolveActiveRulesWithPacks(activePacks []string, customRules []model.RuleS
 func EjectPackTOML(packName string) (string, error) {
 	pk, ok := GetPack(packName)
 	if !ok {
-		return "", fmt.Errorf("unknown pack %q (available: ui-slop | copy-slop | code-slop-strict)", packName)
+		return "", fmt.Errorf("unknown pack %q (available: ui-slop | code-slop-strict)", packName)
 	}
 	if pk.Kind != "declarative" {
 		return "", fmt.Errorf("pack %q is a built-in Go threshold preset (configure via verify.packs & verify.disabled_rules in loup.toml; nothing to eject)", pk.Name)

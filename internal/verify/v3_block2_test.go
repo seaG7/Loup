@@ -38,17 +38,17 @@ func GoodSSRF(w http.ResponseWriter, r *http.Request) {
 }
 `)
 	taintFindings := CheckIntrafileTaint("internal/api/handler.go", nil, goTaint)
-	sawBlockerSQL, sawAdvSSRF := false, false
+	sawBlockerSQL := false
 	for _, f := range taintFindings {
 		if f.RuleID == "TAINT_SQL_OR_CMD_INJECTION" && f.Severity == model.SevBlocker {
 			sawBlockerSQL = true
 		}
-		if f.RuleID == "TAINT_FLOW_ADVISORY" && f.Severity == model.SevAdvisory && f.AdvisoryOnly {
-			sawAdvSSRF = true
+		if f.RuleID == "TAINT_FLOW_ADVISORY" {
+			t.Fatalf("TAINT_FLOW_ADVISORY was removed in Wave 2 and must not fire: %+v", f)
 		}
 	}
-	if !sawBlockerSQL || !sawAdvSSRF {
-		t.Fatalf("expected Blocker SQLi + AdvisoryOnly SSRF, got: %+v", taintFindings)
+	if !sawBlockerSQL {
+		t.Fatalf("expected Blocker SQLi, got: %+v", taintFindings)
 	}
 
 	// 3. Aho-Corasick 60+ vendor secrets + generic advisory + waivable test-file blocker!

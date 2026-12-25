@@ -101,19 +101,17 @@ func InstallMCPConfig(repoRoot string, dryRun bool) (string, error) {
 	return mcpConfigRelPath, nil
 }
 
-// InstallMCPConfigs merges Loup's read-only 3-tool MCP server across ALL detected agent configs:
-// Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), OpenCode (`opencode.json`),
-// and Codex CLI (`.codex/config.toml`, edited surgically without touching user comments!).
-// Never pollutes Cursor/OpenCode/Codex-only repos with an unneeded `.mcp.json`!
+// InstallMCPConfigs merges Loup's read-only 3-tool MCP server across detected Tier-1 agent configs:
+// Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), and Codex CLI (`.codex/config.toml`).
+// Never pollutes Cursor/Codex-only repos with an unneeded `.mcp.json`!
 func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
 	var written []string
 	hasClaude := dirExists(filepath.Join(repoRoot, ".claude")) || fileExists(filepath.Join(repoRoot, mcpConfigRelPath))
 	hasCursor := dirExists(filepath.Join(repoRoot, ".cursor"))
-	hasOpenCode := dirExists(filepath.Join(repoRoot, ".opencode")) || fileExists(filepath.Join(repoRoot, opencodeConfigRelPath))
 	hasCodex := dirExists(filepath.Join(repoRoot, ".codex"))
 
 	// 1. Claude Code (.mcp.json) — written when .claude/.mcp.json exists OR no other agent dir was detected!
-	if hasClaude || (!hasCursor && !hasOpenCode && !hasCodex) {
+	if hasClaude || (!hasCursor && !hasCodex) {
 		if p, err := InstallMCPConfig(repoRoot, dryRun); err != nil {
 			return written, err
 		} else if p != "" {
@@ -130,34 +128,12 @@ func InstallMCPConfigs(repoRoot string, dryRun bool) ([]string, error) {
 		}
 		written = append(written, cursorMCPRelPath)
 	}
-	// 3. OpenCode (opencode.json) when .opencode/ or opencode.json exists
-	if hasOpenCode {
-		if err := mergeJSONMCPServer(filepath.Join(repoRoot, opencodeConfigRelPath), "mcp", map[string]any{
-			"type":    "local",
-			"command": []string{"loup", "mcp"},
-			"enabled": true,
-		}, dryRun); err != nil {
-			return written, err
-		}
-		written = append(written, opencodeConfigRelPath)
-	}
-	// 4. Codex CLI (.codex/config.toml) via surgical text-section edit when .codex/ exists
+	// 3. Codex CLI (.codex/config.toml) via surgical text-section edit when .codex/ exists
 	if hasCodex {
 		if err := upsertCodexMCPSection(filepath.Join(repoRoot, filepath.FromSlash(codexConfigRelPath)), dryRun); err != nil {
 			return written, err
 		}
 		written = append(written, codexConfigRelPath)
-	}
-	// 5. Gemini CLI (.gemini/settings.json) when .gemini/ exists
-	if dirExists(filepath.Join(repoRoot, ".gemini")) {
-		geminiSettings := ".gemini/settings.json"
-		if err := mergeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(geminiSettings)), "mcpServers", map[string]any{
-			"command": "loup",
-			"args":    []string{"mcp"},
-		}, dryRun); err != nil {
-			return written, err
-		}
-		written = append(written, geminiSettings)
 	}
 	return written, nil
 }
@@ -294,6 +270,7 @@ func UninstallSkillAndMCP(repoRoot string) []string {
 		{mcpConfigRelPath, "mcpServers"},
 		{cursorMCPRelPath, "mcpServers"},
 		{opencodeConfigRelPath, "mcp"},
+		{".gemini/settings.json", "mcpServers"},
 	} {
 		if msg := removeJSONMCPServer(filepath.Join(repoRoot, filepath.FromSlash(spec.rel)), spec.rel, spec.parentKey); msg != "" {
 			removed = append(removed, msg)
@@ -338,6 +315,7 @@ func hasLoupMCPConfig(repoRoot string) bool {
 		{mcpConfigRelPath, "mcpServers"},
 		{cursorMCPRelPath, "mcpServers"},
 		{opencodeConfigRelPath, "mcp"},
+		{".gemini/settings.json", "mcpServers"},
 	} {
 		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(spec.rel)))
 		if err != nil || len(raw) == 0 {

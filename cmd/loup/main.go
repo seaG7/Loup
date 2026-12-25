@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -85,8 +86,6 @@ func run(ctx context.Context, args []string) int {
 		return cmdTest(ctx, args[1:])
 	case "stats":
 		return cmdStats(ctx, args[1:])
-	case "tune":
-		return cmdTune(ctx, args[1:])
 	case "doctor":
 		return cmdDoctor(ctx, args[1:])
 	case "init":
@@ -97,8 +96,6 @@ func run(ctx context.Context, args []string) int {
 		return cmdRule(ctx, args[1:])
 	case "hook":
 		return cmdHook(ctx, args[1:])
-	case "wt":
-		return cmdWT(ctx, args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "loup: unknown command %q\n\n", args[0])
 		printUsage()
@@ -121,11 +118,10 @@ Core Workflow (8 Commands):
 
 Day-0 Zero-Setup Audit & Integrations:
   loup docs audit [--strict] [--migrate [--apply]] [--format text|json]
-  loup rule       <test | backtest [--last N] | pack list|install <name>>
-  loup mcp        [--allow-autofix]                                (3-tool NDJSON stdio MCP server)
+  loup rule       <test | backtest [--last N] | pack <list|show|eject>>
   loup hook       <install|uninstall|git-install|pre|post|stop> [--profile minimal|standard|full]
 
-Run 'loup help --all' for all commands (search, remember, review, changed, docs, kb, baseline, doctor, tune, wt).
+Run 'loup help --all' for all commands (search, remember, review, changed, docs, kb, baseline, doctor).
 `)
 }
 
@@ -144,18 +140,16 @@ Core Workflow (8 Commands):
 
 Advanced & Plumbing Commands:
   loup search   [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"
-  loup rule     <test | backtest [--last N] | pack list | pack install <name>>
+  loup rule     <test | backtest [--last N] | pack <list|show|eject>>
   loup remember "<decision>" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | --reverify <id> | --list [--for <scope>] | --supersede <id> "<text>" | --forget <id> | --prune
   loup doctor   [--format text|json]
-  loup mcp      [--allow-autofix] (3-tool NDJSON stdio MCP: loup_impact, loup_context, loup_verify)
-  loup hook     <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|opencode|gemini|antigravity|windsurf|grok|all] [--scope local|repo|global] [--profile minimal|standard|full]
+  loup mcp      (read-only 3-tool NDJSON stdio MCP: loup_impact, loup_context, loup_verify)
+  loup hook     <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
   loup kb       <new <slug> [--for <path|symbol|route>] | list [--tag <t>] | check>
   loup review   [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
   loup docs     <audit [--format text|json] [--strict] [--migrate [--apply] [--drop-redundant] [--force]]|show [map|overview|arch|data|metrics]|update [--out <dir>]|check>
   loup baseline <capture [--base <ref>] [--repo] [--repo-kb] [--ingest <fmt>:<path>] [--adapters] [--allow-dirty] | tighten>
   loup changed  [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix]
-  loup tune     [--proposals | --apply <id> [--force] | --dismiss <id> --reason <why>]
-  loup wt       <list | new <branch> [--base <ref>] [--copy-ignored] [--exec "<cmd>"] | merge <branch> | rm <branch> | prune | claim | release>
   loup version
 `)
 }
@@ -202,6 +196,20 @@ func sharedRunsDir(repo *gitrepo.Repo) string {
 		return ""
 	}
 	return cmp.Or(repo.SharedCacheDir(), repo.CacheDir())
+}
+
+// sameWorktreePath reports whether two directory paths refer to the same location (case-insensitive on Windows/macOS).
+func sameWorktreePath(a, b string) bool {
+	if ia, ea := os.Stat(a); ea == nil {
+		if ib, eb := os.Stat(b); eb == nil {
+			return os.SameFile(ia, ib)
+		}
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // loadRepoRunEvents loads runs.jsonl from `<git-common-dir>/loup` and merges any legacy pre-v3
@@ -453,7 +461,6 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	}
 	if !opts.SkipSave {
 		hooks.WarmHeadDesignProfile(ctx, repo, paths)
-		hooks.WarmSiblingWorktreeCache(ctx, repo)
 		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
 			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
 			hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)

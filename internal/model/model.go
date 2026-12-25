@@ -216,10 +216,9 @@ const (
 	RulePathGuard       RuleKind = "path_guard"
 	RuleASTPattern      RuleKind = "ast_pattern"
 	RuleUISlop          RuleKind = "ui_slop"
-	RuleTextSlop        RuleKind = "text_slop"
 )
 
-// RuleSignal defines one weighted signal family inside a composite `ui_slop` or `text_slop` rule.
+// RuleSignal defines one weighted signal family inside a composite `ui_slop` rule.
 type RuleSignal struct {
 	Family                 string   `toml:"family" json:"family"`
 	Weight                 float64  `toml:"weight" json:"weight"`
@@ -229,9 +228,7 @@ type RuleSignal struct {
 	MatchElementAny        []string `toml:"match_element_any,omitempty" json:"match_element_any,omitzero"`
 	MatchPhrases           []string `toml:"match_phrases,omitempty" json:"match_phrases,omitzero"`
 	MatchRegex             string   `toml:"match_regex,omitempty" json:"match_regex,omitzero"`
-	Mode                   string   `toml:"mode,omitempty" json:"mode,omitzero"` // bold_lead_bullet_wall | em_dash_density | negative_parallelism | ambient_orb_glass | wave2_accent_cliche | motion_slop | gradient_chrome | eyebrow_micro_pill
-	MinWords               int      `toml:"min_words,omitempty" json:"min_words,omitzero"`
-	MaxDensity             float64  `toml:"max_density,omitempty" json:"max_density,omitzero"`
+	Mode                   string   `toml:"mode,omitempty" json:"mode,omitzero"` // ambient_orb_glass | wave2_accent_cliche | motion_slop | gradient_chrome | eyebrow_micro_pill
 }
 
 // RuleSpec is a declarative project rule loaded from .loup/rules/*.toml.
@@ -318,7 +315,7 @@ type CommitRunEvent struct {
 	BlastRadiusNodes          int                  `json:"blast_radius,omitzero"`
 	DigestRawLines            int                  `json:"digest_raw,omitzero"`
 	DigestOutLines            int                  `json:"digest_out,omitzero"`
-	Source                    string               `json:"src,omitzero"`               // check | ci | wrap | test | digest | ctx | mcp | hook | snapshot
+	Source                    string               `json:"src,omitzero"`               // check | ci | wrap | wrap_recall | test | digest | ctx | mcp | hook | snapshot
 	CmdClass                  string               `json:"cmd_class,omitzero"`         // Normalized command class or hook:<phase>
 	CmdTarget                 string               `json:"cmd_target,omitzero"`        // PII/secret-scrubbed command target for causal Digest1ShotFixed matching
 	Agent                     string               `json:"agent,omitzero"`             // Host agent dialect (claude | codex | cursor | opencode | gemini | antigravity | windsurf | grok)
@@ -333,26 +330,15 @@ type CommitRunEvent struct {
 	MemoryStaleCount          int                  `json:"memory_stale,omitzero"`      // Count of anchor-drifted stale memory entries
 }
 
-// Evidence provides transparent statistical grounding for tuning proposals.
-type Evidence struct {
-	SampleSize      int    `json:"sample_size"`
-	RecurrenceCount int    `json:"recurrence_count"`
-	WindowDays      int    `json:"window_days"`
-	MetricsSummary  string `json:"metrics_summary"`
-}
+// DemotedAdvisoriesFileName stores locally auto-demoted noisy advisory rule IDs (never blockers!).
+const DemotedAdvisoriesFileName = "advisory-demoted.json"
 
-// TuningProposal is a concrete, non-intrusive improvement suggestion for the repo or Loup.
-type TuningProposal struct {
-	ID          string    `json:"id"`
-	Kind        string    `json:"kind"` // prune_redundant_prose | add_co_change | add_boundary | prune_dead_rule | fix_flaky_harness | rework_hotspot
-	Title       string    `json:"title"`
-	Evidence    Evidence  `json:"evidence"`
-	HumanAction string    `json:"human_action"`
-	RulePatch   *RuleSpec `json:"rule_patch,omitzero"`
-	TargetFiles []string  `json:"target_files,omitzero"`
-	Applicable  bool      `json:"applicable,omitzero"` // true ONLY when `loup tune --apply <id>` can safely auto-apply
-	DiffPatch   string    `json:"diff_patch,omitzero"` // optional unified diff preview for safe manual edits
-	RuleTarget  string    `json:"rule_target,omitzero"` // rule ID targeted by prune_dead_rule / downgrade_noisy_rule
+// DemotedAdvisories persists advisory-only rules automatically silenced under North Star §7
+// (`fired >= 20` in 30d with `fix_rate < 10%` or `override_rate > 25%`).
+type DemotedAdvisories struct {
+	SchemaVersion int       `json:"schema_version"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	Rules         []string  `json:"rules"`
 }
 
 // MemoryRecord represents one merge-safe, typed institutional memory entry stored in `.loup/memory.jsonl`

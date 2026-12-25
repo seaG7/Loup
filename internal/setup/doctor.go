@@ -233,10 +233,6 @@ func DetectAgentDirs(repoRoot string) []string {
 		{"claude", ".claude"},
 		{"codex", ".codex"},
 		{"cursor", ".cursor"},
-		{"opencode", ".opencode"},
-		{"gemini", ".gemini"},
-		{"windsurf", ".windsurf"},
-		{"grok", ".grok"},
 	}
 	var found []string
 	for _, c := range candidates {
@@ -268,23 +264,11 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string
 		{"cursor", ".cursor", []string{
 			filepath.Join(repoRoot, ".cursor", "hooks.json"),
 		}, filepath.Join(home, ".cursor", "hooks.json")},
-		{"opencode", ".opencode", []string{
-			filepath.Join(repoRoot, ".opencode", "plugins", "loup-hook.js"),
-		}, filepath.Join(home, ".config", "opencode", "plugins", "loup-hook.js")},
-		{"gemini", ".gemini", []string{
-			filepath.Join(repoRoot, ".gemini", "settings.json"),
-		}, filepath.Join(home, ".gemini", "settings.json")},
 		{"antigravity", "", []string{
 			filepath.Join(repoRoot, ".agents", "hooks.json"),
 		}, filepath.Join(home, ".gemini", "config", "hooks.json")},
-		{"windsurf", ".windsurf", []string{
-			filepath.Join(repoRoot, ".windsurf", "hooks.json"),
-		}, filepath.Join(home, ".codeium", "windsurf", "hooks.json")},
-		{"grok", ".grok", []string{
-			filepath.Join(repoRoot, ".grok", "hooks", "loup.json"),
-		}, filepath.Join(home, ".grok", "hooks", "loup.json")},
 	}
-	checkFile := func(agent, f string) (matched, absOK bool) {
+	checkFile := func(_, f string) (matched, absOK bool) {
 		if f == "" || (home == "" && strings.HasPrefix(f, string(filepath.Separator)+".")) {
 			return false, false
 		}
@@ -293,7 +277,7 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string
 			return false, false
 		}
 		s := string(raw)
-		if !(hasLoupHookText(s) || (agent == "opencode" && strings.Contains(s, "LoupPlugin"))) {
+		if !hasLoupHookText(s) {
 			return false, false
 		}
 		return true, hasValidAbsLoupBin(s)

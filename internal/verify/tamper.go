@@ -339,6 +339,7 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 		bCfg.Verify.AutoMutateHighRisk != hCfg.Verify.AutoMutateHighRisk ||
 		bCfg.Verify.ZeroWaiversOnRelease != hCfg.Verify.ZeroWaiversOnRelease ||
 		bCfg.Verify.PhantomPackageCheck != hCfg.Verify.PhantomPackageCheck ||
+		bCfg.Verify.BuiltinTaint != hCfg.Verify.BuiltinTaint ||
 		bCfg.Verify.SQLDialect != hCfg.Verify.SQLDialect ||
 		bCfg.Verify.MutateCmd != hCfg.Verify.MutateCmd ||
 		bCfg.Verify.MaxBehavioralLOC != hCfg.Verify.MaxBehavioralLOC ||
