@@ -151,6 +151,12 @@ type DoctorItem struct {
 
 // RunDoctor executes a strictly read-only Day-0 Harness & Context Readiness audit (zero disk writes).
 func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) []DoctorItem {
+	return RunDoctorWithTrackedCount(repoRoot, cfg, files, -1)
+}
+
+// RunDoctorWithTrackedCount executes RunDoctor reusing an already-counted tracked file count
+// when trackedCount >= 0 (eliminating a duplicate `git ls-files -z` on 100k-file repos).
+func RunDoctorWithTrackedCount(repoRoot string, cfg config.Config, files []*astcore.FileFacts, trackedCount int) []DoctorItem {
 	var items []DoctorItem
 
 	topo := config.DiscoverWorkspace(repoRoot)
@@ -293,8 +299,8 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 	}
 
 	// 7. Large-repo scale readiness: read-only Git fsmonitor & Windows Stop-hook timeout hints (>= 5000 tracked files)
-	if trackedCount, fsmonitorOn, ok := inspectGitScaleState(repoRoot); ok {
-		items = append(items, evaluateLargeRepoScaleHints(cfg, trackedCount, fsmonitorOn, runtime.GOOS)...)
+	if tc, fsmonitorOn, ok := inspectGitScaleStateWithCount(repoRoot, trackedCount); ok {
+		items = append(items, evaluateLargeRepoScaleHints(cfg, tc, fsmonitorOn, runtime.GOOS)...)
 	}
 
 	return items
@@ -303,19 +309,27 @@ func RunDoctor(repoRoot string, cfg config.Config, files []*astcore.FileFacts) [
 const largeRepoTrackedThreshold = 5000
 
 func inspectGitScaleState(repoRoot string) (trackedCount int, fsmonitorEnabled bool, ok bool) {
+	return inspectGitScaleStateWithCount(repoRoot, -1)
+}
+
+func inspectGitScaleStateWithCount(repoRoot string, precomputedTracked int) (trackedCount int, fsmonitorEnabled bool, ok bool) {
 	if _, err := os.Stat(filepath.Join(repoRoot, ".git")); err != nil {
 		return 0, false, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	lsCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
-	lsCmd.Dir = repoRoot
-	out, err := lsCmd.Output()
-	if err != nil {
-		return 0, false, false
+	if precomputedTracked >= 0 {
+		trackedCount = precomputedTracked
+	} else {
+		lsCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
+		lsCmd.Dir = repoRoot
+		out, err := lsCmd.Output()
+		if err != nil {
+			return 0, false, false
+		}
+		trackedCount = bytes.Count(out, []byte{0})
 	}
-	trackedCount = bytes.Count(out, []byte{0})
 	if trackedCount < largeRepoTrackedThreshold {
 		return trackedCount, false, true
 	}

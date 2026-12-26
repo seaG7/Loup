@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/analytics"
@@ -185,7 +187,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
 	//   - `loup ctx <file>#<Symbol> [<file2>#<Symbol2> ...]` -> batch AST body read + compact imports
@@ -278,17 +280,18 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
-	if g != nil {
+	if g != nil && !*diffMode {
 		g.AttachDocs(sections, notes)
 	}
 
 	var diffNote string
 	var extraSeeds []string
 	var handoff []string
+	var changedLines map[string]map[int]bool
 	if *diffMode {
 		var diffTargets []string
 		var hasChanges bool
-		diffTargets, extraSeeds, diffNote, handoff, hasChanges = buildDiffContextBundle(ctx, repo, cfg, parser, files, g, *baseFlag)
+		diffTargets, extraSeeds, diffNote, handoff, changedLines, hasChanges = buildDiffContextBundle(ctx, repo, cfg, parser, files, g, *baseFlag)
 		if !hasChanges {
 			fmt.Println("loup ctx --diff: no changed files in working tree or HEAD~1..HEAD.")
 			return model.ExitOK
@@ -328,6 +331,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 		Seeds:         extraSeeds,
 		DiffNote:      diffNote,
 		BranchHandoff: handoff,
+		DiffMode:      *diffMode,
+		ChangedLines:  changedLines,
 		NoInlineKB:    *noInlineKB,
 		Explain:       *explainFlag,
 		KBDirs:        cfg.Docs.KBDirs,
@@ -367,7 +372,7 @@ func buildDiffContextBundle(
 	files []*astcore.FileFacts,
 	g *graph.Graph,
 	explicitBase string,
-) (diffTargets, extraSeeds []string, diffNote string, handoff []string, hasChanges bool) {
+) (diffTargets, extraSeeds []string, diffNote string, handoff []string, changedLines map[string]map[int]bool, hasChanges bool) {
 	var changes []gitrepo.FileChange
 	var baseRef string
 	if explicitBase != "" {
@@ -388,7 +393,7 @@ func buildDiffContextBundle(
 		}
 	}
 	if len(changes) == 0 {
-		return nil, nil, "", nil, false
+		return nil, nil, "", nil, nil, false
 	}
 
 	bulk := len(changes) > 20
@@ -462,18 +467,55 @@ func buildDiffContextBundle(
 		}
 		if len(specs) > 0 {
 			blobs, _ := repo.BatchShowFiles(ctx, specs)
+			baseLookup := buildBaseFactsLookup(repo, parser)
+			changedLines = make(map[string]map[int]bool, len(mods))
+			parsedBase := make([]*astcore.FileFacts, len(mods))
+			modChanged := make([]map[int]bool, len(mods))
+			workers := max(1, min(runtime.GOMAXPROCS(0), len(mods)))
+			idxCh := make(chan int, len(mods))
+			for idx := range mods {
+				idxCh <- idx
+			}
+			close(idxCh)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range idxCh {
+						m := mods[idx]
+						baseRaw := blobs[m.spec]
+						if len(baseRaw) == 0 {
+							continue
+						}
+						var bf *astcore.FileFacts
+						if baseLookup != nil {
+							bf = baseLookup(m.oldPath, baseRaw)
+						}
+						if bf == nil {
+							bf, _ = astcore.ParseFileLight(parser, m.oldPath, baseRaw)
+						}
+						parsedBase[idx] = bf
+						if headRaw, rErr := repo.ReadWorkingFile(m.path); rErr == nil && len(headRaw) > 0 {
+							if lns := computeChangedHeadLinesFast(baseRaw, headRaw); len(lns) > 0 {
+								modChanged[idx] = lns
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
 			var deltaPaths []string
 			sigLines := 0
-			for _, m := range mods {
-				if sigLines >= 5 {
-					break
+			for idx, m := range mods {
+				if len(modChanged[idx]) > 0 {
+					changedLines[m.path] = modChanged[idx]
 				}
-				baseRaw := blobs[m.spec]
-				if len(baseRaw) == 0 {
+				if sigLines >= 5 || parsedBase[idx] == nil {
 					continue
 				}
-				bf, _ := parser.ParseFile(m.oldPath, baseRaw)
-				deltas := diffExportedSignatures(bf, filesByPath[m.path])
+				deltas := diffExportedSignatures(parsedBase[idx], filesByPath[m.path])
 				if len(deltas) == 0 {
 					continue
 				}
@@ -506,7 +548,45 @@ func buildDiffContextBundle(
 	for _, sn := range readBoundedSessionHandoff(repo.CacheDir(), repo.CurrentBranch(ctx), 3) {
 		handoff = append(handoff, "Session handoff: "+sn)
 	}
-	return diffTargets, extraSeeds, diffNote, handoff, true
+	return diffTargets, extraSeeds, diffNote, handoff, changedLines, true
+}
+
+// computeChangedHeadLinesFast returns 1-based line numbers in headRaw that differ from baseRaw
+// using a fast O(N) prefix/suffix trim + line-multiset check (zero heavy O(N^2) LCS for ctx hints!).
+func computeChangedHeadLinesFast(baseRaw, headRaw []byte) map[int]bool {
+	bLines := strings.Split(strings.ReplaceAll(string(baseRaw), "\r\n", "\n"), "\n")
+	hLines := strings.Split(strings.ReplaceAll(string(headRaw), "\r\n", "\n"), "\n")
+	pre := 0
+	for pre < len(bLines) && pre < len(hLines) && bLines[pre] == hLines[pre] {
+		pre++
+	}
+	bEnd, hEnd := len(bLines), len(hLines)
+	for bEnd > pre && hEnd > pre && bLines[bEnd-1] == hLines[hEnd-1] {
+		bEnd--
+		hEnd--
+	}
+	if pre == bEnd && pre == hEnd {
+		return nil
+	}
+	baseCounts := make(map[string]int, bEnd-pre)
+	for i := pre; i < bEnd; i++ {
+		baseCounts[bLines[i]]++
+	}
+	out := make(map[int]bool)
+	for j := pre; j < hEnd; j++ {
+		if baseCounts[hLines[j]] > 0 {
+			baseCounts[hLines[j]]--
+			continue
+		}
+		if strings.TrimSpace(hLines[j]) != "" {
+			out[j+1] = true
+		}
+	}
+	if len(out) == 0 && pre < bEnd {
+		ln := min(max(1, pre+1), len(hLines))
+		out[ln] = true
+	}
+	return out
 }
 
 // findDeletedFileDependents scans remaining files' imports for references to a deleted file's directory or stem.

@@ -68,11 +68,11 @@ func cmdDocsAudit(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	// Zero-write read-only path: only build an in-memory graph (SkipSave: true, 0 disk writes!)
-	// when root AI context files actually contain qualified `pkg.Symbol` backtick references.
+	// Zero-write read-only path: read exported symbols directly from warm facts.cbor.zst (<50ms, 0 parses!)
+	// so `loup doctor --context` never stalls for 50s running an uncached full-repo parse on 100k-file repos.
 	var g *graph.Graph
 	if repo != nil && rootContextFilesContainQualifiedSymbols(root) {
-		_, g, _ = indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: true})
+		g = loadAuditSymbolGraphFast(repo, astcore.NewParserWithRepo(repo.TopLevel))
 	}
 	rep := docs.AuditContextFiles(root, g, activeRules)
 	if *format == "json" {

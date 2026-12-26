@@ -47,10 +47,103 @@ type Graph struct {
 
 	resolver       *depResolver
 	domRes         *domainResolver
+	repoRoot       string
+	sourceFiles    []*astcore.FileFacts
+	domResOnce     sync.Once
+	resolverOnce   sync.Once
 	centOnce       sync.Once
 	cachedCent     map[string]float64
 	clustersOnce   sync.Once
 	cachedClusters []FunctionalCluster
+}
+
+func (g *Graph) ensureDomRes() *domainResolver {
+	if g == nil {
+		return nil
+	}
+	g.domResOnce.Do(func() {
+		if g.domRes == nil && g.repoRoot != "" {
+			g.domRes = newDomainResolver(g.repoRoot)
+		}
+	})
+	return g.domRes
+}
+
+func (g *Graph) ensureResolver() *depResolver {
+	if g == nil {
+		return nil
+	}
+	g.resolverOnce.Do(func() {
+		if g.resolver == nil && g.repoRoot != "" && len(g.sourceFiles) > 0 {
+			sorted := make([]*astcore.FileFacts, 0, len(g.sourceFiles))
+			for _, f := range g.sourceFiles {
+				if f != nil {
+					sorted = append(sorted, f)
+				}
+			}
+			slices.SortFunc(sorted, func(a, b *astcore.FileFacts) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			res := newDepResolver(g.repoRoot, sorted, g.byFile)
+			res.domRes = g.ensureDomRes()
+			g.resolver = res
+		}
+	})
+	return g.resolver
+}
+
+// NewSymbolLookupGraph builds a lightweight Nodes-only Graph from cached FileFacts
+// (0 manifest walks, 0 import resolution, 0 CSR build) for fast read-only symbol auditing in `loup doctor`.
+func NewSymbolLookupGraph(files []*astcore.FileFacts) *Graph {
+	if len(files) == 0 {
+		return nil
+	}
+	g := &Graph{
+		SchemaVersion: model.CacheSchemaVersion,
+		byCanonical:   make(map[string]uint32, len(files)*2),
+		byFile:        make(map[string]uint32, len(files)),
+	}
+	for _, f := range files {
+		if f == nil || f.Path == "" {
+			continue
+		}
+		fid := g.addNode(model.Node{
+			CanonicalID: "file:" + f.Path,
+			Kind:        model.NodeFile,
+			Name:        path.Base(f.Path),
+			File:        f.Path,
+		})
+		g.byFile[f.Path] = fid
+		for _, sym := range f.Symbols {
+			if sym.Name == "" {
+				continue
+			}
+			qualName := sym.Name
+			if sym.ParentSym != "" && !strings.Contains(sym.Name, ".") {
+				qualName = sym.ParentSym + "." + sym.Name
+			}
+			if sym.Exported {
+				g.addNode(model.Node{
+					CanonicalID: "sym:" + f.Path + "#" + qualName,
+					Kind:        model.NodeExportedSymbol,
+					Name:        qualName,
+					File:        f.Path,
+					StartLine:   uint32(sym.StartLine),
+					EndLine:     uint32(sym.EndLine),
+				})
+			} else {
+				g.addNode(model.Node{
+					CanonicalID: "int:" + f.Path + "#" + qualName + "@" + strconv.Itoa(sym.StartLine),
+					Kind:        model.NodeInternalSymbol,
+					Name:        qualName,
+					File:        f.Path,
+					StartLine:   uint32(sym.StartLine),
+					EndLine:     uint32(sym.EndLine),
+				})
+			}
+		}
+	}
+	return g
 }
 
 type edgeKey struct {
@@ -339,10 +432,14 @@ func (g *Graph) BlastRadius(changedFiles []string, maxHops int) []string {
 
 // ResolveImportFiles resolves an import target from `fromPath` using the Graph's cached workspace/tsconfig/go.mod resolver.
 func (g *Graph) ResolveImportFiles(fromPath string, lang astcore.Language, target string) []string {
-	if g == nil || g.resolver == nil {
+	if g == nil {
 		return nil
 	}
-	ids, _ := g.resolver.resolve(fromPath, lang, target)
+	res := g.ensureResolver()
+	if res == nil {
+		return nil
+	}
+	ids, _ := res.resolve(fromPath, lang, target)
 	if len(ids) == 0 {
 		return nil
 	}

@@ -164,15 +164,23 @@ func diffAddedLines(baseStr, headStr string) map[int]string {
 	return out
 }
 
-// diffRemovedHeadLines returns 1-based head line numbers immediately adjacent to deleted base lines,
-// so gutting an existing `catch (e) { log(e); throw e; }` body into `catch (e) {}` without touching
-// the header line is still caught as a diff-touched silent error swallow!
-func diffRemovedHeadLines(baseStr, headStr string) map[int]bool {
-	if baseStr == "" || headStr == "" {
-		return nil
+// diffAddedAndRemovedLines computes BOTH added lines (1-based head line -> text) AND removed-line
+// adjacency markers (1-based head lines) in a SINGLE O(N)-space Hirschberg LCS pass!
+func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]bool) {
+	added := make(map[int]string)
+	if headStr == "" {
+		return added, nil
+	}
+	headLines := strings.Split(headStr, "\n")
+	if baseStr == "" {
+		for i, ln := range headLines {
+			if strings.TrimSpace(ln) != "" {
+				added[i+1] = ln
+			}
+		}
+		return added, nil
 	}
 	baseLines := strings.Split(baseStr, "\n")
-	headLines := strings.Split(headStr, "\n")
 	pre := 0
 	for pre < len(baseLines) && pre < len(headLines) && baseLines[pre] == headLines[pre] {
 		pre++
@@ -183,48 +191,77 @@ func diffRemovedHeadLines(baseStr, headStr string) map[int]bool {
 		bEnd--
 		hEnd--
 	}
-	if pre == bEnd {
-		return nil
+	if pre == hEnd && pre == bEnd {
+		return added, nil
 	}
 	bMid := baseLines[pre:bEnd]
 	hMid := headLines[pre:hEnd]
-	out := make(map[int]bool)
+
+	removed := make(map[int]bool)
 	markNear := func(headIdx int) {
 		if headIdx >= 1 && headIdx <= len(headLines) {
-			out[headIdx] = true
+			removed[headIdx] = true
 		}
 		if headIdx+1 <= len(headLines) {
-			out[headIdx+1] = true
+			removed[headIdx+1] = true
 		}
-	}
-	if len(bMid)*len(hMid) > 4_000_000 {
-		markNear(pre)
-		markNear(hEnd)
-		return out
 	}
 
-	type pair struct{ bi, hj int }
-	var matches []pair
+	// Guard against giant generated files (>2000 changed lines): fall back to line-set diff
+	if len(bMid)*len(hMid) > 4_000_000 {
+		added = addedLines(baseStr, headStr)
+		if pre < bEnd {
+			markNear(pre)
+			markNear(hEnd)
+		}
+		if len(removed) == 0 {
+			removed = nil
+		}
+		return added, removed
+	}
+
+	type matchPair struct{ bi, hj int }
+	var matches []matchPair
+	matchedHead := make([]bool, len(hMid))
 	hirschbergMatch(bMid, hMid, 0, 0, func(bi, hj int) {
-		matches = append(matches, pair{bi: bi, hj: hj})
+		matchedHead[hj] = true
+		matches = append(matches, matchPair{bi: bi, hj: hj})
 	})
-	prevB, prevH := 0, 0
-	for _, mt := range matches {
-		for bi := prevB; bi < mt.bi; bi++ {
+	for j, ln := range hMid {
+		if !matchedHead[j] && strings.TrimSpace(ln) != "" {
+			added[pre+j+1] = ln
+		}
+	}
+	if pre < bEnd {
+		prevB, prevH := 0, 0
+		for _, mt := range matches {
+			for bi := prevB; bi < mt.bi; bi++ {
+				if strings.TrimSpace(bMid[bi]) != "" {
+					markNear(pre + prevH)
+					markNear(pre + mt.hj)
+				}
+			}
+			prevB = mt.bi + 1
+			prevH = mt.hj + 1
+		}
+		for bi := prevB; bi < len(bMid); bi++ {
 			if strings.TrimSpace(bMid[bi]) != "" {
 				markNear(pre + prevH)
-				markNear(pre + mt.hj)
 			}
 		}
-		prevB = mt.bi + 1
-		prevH = mt.hj + 1
 	}
-	for bi := prevB; bi < len(bMid); bi++ {
-		if strings.TrimSpace(bMid[bi]) != "" {
-			markNear(pre + prevH)
-		}
+	if len(removed) == 0 {
+		removed = nil
 	}
-	return out
+	return added, removed
+}
+
+// diffRemovedHeadLines returns 1-based head line numbers immediately adjacent to deleted base lines,
+// so gutting an existing `catch (e) { log(e); throw e; }` body into `catch (e) {}` without touching
+// the header line is still caught as a diff-touched silent error swallow!
+func diffRemovedHeadLines(baseStr, headStr string) map[int]bool {
+	_, removed := diffAddedAndRemovedLines(baseStr, headStr)
+	return removed
 }
 
 // hirschbergMatch emits (baseIdx, headIdx) pairs along an optimal LCS alignment in strictly

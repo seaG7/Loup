@@ -18,14 +18,18 @@ import (
 // assembly for `.cs` files inside a Unity unit without an `.asmdef`).
 // Returns ("", false) for path-only domains in non-Unity C# or other languages.
 func (g *Graph) FileExplicitAssembly(relPath string) (string, bool) {
-	if g == nil || g.domRes == nil {
+	if g == nil {
+		return "", false
+	}
+	dr := g.ensureDomRes()
+	if dr == nil {
 		return "", false
 	}
 	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
-	if dom, explicit := g.domRes.resolve(norm); explicit && dom != "" {
+	if dom, explicit := dr.resolve(norm); explicit && dom != "" {
 		return dom, true
 	}
-	if u, ok := g.domRes.topo.UnitForPath(norm); ok && u.Kind == config.ArchetypeUnity {
+	if u, ok := dr.topo.UnitForPath(norm); ok && u.Kind == config.ArchetypeUnity {
 		return "Assembly-CSharp", true
 	}
 	return "", false
@@ -39,8 +43,8 @@ func (g *Graph) FileDomain(relPath string) string {
 		if fid, ok := g.FileNodeID(norm); ok && int(fid) < len(g.Nodes) && g.Nodes[fid].Domain != "" {
 			return g.Nodes[fid].Domain
 		}
-		if g.domRes != nil {
-			d, _ := g.domRes.resolve(norm)
+		if dr := g.ensureDomRes(); dr != nil {
+			d, _ := dr.resolve(norm)
 			return d
 		}
 	}

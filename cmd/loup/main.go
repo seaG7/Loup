@@ -3,6 +3,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -300,6 +303,7 @@ func invalidateRepoSnapshot() {
 type indexOpts struct {
 	SkipSave      bool
 	SkipGraph     bool
+	SkipJITWarm   bool           // true on read-only commands (`ctx`, `review`, `test`, `map`, `stats`) to avoid blocking on PageRank/JIT warming!
 	TrustedConfig *config.Config // SECURITY P0: BaseRef-trusted config (prevents untrusted working-tree exclude_paths from blinding verify/CI!)
 	StagedOnly    bool           // SECURITY P0: overlay Git index `:0:<path>` blobs for all dirty paths & prune untracked/staged-deleted files!
 }
@@ -354,11 +358,14 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	excludeGlobs = append(excludeGlobs, arch.DefaultVendoredGlobs...)
 	var includeGlobs []string
 	var userExcludeGlobs []string
+	var effectiveCfg *config.Config
 	if opts.TrustedConfig != nil {
+		effectiveCfg = opts.TrustedConfig
 		userExcludeGlobs = opts.TrustedConfig.Git.ExcludePaths
 		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
 		includeGlobs = opts.TrustedConfig.Git.IncludePaths
 	} else if loadedCfg, cErr := config.Load(repo.TopLevel); cErr == nil {
+		effectiveCfg = &loadedCfg
 		userExcludeGlobs = loadedCfg.Git.ExcludePaths
 		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
 		includeGlobs = loadedCfg.Git.IncludePaths
@@ -552,20 +559,68 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 	if opts.SkipGraph {
 		return files, nil, paths
 	}
-	g := graph.Build(repo.TopLevel, files)
-	if dirty && !opts.SkipSave {
-		_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
+	specHash := astcore.ParserSpecHash(parser)
+	fastHeadSHA := ""
+	if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
+		fastHeadSHA = sha
 	}
-	if !opts.SkipSave && ctx.Err() == nil {
-		if _, fastSHA, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil && fastSHA != "" {
-			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastSHA)
-			if hooks.IsHeadJITCacheStaleFull(repo.CacheDir(), fastSHA, headCfg.Docs.KBDirs) {
-				hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastSHA, headCfg.Docs.KBDirs, files)
+	graphFP := graph.ComputeGraphFingerprint(repo.TopLevel, specHash, fastHeadSHA, files, effectiveCfg)
+	g, graphCacheHit := graph.LoadGraphCache(repo.CacheDir(), graphFP, repo.TopLevel, files)
+	if !graphCacheHit || g == nil {
+		g = graph.Build(repo.TopLevel, files)
+		if !opts.SkipSave && ctx.Err() == nil {
+			_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
+		}
+	}
+	if !opts.SkipJITWarm && !opts.SkipSave && ctx.Err() == nil {
+		if dirty && !graphCacheHit {
+			_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
+		}
+		if fastHeadSHA != "" {
+			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastHeadSHA)
+			if hooks.IsHeadJITCacheStaleFull(repo.CacheDir(), fastHeadSHA, headCfg.Docs.KBDirs) {
+				hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastHeadSHA, headCfg.Docs.KBDirs, files)
 			}
-			hooks.PruneCacheDir(repo.CacheDir(), fastSHA)
+			hooks.PruneCacheDir(repo.CacheDir(), fastHeadSHA)
 		}
 	}
 	return files, g, paths
+}
+
+// gitBlobOID computes the exact Git SHA-1 blob object ID in pure Go (0 git forks!)
+// so Base snapshots from `git cat-file --batch` hit `oid:<blobOID>` entries in `facts.cbor.zst`.
+func gitBlobOID(raw []byte) string {
+	h := sha1.New()
+	_, _ = h.Write([]byte("blob "))
+	_, _ = h.Write([]byte(strconv.Itoa(len(raw))))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// buildBaseFactsLookup returns a read-only cache lookup backed by `<cacheDir>/facts.cbor.zst`
+// so `verify.Run` skips re-parsing unchanged Base snapshots when their Git blob OID or content key is cached.
+func buildBaseFactsLookup(repo *gitrepo.Repo, parser astcore.Parser) func(path string, baseBytes []byte) *astcore.FileFacts {
+	if repo == nil || repo.CacheDir() == "" {
+		return nil
+	}
+	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
+	if cache == nil || len(cache.ByContentKey) == 0 {
+		return nil
+	}
+	return func(relPath string, baseBytes []byte) *astcore.FileFacts {
+		if len(baseBytes) == 0 {
+			return nil
+		}
+		if ff, hit := cache.ByContentKey[graph.BlobCacheKey(relPath, gitBlobOID(baseBytes))]; hit && ff != nil {
+			return ff
+		}
+		norm := gitrepo.NormalizeLF(baseBytes)
+		if ff, hit := cache.ByContentKey[graph.CacheKey(relPath, norm)]; hit && ff != nil {
+			return ff
+		}
+		return nil
+	}
 }
 
 func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, baseFlag string, ciFlag bool) ([]gitrepo.FileChange, string, string, string, int) {

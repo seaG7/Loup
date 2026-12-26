@@ -26,10 +26,10 @@ func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Pa
 			byFile:        make(map[string]uint32),
 		}
 	}
-	if base.resolver != nil {
+	if res := base.ensureResolver(); res != nil {
 		return &HistoricalOverlayBuilder{
 			base:     base,
-			resolver: base.resolver,
+			resolver: res,
 		}
 	}
 	if parser == nil {

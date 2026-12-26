@@ -80,7 +80,7 @@ func cmdView(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	_, g, _ := indexRepo(ctx, repo, parser)
+	_, g, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
 
 	emitView := func(content string) int {
 		if strings.TrimSpace(*outFlag) != "" {
@@ -204,7 +204,7 @@ func cmdMap(ctx context.Context, args []string) int {
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
 	mapSnap, hasMapSnap := peekCachedRepoSnapshot(repo.TopLevel)
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	if g != nil {

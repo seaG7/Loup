@@ -93,7 +93,7 @@ func cmdTest(ctx context.Context, args []string) int {
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
 	impacted := append([]string{}, changedPaths...)
 	if g != nil {
 		// Use symbol-precise 1-hop blast radius so `loup test` stays laser-targeted instead of dragging half the repo!

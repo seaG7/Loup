@@ -14,6 +14,150 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 )
 
+// isAlwaysLoadedAgentContextFile returns true for root agent instruction/rule files that coding
+// harnesses already inject at session startup (re-injecting them as `[KB Note]` wastes tokens).
+func isAlwaysLoadedAgentContextFile(rel string) bool {
+	norm := strings.TrimPrefix(strings.ReplaceAll(rel, `\`, "/"), "./")
+	low := strings.ToLower(norm)
+	switch low {
+	case "agents.md", "claude.md", "gemini.md", ".cursorrules", ".github/copilot-instructions.md":
+		return true
+	}
+	return strings.HasPrefix(low, ".claude/rules/") ||
+		strings.HasPrefix(low, ".agents/rules/") ||
+		strings.HasPrefix(low, ".cursor/rules/")
+}
+
+// summaryDuplicatesBody reports whether a KB note's Summary is already repeated verbatim at the
+// beginning of its body preview (ignoring minor markdown punctuation/bolding).
+func summaryDuplicatesBody(summary, bodyPreview string) bool {
+	norm := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.TrimSuffix(s, "...")
+		s = strings.NewReplacer("**", "", "__", "", "`", "", "\r", "", "\n", " ").Replace(s)
+		return strings.ToLower(strings.Join(strings.Fields(s), " "))
+	}
+	ns := norm(summary)
+	nb := norm(bodyPreview)
+	if len(ns) < 16 || len(nb) < min(len(ns), 48) {
+		return false
+	}
+	cmpLen := min(len(ns), 48)
+	return ns[:cmpLen] == nb[:cmpLen]
+}
+
+// writeFileSkeletonBlockHunkScoped renders ONLY the symbols overlapping modified diff lines
+// (plus their enclosing ParentSym class/struct/interface container) for large files in `loup ctx --diff`,
+// avoiding dumping hundreds of untouched top-of-file symbols on a 15-line function edit!
+func writeFileSkeletonBlockHunkScoped(b *strings.Builder, f *astcore.FileFacts, changedLines map[int]bool, charCap int, maxSyms int) {
+	symHitsChanged := func(s astcore.SymbolDecl) bool {
+		if s.StartLine <= 0 {
+			return false
+		}
+		end := max(s.EndLine, s.StartLine)
+		for ln := range changedLines {
+			if ln >= s.StartLine && ln <= end {
+				return true
+			}
+		}
+		return false
+	}
+
+	parentByName := make(map[string]astcore.SymbolDecl)
+	for _, s := range f.Symbols {
+		if s.ParentSym == "" && s.Name != "" {
+			parentByName[s.Name] = s
+		}
+	}
+	neededParents := make(map[string]bool)
+	touchedMethodsByParent := make(map[string][]astcore.SymbolDecl)
+	var touchedTop []astcore.SymbolDecl
+	for _, s := range f.Symbols {
+		if !symHitsChanged(s) {
+			continue
+		}
+		if s.ParentSym != "" {
+			neededParents[s.ParentSym] = true
+			touchedMethodsByParent[s.ParentSym] = append(touchedMethodsByParent[s.ParentSym], s)
+		} else {
+			touchedTop = append(touchedTop, s)
+		}
+	}
+	if len(touchedTop) == 0 && len(neededParents) == 0 {
+		// Fallback to compact non-hunk skeleton BEFORE writing any header (zero duplicate `[File]` headers!).
+		writeFileSkeletonBlock(b, f, "", charCap, max(4, maxSyms))
+		return
+	}
+
+	health := astcore.ComputeFileHealth(f)
+	healthTag := ""
+	if health.Score < 7.5 {
+		healthTag = fmt.Sprintf(", health=%.1f", health.Score)
+	}
+	fmt.Fprintf(b, "[File] %s (%d LOC, %s%s, hunk-scoped)\n", f.Path, f.LineCount, f.Lang, healthTag)
+
+	emittedParents := make(map[string]bool)
+	emitted := 0
+	for _, s := range touchedTop {
+		if b.Len() >= charCap || (maxSyms > 0 && emitted >= maxSyms) {
+			break
+		}
+		lbl := "internal"
+		if s.Exported {
+			lbl = "export"
+		}
+		writeSkeletonSymLine(b, "  ", lbl, s)
+		emitted++
+		emittedParents[s.Name] = true
+		for _, m := range touchedMethodsByParent[s.Name] {
+			if b.Len() >= charCap || (maxSyms > 0 && emitted >= maxSyms) {
+				break
+			}
+			mlbl := "internal"
+			if m.Exported {
+				mlbl = "export"
+			}
+			writeSkeletonSymLine(b, "    ", mlbl, m)
+			emitted++
+		}
+	}
+	// Emit any enclosing parent headers whose child method was modified without modifying the parent header itself.
+	parentNames := make([]string, 0, len(neededParents))
+	for pn := range neededParents {
+		if !emittedParents[pn] {
+			parentNames = append(parentNames, pn)
+		}
+	}
+	slices.Sort(parentNames)
+	for _, pn := range parentNames {
+		if b.Len() >= charCap || (maxSyms > 0 && emitted >= maxSyms) {
+			break
+		}
+		if p, ok := parentByName[pn]; ok {
+			lbl := "internal"
+			if p.Exported {
+				lbl = "export"
+			}
+			writeSkeletonSymLine(b, "  ", lbl, p)
+			emitted++
+		}
+		for _, m := range touchedMethodsByParent[pn] {
+			if b.Len() >= charCap || (maxSyms > 0 && emitted >= maxSyms) {
+				break
+			}
+			mlbl := "internal"
+			if m.Exported {
+				mlbl = "export"
+			}
+			writeSkeletonSymLine(b, "    ", mlbl, m)
+			emitted++
+		}
+	}
+	if untouched := len(f.Symbols) - emitted; untouched > 0 && b.Len() < charCap-40 {
+		fmt.Fprintf(b, "  ...(%d untouched symbols omitted)\n", untouched)
+	}
+}
+
 // writeFileSkeletonBlock renders a TreeContext-style AST code skeleton for a file:
 // groups methods under their ParentSym container, surfaces DocSummary & [DEPRECATED] tags,
 // and elides bodies with line ranges so agents see class/struct structure without reading the whole file.

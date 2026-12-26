@@ -135,9 +135,13 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return code
 	}
 
-	// SECURITY P0: Check RULE_TAMPERING_IN_CODE_COMMIT BEFORE loading working-tree .loup/rules (parity with cmdCI)!
+	// SECURITY P0: Load BaseRef-trusted policy ONCE and check RULE_TAMPERING_IN_CODE_COMMIT BEFORE working-tree rules!
+	var trustedCheckCfg config.Config
+	trustedLoaded := false
 	if len(changes) > 0 {
-		trustedPre := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		trustedCheckCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		trustedLoaded = true
+		trustedPre := trustedCheckCfg
 		rawPaths := make([]string, 0, len(changes)*2)
 		var baseTOML, headTOML []byte
 		for _, ch := range changes {
@@ -231,12 +235,15 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	trustedCheckCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	if !trustedLoaded {
+		trustedCheckCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	}
 	parser = verify.LoadTrustedParser(ctx, repo, diffBase, parser)
 	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{
 		TrustedConfig: &trustedCheckCfg,
 		StagedOnly:    *stagedFlag,
 	})
+	baseFactsLookup := buildBaseFactsLookup(repo, parser)
 	kbCfg := cfg
 	kbCfg.Docs.KBDirs = trustedCheckCfg.Docs.KBDirs
 	var kbNotes []model.KBNote
@@ -281,6 +288,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		ExternalFindings:    extFindings,
 		SupersededRules:     supersededRules,
 		IngestScope:         *ingestScope,
+		BaseFactsLookup:     baseFactsLookup,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
@@ -506,7 +514,7 @@ func cmdReview(ctx context.Context, args []string) int {
 	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
 
 	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg})
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg, SkipJITWarm: true})
 	kbCfg := cfg
 	kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
 	var kbNotes []model.KBNote

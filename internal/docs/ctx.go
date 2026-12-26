@@ -32,9 +32,11 @@ type ContextOptions struct {
 	SearchIndex    *docindex.CodeSearchIndex // Optional persistent BM25F + Trigram index (`search.cbor.zst`)
 	DocSearchIndex *docindex.DocSearchIndex  // Optional pre-tokenized KB/Doc BM25 index (avoids per-call re-tokenization in MCP)
 	Hotspots       []string                  // Shift-Left: cached 14d rework / hidden co-change partners
-	TaskQuery     string   // Shift-Left: `--task "<intent>"` natural-language pre-flight query
-	BranchHandoff []string // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
-	Explain       bool     // Print deterministic budget allocation & ranking rationale
+	TaskQuery     string                  // Shift-Left: `--task "<intent>"` natural-language pre-flight query
+	BranchHandoff []string                // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
+	DiffMode      bool                    // True for `loup ctx --diff`: skips full-repo Leiden/PPR and uses hunk-scoped rendering
+	ChangedLines  map[string]map[int]bool // Optional per-file 1-based changed Head line numbers for hunk-scoped `--diff` skeletons
+	Explain       bool                    // Print deterministic budget allocation & ranking rationale
 }
 
 // ContextSlice returns sterile, targeted graph+doc context for a file, module, symbol, route, or SQL table.
@@ -241,10 +243,9 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	}
 
 	// Query-Personalized PageRank (Aider-weighted symbol-ref PPR) + Reciprocal Rank Fusion (RRF, k=60)!
-	// On --task / concept queries with BM25F code hits, seed PPR from top-8 BM25F hits and give BM25F 2x weight
-	// so broad KB anchors never drown out exact code matches!
+	// In `--diff` mode with exact diff targets, skip full-repo 15-iteration PPR (saves seconds on large repos!).
 	var ppr map[string]float64
-	if g != nil {
+	if g != nil && !(opts.DiffMode && len(exactSet) > 0) {
 		seeds := make([]string, 0, len(matchedFiles)+len(opts.Seeds))
 		if opts.TaskQuery != "" && len(bm25List) > 0 {
 			seeds = append(seeds, bm25List...)
@@ -343,6 +344,10 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		inlineUsed := 0
 		inlinedCount := 0
 		for _, n := range matchedNotes {
+			// Never re-inject always-loaded root agent instruction/rule files into inline `[KB Note]`!
+			if isAlwaysLoadedAgentContextFile(n.File) {
+				continue
+			}
 			allowInline := true
 			if opts.TaskQuery != "" && !bm25NoteHit[n.File] && !noteHasExactNonWildcardAnchor(n, focusFiles, focusPaths) {
 				allowInline = false
@@ -357,20 +362,21 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 				}
 				var noteBuf strings.Builder
 				fmt.Fprintf(&noteBuf, "[KB Note%s] %s (%s)\n", tag, n.Title, n.File)
-				if n.Summary != "" {
+				remForBody := min(kbInlineCap-inlineUsed-noteBuf.Len(), preFileCeiling-b.Len()-noteBuf.Len()-80)
+				bodyPreview := ""
+				if remForBody > 60 && n.Body != "" {
+					bodyCap := max(40, remForBody*85/100)
+					bodyPreview = compactKBBodyHeadingAware(n.Body, queryText, bodyCap)
+				}
+				// Deduplicate `Summary:` when the body preview already begins with the exact same text!
+				if n.Summary != "" && !summaryDuplicatesBody(n.Summary, bodyPreview) {
 					fmt.Fprintf(&noteBuf, "  Summary: %s\n", n.Summary)
 				}
 				if len(n.Backlinks) > 0 {
 					fmt.Fprintf(&noteBuf, "  Backlinks: [[%s]]\n", strings.Join(n.Backlinks, "]], [["))
 				}
-				remForBody := min(kbInlineCap-inlineUsed-noteBuf.Len(), preFileCeiling-b.Len()-noteBuf.Len()-80)
-				if remForBody > 60 && n.Body != "" {
-					// Account for 2-space indent added per line so noteBuf never exceeds remTotal after indenting!
-					bodyCap := max(40, remForBody*85/100)
-					bodyPreview := compactKBBodyHeadingAware(n.Body, queryText, bodyCap)
-					if bodyPreview != "" {
-						fmt.Fprintf(&noteBuf, "  %s\n", strings.ReplaceAll(bodyPreview, "\n", "\n  "))
-					}
+				if bodyPreview != "" {
+					fmt.Fprintf(&noteBuf, "  %s\n", strings.ReplaceAll(bodyPreview, "\n", "\n  "))
 				}
 				noteStr := noteBuf.String()
 				if len(noteStr) > remTotal {
@@ -394,7 +400,8 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 
 	renderBlastAndHelpers := func(blastLimit, helpersLimit int) {
 		if len(focusPaths) > 0 {
-			if g != nil && b.Len() < blastLimit-60 {
+			// Skip full-repo Leiden community detection in `--diff` mode (diff already has exact file scope!).
+			if g != nil && !opts.DiffMode && b.Len() < blastLimit-60 {
 				tightTask := opts.TaskQuery != "" && budgetTokens <= 1000
 				if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0], tightTask); clusLine != "" {
 					b.WriteString(clusLine)
@@ -417,13 +424,31 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 						topForCmd = topForCmd[:10]
 					}
 					testCmds := graph.InferTestCommands(repoRoot, topForCmd)
-					shown := paired
-					if len(shown) > 10 {
-						shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
+					joinedCmds := strings.Join(testCmds, " ; ")
+					// Deduplicate: when `[Run Tests]` already lists the exact test files, don't repeat them in `[Paired Tests]`!
+					allNamedInCmd := len(testCmds) > 0
+					for _, tf := range topForCmd {
+						normTF := filepath.ToSlash(tf)
+						if !strings.Contains(joinedCmds, normTF) && !strings.Contains(joinedCmds, " "+filepath.Base(normTF)) {
+							allNamedInCmd = false
+							break
+						}
 					}
-					fmt.Fprintf(&b, "[Paired Tests] %s\n", strings.Join(shown, ", "))
-					if len(testCmds) > 0 && b.Len() < blastLimit-40 {
-						fmt.Fprintf(&b, "[Run Tests] %s\n", strings.Join(testCmds, " ; "))
+					if allNamedInCmd {
+						extraSuffix := ""
+						if len(paired) > len(topForCmd) {
+							extraSuffix = fmt.Sprintf(" (+%d more paired tests)", len(paired)-len(topForCmd))
+						}
+						fmt.Fprintf(&b, "[Run Tests] %s%s\n", joinedCmds, extraSuffix)
+					} else {
+						shown := paired
+						if len(shown) > 10 {
+							shown = append(shown[:10:10], fmt.Sprintf("+%d more", len(shown)-10))
+						}
+						fmt.Fprintf(&b, "[Paired Tests] %s\n", strings.Join(shown, ", "))
+						if len(testCmds) > 0 && b.Len() < blastLimit-40 {
+							fmt.Fprintf(&b, "[Run Tests] %s\n", joinedCmds)
+						}
 					}
 				}
 			}
@@ -475,16 +500,28 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 			primaryFileCap = filesCharCap - neighborBudget
 		}
 		lazyMemberBudget := budgetChars * 40 / 100
+		availFileChars := max(240, primaryFileCap-b.Len())
+		fairShare := 0
+		if opts.DiffMode && len(matchedFiles) > 1 {
+			fairShare = max(280, availFileChars/min(len(matchedFiles), 6))
+		}
 		for i, f := range matchedFiles {
 			if i > 0 && b.Len() >= primaryFileCap {
 				truncatedFiles = len(matchedFiles) - i
 				break
 			}
 			shownPaths = append(shownPaths, f.Path)
-			if i < 3 && repoRoot != "" {
-				writeFileSkeletonBlockLazy(&b, repoRoot, f, primaryTarget, primaryFileCap, maxSymsPerFile, &lazyMemberBudget)
+			fileCap := primaryFileCap
+			if fairShare > 0 && i < len(matchedFiles)-1 {
+				fileCap = min(primaryFileCap, b.Len()+fairShare)
+			}
+			changedLns := opts.ChangedLines[f.Path]
+			if opts.DiffMode && len(changedLns) > 0 && f.LineCount > 120 {
+				writeFileSkeletonBlockHunkScoped(&b, f, changedLns, fileCap, maxSymsPerFile)
+			} else if i < 3 && repoRoot != "" {
+				writeFileSkeletonBlockLazy(&b, repoRoot, f, primaryTarget, fileCap, maxSymsPerFile, &lazyMemberBudget)
 			} else {
-				writeFileSkeletonBlock(&b, f, primaryTarget, primaryFileCap, maxSymsPerFile)
+				writeFileSkeletonBlock(&b, f, primaryTarget, fileCap, maxSymsPerFile)
 			}
 		}
 		if truncatedFiles > 0 {

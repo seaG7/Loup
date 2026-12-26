@@ -50,7 +50,8 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 		if sym.LineCount >= 5 {
 			if isTest {
 				sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
-			} else {
+			} else if kind != "class_definition" {
+				// Methods inside large classes are already MinHashed individually; skip redundant class-wide MinHash!
 				sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(node.Text(src), LangPython)
 			}
 		}
@@ -64,7 +65,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			if clsName != "" {
 				qualName = clsName + "." + name
 			}
-			facts.Tests = append(facts.Tests, analyzePythonTestAST(facts, node, qualName, line, endLine, lang, src))
+			facts.Tests = append(facts.Tests, analyzePythonTestAST(facts, node, qualName, line, endLine, lang, src, sym.BodySig, sym.HasBodySig))
 		}
 
 	case "call":
@@ -222,14 +223,18 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 	}
 }
 
-func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, startLine, endLine int, lang *gts.Language, src []byte, precomputedSig *MinHashSig, hasPrecomputedSig bool) TestCaseAST {
 	tc := TestCaseAST{
 		Name:      name,
 		StartLine: startLine,
 		EndLine:   endLine,
 		Literals:  collectASTStringLiterals(fnNode, lang, src),
 	}
-	tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
+	if hasPrecomputedSig {
+		tc.BodySig = precomputedSig
+	} else {
+		tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
+	}
 
 	if parent := fnNode.Parent(); parent != nil && parent.Type(lang) == "decorated_definition" {
 		for i := range parent.NamedChildCount() {

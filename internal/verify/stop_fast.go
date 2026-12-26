@@ -290,8 +290,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 						if len(j.baseBytes) > 0 && len(j.headBytes) > 0 {
 							baseNorm := strings.ReplaceAll(string(j.baseBytes), "\r\n", "\n")
 							headNorm := strings.ReplaceAll(string(j.headBytes), "\r\n", "\n")
-							added = diffAddedLines(baseNorm, headNorm)
-							removed = diffRemovedHeadLines(baseNorm, headNorm)
+							added, removed = diffAddedAndRemovedLines(baseNorm, headNorm)
 						}
 						parsedPairs[j.idx] = FilePair{
 							Path:             j.path,

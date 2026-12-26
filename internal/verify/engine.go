@@ -38,11 +38,12 @@ type Options struct {
 	HotspotScoreByFile  map[string]float64   // Optional analytics HotspotScore per file (passed by Layer 8)
 	TrustedPolicyLoaded bool                 // true when caller already loaded Config from BaseRef (skips duplicate git show!)
 	TrustedParserLoaded bool                 // true when caller already loaded parser from BaseRef (skips duplicate git ls-tree!)
-	ExternalFindings     []model.Finding      // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
-	SupersededRules      map[string][]string  // Built-in rule ID -> optional scope globs (empty = repo-wide) cleanly superseded by healthy adapters
-	IngestScope          string               // "" | "diff" (default) | "file" | "repo"
-	DemotedAdvisoryRules []string             // Optional explicit auto-demoted advisory rule IDs (never suppresses blockers!)
-	IsMergeCommit        bool                 // True for multi-parent merge commits (guards PR_BLOAT_EXCEEDED)
+	ExternalFindings     []model.Finding                 // Optional findings ingested via --ingest / opt-in [[adapters]] (assembled in Layer 8)
+	SupersededRules      map[string][]string             // Built-in rule ID -> optional scope globs (empty = repo-wide) cleanly superseded by healthy adapters
+	IngestScope          string                          // "" | "diff" (default) | "file" | "repo"
+	DemotedAdvisoryRules []string                        // Optional explicit auto-demoted advisory rule IDs (never suppresses blockers!)
+	IsMergeCommit        bool                            // True for multi-parent merge commits (guards PR_BLOAT_EXCEEDED)
+	BaseFactsLookup      func(path string, baseBytes []byte) *astcore.FileFacts // Optional cache lookup (facts.cbor.zst) to skip re-parsing unchanged Base snapshots!
 }
 
 // Report is the structured output of `loup check`.
@@ -354,8 +355,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			headRawByPath[ch.Path] = headBytes
 			headNorm = strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
-			added := diffAddedLines(baseNorm, headNorm)
-			removed := diffRemovedHeadLines(baseNorm, headNorm)
+			added, removed := diffAddedAndRemovedLines(baseNorm, headNorm)
 			addedLinesByPath[ch.Path] = added
 			if len(removed) > 0 {
 				removedLinesByPath[ch.Path] = removed
@@ -367,8 +367,16 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	cstByPath := parseChangedCSTs(headRawByPath)
 	defer releaseCSTMap(cstByPath)
 
-	// Phase 2: Run per-file checks reusing pre-parsed parallel CSTs!
+	// Phase 2: Run per-file checks reusing pre-parsed parallel CSTs & trusted cached RepoFiles!
 	repoHasPostgres := detectRepoPostgres(opts.RepoFiles)
+	repoFileByPath := make(map[string]*astcore.FileFacts, len(opts.RepoFiles))
+	if opts.TrustedParserLoaded && !opts.StagedOnly && opts.HeadRef == "" {
+		for _, rf := range opts.RepoFiles {
+			if rf != nil {
+				repoFileByPath[filepath.ToSlash(rf.Path)] = rf
+			}
+		}
+	}
 	for _, lc := range loaded {
 		ch := lc.ch
 		baseBytes := lc.baseBytes
@@ -410,10 +418,23 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		if _, ok := parser.Supports(ch.Path); ok {
 			var baseFacts, headFacts *astcore.FileFacts
 			if len(baseBytes) > 0 {
-				baseFacts, _ = parser.ParseFile(cmp.Or(ch.OldPath, ch.Path), baseBytes)
+				oldP := cmp.Or(ch.OldPath, ch.Path)
+				if opts.TrustedParserLoaded && opts.BaseFactsLookup != nil {
+					baseFacts = opts.BaseFactsLookup(oldP, baseBytes)
+				}
+				if baseFacts == nil {
+					baseFacts, _ = parser.ParseFile(oldP, baseBytes)
+				}
 			}
 			if len(headBytes) > 0 {
-				headFacts, _ = parser.ParseFile(ch.Path, headBytes)
+				// Reuse already-parsed Head FileFacts from opts.RepoFiles on working-tree checks ONLY when
+				// TrustedParserLoaded && line count matches live headBytes (guards concurrent edits & synthetic RepoFiles!).
+				headLineCount := strings.Count(lc.headNorm, "\n") + 1
+				if cachedHead := repoFileByPath[filepath.ToSlash(ch.Path)]; cachedHead != nil && cachedHead.LineCount == headLineCount && (cachedHead.BlobOID != "" || len(cachedHead.ErrorSpans) == 0) {
+					headFacts = cachedHead
+				} else {
+					headFacts, _ = parser.ParseFile(ch.Path, headBytes)
+				}
 			}
 			astPairs = append(astPairs, FilePair{
 				Path:             ch.Path,
