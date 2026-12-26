@@ -13,8 +13,9 @@ import (
 
 var (
 	authTokenRe         = model.NewLazyRegexp(`(?i)\b(requireAuth|authMiddleware|authenticate|jwtAuth|verifyJWT|UseGuards|AuthGuard|protect|login_required|permission_required|PreAuthorize|Secured|Authorize|WithAuth|RequireAuth|AuthRequired|checkAuth|ensureAuth|isAuthenticated|auth_required|require_auth|require_user|get_current_user|requireAdmin|requireRole|requirePermission|withSession|requireSession)\b`)
+	publicDecorRe       = model.NewLazyRegexp(`(?i)(?:@(?:Public|SkipAuth|IsPublic|AllowAnonymous|PermitAll|Anonymous)\b|\[AllowAnonymous\b)`)
 	routerLevelAuthRe   = model.NewLazyRegexp(`(?i)(?:\.(?:Use|use)\s*\([^)]*(?:auth|jwt|guard|protect|session|token|rbac|acl|login)[^)]*\)|APIRouter\s*\([^)]*dependencies\s*=|before_request\b)`)
-	classLevelAuthRe    = model.NewLazyRegexp(`(?m)^[ \t]*(?:@(?:UseGuards|PreAuthorize|Secured|RolesAllowed|login_required)\b|\[Authorize\b)[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:export\s+)?(?:public\s+)?class\b`)
+	classLevelAuthRe    = model.NewLazyRegexp(`(?m)^[ \t]*(?:@(?:UseGuards|PreAuthorize|Secured|RolesAllowed|login_required)\b|\[Authorize\b)[^\n]*\n(?:[ \t]*(?:@[^\n]*|\[[^\n]*\]|//[^\n]*|#[^\n]*)?\n)*[ \t]*(?:export\s+)?(?:default\s+)?(?:public\s+|abstract\s+)*class\b`)
 	publicRoutePrefixes = []string{
 		"/health", "/healthz", "/ready", "/readyz", "/live", "/livez",
 		"/ping", "/status", "/version", "/metrics",
@@ -22,6 +23,8 @@ var (
 		"/auth/", "/auth", "/forgot-password", "/reset-password", "/verify", "/invite",
 		"/webhook", "/webhooks", "/public", "/static", "/assets",
 		"/callback", "/oauth", "/docs", "/swagger", "/openapi", "/favicon",
+		"/guest", "/lookup", "/catalog", "/products", "/checkout",
+		"/track", "/share", "/preview", "/unsubscribe", "/sitemap", "/rss", "/og",
 	}
 )
 
@@ -137,7 +140,7 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 			if isPublicRoutePath(ir.rt.Path) {
 				continue
 			}
-			if findAuthTokenInRange(lines, ir.winStart, ir.winEnd) != "" {
+			if findAuthTokenInRange(lines, ir.winStart, ir.winEnd) != "" || hasPublicDecoratorInRange(lines, ir.winStart, ir.winEnd) {
 				continue
 			}
 			findings = append(findings, model.Finding{
@@ -175,6 +178,24 @@ func findAuthTokenInRange(lines []string, startLine, endLine int) string {
 		}
 	}
 	return ""
+}
+
+func hasPublicDecoratorInRange(lines []string, startLine, endLine int) bool {
+	if len(lines) == 0 || startLine <= 0 || endLine < startLine {
+		return false
+	}
+	s := max(0, startLine-1)
+	e := min(len(lines)-1, endLine-1)
+	for i := s; i <= e; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") {
+			continue
+		}
+		if publicDecorRe.MatchString(lines[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func mostCommonAuthToken(freq map[string]int) string {

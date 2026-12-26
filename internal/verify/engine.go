@@ -386,8 +386,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if genF := CheckGeneratedHandEdit(ch.Path, baseBytes, headBytes, changedPaths); genF != nil {
 				rep.Findings = append(rep.Findings, *genF)
 			}
-			// Wave 4/14: diff-scoped silent error fallback & frontier slop detector (production code only)
-			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, headNorm, added, removed, sharedCST)...)
+			// Wave 4/14/19: diff-scoped silent error fallback (true Base-vs-Head AST gutted detection!)
+			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
+			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, baseNorm, headNorm, added, removed, sharedCST)...)
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
@@ -455,12 +456,16 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 			// Diff-delta deleted routes, SQL tables, and CLI flags for zero-FP doc drift checks!
 			headRouteSet := make(map[string]bool)
+			headRouteCanon := make(map[string]bool)
 			headTableSet := make(map[string]bool)
 			if headFacts != nil {
 				for _, rt := range headFacts.Routes {
 					rl := strings.ToLower(rt.Path)
+					cl := canonicalizeRoutePath(rt.Path)
 					headRouteSet[rl] = true
+					headRouteCanon[cl] = true
 					addedRoutes[rl] = true
+					addedRoutes[cl] = true
 				}
 				for _, tb := range headFacts.Tables {
 					tl := strings.ToLower(tb.Name)
@@ -471,7 +476,8 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if baseFacts != nil {
 				for _, rt := range baseFacts.Routes {
 					rl := strings.ToLower(rt.Path)
-					if !headRouteSet[rl] && len(rt.Path) >= 4 {
+					cl := canonicalizeRoutePath(rt.Path)
+					if !headRouteSet[rl] && !headRouteCanon[cl] && len(rt.Path) >= 4 {
 						deletedRoutes[rl] = true
 					}
 				}
@@ -501,8 +507,10 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	for s := range addedExportedSyms {
 		delete(deletedExportedSyms, s)
 	}
-	for r := range addedRoutes {
-		delete(deletedRoutes, r)
+	for r := range deletedRoutes {
+		if addedRoutes[r] || addedRoutes[canonicalizeRoutePath(r)] {
+			delete(deletedRoutes, r)
+		}
 	}
 	for tb := range addedTables {
 		delete(deletedTables, tb)
@@ -538,6 +546,14 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	opts.Config = policyCfg
 	stage := DetectStage(opts)
 	rep.Stage = stage
+	// Gutted SILENT_ERROR_FALLBACK promotes to Blocker strictly on StagePR+ (keep Advisory on StageLocal/StageDraftPR).
+	if stage == StageLocal || stage == StageDraftPR {
+		for i := range rep.Findings {
+			if rep.Findings[i].RuleID == "SILENT_ERROR_FALLBACK" && rep.Findings[i].Severity == model.SevBlocker {
+				rep.Findings[i].Severity = model.SevAdvisory
+			}
+		}
+	}
 	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, targetRef, astPairs, opts.RepoFiles, evalGraph)...)
 	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, targetRef, astPairs, opts.RepoFiles)...)
 	rep.Findings = append(rep.Findings, CheckLockfileManifestDesync(ctx, repo, opts.BaseRef, changes, filtered, baseRawByPath, headRawByPath, opts.WorkingFiles)...)

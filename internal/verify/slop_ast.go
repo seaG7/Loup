@@ -20,12 +20,12 @@ import (
 // checkSilentErrorFallbackAST uses `go/ast` (for Go) and shared/pooled `gotreesitter` CST (for TS/JS,
 // Python, Rust, Java, C#, Kotlin, PHP, Ruby, Swift) to detect empty catch/except/match-Err/if-err-nil
 // blocks on added OR gutted (deleted-body) spans — immune to string literals & comments!
-func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string, removed map[int]bool, sharedCST *astcore.ParsedCST) ([]model.Finding, bool) {
+func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[int]string, removed map[int]bool, sharedCST *astcore.ParsedCST) ([]model.Finding, bool) {
 	ext := strings.ToLower(filepath.Ext(relPath))
 	src := []byte(headNorm)
 
 	if ext == ".go" {
-		return checkGoSilentErrAST(relPath, src, added, removed)
+		return checkGoSilentErrAST(relPath, []byte(baseNorm), src, added, removed)
 	}
 
 	var tsLang *gts.Language
@@ -87,16 +87,49 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 		}
 		return false
 	}
-	emit := func(startLn, endLn int, msg string) {
+	var (
+		baseHandlerChecked bool
+		baseByFunc         map[string]int
+		headByFunc         map[string]int
+	)
+	isTrulyGutted := func(node *gts.Node, startLn, endLn int) bool {
+		if !spanHasRemoved(startLn, endLn) {
+			return false
+		}
+		if baseNorm == "" {
+			// Synthetic unit tests calling checkSilentErrorFallbackAST directly with removed map & no baseNorm
+			return true
+		}
+		if !baseHandlerChecked {
+			baseHandlerChecked = true
+			headByFunc = countNonEmptyCSTHandlersByFunc(tree.RootNode(), tsLang, ext, src)
+			if baseParsed := astcore.ParseCST(relPath, []byte(baseNorm)); baseParsed != nil && baseParsed.Tree != nil && baseParsed.Tree.RootNode() != nil && baseParsed.Lang != nil {
+				baseByFunc = countNonEmptyCSTHandlersByFunc(baseParsed.Tree.RootNode(), baseParsed.Lang, ext, baseParsed.Src)
+				baseParsed.Release()
+			}
+		}
+		if len(baseByFunc) == 0 {
+			return false
+		}
+		fnKey := enclosingCSTFuncKey(node, tsLang, src)
+		return baseByFunc[fnKey] > headByFunc[fnKey]
+	}
+	emit := func(startLn, endLn int, gutted bool, msg string) {
 		if startLn <= 0 || seenLine[startLn] || !spanTouched(startLn, endLn) {
 			return
 		}
 		seenLine[startLn] = true
+		sev := model.SevAdvisory
+		advOnly := true
+		if gutted {
+			sev = model.SevBlocker
+			advOnly = false
+		}
 		findings = append(findings, model.Finding{
 			RuleID:       "SILENT_ERROR_FALLBACK",
 			Category:     "prod-integrity",
-			Severity:     model.SevAdvisory,
-			AdvisoryOnly: true,
+			Severity:     sev,
+			AdvisoryOnly: advOnly,
 			File:         relPath,
 			Line:         startLn,
 			Message:      msg,
@@ -146,9 +179,9 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 				}
 			}
 			if body != nil && cstBlockIsEmpty(body, tsLang) {
-				gutted := spanHasRemoved(ln, endLn)
+				gutted := isTrulyGutted(node, ln, endLn)
 				if gutted || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
-					emit(ln, endLn, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
+					emit(ln, endLn, gutted, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
 				}
 			}
 
@@ -158,9 +191,9 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 			// substantive rationale comments (in body OR on the `except` header line), unless gutted!
 			body := findPyExceptBody(node, tsLang)
 			if body != nil && pyBlockIsPassOnly(body, tsLang, src) && !pyExceptIsNarrowTyped(node, tsLang, src) {
-				gutted := spanHasRemoved(ln, endLn)
+				gutted := isTrulyGutted(node, ln, endLn)
 				if gutted || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src)) {
-					emit(ln, endLn, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
+					emit(ln, endLn, gutted, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
 				}
 			}
 
@@ -172,8 +205,9 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 				if pat != nil && val != nil && strings.HasPrefix(strings.TrimSpace(pat.Text(src)), "Err(") {
 					vk := val.Type(tsLang)
 					if (vk == "block" && cstBlockIsEmpty(val, tsLang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()") {
-						if spanHasRemoved(ln, endLn) || (vk != "block" || !hasSubstantiveCatchRationale(val, tsLang, src)) {
-							emit(ln, endLn, "Rust `Err(...) => {}` arm silently discards error")
+						gutted := isTrulyGutted(node, ln, endLn)
+						if gutted || (vk != "block" || !hasSubstantiveCatchRationale(val, tsLang, src)) {
+							emit(ln, endLn, gutted, "Rust `Err(...) => {}` arm silently discards error")
 						}
 					}
 				}
@@ -190,9 +224,9 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 						cbk := cb.Type(tsLang)
 						if cbk == "arrow_function" || cbk == "function_expression" || cbk == "function" {
 							if body := cb.ChildByFieldName("body", tsLang); body != nil && body.Type(tsLang) == "statement_block" && cstBlockIsEmpty(body, tsLang) {
-								gutted := spanHasRemoved(ln, endLn)
+								gutted := isTrulyGutted(node, ln, endLn)
 								if gutted || (!isInsideFinallyBlock(node, tsLang) && !isPromiseReceiverBestEffortCleanup(fn, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
-									emit(ln, endLn, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
+									emit(ln, endLn, gutted, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
 								}
 							}
 						}
@@ -206,58 +240,205 @@ func checkSilentErrorFallbackAST(relPath, headNorm string, added map[int]string,
 	return findings, true
 }
 
-func checkGoSilentErrAST(relPath string, src []byte, added map[int]string, removed map[int]bool) ([]model.Finding, bool) {
+func checkGoSilentErrAST(relPath string, baseSrc, src []byte, added map[int]string, removed map[int]bool) ([]model.Finding, bool) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, relPath, src, parser.ParseComments)
 	if err != nil || file == nil {
 		return nil, false
 	}
+	var (
+		baseChecked bool
+		baseByFunc  map[string]int
+		headByFunc  map[string]int
+	)
+	checkGoGutted := func(fnKey string) bool {
+		if len(baseSrc) == 0 {
+			return true
+		}
+		if !baseChecked {
+			baseChecked = true
+			headByFunc = countNonEmptyGoErrHandlersByFunc(file)
+			bfset := token.NewFileSet()
+			if bfile, bErr := parser.ParseFile(bfset, relPath, baseSrc, 0); bErr == nil && bfile != nil {
+				baseByFunc = countNonEmptyGoErrHandlersByFunc(bfile)
+			}
+		}
+		return baseByFunc[fnKey] > headByFunc[fnKey]
+	}
 	var findings []model.Finding
 	seen := make(map[int]bool)
-	ast.Inspect(file, func(n ast.Node) bool {
-		ifs, ok := n.(*ast.IfStmt)
-		if !ok || ifs.Body == nil || !isGoEmptyOrDiscardErrBody(ifs.Body) {
-			return true
-		}
-		if !goCondIsErrNotNil(ifs.Cond) {
-			return true
-		}
-		ln := fset.Position(ifs.If).Line
-		endLn := fset.Position(ifs.Body.Rbrace).Line
-		if endLn < ln {
-			endLn = ln
-		}
-		touched := false
-		gutted := false
-		for cur := ln; cur <= endLn; cur++ {
-			if _, isAdded := added[cur]; isAdded {
-				touched = true
+	inspectBody := func(fnKey string, body ast.Node) {
+		ast.Inspect(body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok || ifs.Body == nil || !isGoEmptyOrDiscardErrBody(ifs.Body) {
+				return true
 			}
-			if removed[cur] {
-				touched = true
-				gutted = true
+			if !goCondIsErrNotNil(ifs.Cond) {
+				return true
 			}
-		}
-		if !touched || seen[ln] {
+			ln := fset.Position(ifs.If).Line
+			endLn := fset.Position(ifs.Body.Rbrace).Line
+			if endLn < ln {
+				endLn = ln
+			}
+			touched := false
+			hasRemoved := false
+			for cur := ln; cur <= endLn; cur++ {
+				if _, isAdded := added[cur]; isAdded {
+					touched = true
+				}
+				if removed[cur] {
+					touched = true
+					hasRemoved = true
+				}
+			}
+			if !touched || seen[ln] {
+				return true
+			}
+			gutted := hasRemoved && checkGoGutted(fnKey)
+			if !gutted && goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) {
+				return true
+			}
+			seen[ln] = true
+			sev := model.SevAdvisory
+			advOnly := true
+			if gutted {
+				sev = model.SevBlocker
+				advOnly = false
+			}
+			findings = append(findings, model.Finding{
+				RuleID:       "SILENT_ERROR_FALLBACK",
+				Category:     "prod-integrity",
+				Severity:     sev,
+				AdvisoryOnly: advOnly,
+				File:         relPath,
+				Line:         ln,
+				Message:      "Empty `if err != nil {}` block silently swallows errors",
+				FixHint:      "Return, wrap, or explicitly handle the error instead of ignoring it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
+			})
 			return true
-		}
-		if !gutted && goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) {
-			return true
-		}
-		seen[ln] = true
-		findings = append(findings, model.Finding{
-			RuleID:       "SILENT_ERROR_FALLBACK",
-			Category:     "prod-integrity",
-			Severity:     model.SevAdvisory,
-			AdvisoryOnly: true,
-			File:         relPath,
-			Line:         ln,
-			Message:      "Empty `if err != nil {}` block silently swallows errors",
-			FixHint:      "Return, wrap, or explicitly handle the error instead of ignoring it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
 		})
-		return true
-	})
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+			inspectBody(goFuncDeclKey(fn), fn.Body)
+		}
+	}
 	return findings, true
+}
+
+func goFuncDeclKey(fn *ast.FuncDecl) string {
+	if fn == nil || fn.Name == nil {
+		return "<top>"
+	}
+	if fn.Recv != nil && len(fn.Recv.List) > 0 {
+		t := fn.Recv.List[0].Type
+		if st, ok := t.(*ast.StarExpr); ok {
+			t = st.X
+		}
+		if id, ok := t.(*ast.Ident); ok {
+			return id.Name + "." + fn.Name.Name
+		}
+	}
+	return fn.Name.Name
+}
+
+func countNonEmptyGoErrHandlersByFunc(file *ast.File) map[string]int {
+	out := make(map[string]int)
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		key := goFuncDeclKey(fn)
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if ifs, ok := n.(*ast.IfStmt); ok && ifs.Body != nil && goCondIsErrNotNil(ifs.Cond) && !isGoEmptyOrDiscardErrBody(ifs.Body) {
+				out[key]++
+			}
+			return true
+		})
+	}
+	return out
+}
+
+func enclosingCSTFuncKey(node *gts.Node, lang *gts.Language, src []byte) string {
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		switch p.Type(lang) {
+		case "function_declaration", "function_definition", "method_definition", "method_declaration", "function_item", "method":
+			if nm := p.ChildByFieldName("name", lang); nm != nil {
+				if name := strings.TrimSpace(nm.Text(src)); name != "" {
+					return name
+				}
+			}
+		case "variable_declarator":
+			if val := p.ChildByFieldName("value", lang); val != nil {
+				vk := val.Type(lang)
+				if vk == "arrow_function" || vk == "function_expression" || vk == "function" {
+					if nm := p.ChildByFieldName("name", lang); nm != nil {
+						if name := strings.TrimSpace(nm.Text(src)); name != "" {
+							return name
+						}
+					}
+				}
+			}
+		}
+	}
+	return "<top>"
+}
+
+func countNonEmptyCSTHandlersByFunc(root *gts.Node, lang *gts.Language, ext string, src []byte) map[string]int {
+	out := make(map[string]int)
+	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
+		if node.IsError() || node.IsMissing() {
+			return gts.WalkSkipChildren
+		}
+		switch node.Type(lang) {
+		case "catch_clause", "rescue":
+			body := node.ChildByFieldName("body", lang)
+			if body == nil {
+				for i := range node.NamedChildCount() {
+					ch := node.NamedChild(i)
+					ck := ch.Type(lang)
+					if ck == "statement_block" || ck == "block" || ck == "compound_statement" || ck == "statements" || ck == "body_statement" {
+						body = ch
+						break
+					}
+				}
+			}
+			if body != nil && !cstBlockIsEmpty(body, lang) {
+				out[enclosingCSTFuncKey(node, lang, src)]++
+			}
+		case "except_clause":
+			if body := findPyExceptBody(node, lang); body != nil && !pyBlockIsPassOnly(body, lang, src) {
+				out[enclosingCSTFuncKey(node, lang, src)]++
+			}
+		case "match_arm":
+			if ext == ".rs" {
+				pat := node.ChildByFieldName("pattern", lang)
+				val := node.ChildByFieldName("value", lang)
+				if pat != nil && val != nil && strings.HasPrefix(strings.TrimSpace(pat.Text(src)), "Err(") {
+					vk := val.Type(lang)
+					if !((vk == "block" && cstBlockIsEmpty(val, lang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()")) {
+						out[enclosingCSTFuncKey(node, lang, src)]++
+					}
+				}
+			}
+		case "call_expression":
+			if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {
+				fn := node.ChildByFieldName("function", lang)
+				if fn != nil && strings.HasSuffix(fn.Text(src), ".catch") {
+					if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() == 1 {
+						cb := args.NamedChild(0)
+						if body := cb.ChildByFieldName("body", lang); body != nil && (body.Type(lang) != "statement_block" || !cstBlockIsEmpty(body, lang)) {
+							out[enclosingCSTFuncKey(node, lang, src)]++
+						}
+					}
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return out
 }
 
 func goCondIsErrNotNil(expr ast.Expr) bool {
@@ -463,6 +644,32 @@ func tryBodyIsBestEffortCleanup(catchNode *gts.Node, lang *gts.Language, src []b
 	if stmt == nil {
 		return false
 	}
+	// Allow 1-statement guarded best-effort cleanup (`if (x) x.close()` / `if (x) { x.close(); }`)
+	if stmt.Type(lang) == "if_statement" && stmt.ChildByFieldName("alternative", lang) == nil {
+		if cons := stmt.ChildByFieldName("consequence", lang); cons != nil {
+			if cons.Type(lang) == "statement_block" || cons.Type(lang) == "block" {
+				var inner *gts.Node
+				cnt := 0
+				for i := range cons.NamedChildCount() {
+					ch := cons.NamedChild(i)
+					ck := ch.Type(lang)
+					if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
+						continue
+					}
+					cnt++
+					if cnt > 1 {
+						return false
+					}
+					inner = ch
+				}
+				if inner != nil {
+					stmt = inner
+				}
+			} else {
+				stmt = cons
+			}
+		}
+	}
 	call := unwrapSingleCallNode(stmt, lang)
 	if call == nil {
 		return false
@@ -523,7 +730,10 @@ func isBestEffortCleanupCallee(call *gts.Node, lang *gts.Language, src []byte) b
 		return false
 	}
 	low := strings.ToLower(fnTxt)
-	if low == "os.remove" || low == "os.unlink" || low == "fs.unlinksync" || low == "fs.rmsync" {
+	if low == "os.remove" || low == "os.unlink" || low == "fs.unlinksync" || low == "fs.rmsync" ||
+		strings.HasPrefix(low, "localstorage.") || strings.HasPrefix(low, "sessionstorage.") ||
+		strings.HasPrefix(low, "window.localstorage.") || strings.HasPrefix(low, "window.sessionstorage.") ||
+		strings.HasPrefix(low, "navigator.clipboard.") || strings.HasPrefix(low, "window.navigator.clipboard.") {
 		return true
 	}
 	leaf := low
@@ -533,7 +743,9 @@ func isBestEffortCleanupCallee(call *gts.Node, lang *gts.Language, src []byte) b
 	switch leaf {
 	case "unlink", "unlinksync", "rmsync", "deletemessage", "delete_message",
 		"answercallbackquery", "answer_callback_query",
-		"cleartimeout", "clearinterval", "abort", "disconnect", "dispose":
+		"cleartimeout", "clearinterval", "abort", "disconnect", "dispose",
+		"focus", "blur", "scrollintoview", "close", "remove",
+		"revokeobjecturl", "releasepointercapture", "play", "vibrate":
 		return true
 	}
 	return false

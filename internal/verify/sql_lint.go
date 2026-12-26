@@ -12,10 +12,15 @@ import (
 )
 
 var (
-	sqlDownSectionRe   = model.NewLazyRegexp(`(?i)^\s*--\s*(?:\+goose\s+down|migrate:down|down\b|revert\b)`)
+	sqlDownSectionRe   = model.NewLazyRegexp(`(?i)^\s*--\s*(?:\+goose\s+down\b|migrate:down\b|dbmate:down\b|tern:down\b|sqitch:revert\b|(?:down|revert)\s+migration\b)`)
 	sqlUndoMigrationRe = model.NewLazyRegexp(`(?i)^u\d+__.*\.sql$`)
 	sqlCreateTableRe   = model.NewLazyRegexp(`(?i)\bcreate\s+(?:(?:temp(?:orary)?|unlogged)\s+)?table\s+(?:if\s+not\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlDropTableRe     = model.NewLazyRegexp(`(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlDropSchemaRe    = model.NewLazyRegexp(`(?i)\bdrop\s+(schema|database)\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	codeMigDropSQLRe   = model.NewLazyRegexp(`(?i)\b(?:drop\s+(?:table|schema|database)\b|truncate\s+table\b)`)
+	codeMigDropAPIRe   = model.NewLazyRegexp(`(?:\.\s*(?:dropTable|dropTableIfExists|dropColumn|dropColumns|drop_table|drop_column|DropTable|DropColumn)\s*\(|op\.drop_(?:table|column)\s*\()`)
+	codeMigUpStartRe   = model.NewLazyRegexp(`(?i)^\s*(?:(?:public|protected|override|async|export|static)\s+(?:(?:public|protected|override|async|export|static|void|Task|function|const|let|var)\s+)*(?:up|upgrade)\s*(?:\(|=)|(?:def|function)\s+(?:up|upgrade)\b|exports\.up\s*=|module\.exports\.up\s*=)`)
+	codeMigDownStartRe = model.NewLazyRegexp(`(?i)^\s*(?:(?:public|protected|override|async|export|static)\s+(?:(?:public|protected|override|async|export|static|void|Task|function|const|let|var)\s+)*(?:down|downgrade)\s*(?:\(|=)|(?:def|function)\s+(?:down|downgrade)\b|exports\.down\s*=|module\.exports\.down\s*=)`)
 	sqlAlterTableRe    = model.NewLazyRegexp(`(?i)\balter\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+([\s\S]+)`)
 	sqlDropColActionRe = model.NewLazyRegexp(`(?i)^drop\s+(?:column\s+)?(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlSafeDropObjRe   = model.NewLazyRegexp(`(?i)^drop\s+(?:constraint|index|default|not\s+null|primary\s+key|foreign\s+key|check|key|trigger|rule|policy|identity|expression)\b`)
@@ -66,7 +71,13 @@ func CheckSQLMigrationSafety(relPath string, baseBytes, headBytes []byte, sqlDia
 func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]string, sqlDialect string, repoHasPostgres bool) []model.Finding {
 	relPath = strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
 	l := strings.ToLower(relPath)
-	if !strings.HasSuffix(l, ".sql") || isRollbackSQLPath(l) || headNorm == "" || len(added) == 0 {
+	if headNorm == "" || len(added) == 0 {
+		return nil
+	}
+	if !strings.HasSuffix(l, ".sql") {
+		return checkCodeMigrationSafetyWithAdded(relPath, l, headNorm, added)
+	}
+	if isRollbackSQLPath(l) {
 		return nil
 	}
 
@@ -133,6 +144,18 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 					FixHint:  "Ensure expand-and-contract rollout before dropping live schema objects, or waive if intentional.",
 				})
 			}
+		} else if sm := sqlDropSchemaRe.FindStringSubmatch(st.text); len(sm) >= 3 {
+			objKind := strings.ToUpper(sm[1])
+			objName := cleanSQLIdent(sm[2])
+			findings = append(findings, model.Finding{
+				RuleID:   "SQL_DESTRUCTIVE_DROP",
+				Category: "prod-integrity",
+				Severity: sqlSev,
+				File:     relPath,
+				Line:     st.startLine,
+				Message:  fmt.Sprintf("Destructive SQL DROP %s %q in up-migration", objKind, objName),
+				FixHint:  "Verify dropping an entire schema/database is intentional before running in production.",
+			})
 		} else if tm := sqlTruncateTableRe.FindStringSubmatch(st.text); len(tm) >= 2 {
 			tbl := cleanSQLIdent(tm[1])
 			if !createdTables[tbl] {
@@ -582,6 +605,84 @@ func cleanSQLIdent(s string) string {
 		s = s[idx+1:]
 	}
 	return strings.ToLower(strings.Trim(s, "\"`'"))
+}
+
+// isCodeMigrationPath identifies ORM code migration files (TypeORM/Knex/Drizzle/Alembic/EF Core/Rails),
+// strictly excluding test files and rollback/seed scripts.
+func isCodeMigrationPath(lowPath string) bool {
+	if astcore.IsTestFile(lowPath) || isSlopTestOrFixture(lowPath) || isRollbackSQLPath(lowPath) {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(lowPath)) {
+	case ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".rb":
+	default:
+		return false
+	}
+	if strings.HasPrefix(lowPath, "migrations/") || strings.Contains(lowPath, "/migrations/") ||
+		strings.Contains(lowPath, "/alembic/versions/") || strings.HasPrefix(lowPath, "alembic/versions/") {
+		return true
+	}
+	base := path.Base(lowPath)
+	return strings.Contains(base, "migration")
+}
+
+// checkCodeMigrationSafetyWithAdded scans TypeORM/Knex/Drizzle/Alembic/EF Core code migrations
+// strictly inside `up` / `upgrade` / `Up` blocks (excluding `down` / `downgrade` / `Down`) for
+// destructive DROP TABLE / DROP SCHEMA / DROP DATABASE / TRUNCATE / dropTable / dropColumn calls.
+func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added map[int]string) []model.Finding {
+	if !isCodeMigrationPath(lowPath) {
+		return nil
+	}
+	lines := strings.Split(headNorm, "\n")
+	hasExplicitUpOrDown := false
+	for _, ln := range lines {
+		if codeMigUpStartRe.MatchString(ln) || codeMigDownStartRe.MatchString(ln) {
+			hasExplicitUpOrDown = true
+			break
+		}
+	}
+	if !hasExplicitUpOrDown {
+		return nil
+	}
+
+	inUp := false
+	inDown := false
+	var findings []model.Finding
+	for i, raw := range lines {
+		lineNum := i + 1
+		if codeMigDownStartRe.MatchString(raw) {
+			inDown = true
+			inUp = false
+			continue
+		}
+		if codeMigUpStartRe.MatchString(raw) {
+			inUp = true
+			inDown = false
+			continue
+		}
+		if !inUp || inDown {
+			continue
+		}
+		if _, isAdded := added[lineNum]; !isAdded {
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+			continue
+		}
+		if codeMigDropSQLRe.MatchString(raw) || codeMigDropAPIRe.MatchString(raw) {
+			findings = append(findings, model.Finding{
+				RuleID:   "SQL_DESTRUCTIVE_DROP",
+				Category: "prod-integrity",
+				Severity: model.SevBlocker,
+				File:     relPath,
+				Line:     lineNum,
+				Message:  "Destructive DROP/TRUNCATE operation in code migration up()/upgrade() block",
+				FixHint:  "Ensure expand-and-contract rollout before dropping live schema objects in up(), or waive with `// loup:allow SQL_DESTRUCTIVE_DROP reason=\"...\"`.",
+			})
+		}
+	}
+	return findings
 }
 
 // detectRepoPostgres checks whether indexed repo files clearly import a Postgres driver (pgx/lib/pq/psycopg/asyncpg/pg).

@@ -55,14 +55,15 @@ func CheckFullStackRouteDriftWithStaged(
 		return nil
 	}
 
-	// Build complete surviving route set (all unchanged RepoFiles + all Head ASTPairs) so moved routes yield 0 FP!
+	// Build complete surviving route set (all unchanged RepoFiles + all Head ASTPairs) using canonicalized
+	// parameter segments (`:id`/`:postId`/`{id}`/`[id]` -> `:*`) so param renames yield 0 FP!
 	changedSet := make(map[string]bool, len(astPairs))
 	surviving := make(map[string]bool)
 	for _, p := range astPairs {
 		changedSet[filepath.ToSlash(p.Path)] = true
 		if p.Head != nil {
 			for _, rt := range p.Head.Routes {
-				surviving[normalizeFullStackRoutePath(rt.Path)] = true
+				surviving[canonicalizeRoutePath(rt.Path)] = true
 			}
 		}
 	}
@@ -71,7 +72,7 @@ func CheckFullStackRouteDriftWithStaged(
 			continue
 		}
 		for _, rt := range f.Routes {
-			surviving[normalizeFullStackRoutePath(rt.Path)] = true
+			surviving[canonicalizeRoutePath(rt.Path)] = true
 		}
 	}
 
@@ -83,7 +84,7 @@ func CheckFullStackRouteDriftWithStaged(
 	var targets []deletedRouteSpec
 	for rawRt := range deletedRoutes {
 		norm := normalizeFullStackRoutePath(rawRt)
-		if surviving[norm] || !isEligibleFullStackRoute(norm) {
+		if surviving[canonicalizeRoutePath(rawRt)] || !isEligibleFullStackRoute(norm) {
 			continue
 		}
 		targets = append(targets, deletedRouteSpec{
@@ -235,6 +236,25 @@ func normalizeFullStackRoutePath(p string) string {
 		s = strings.TrimRight(s, "/")
 	}
 	return s
+}
+
+// canonicalizeRoutePath replaces dynamic path parameter segments (`:id`, `:postId`, `{id}`, `[id]`, `${id}`)
+// with `:*` so renaming a parameter name never triggers false route-deletion / frontend-drift findings.
+func canonicalizeRoutePath(p string) string {
+	norm := normalizeFullStackRoutePath(p)
+	if !strings.HasPrefix(norm, "/") {
+		return norm
+	}
+	segs := splitRouteSegments(norm)
+	if len(segs) == 0 {
+		return "/"
+	}
+	for i, seg := range segs {
+		if routeParamSegRe.MatchString(seg) {
+			segs[i] = ":*"
+		}
+	}
+	return "/" + strings.Join(segs, "/")
 }
 
 func isHighPriorityFrontendPath(rel string) bool {

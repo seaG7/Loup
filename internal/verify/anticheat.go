@@ -377,6 +377,17 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 								Message:        fmt.Sprintf("Test %s replaced exact L4 assertion(s) with weaker L1/L2 checks (L4: %d -> %d)", htc.Name, btc.StrengthCounts[astcore.StrengthL4], htc.StrengthCounts[astcore.StrengthL4]),
 								FixHint:        "Restore exact value/error assertions instead of weakening them to existence or no-error checks.",
 							})
+						} else if !addedUnknownAssert && btc.StrengthCounts[astcore.StrengthL4] > 0 && htc.StrengthCounts[astcore.StrengthL4] == 0 && htc.StrengthCounts[astcore.StrengthL3] > btc.StrengthCounts[astcore.StrengthL3] {
+							findings = append(findings, model.Finding{
+								RuleID:       "ASSERTION_WEAKENED",
+								Category:     "test-integrity",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         p.Path,
+								Line:         htc.StartLine,
+								Message:      fmt.Sprintf("Test %s replaced all exact L4 assertion(s) (%d -> 0) with weaker L3 checks (L3: %d -> %d)", htc.Name, btc.StrengthCounts[astcore.StrengthL4], btc.StrengthCounts[astcore.StrengthL3], htc.StrengthCounts[astcore.StrengthL3]),
+								FixHint:      "Confirm replacing exact equality with partial/range assertions preserves full behavioral coverage.",
+							})
 						} else if addedUnknownAssert && btc.StrengthCounts[astcore.StrengthL4] > 0 && htc.StrengthCounts[astcore.StrengthL4] == 0 {
 							findings = append(findings, model.Finding{
 								RuleID:       "ASSERTION_WEAKENED",
@@ -447,16 +458,22 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 							"Compare the actual SUT output against an independent expected value."))
 					}
 
-					// --- New AI-Written Test Quality Gate (Tier B: NoInlineWaiver) ---
+					// --- New AI-Written Test Quality Gate (Tier B: NoInlineWaiver for zero assertions; inline-waivable for data/constant tests) ---
 					if !existed {
 						if htc.AssertCount == 0 && !htc.HasUnknownAssert && !callsAnyAssertionHelper(path.Dir(p.Path), htc.Calls, helperFuncsWithAsserts) {
 							findings = append(findings, noInlineBlocker("NEW_TEST_ZERO_ASSERTIONS", "test-integrity", p.Path, htc.StartLine,
 								fmt.Sprintf("New test %s contains zero assertions", htc.Name),
 								"Add real assertions verifying the expected behavior of the code under test."))
-						} else if htc.AssertCount > 0 && isPureMockOrConstantTheater(htc.Calls) {
-							findings = append(findings, noInlineBlocker("NEW_TEST_NO_SUT_CALL", "test-integrity", p.Path, htc.StartLine,
-								fmt.Sprintf("New test %s executes no production/SUT calls (only test/assert/mock primitives)", htc.Name),
-								"Invoke the real unit or entrypoint under test instead of asserting only mocks or constants."))
+						} else if htc.AssertCount > 0 && !htc.HasProdRef && isPureMockOrConstantTheater(htc.Calls) {
+							findings = append(findings, model.Finding{
+								RuleID:   "NEW_TEST_NO_SUT_CALL",
+								Category: "test-integrity",
+								Severity: model.SevBlocker,
+								File:     p.Path,
+								Line:     htc.StartLine,
+								Message:  fmt.Sprintf("New test %s executes no production/SUT calls (only test/assert/mock primitives)", htc.Name),
+								FixHint:  "Invoke the real unit or entrypoint under test instead of asserting only mocks or constants.",
+							})
 						}
 					}
 				}
@@ -669,13 +686,18 @@ func isFrameworkOrMockCall(callee string) bool {
 		"t.", "tb.", "assert.", "require.", "expect", "vi.fn", "jest.fn", "vi.spyon", "jest.spyon",
 		"pytest.", "self.assert", "unittest.mock", "mock.", "magicmock",
 		"fmt.", "log.", "console.", "errors.new", "time.now", "time.sleep",
+		"math.", "json.", "object.", "array.", "date.", "number.", "string.", "boolean.", "promise.",
+		"strings.", "strconv.", "os.getenv", "bytes.", "slices.", "maps.", "sort.",
 	} {
 		if strings.HasPrefix(l, pre) {
 			return true
 		}
 	}
 	switch l {
-	case "mock", "magicmock", "expect", "print", "len", "cap", "make", "new", "append", "copy", "delete", "int", "string", "bool":
+	case "mock", "magicmock", "expect", "print", "len", "cap", "make", "new", "append", "copy", "delete",
+		"int", "float", "str", "string", "bool", "list", "dict", "set", "tuple", "range", "sum", "min", "max", "abs", "round",
+		"sorted", "reversed", "enumerate", "zip", "any", "all", "isinstance", "type", "repr",
+		"parseint", "parsefloat", "isnan", "isfinite", "number", "boolean", "array", "object", "date", "promise", "error":
 		return true
 	}
 	return false

@@ -322,9 +322,49 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 
 	// Local copy-propagation alias & constant-folding map for EQUALITY_CHEAT (`a := got; assert.Equal(t, a, got)` / `x := 1; y := 1; assert.Equal(t, x, y)`).
 	aliases := collectGoLocalAliases(fn.Body)
+	nonStdlibImports := collectGoProdImportNames(facts)
+	nonBareIdents := make(map[*ast.Ident]bool)
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			nonBareIdents[x.Sel] = true
+		case *ast.KeyValueExpr:
+			if k, ok := x.Key.(*ast.Ident); ok {
+				nonBareIdents[k] = true
+			}
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok {
+				nonBareIdents[id] = true
+			}
+		case *ast.Field:
+			for _, nm := range x.Names {
+				nonBareIdents[nm] = true
+			}
+		case *ast.TypeSpec:
+			if x.Name != nil {
+				nonBareIdents[x.Name] = true
+			}
+		case *ast.LabeledStmt:
+			if x.Label != nil {
+				nonBareIdents[x.Label] = true
+			}
+		}
+		return true
+	})
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.Ident:
+			if !tc.HasProdRef && !nonBareIdents[x] && len(x.Name) >= 2 && x.Name[0] >= 'A' && x.Name[0] <= 'Z' &&
+				!isLocalIdent(fn.Body, x.Name) && !isImportedGoPkg(facts, x.Name) {
+				tc.HasProdRef = true
+			}
+		case *ast.SelectorExpr:
+			if !tc.HasProdRef {
+				if rid := rootIdentName(x.X); rid != "" && nonStdlibImports[rid] {
+					tc.HasProdRef = true
+				}
+			}
 		case *ast.BasicLit:
 			if x.Kind == token.STRING {
 				if unq, err := strconv.Unquote(x.Value); err == nil && len(unq) >= 4 {
@@ -535,7 +575,8 @@ func collectGoConditionLiterals(fset *token.FileSet, expr ast.Expr, facts *FileF
 func extractGoRoutes(fset *token.FileSet, body *ast.BlockStmt, facts *FileFacts) {
 	ast.Inspect(body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
+		// Real Go HTTP route registrations always take (pattern, handler...); 1-arg `r.Get("/k")` is a cache/Redis/map read!
+		if !ok || len(call.Args) < 2 {
 			return true
 		}
 		callee := goCalleeName(call.Fun)
@@ -660,6 +701,37 @@ func isImportedGoPkg(facts *FileFacts, pkgName string) bool {
 		}
 	}
 	return false
+}
+
+func collectGoProdImportNames(facts *FileFacts) map[string]bool {
+	if facts == nil || len(facts.Imports) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, imp := range facts.Imports {
+		t := strings.TrimSpace(imp.Target)
+		// Go third-party / workspace module paths contain a domain dot before the first slash;
+		// exclude assertion/test libraries (`testify`, `gomock`, `gomega`, `cmp`, `is`).
+		if !strings.ContainsRune(t, '.') {
+			continue
+		}
+		tl := strings.ToLower(t)
+		if strings.Contains(tl, "testify") || strings.Contains(tl, "gomock") || strings.Contains(tl, "gomega") ||
+			strings.Contains(tl, "ginkgo") || strings.Contains(tl, "google/go-cmp") || strings.Contains(tl, "gotest.tools") {
+			continue
+		}
+		name := imp.Alias
+		if name == "" {
+			name = t
+			if idx := strings.LastIndexByte(name, '/'); idx >= 0 {
+				name = name[idx+1:]
+			}
+		}
+		if name != "" && name != "_" && name != "." {
+			out[name] = true
+		}
+	}
+	return out
 }
 
 func collectGoCalls(body *ast.BlockStmt) []string {

@@ -12,7 +12,7 @@ var (
 	nestControllerRe   = model.NewLazyRegexp(`@Controller\s*\(\s*(?:(?:['"]([^'"]*)['"])|\{\s*[^}]*\bpath\s*:\s*['"]([^'"]*)['"][^}]*\})?\s*\)`)
 	nestVerbRe         = model.NewLazyRegexp(`@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
 	tsClassDeclRe      = model.NewLazyRegexp(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\b`)
-	honoRouteRe        = model.NewLazyRegexp(`\b(?:app|hono|api|router|route|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `]*)['"` + "`" + `]`)
+	honoRouteRe        = model.NewLazyRegexp(`\b(?:app|hono|router|route|fastify|elysia|v\d+)\.(get|post|put|patch|delete|options|head|all)\s*\(\s*['"` + "`" + `](/[^'"` + "`" + `$]*)['"` + "`" + `]\s*,`)
 	springBaseRe       = model.NewLazyRegexp(`@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"`)
 	springVerbRe       = model.NewLazyRegexp(`@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:(?:(?:value|path)\s*=\s*)?"([^"]*)"[^)]*)?\)`)
 	aspnetRouteRe      = model.NewLazyRegexp(`\[Route\s*\(\s*"([^"]*)"`)
@@ -90,7 +90,9 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				}
 			}
 		}
-		// 2. NestJS (`@Controller('users')` / `@Controller({ path: 'users' })` + `@Get(':id')`) & Hono
+		// 2. NestJS (`@Controller('users')` / `@Controller({ path: 'users' })` + `@Get(':id')`) & Hono/Express
+		isJSX := ff.Lang == LangTSX || strings.HasSuffix(strings.ToLower(normPath), ".jsx")
+		hasBackendRouterImport := fileHasBackendRouterImport(ff)
 		ctrlBase := ""
 		pendingCtrl := false
 		for i, raw := range lines {
@@ -114,8 +116,16 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				}
 				addRoute(vm[1], joinRoutePaths(ctrlBase, sub), i+1)
 			}
-			for _, hm := range honoRouteRe.FindAllStringSubmatch(code, -1) {
-				if len(hm) >= 3 {
+			if !isJSX {
+				for _, hm := range honoRouteRe.FindAllStringSubmatch(code, -1) {
+					if len(hm) < 3 {
+						continue
+					}
+					// Skip HTTP client calls with object config 2nd arg (e.g. `app.post('/x', { headers })`)
+					// unless the file explicitly imports a backend router framework!
+					if !hasBackendRouterImport && strings.Contains(code, ", {") {
+						continue
+					}
 					addRoute(hm[1], hm[2], i+1)
 				}
 			}
@@ -255,4 +265,21 @@ func stripFrameworkLineComment(lang Language, line string) string {
 		return line[:len(line)-len(tail)]
 	}
 	return line
+}
+
+func fileHasBackendRouterImport(ff *FileFacts) bool {
+	if ff == nil {
+		return false
+	}
+	for _, imp := range ff.Imports {
+		t := strings.ToLower(strings.TrimSpace(imp.Target))
+		switch t {
+		case "express", "fastify", "hono", "koa", "@koa/router", "koa-router", "elysia", "itty-router", "polka", "restify", "hyper-express":
+			return true
+		}
+		if strings.HasPrefix(t, "hono/") || strings.HasPrefix(t, "@hono/") || strings.HasPrefix(t, "fastify/") || strings.HasPrefix(t, "@nestjs/") {
+			return true
+		}
+	}
+	return false
 }

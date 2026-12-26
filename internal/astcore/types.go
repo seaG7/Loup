@@ -129,6 +129,7 @@ type TestCaseAST struct {
 	Literals           []string `cbor:"16,keyasint,omitempty"`
 	StrengthCounts     [5]int   `cbor:"18,keyasint,omitempty"` // [L0, L1, L2, L3, L4] histogram for ASDM weakening detection
 	UnknownAssertCount int      `cbor:"19,keyasint,omitempty"` // count of unknown/snapshot/property asserts (prevents 1 unknown hiding dropped L4s!)
+	HasProdRef         bool     `cbor:"20,keyasint,omitempty"` // true when test body directly references an imported/same-package production binding (e.g. constants/schemas)
 }
 
 func recordAssertStrength(tc *TestCaseAST, st AssertStrength, isUnknown bool) {

@@ -40,7 +40,7 @@ func TestWave14DocExclusionSilentCatchAndPolyglotStubs(t *testing.T) {
 		"  await p.catch(() => {});\n" +
 		"}\n"
 	addedTS := map[int]string{2: "", 3: "", 4: "", 5: "", 6: ""}
-	fsTS, ok := checkSilentErrorFallbackAST("app.ts", tsSrc, addedTS, nil, nil)
+	fsTS, ok := checkSilentErrorFallbackAST("app.ts", "", tsSrc, addedTS, nil, nil)
 	if !ok || len(fsTS) != 2 || fsTS[0].Line != 5 || fsTS[1].Line != 6 {
 		t.Fatalf("expected SILENT_ERROR_FALLBACK on lines 5 and 6 only, got %+v (ok=%v)", fsTS, ok)
 	}
@@ -50,13 +50,13 @@ func TestWave14DocExclusionSilentCatchAndPolyglotStubs(t *testing.T) {
 		"        do_work()\n" +
 		"    except Exception:  # shutdown cleanup runs best-effort without socket\n" +
 		"        pass\n"
-	fsPy, ok := checkSilentErrorFallbackAST("worker.py", pySrc, map[int]string{4: "", 5: ""}, nil, nil)
+	fsPy, ok := checkSilentErrorFallbackAST("worker.py", "", pySrc, map[int]string{4: "", 5: ""}, nil, nil)
 	if !ok || len(fsPy) != 0 {
 		t.Fatalf("expected Python except header rationale to be accepted, got %+v", fsPy)
 	}
 
 	goSrc := "package p\nfunc f(err error) {\n\tif err != nil { // telemetry socket closed during graceful shutdown\n\t}\n}\n"
-	fsGo, ok := checkSilentErrorFallbackAST("p.go", goSrc, map[int]string{3: ""}, nil, nil)
+	fsGo, ok := checkSilentErrorFallbackAST("p.go", "", goSrc, map[int]string{3: ""}, nil, nil)
 	if !ok || len(fsGo) != 0 {
 		t.Fatalf("expected Go inline rationale comment to be accepted, got %+v", fsGo)
 	}

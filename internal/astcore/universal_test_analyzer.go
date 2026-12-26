@@ -148,10 +148,26 @@ func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endL
 		}
 	}
 
+	aliases := make(map[string]string)
 	gts.Walk(node, func(n *gts.Node, _ int) gts.WalkAction {
 		k := n.Type(lang)
 		if strings.Contains(k, "comment") || strings.Contains(k, "string") {
 			return gts.WalkSkipChildren
+		}
+		if k == "variable_declarator" || k == "assignment_expression" || k == "local_declaration_statement" {
+			if lhs, rhs, isAlias, ok := extractUniversalAssign(n.Text(src)); ok {
+				// Invalidate any prior aliases pointing to lhs before updating!
+				for ak, av := range aliases {
+					if av == lhs {
+						delete(aliases, ak)
+					}
+				}
+				if isAlias {
+					aliases[lhs] = rhs
+				} else {
+					delete(aliases, lhs)
+				}
+			}
 		}
 		if isUniversalCallNode(k) {
 			callTxt := n.Text(src)
@@ -165,7 +181,7 @@ func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endL
 				if isUniversalAssertCallee(lc) {
 					st := classifyUniversalAssertStrength(lc)
 					recordAssertStrength(&tc, st, false)
-					if !isEqTest && isUniversalEqualityCheat(lc, callTxt) {
+					if !isEqTest && isUniversalEqualityCheat(lc, callTxt, aliases) {
 						tc.HasEqualityCheat = true
 					}
 				}
@@ -189,12 +205,12 @@ func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endL
 
 func isUniversalTestSkipCall(lc string) bool {
 	switch lc {
-	case "skip", "pending", "gtest_skip", "xctskip", "assume.assumetrue", "assumptions.assumetrue":
+	case "skip", "pending", "gtest_skip", "xctskip", "assume.assumetrue", "assumptions.assumetrue", "assert.pass":
 		return true
 	}
 	return strings.HasSuffix(lc, "marktestskipped") ||
 		strings.HasPrefix(lc, "test.skip") || strings.HasPrefix(lc, "t.skip") ||
-		strings.HasPrefix(lc, "assert.ignore") || strings.HasPrefix(lc, "rspec.skip")
+		strings.HasPrefix(lc, "assert.ignore") || strings.HasPrefix(lc, "assert.pass") || strings.HasPrefix(lc, "rspec.skip")
 }
 
 func findUniversalBodyNode(node *gts.Node, lang *gts.Language) *gts.Node {
@@ -346,7 +362,58 @@ func splitTopLevelArgs(inner string) []string {
 	return args
 }
 
-func isUniversalEqualityCheat(lc, callText string) bool {
+func extractUniversalAssign(stmtText string) (lhs, rhs string, isAlias, ok bool) {
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmtText), ";"))
+	eq := strings.IndexByte(s, '=')
+	if eq <= 0 || eq+1 >= len(s) {
+		return "", "", false, false
+	}
+	// Reject `==`, `!=`, `<=`, `>=`, `=>`
+	if s[eq-1] == '!' || s[eq-1] == '<' || s[eq-1] == '>' || s[eq+1] == '=' || s[eq+1] == '>' {
+		return "", "", false, false
+	}
+	leftFields := strings.Fields(s[:eq])
+	if len(leftFields) == 0 {
+		return "", "", false, false
+	}
+	lhs = leftFields[len(leftFields)-1]
+	if !isSimpleIdentToken(lhs) {
+		return "", "", false, false
+	}
+	rhs = strings.TrimSpace(s[eq+1:])
+	if isSimpleIdentToken(rhs) && lhs != rhs {
+		return lhs, rhs, true, true
+	}
+	return lhs, "", false, true
+}
+
+func isSimpleIdentToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveUniversalAlias(expr string, aliases map[string]string) string {
+	cur := strings.TrimSpace(expr)
+	for range 4 {
+		next, ok := aliases[cur]
+		if !ok || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func isUniversalEqualityCheat(lc, callText string, aliases map[string]string) bool {
 	open := strings.IndexByte(callText, '(')
 	closeIdx := strings.LastIndexByte(callText, ')')
 	if open < 0 || closeIdx <= open {
@@ -369,12 +436,29 @@ func isUniversalEqualityCheat(lc, callText string) bool {
 		strings.EqualFold(first, "false") {
 		return true
 	}
+	// NUnit `Assert.That(x, Is.EqualTo(x))` / `Assert.That(true, Is.True)` / `Assert.That(false, Is.False)`
+	if strings.HasSuffix(lc, ".that") && len(args) >= 2 {
+		c2 := strings.TrimSpace(args[1])
+		c2Low := strings.ToLower(c2)
+		if (c2Low == "is.true" && strings.EqualFold(first, "true")) ||
+			(c2Low == "is.false" && strings.EqualFold(first, "false")) {
+			return true
+		}
+		for _, nunitPref := range []string{"is.equalto(", "is.sameas(", "is.equivalentto("} {
+			if strings.HasPrefix(c2Low, nunitPref) && strings.HasSuffix(c2, ")") {
+				inner := strings.TrimSpace(c2[len(nunitPref) : len(c2)-1])
+				if inner != "" && resolveUniversalAlias(first, aliases) == resolveUniversalAlias(inner, aliases) {
+					return true
+				}
+			}
+		}
+	}
 	if strings.Contains(lc, "equal") || strings.Contains(lc, "_eq") {
-		if len(args) >= 2 && args[0] != "" && args[0] == args[1] {
+		if len(args) >= 2 && args[0] != "" && resolveUniversalAlias(args[0], aliases) == resolveUniversalAlias(args[1], aliases) {
 			return true
 		}
 		// JUnit 4 style: assertEquals("msg", x, x)
-		if len(args) >= 3 && strings.HasPrefix(args[0], `"`) && args[1] != "" && args[1] == args[2] {
+		if len(args) >= 3 && strings.HasPrefix(args[0], `"`) && args[1] != "" && resolveUniversalAlias(args[1], aliases) == resolveUniversalAlias(args[2], aliases) {
 			return true
 		}
 	}

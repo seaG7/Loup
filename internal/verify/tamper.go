@@ -15,9 +15,11 @@ import (
 )
 
 var (
-	toolchainWeakenAddRe   = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*false\b|enabled\s*[:=]\s*false\b|severity\s*[:=]\s*["']?(?:off|none|ignore)["']?|"strict"\s*:\s*false\b)`)
-	toolchainBenignKeyRe   = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
-	toolchainRemovedStepRe = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
+	toolchainWeakenAddRe     = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainHardWeakenRe    = model.NewLazyRegexp(`(?i)(\|\|\s*true\b|--no-verify\b|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainBenignKeyRe     = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
+	toolchainJSONBuildExclRe = model.NewLazyRegexp(`(?i)^\s*"(?:exclude|ignore)"\s*:\s*\[([^\]]*)\]`)
+	toolchainRemovedStepRe   = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
 )
 
 // CheckRuleTampering blocks weakening/editing .loup/rules/*, .loup/sg-rules/*, .loup/baseline.json, or loup.toml inside a code/test commit.
@@ -157,10 +159,21 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		}
 
 		// Diff-aware weakening check for linter & CI configs (sorted deterministically by line number!):
+		baseNameLower := strings.ToLower(filepath.Base(p))
+		isTSOrPkgJSON := strings.HasPrefix(baseNameLower, "tsconfig") && strings.HasSuffix(baseNameLower, ".json") || baseNameLower == "package.json"
 		flagged := false
 		for _, ln := range addedLineNums {
 			code := stripLineCommentsPreservingStrings(added[ln], true, false)
-			if code == "" || toolchainBenignKeyRe.MatchString(code) {
+			if code == "" {
+				continue
+			}
+			// Never let a benign key on the same line whitelist hard weakenings (`|| true`, `--no-verify`, etc.)!
+			if toolchainBenignKeyRe.MatchString(code) && !toolchainHardWeakenRe.MatchString(code) {
+				continue
+			}
+			// Standard tsconfig.json / package.json `"exclude": ["dist", ...]` is exempt ONLY when every
+			// listed entry is a known build/output/cache/vendor path (NEVER `"src/**/*"` or source files!).
+			if isTSOrPkgJSON && isBenignJSONBuildExcludeLine(code) && !toolchainHardWeakenRe.MatchString(code) {
 				continue
 			}
 			if m := toolchainWeakenAddRe.FindString(code); m != "" {
@@ -189,17 +202,26 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 				continue
 			}
 			if m := toolchainRemovedStepRe.FindString(code); m != "" {
-				// Preserved ONLY if the exact command/tool still appears on an actual executable command line (NOT `name:` metadata!).
+				// Preserved when the exact tool OR an equivalent same-domain replacement (e.g. `npm test` -> `pnpm test`/`vitest`,
+				// `eslint` -> `biome check`/`oxlint`) appears on an actual executable command line (NOT `name:` metadata!).
 				toolTok := strings.ToLower(strings.TrimSpace(m))
+				removedDomain := toolchainStepDomain(toolTok)
 				preserved := false
 				for _, aLn := range addedLineNums {
 					aCode := stripLineCommentsPreservingStrings(added[aLn], true, false)
 					if aCode == "" || isCIYAMLMetadataLine(aCode) {
 						continue
 					}
-					if strings.Contains(strings.ToLower(aCode), toolTok) {
+					aLow := strings.ToLower(aCode)
+					if strings.Contains(aLow, toolTok) {
 						preserved = true
 						break
+					}
+					if removedDomain != "" && absInt(aLn-ln) <= 15 {
+						if am := toolchainRemovedStepRe.FindString(aCode); am != "" && toolchainStepDomain(strings.ToLower(strings.TrimSpace(am))) == removedDomain {
+							preserved = true
+							break
+						}
 					}
 				}
 				if preserved {
@@ -220,6 +242,47 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		}
 	}
 	return out
+}
+
+func toolchainStepDomain(tok string) string {
+	switch tok {
+	case "npm test", "pnpm test", "yarn test", "bun test", "vitest", "jest":
+		return "js-test"
+	case "eslint", "biome check", "oxlint":
+		return "js-lint"
+	default:
+		return "" // Go/Python/Rust/security scanners & `loup check/ci` require exact preservation
+	}
+}
+
+func isBenignJSONBuildExcludeLine(code string) bool {
+	m := toolchainJSONBuildExclRe.FindStringSubmatch(code)
+	if len(m) < 2 {
+		return false
+	}
+	inner := strings.TrimSpace(m[1])
+	if inner == "" {
+		return true
+	}
+	for part := range strings.SplitSeq(inner, ",") {
+		entry := strings.ToLower(strings.Trim(strings.TrimSpace(part), `"'`))
+		entry = strings.TrimPrefix(strings.TrimPrefix(entry, "./"), "**/")
+		entry = strings.TrimSuffix(strings.TrimSuffix(entry, "/**"), "/*")
+		entry = strings.TrimSuffix(entry, "/")
+		if entry == "" {
+			continue
+		}
+		switch entry {
+		case "dist", "build", "out", ".next", ".nuxt", ".svelte-kit", ".turbo", ".cache", ".vite",
+			"coverage", "node_modules", "target", "bin", "obj", "tmp", ".output", "storybook-static":
+			continue
+		}
+		if strings.HasSuffix(entry, ".d.ts") || strings.HasSuffix(entry, ".min.js") {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func sortedLineKeys(m map[int]string) []int {

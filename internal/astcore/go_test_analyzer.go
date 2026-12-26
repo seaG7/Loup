@@ -333,6 +333,22 @@ func isConstantTrueExpr(expr ast.Expr) bool {
 			a, b := goExprSummary(e.X), goExprSummary(e.Y)
 			return a != "" && a == b
 		}
+		if av, okA := goConstIntLit(e.X); okA {
+			if bv, okB := goConstIntLit(e.Y); okB {
+				switch e.Op {
+				case token.LSS:
+					return av < bv
+				case token.GTR:
+					return av > bv
+				case token.LEQ:
+					return av <= bv
+				case token.GEQ:
+					return av >= bv
+				case token.NEQ:
+					return av != bv
+				}
+			}
+		}
 	}
 	return false
 }
@@ -352,8 +368,43 @@ func isConstantFalseExpr(expr ast.Expr) bool {
 				return true
 			}
 		}
+		if av, okA := goConstIntLit(e.X); okA {
+			if bv, okB := goConstIntLit(e.Y); okB {
+				switch e.Op {
+				case token.LSS:
+					return !(av < bv)
+				case token.GTR:
+					return !(av > bv)
+				case token.LEQ:
+					return !(av <= bv)
+				case token.GEQ:
+					return !(av >= bv)
+				case token.NEQ:
+					return av == bv
+				}
+			}
+		}
 	}
 	return false
+}
+
+func goConstIntLit(expr ast.Expr) (int64, bool) {
+	expr = unwrapParen(expr)
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.SUB {
+		if v, ok2 := goConstIntLit(u.X); ok2 {
+			return -v, true
+		}
+		return 0, false
+	}
+	bl, ok := expr.(*ast.BasicLit)
+	if !ok || bl.Kind != token.INT {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(bl.Value, 0, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func isSelfInequalityExpr(expr ast.Expr) bool {

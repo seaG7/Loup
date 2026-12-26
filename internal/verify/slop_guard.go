@@ -30,14 +30,14 @@ var (
 func CheckSilentFallbacks(path string, baseSrc, headSrc []byte) []model.Finding {
 	headStr := strings.ReplaceAll(string(headSrc), "\r\n", "\n")
 	baseStr := strings.ReplaceAll(string(baseSrc), "\r\n", "\n")
-	return checkSilentFallbacksWithContext(path, headStr, diffAddedLines(baseStr, headStr), diffRemovedHeadLines(baseStr, headStr), nil)
+	return checkSilentFallbacksWithContext(path, baseStr, headStr, diffAddedLines(baseStr, headStr), diffRemovedHeadLines(baseStr, headStr), nil)
 }
 
 func checkSilentFallbacksWithAdded(path, headStr string, added map[int]string) []model.Finding {
-	return checkSilentFallbacksWithContext(path, headStr, added, nil, nil)
+	return checkSilentFallbacksWithContext(path, "", headStr, added, nil, nil)
 }
 
-func checkSilentFallbacksWithContext(path, headStr string, added map[int]string, removed map[int]bool, sharedCST *astcore.ParsedCST) []model.Finding {
+func checkSilentFallbacksWithContext(path, baseStr, headStr string, added map[int]string, removed map[int]bool, sharedCST *astcore.ParsedCST) []model.Finding {
 	path = filepath.ToSlash(path)
 	if astcore.IsTestFile(path) || astcore.IsTestHelperFile(path) || isDocOrConfigPath(path) || (len(added) == 0 && len(removed) == 0) {
 		return nil
@@ -50,7 +50,7 @@ func checkSilentFallbacksWithContext(path, headStr string, added map[int]string,
 
 	// Primary engine: AST/CST silent-error detection across Go (go/ast) and TS/JS/Py/Rust/Java/C#/Kotlin/PHP/Ruby/Swift (gotreesitter CST)!
 	astHandled := false
-	if astFindings, ok := checkSilentErrorFallbackAST(path, headStr, added, removed, sharedCST); ok {
+	if astFindings, ok := checkSilentErrorFallbackAST(path, baseStr, headStr, added, removed, sharedCST); ok {
 		astHandled = true
 		for _, af := range astFindings {
 			if !seenLine[af.Line] {

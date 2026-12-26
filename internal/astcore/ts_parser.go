@@ -338,15 +338,15 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					innerCallee := innerFn.Text(src)
 					switch innerCallee {
 					case "test.each", "it.each", "describe.each":
-						facts.Tests = append(facts.Tests, analyzeTSJSTestEachAST(node, fnNode, innerCallee, line, endLine, lang, src))
+						facts.Tests = append(facts.Tests, analyzeTSJSTestEachAST(facts, node, fnNode, innerCallee, line, endLine, lang, src))
 					case "test.skipIf", "it.skipIf", "test.runIf", "it.runIf":
-						facts.Tests = append(facts.Tests, analyzeTSJSCondSkipAST(node, fnNode, innerCallee, line, endLine, lang, src))
+						facts.Tests = append(facts.Tests, analyzeTSJSCondSkipAST(facts, node, fnNode, innerCallee, line, endLine, lang, src))
 					}
 				}
 			} else if isTSJSTestCall(callee) && !strings.HasSuffix(callee, ".each") &&
 				!strings.HasSuffix(callee, ".skipIf") && !strings.HasSuffix(callee, ".runIf") &&
 				callee != "test.todo" && callee != "it.todo" {
-				facts.Tests = append(facts.Tests, analyzeTSJSTestAST(node, callee, line, endLine, lang, src))
+				facts.Tests = append(facts.Tests, analyzeTSJSTestAST(facts, node, callee, line, endLine, lang, src))
 			}
 		}
 		if isTest && (callee == "vi.mock" || callee == "jest.mock" || callee == "vi.doMock" || callee == "jest.doMock") {
@@ -387,13 +387,18 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					Severity: "advisory", // Upgraded to Blocker in anticheat.go when replacing jwt.verify!
 				})
 			}
-			if isTSRouteCall(callee) {
-				if p := firstStringArgAST(node, lang, src); strings.HasPrefix(p, "/") {
-					facts.Routes = append(facts.Routes, RouteDecl{
-						Method: strings.ToUpper(callee[strings.LastIndexByte(callee, '.')+1:]),
-						Path:   p,
-						Line:   line,
-					})
+			if isTSRouteCall(callee) && facts.Lang != LangTSX && !strings.HasSuffix(strings.ToLower(facts.Path), ".jsx") {
+				if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() >= 2 {
+					secondType := args.NamedChild(1).Type(lang)
+					if fileHasBackendRouterImport(facts) || secondType != "object" {
+						if p := firstStringArgAST(node, lang, src); strings.HasPrefix(p, "/") && !strings.Contains(p, "${") {
+							facts.Routes = append(facts.Routes, RouteDecl{
+								Method: strings.ToUpper(callee[strings.LastIndexByte(callee, '.')+1:]),
+								Path:   p,
+								Line:   line,
+							})
+						}
+					}
 				}
 			}
 		}
@@ -504,8 +509,8 @@ func isTSJSTestCall(callee string) bool {
 	return false
 }
 
-func analyzeTSJSTestEachAST(outerCall, innerCall *gts.Node, innerCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
-	tc := analyzeTSJSTestAST(outerCall, innerCallee, startLine, endLine, lang, src)
+func analyzeTSJSTestEachAST(facts *FileFacts, outerCall, innerCall *gts.Node, innerCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+	tc := analyzeTSJSTestAST(facts, outerCall, innerCallee, startLine, endLine, lang, src)
 	if args := innerCall.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
 		firstArg := args.NamedChild(0)
 		if firstArg.Type(lang) == "array" {
@@ -515,16 +520,71 @@ func analyzeTSJSTestEachAST(outerCall, innerCall *gts.Node, innerCallee string, 
 	return tc
 }
 
-func analyzeTSJSCondSkipAST(outerCall, innerCall *gts.Node, innerCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
-	tc := analyzeTSJSTestAST(outerCall, innerCallee, startLine, endLine, lang, src)
+func analyzeTSJSCondSkipAST(facts *FileFacts, outerCall, innerCall *gts.Node, innerCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+	tc := analyzeTSJSTestAST(facts, outerCall, innerCallee, startLine, endLine, lang, src)
 	if args := innerCall.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
 		cond := strings.TrimSpace(args.NamedChild(0).Text(src))
-		if (strings.HasSuffix(innerCallee, ".skipIf") && (cond == "true" || cond == "1 === 1")) ||
-			(strings.HasSuffix(innerCallee, ".runIf") && (cond == "false" || cond == "1 === 2")) {
+		if (strings.HasSuffix(innerCallee, ".skipIf") && isTSConstantTrueExpr(cond)) ||
+			(strings.HasSuffix(innerCallee, ".runIf") && isTSConstantFalseExpr(cond)) {
 			tc.HasUncondSkip = true
 		}
 	}
 	return tc
+}
+
+func isTSConstantTrueExpr(cond string) bool {
+	c := strings.ReplaceAll(strings.ReplaceAll(strings.Trim(strings.TrimSpace(cond), "()"), " ", ""), "\t", "")
+	switch c {
+	case "true", "!false", "!!true", "1===1", "1==1", "0===0", "0==0", "1<2", "2>1", "1<=2", "2>=1", "1!==2", "1!=2":
+		return true
+	}
+	return false
+}
+
+func isTSConstantFalseExpr(cond string) bool {
+	c := strings.ReplaceAll(strings.ReplaceAll(strings.Trim(strings.TrimSpace(cond), "()"), " ", ""), "\t", "")
+	switch c {
+	case "false", "!true", "!!false", "1===2", "1==2", "2<1", "1>2", "1!==1", "1!=1", "0!==0":
+		return true
+	}
+	return false
+}
+
+func collectTSProdImportedNames(facts *FileFacts) map[string]bool {
+	if facts == nil || len(facts.Imports) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, imp := range facts.Imports {
+		tgt := strings.TrimSpace(imp.Target)
+		if tgt == "" {
+			continue
+		}
+		tl := strings.ToLower(tgt)
+		if tl == "vitest" || tl == "jest" || tl == "mocha" || tl == "chai" || tl == "sinon" ||
+			tl == "node:test" || tl == "node:assert" || tl == "assert" ||
+			strings.HasPrefix(tl, "@testing-library/") || strings.HasPrefix(tl, "@vitest/") ||
+			strings.HasPrefix(tl, "@jest/") || strings.HasPrefix(tl, "@types/") ||
+			strings.HasPrefix(tl, "@faker-js/") || strings.HasPrefix(tl, "@mswjs/") ||
+			strings.HasPrefix(tl, "@sinonjs/") || strings.HasPrefix(tl, "@storybook/") ||
+			strings.HasPrefix(tl, "@playwright/") || strings.HasPrefix(tl, "@cypress/") ||
+			strings.HasPrefix(tl, "cypress") {
+			continue
+		}
+		isProdImport := strings.HasPrefix(tgt, ".") || strings.HasPrefix(tgt, "@/") || strings.HasPrefix(tgt, "~/") || strings.HasPrefix(tgt, "@")
+		if !isProdImport {
+			continue
+		}
+		for _, b := range imp.Bindings {
+			if b.LocalName != "" {
+				out[b.LocalName] = true
+			}
+		}
+		if imp.Alias != "" {
+			out[imp.Alias] = true
+		}
+	}
+	return out
 }
 
 func fileImportsPkg(facts *FileFacts, pkg string) bool {
@@ -537,7 +597,7 @@ func fileImportsPkg(facts *FileFacts, pkg string) bool {
 }
 
 // analyzeTSJSTestAST inspects ONLY real AST nodes (comments/strings can NEVER spoof assertions!).
-func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
 	name := firstStringArgAST(callNode, lang, src)
 	if name == "" {
 		name = callee
@@ -552,13 +612,13 @@ func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine in
 		callee == "xit" || callee == "xtest"
 	if callee == "it.skipIf" || callee == "test.skipIf" {
 		if args := callNode.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
-			if strings.TrimSpace(args.NamedChild(0).Text(src)) == "true" {
+			if isTSConstantTrueExpr(args.NamedChild(0).Text(src)) {
 				uncondSkip = true
 			}
 		}
 	} else if callee == "it.runIf" || callee == "test.runIf" {
 		if args := callNode.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
-			if strings.TrimSpace(args.NamedChild(0).Text(src)) == "false" {
+			if isTSConstantFalseExpr(args.NamedChild(0).Text(src)) {
 				uncondSkip = true
 			}
 		}
@@ -602,7 +662,34 @@ func analyzeTSJSTestAST(callNode *gts.Node, callee string, startLine, endLine in
 		}
 	}
 
+	prodImports := collectTSProdImportedNames(facts)
 	tsAliases := make(map[string]string)
+	if len(prodImports) > 0 && bodyNode != nil {
+		gts.Walk(bodyNode, func(n *gts.Node, _ int) gts.WalkAction {
+			if tc.HasProdRef {
+				return gts.WalkStop
+			}
+			k := n.Type(lang)
+			if k == "comment" || k == "string" || k == "template_string" {
+				return gts.WalkSkipChildren
+			}
+			if k == "identifier" {
+				if p := n.Parent(); p != nil {
+					pk := p.Type(lang)
+					if (pk == "variable_declarator" && p.ChildByFieldName("name", lang) == n) ||
+						(pk == "pair" && p.ChildByFieldName("key", lang) == n) ||
+						pk == "required_parameter" || pk == "optional_parameter" || pk == "formal_parameters" {
+						return gts.WalkContinue
+					}
+				}
+				if prodImports[strings.TrimSpace(n.Text(src))] {
+					tc.HasProdRef = true
+					return gts.WalkStop
+				}
+			}
+			return gts.WalkContinue
+		})
+	}
 	gts.Walk(callNode, func(n *gts.Node, _ int) gts.WalkAction {
 		k := n.Type(lang)
 		if k == "comment" || k == "string" || k == "template_string" {

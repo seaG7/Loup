@@ -35,6 +35,16 @@ func CheckSecretsOnly(relPath string, baseBytes, headBytes []byte) []model.Findi
 	return checkSecretsInternal(relPath, baseBytes, headBytes, false)
 }
 
+func hasCStyleBlockComments(lowPath string) bool {
+	switch strings.ToLower(filepath.Ext(lowPath)) {
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+		".rs", ".java", ".kt", ".kts", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+		".php", ".swift", ".scala", ".dart", ".css", ".scss", ".less", ".sql", ".proto", ".groovy":
+		return true
+	}
+	return false
+}
+
 // CheckSecretsAndSuppressionSpike runs diff-delta checks on newly added production lines:
 // - RAW_SECRET_IN_CODE (HardBlocker): strict prefixes + Shannon entropy >= 3.8 + mixed classes, skipping tests/fixtures/md/placeholders.
 // - SUPPRESSION_SPIKE (Advisory, promotes in strict): >= 2 newly added unjustified suppressions in a non-test file.
@@ -63,16 +73,18 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 	firstSuppLine := 0
 	inBlockComment := false
 	pyTripleQuote := ""
-	isPyFile := strings.HasSuffix(strings.ToLower(relPath), ".py")
+	lowRel := strings.ToLower(relPath)
+	isPyFile := strings.HasSuffix(lowRel, ".py")
+	usesCBlockComments := hasCStyleBlockComments(lowRel)
 
 	for i, line := range lines {
 		ln := i + 1
-		// Track multi-line block comments (`/* ... */`) and Python triple-quoted docstrings across ALL lines
-		// so interior doc examples never trigger SECRET_ENV_FALLBACK_DEFAULT!
+		// Track multi-line block comments (`/* ... */`) ONLY on C-comment languages (never YAML/shell/TOML
+		// where `/*` is a glob pattern!) and Python triple-quoted docstrings across ALL lines.
 		wasInBlockOrDoc := inBlockComment || pyTripleQuote != ""
-		if !isPyFile {
+		if usesCBlockComments {
 			inBlockComment = advanceCBlockCommentState(line, inBlockComment)
-		} else {
+		} else if isPyFile {
 			pyTripleQuote = advancePyTripleQuoteState(line, pyTripleQuote)
 		}
 		if _, ok := added[ln]; !ok {

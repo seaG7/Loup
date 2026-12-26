@@ -21,58 +21,125 @@ import (
 
 var tsExtendsRe = model.NewLazyRegexp(`"extends"\s*:\s*"([^"]+)"`)
 
-// checkTSStrictMode inspects tsconfig.json (following relative `"extends"` chains such as
-// `./tsconfig.base.json` up to 3 hops, stripping JSONC comments) and returns (strictEnabled, foundTSConfig).
+// checkTSStrictMode inspects tsconfig.json (root AND monorepo sub-packages under apps/*/packages/*,
+// following relative `"extends"` chains up to 3 hops, stripping JSONC comments) and returns (strictEnabled, foundTSConfig).
 func checkTSStrictMode(repoRoot string) (bool, bool) {
-	cur := filepath.Join(repoRoot, "tsconfig.json")
-	if !fileExists(cur) {
-		return false, false
+	const (
+		tsMissing = iota
+		tsStrictOn
+		tsStrictOffExplicit
+		tsStrictUnset
+	)
+	checkOne := func(startPath string) int {
+		if !fileExists(startPath) {
+			return tsMissing
+		}
+		cur := startPath
+		seen := make(map[string]bool)
+		for range 4 {
+			abs, _ := filepath.Abs(cur)
+			if seen[abs] {
+				break
+			}
+			seen[abs] = true
+			raw, err := os.ReadFile(cur)
+			if err != nil {
+				break
+			}
+			stripped := stripJSONCComments(string(raw))
+			if tsStrictTrueRe.MatchString(stripped) {
+				return tsStrictOn
+			}
+			// Explicitly `"strict": false` in child overrides parent and MUST NOT be masked by sub-packages!
+			if strings.Contains(stripped, `"strict"`) && strings.Contains(stripped, "false") && !tsStrictTrueRe.MatchString(stripped) {
+				return tsStrictOffExplicit
+			}
+			m := tsExtendsRe.FindStringSubmatch(stripped)
+			if len(m) < 2 {
+				// Solution-style monorepo root tsconfig.json (`"files": []`) with sibling `tsconfig.base.json`
+				if cur == filepath.Join(repoRoot, "tsconfig.json") {
+					baseCfg := filepath.Join(repoRoot, "tsconfig.base.json")
+					if fileExists(baseCfg) {
+						cur = baseCfg
+						continue
+					}
+				}
+				break
+			}
+			ext := strings.TrimSpace(m[1])
+			if !strings.HasPrefix(ext, ".") {
+				break
+			}
+			if !strings.HasSuffix(strings.ToLower(ext), ".json") {
+				ext += ".json"
+			}
+			next := filepath.Clean(filepath.Join(filepath.Dir(cur), filepath.FromSlash(ext)))
+			if rel, rErr := filepath.Rel(repoRoot, next); rErr != nil || !filepath.IsLocal(rel) {
+				break
+			}
+			cur = next
+		}
+		return tsStrictUnset
 	}
-	seen := make(map[string]bool)
-	for range 4 {
-		abs, _ := filepath.Abs(cur)
-		if seen[abs] {
-			break
-		}
-		seen[abs] = true
-		raw, err := os.ReadFile(cur)
-		if err != nil {
-			break
-		}
-		stripped := stripJSONCComments(string(raw))
-		if tsStrictTrueRe.MatchString(stripped) {
-			return true, true
-		}
-		// Explicitly `"strict": false` in child overrides parent
-		if strings.Contains(stripped, `"strict"`) && strings.Contains(stripped, "false") && !tsStrictTrueRe.MatchString(stripped) {
-			return false, true
-		}
-		m := tsExtendsRe.FindStringSubmatch(stripped)
-		if len(m) < 2 {
-			// Solution-style monorepo root tsconfig.json (`"files": []`) with sibling `tsconfig.base.json`
-			if cur == filepath.Join(repoRoot, "tsconfig.json") {
-				baseCfg := filepath.Join(repoRoot, "tsconfig.base.json")
-				if fileExists(baseCfg) {
-					cur = baseCfg
+
+	rootState := checkOne(filepath.Join(repoRoot, "tsconfig.json"))
+	switch rootState {
+	case tsStrictOn:
+		return true, true
+	case tsStrictOffExplicit:
+		return false, true
+	case tsStrictUnset:
+		// Solution-style root tsconfig without strict/extends: inspect monorepo sub-packages!
+		anySubStrict := false
+		allSubStrict := true
+		subCount := 0
+		for _, parent := range []string{"apps", "packages", "services", "libs"} {
+			entries, err := os.ReadDir(filepath.Join(repoRoot, parent))
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if !e.IsDir() {
 					continue
 				}
+				st := checkOne(filepath.Join(repoRoot, parent, e.Name(), "tsconfig.json"))
+				if st != tsMissing {
+					subCount++
+					if st == tsStrictOn {
+						anySubStrict = true
+					} else {
+						allSubStrict = false
+					}
+				}
 			}
-			break
 		}
-		ext := strings.TrimSpace(m[1])
-		if !strings.HasPrefix(ext, ".") {
-			break
+		if subCount > 0 && anySubStrict && allSubStrict {
+			return true, true
 		}
-		if !strings.HasSuffix(strings.ToLower(ext), ".json") {
-			ext += ".json"
-		}
-		next := filepath.Clean(filepath.Join(filepath.Dir(cur), filepath.FromSlash(ext)))
-		if rel, rErr := filepath.Rel(repoRoot, next); rErr != nil || !filepath.IsLocal(rel) {
-			break
-		}
-		cur = next
+		return false, true
 	}
-	return false, true
+	// No root tsconfig.json: check monorepo sub-packages (`apps/*/tsconfig.json`, `packages/*/tsconfig.json`)
+	foundAny := false
+	allStrict := true
+	for _, parent := range []string{"apps", "packages", "services", "libs"} {
+		entries, err := os.ReadDir(filepath.Join(repoRoot, parent))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			st := checkOne(filepath.Join(repoRoot, parent, e.Name(), "tsconfig.json"))
+			if st != tsMissing {
+				foundAny = true
+				if st != tsStrictOn {
+					allStrict = false
+				}
+			}
+		}
+	}
+	return foundAny && allStrict, foundAny
 }
 
 // DoctorItem is one factual Day-0 harness readiness observation (PASS | GAP | RISK).

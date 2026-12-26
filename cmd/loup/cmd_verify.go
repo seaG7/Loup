@@ -734,7 +734,8 @@ func runHistoryAudit(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 	if repo.IsShallow && len(commits) < n {
 		fmt.Fprintf(os.Stderr, "loup: warning: shallow repository has only %d commits (requested %d)\n", len(commits), n)
 	}
-	files, g, _ := indexRepo(ctx, repo, parser)
+	// Keep historical commit audits strictly diff-self-contained (never mix today's working-tree
+	// Graph/RepoFiles into historical parent..commit diffs, which produces false cross-file drift!).
 	totalBlockers, totalAdv := 0, 0
 	for _, c := range commits {
 		if c.ParentSHA == "" || c.IsMerge {
@@ -751,8 +752,6 @@ func runHistoryAudit(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 			CurrentSHA:  c.SHA,
 			Config:      cfg,
 			CustomRules: customRules,
-			Graph:       g,
-			RepoFiles:   files,
 		})
 		if err != nil {
 			continue

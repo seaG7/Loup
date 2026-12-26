@@ -265,8 +265,14 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	// Strictly zero-write Day-0 read-only audit (never creates or mutates .git/loup/)
-	files, g, _ := indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: true})
+	// Strictly zero-write Day-0 read-only audit (never creates or mutates .git/loup/).
+	// Count source-file lines directly on disk without running an uncached full AST parse so cold
+	// `loup doctor` stays <1s even on 50k-file repos!
+	files := countSourceLinesFast(ctx, repo, cfg)
+	var g *graph.Graph
+	if rootContextFilesContainQualifiedSymbols(repo.TopLevel) {
+		_, g, _ = indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: true})
+	}
 	items := setup.RunDoctor(repo.TopLevel, cfg, files)
 	// Warn when working-tree loup.toml diverges from committed HEAD:loup.toml (hooks & CI trust HEAD/BaseRef!).
 	if headRaw, hErr := repo.ShowFile(ctx, "HEAD", config.DefaultFileName); hErr == nil && len(headRaw) > 0 {
@@ -392,6 +398,57 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 				Check:   "windows_spawn",
 				Message: fmt.Sprintf("OS spawn latency %dms (<=100ms)", elapsedMs),
 			})
+		}
+	}
+	return out
+}
+
+// countSourceLinesFast scans first-party source files on disk without AST parsing so cold
+// `loup doctor` finishes in <1s even on 50k-file repos while still reporting oversized (>1000 LOC) files.
+func countSourceLinesFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Config) []*astcore.FileFacts {
+	if repo == nil {
+		return nil
+	}
+	workingFiles, err := repo.ListWorkingFiles(ctx)
+	if err != nil || len(workingFiles) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(repo.TopLevel)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	parser := astcore.NewParser()
+	var out []*astcore.FileFacts
+	for _, rel := range workingFiles {
+		norm := filepath.ToSlash(rel)
+		if astcore.IsTestFile(norm) || config.ClassifyFileRole(norm) != config.RoleFirstParty {
+			continue
+		}
+		if _, ok := parser.Supports(norm); !ok {
+			continue
+		}
+		excluded := false
+		for _, pat := range cfg.Git.ExcludePaths {
+			if graph.MatchGlobPath(pat, norm) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		info, sErr := root.Stat(filepath.FromSlash(norm))
+		if sErr != nil || info.IsDir() || info.Size() < 1000 || info.Size() > 8*1024*1024 {
+			continue // <1000 bytes cannot exceed 1000 lines
+		}
+		raw, rErr := root.ReadFile(filepath.FromSlash(norm))
+		if rErr != nil || len(raw) == 0 {
+			continue
+		}
+		lc := bytes.Count(raw, []byte{'\n'}) + 1
+		if lc > 1000 {
+			out = append(out, &astcore.FileFacts{Path: norm, LineCount: lc})
 		}
 	}
 	return out

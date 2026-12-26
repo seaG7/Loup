@@ -64,7 +64,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			if clsName != "" {
 				qualName = clsName + "." + name
 			}
-			facts.Tests = append(facts.Tests, analyzePythonTestAST(node, qualName, line, endLine, lang, src))
+			facts.Tests = append(facts.Tests, analyzePythonTestAST(facts, node, qualName, line, endLine, lang, src))
 		}
 
 	case "call":
@@ -222,7 +222,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 	}
 }
 
-func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
 	tc := TestCaseAST{
 		Name:      name,
 		StartLine: startLine,
@@ -244,7 +244,16 @@ func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int,
 				strings.HasSuffix(compact, "unittest.skip") ||
 				strings.Contains(compact, "skipif(True") ||
 				strings.Contains(compact, "skipIf(True") ||
-				strings.Contains(compact, "skipif(1==1") {
+				strings.Contains(compact, "skipif(notFalse") ||
+				strings.Contains(compact, "skipIf(notFalse") ||
+				strings.Contains(compact, "skipif(1==1") ||
+				strings.Contains(compact, "skipif(0==0") ||
+				strings.Contains(compact, "skipif(1<2") ||
+				strings.Contains(compact, "skipif(2>1") ||
+				strings.Contains(compact, "skipIf(1==1") ||
+				strings.Contains(compact, "skipIf(0==0") ||
+				strings.Contains(compact, "skipIf(1<2") ||
+				strings.Contains(compact, "skipIf(2>1") {
 				tc.HasUncondSkip = true
 			} else if strings.Contains(compact, "mark.xfail") {
 				tc.HasReasonedSkip = true
@@ -257,10 +266,38 @@ func analyzePythonTestAST(fnNode *gts.Node, name string, startLine, endLine int,
 
 	isEqTest := isReflexivityTestName(name)
 	callSet := make(map[string]struct{})
+	prodImports := collectPyProdImportedNames(facts)
 
-	if body := fnNode.ChildByFieldName("body", lang); body != nil {
+	body := fnNode.ChildByFieldName("body", lang)
+	if body != nil {
 		if pyBlockHasEarlyReturnBeforeAssert(body, lang, src) {
 			tc.HasEarlyReturn = true
+		}
+		if len(prodImports) > 0 {
+			gts.Walk(body, func(n *gts.Node, _ int) gts.WalkAction {
+				if tc.HasProdRef {
+					return gts.WalkStop
+				}
+				k := n.Type(lang)
+				if k == "comment" || k == "string" {
+					return gts.WalkSkipChildren
+				}
+				if k == "identifier" {
+					if p := n.Parent(); p != nil {
+						pk := p.Type(lang)
+						if (pk == "assignment" && p.ChildByFieldName("left", lang) == n) ||
+							(pk == "keyword_argument" && p.ChildByFieldName("name", lang) == n) ||
+							(pk == "attribute" && p.ChildByFieldName("attribute", lang) == n) {
+							return gts.WalkContinue
+						}
+					}
+					if prodImports[strings.TrimSpace(n.Text(src))] {
+						tc.HasProdRef = true
+						return gts.WalkStop
+					}
+				}
+				return gts.WalkContinue
+			})
 		}
 	}
 
@@ -621,9 +658,10 @@ func pyInsideConditionalGuard(node, stopNode *gts.Node, lang *gts.Language, src 
 		switch cur.Type(lang) {
 		case "if_statement", "elif_clause":
 			if cond := cur.ChildByFieldName("condition", lang); cond != nil {
-				ct := strings.TrimSpace(strings.Trim(cond.Text(src), "()"))
-				if ct == "True" || ct == "1" || ct == "1 == 1" || ct == "1==1" {
-					continue // Reject constant-true bypass `if True: pytest.skip(...)`!
+				ct := strings.ReplaceAll(strings.ReplaceAll(strings.Trim(strings.TrimSpace(cond.Text(src)), "()"), " ", ""), "\t", "")
+				switch ct {
+				case "True", "1", "notFalse", "1==1", "0==0", "1<2", "2>1", "1<=2", "2>=1", "1!=2":
+					continue // Reject constant-true bypass `if True / not False / 1 < 2: pytest.skip(...)`!
 				}
 			}
 			return true
@@ -632,6 +670,53 @@ func pyInsideConditionalGuard(node, stopNode *gts.Node, lang *gts.Language, src 
 		}
 	}
 	return false
+}
+
+func collectPyProdImportedNames(facts *FileFacts) map[string]bool {
+	if facts == nil || len(facts.Imports) == 0 {
+		return nil
+	}
+	pySkip := map[string]bool{
+		"pytest": true, "unittest": true, "mock": true, "os": true, "sys": true,
+		"re": true, "json": true, "math": true, "time": true, "datetime": true,
+		"pathlib": true, "typing": true, "collections": true, "itertools": true,
+		"functools": true, "dataclasses": true, "enum": true, "abc": true,
+		"io": true, "copy": true, "random": true, "hashlib": true, "base64": true,
+		"urllib": true, "http": true, "logging": true, "inspect": true,
+		"tempfile": true, "shutil": true, "subprocess": true, "asyncio": true,
+		"uuid": true, "decimal": true, "string": true, "contextlib": true,
+		"faker": true, "freezegun": true, "responses": true, "hypothesis": true,
+		"requests": true, "httpx": true, "aiohttp": true, "pytest_mock": true,
+		"factory": true, "polyfactory": true, "struct": true, "csv": true,
+		"sqlite3": true, "threading": true, "multiprocessing": true, "concurrent": true,
+		"socket": true, "ssl": true, "warnings": true, "traceback": true,
+		"pprint": true, "textwrap": true, "difflib": true, "operator": true,
+		"heapq": true, "bisect": true, "array": true, "weakref": true,
+		"platform": true, "glob": true, "fnmatch": true, "stat": true,
+		"errno": true, "signal": true, "argparse": true, "configparser": true,
+		"secrets": true, "hmac": true, "zlib": true, "gzip": true, "zipfile": true, "pickle": true,
+	}
+	out := make(map[string]bool)
+	for _, imp := range facts.Imports {
+		rootMod := strings.TrimLeft(strings.TrimSpace(imp.Target), ".")
+		if dot := strings.IndexByte(rootMod, '.'); dot > 0 {
+			rootMod = rootMod[:dot]
+		}
+		if pySkip[rootMod] {
+			continue
+		}
+		for _, b := range imp.Bindings {
+			if b.LocalName != "" {
+				out[b.LocalName] = true
+			}
+		}
+		if imp.Alias != "" {
+			out[imp.Alias] = true
+		} else if rootMod != "" && !strings.HasPrefix(imp.Target, ".") {
+			out[rootMod] = true
+		}
+	}
+	return out
 }
 
 func isPythonExternalMockTarget(target string) bool {

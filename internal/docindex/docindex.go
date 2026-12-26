@@ -221,7 +221,7 @@ func buildSection(relPath, heading string, startLine, endLine int, body string) 
 					cliSeen[tok] = struct{}{}
 					sec.ReferencedCLIs = append(sec.ReferencedCLIs, tok)
 				}
-			case strings.Contains(tok, "/") && !strings.HasPrefix(tok, "http") && !strings.HasPrefix(tok, "/"):
+			case strings.Contains(tok, "/") && !strings.HasPrefix(tok, "http") && !strings.HasPrefix(tok, "/") && !isNonPathSlashToken(tok):
 				clean := strings.TrimRight(tok, ".,:;")
 				if _, ok := pathSeen[clean]; !ok {
 					pathSeen[clean] = struct{}{}
@@ -245,6 +245,58 @@ func buildSection(relPath, heading string, startLine, endLine int, body string) 
 // HasNegativeAssertion checks if a line/heading is historical or explicitly marks something removed.
 func HasNegativeAssertion(text string) bool {
 	return negGuardRe.MatchString(text)
+}
+
+// isNonPathSlashToken filters non-filesystem slash tokens commonly written in backticks
+// (scoped npm packages `@scope/pkg`, git rev ranges `main..HEAD` / `origin/main` / `refs/...`,
+// MIME types `application/json`, `text/plain`, etc.) so doc-drift & context-audit never false-positive.
+func isNonPathSlashToken(tok string) bool {
+	if tok == "" {
+		return true
+	}
+	// Scoped npm/workspace package (`@scope/pkg`, `@nestjs/common`)
+	if strings.HasPrefix(tok, "@") {
+		return true
+	}
+	// Git revision ranges (`main..HEAD`, `HEAD~1..HEAD`, `a...b`) and remote/ref names (`origin/main`, `refs/heads/...`)
+	if strings.Contains(tok, "..") || strings.HasPrefix(tok, "origin/") || strings.HasPrefix(tok, "upstream/") || strings.HasPrefix(tok, "refs/") {
+		return true
+	}
+	// Explicit well-known MIME types (`application/json`, `text/plain`, `image/png`, `multipart/form-data`, etc.)
+	// without blindly hiding real repo directories like `model/deleted-dir` or `image/deleted-dir`!
+	if slash := strings.IndexByte(tok, '/'); slash > 0 && strings.LastIndexByte(tok, '/') == slash {
+		typ := strings.ToLower(tok[:slash])
+		sub := strings.ToLower(tok[slash+1:])
+		switch typ {
+		case "application":
+			switch sub {
+			case "json", "xml", "pdf", "zip", "gzip", "octet-stream", "javascript", "x-www-form-urlencoded",
+				"ld+json", "ndjson", "problem+json", "graphql", "cbor", "msgpack", "protobuf", "yaml", "wasm":
+				return true
+			}
+		case "text":
+			switch sub {
+			case "plain", "html", "css", "csv", "javascript", "xml", "markdown", "event-stream", "yaml", "tab-separated-values":
+				return true
+			}
+		case "image":
+			switch sub {
+			case "png", "jpeg", "jpg", "gif", "webp", "svg+xml", "avif", "ico", "x-icon", "bmp", "tiff":
+				return true
+			}
+		case "audio", "video", "font":
+			switch sub {
+			case "mpeg", "mp4", "webm", "ogg", "wav", "flac", "aac", "woff", "woff2", "ttf", "otf":
+				return true
+			}
+		case "multipart":
+			switch sub {
+			case "form-data", "mixed", "alternative", "related", "byteranges":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // NormalizeConfigValue normalizes equivalent units (30s == 30000ms, 25 bps == 0.0025, 10 MB == 10485760).
