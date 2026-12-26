@@ -6,7 +6,7 @@ description = "Layer 0 (internal/model) must not import any other internal packa
 kind = "boundary_deny"
 scope = ["internal/model/**"]
 deny_targets = [
-  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**", "internal/design/**",
+  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -71,13 +71,13 @@ origin = "init:dag"
 
 [[rules.tests]]
 name = "blocks_docs_importing_analytics"
-from_file = "internal/docs/docs.go"
+from_file = "internal/docs/ctx.go"
 imports = ["internal/analytics/runs.go"]
 should_match = true
 
 [[rules.tests]]
 name = "allows_docs_importing_graph"
-from_file = "internal/docs/docs.go"
+from_file = "internal/docs/ctx.go"
 imports = ["internal/graph/graph.go"]
 should_match = false
 
@@ -139,7 +139,7 @@ description = "Layer 3 internal/layout must have zero internal package dependenc
 kind = "boundary_deny"
 scope = ["internal/layout/**"]
 deny_targets = [
-  "internal/model/**", "internal/config/**", "internal/gitrepo/**", "internal/astcore/**", "internal/design/**",
+  "internal/model/**", "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
   "internal/graph/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -191,41 +191,12 @@ imports = ["internal/layout/layout.go"]
 should_match = false
 
 [[rules]]
-id = "dag-design-layer2-isolation"
-description = "Layer 2 internal/design must depend ONLY on internal/model and stdlib"
-kind = "boundary_deny"
-scope = ["internal/design/**"]
-deny_targets = [
-  "internal/config/**", "internal/gitrepo/**", "internal/astcore/**",
-  "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
-  "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
-  "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
-]
-max_hops = 1
-severity = "blocker"
-message = "Layer 2 (internal/design) must depend only on internal/model and Go stdlib"
-origin = "init:dag"
-
-[[rules.tests]]
-name = "blocks_design_importing_verify"
-from_file = "internal/design/design.go"
-imports = ["internal/verify/engine.go"]
-should_match = true
-
-[[rules.tests]]
-name = "allows_design_importing_model"
-from_file = "internal/design/design.go"
-imports = ["internal/model/model.go"]
-should_match = false
-
-[[rules]]
 id = "dag-layer1-config-isolation"
 description = "Layer 1 internal/config must not import gitrepo or Layers 2-7"
 kind = "boundary_deny"
 scope = ["internal/config/**"]
 deny_targets = [
-  "internal/gitrepo/**", "internal/astcore/**", "internal/design/**",
+  "internal/gitrepo/**", "internal/astcore/**",
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -254,7 +225,7 @@ description = "Layer 1 internal/gitrepo must not import config or Layers 2-7"
 kind = "boundary_deny"
 scope = ["internal/gitrepo/**"]
 deny_targets = [
-  "internal/config/**", "internal/astcore/**", "internal/design/**",
+  "internal/config/**", "internal/astcore/**",
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -279,11 +250,11 @@ should_match = false
 
 [[rules]]
 id = "dag-astcore-layer2-isolation"
-description = "Layer 2 internal/astcore must not import Layer 1, sibling design, or Layers 3-7"
+description = "Layer 2 internal/astcore must not import Layer 1 or Layers 3-7"
 kind = "boundary_deny"
 scope = ["internal/astcore/**"]
 deny_targets = [
-  "internal/config/**", "internal/gitrepo/**", "internal/design/**",
+  "internal/config/**", "internal/gitrepo/**",
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
@@ -291,7 +262,7 @@ deny_targets = [
 ]
 max_hops = 1
 severity = "blocker"
-message = "Layer 2 (internal/astcore) cannot depend on Layer 1, sibling design, or Layers 3-7"
+message = "Layer 2 (internal/astcore) cannot depend on Layer 1 or Layers 3-7"
 origin = "init:dag"
 
 [[rules.tests]]

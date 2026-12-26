@@ -7,7 +7,6 @@ default_branch = "auto"
 [docs]
 sources = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/**/*.md"]
 kb_dirs = ["docs/kb", "docs/adr"]
-output_mode = "ephemeral"
 startup_token_budget = 150
 
 [verify]
@@ -38,10 +37,7 @@ summary = "Layer 1 TOML configuration schema, adaptive defaults, and repository 
 summary = "Layer 1 Git repository wrapper, fast working-tree diff, commit history, and shallow/0-commit handling"
 
 [domains."internal/astcore"]
-summary = "Layer 2 pure-Go AST engine (15 slim tree-sitter grammars, native Go/config parsers, declarative .loup/languages packs)"
-
-[domains."internal/design"]
-summary = "Layer 2 opt-in design-token parser and UI/copy anti-slop rule helpers"
+summary = "Layer 2 pure-Go AST engine (12 slim tree-sitter grammars, native Go/config parsers, declarative .loup/languages packs)"
 
 [domains."internal/graph"]
 summary = "Layer 3 export-only CSR dependency graph, polyglot resolver, Leiden clustering, flow tracing, and CBOR cache"
@@ -68,7 +64,7 @@ summary = "Layer 5 interactive offline map.html generator, subsystem grouping, a
 summary = "Layer 5 30-second behavioral PR review, external surface deltas, reading order, and delivery risk triage"
 
 [domains."internal/verify"]
-summary = "Layer 5 Commit Integrity Gate, polyglot anti-cheat, secret/supply-chain checks, recipes, autofix, and opt-in diff mutator"
+summary = "Layer 5 Commit Integrity Gate, polyglot anti-cheat, secret/supply-chain checks, recipes, and autofix"
 
 [domains."internal/view"]
 summary = "Layer 5 Mermaid/ASCII diff views, architecture slices, and graph query formatters"
