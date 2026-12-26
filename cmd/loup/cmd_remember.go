@@ -68,7 +68,7 @@ func cmdRemember(ctx context.Context, args []string) int {
 			extra := ""
 			if len(r.Anchors) > 0 {
 				extra = " [anchors: " + strings.Join(r.Anchors, ", ") + "]"
-				if stale, _ := docindex.MemoryAnchorDriftStatus(r, anchorFiles); stale {
+				if stale, _ := docindex.MemoryAnchorDriftStatusWithRaw(r, anchorFiles, diskRawLookup(repo.TopLevel)); stale {
 					extra += " [STALE]"
 				}
 			}
@@ -173,15 +173,16 @@ func cmdRemember(ctx context.Context, args []string) int {
 		parsedAnchors := parseAnchorFiles(repo.TopLevel, recs[idx].Anchors)
 		hashes, missing := docindex.ComputeAnchorHashes(recs[idx].Anchors, parsedAnchors)
 		if len(missing) > 0 {
-			fmt.Fprintf(os.Stderr, "loup remember --reverify: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
+			fmt.Fprintf(os.Stderr, "loup kb reverify: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
 			return model.ExitRuntimeError
 		}
 		recs[idx].AnchorHashes = hashes
+		recs[idx].AnchorBodyHashes = docindex.ComputeAnchorBodyHashes(recs[idx].Anchors, parsedAnchors, diskRawLookup(repo.TopLevel))
 		if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, recs); wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup remember --reverify: %v\n", wErr)
+			fmt.Fprintf(os.Stderr, "loup kb reverify: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup remember: reverified %d AST anchor(s) for record `%s`\n", len(hashes), targetID)
+		fmt.Printf("loup kb: reverified %d AST anchor(s) for record `%s`\n", len(hashes), targetID)
 		return model.ExitOK
 	}
 
@@ -261,28 +262,31 @@ func cmdRemember(ctx context.Context, args []string) int {
 
 	var cleanAnchors []string
 	var anchorHashes map[string]string
+	var anchorBodyHashes map[string]string
 	if len(anchorFlags) > 0 {
 		var aErr error
 		cleanAnchors, aErr = docindex.ValidateMemoryAnchors(anchorFlags)
 		if aErr != nil {
-			fmt.Fprintf(os.Stderr, "loup remember: %v\n", aErr)
+			fmt.Fprintf(os.Stderr, "loup kb add: %v\n", aErr)
 			return model.ExitRuntimeError
 		}
 		parsedAnchors := parseAnchorFiles(repo.TopLevel, cleanAnchors)
 		var missing []string
 		anchorHashes, missing = docindex.ComputeAnchorHashes(cleanAnchors, parsedAnchors)
+		anchorBodyHashes = docindex.ComputeAnchorBodyHashes(cleanAnchors, parsedAnchors, diskRawLookup(repo.TopLevel))
 		if len(missing) > 0 {
-			fmt.Fprintf(os.Stderr, "loup remember: warning: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
+			fmt.Fprintf(os.Stderr, "loup kb add: warning: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
 		}
 	}
 
 	saved, dup, aErr := docindex.AppendMemoryRecord(repo.TopLevel, model.MemoryRecord{
-		Kind:         *kindFlag,
-		Scope:        scope,
-		Text:         decision,
-		Supersedes:   strings.TrimSpace(*supersedeID),
-		Anchors:      cleanAnchors,
-		AnchorHashes: anchorHashes,
+		Kind:             *kindFlag,
+		Scope:            scope,
+		Text:             decision,
+		Supersedes:       strings.TrimSpace(*supersedeID),
+		Anchors:          cleanAnchors,
+		AnchorHashes:     anchorHashes,
+		AnchorBodyHashes: anchorBodyHashes,
 	})
 	if aErr != nil {
 		fmt.Fprintf(os.Stderr, "loup remember: %v\n", aErr)
@@ -294,6 +298,34 @@ func cmdRemember(ctx context.Context, args []string) int {
 	}
 	fmt.Printf("loup remember: saved %s `%s` for `%s` in %s\n", saved.Kind, saved.ID, saved.Scope, docindex.MemoryJSONLRelPath)
 	return model.ExitOK
+}
+
+// diskRawLookup returns a symlink-safe (os.OpenRoot), memoized file-byte loader for verifying
+// `.loup/memory.jsonl` semantic body hashes on anchored leaf symbols.
+func diskRawLookup(repoRoot string) func(path string) []byte {
+	if repoRoot == "" {
+		return nil
+	}
+	cache := make(map[string][]byte)
+	return func(rel string) []byte {
+		norm := filepath.ToSlash(rel)
+		if b, ok := cache[norm]; ok {
+			return b
+		}
+		root, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			cache[norm] = nil
+			return nil
+		}
+		defer root.Close()
+		b, err := root.ReadFile(filepath.FromSlash(norm))
+		if err != nil {
+			cache[norm] = nil
+			return nil
+		}
+		cache[norm] = b
+		return b
+	}
 }
 
 // filterMemoryForPaths returns formatted `[kind:scope] text` strings from `.loup/memory.jsonl` + `.loup/memory.md`

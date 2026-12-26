@@ -349,10 +349,11 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 		headNorm := ""
 		if len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes) {
+			normPath := filepath.ToSlash(ch.Path)
 			if len(baseBytes) > 0 {
-				baseRawByPath[ch.Path] = baseBytes
+				baseRawByPath[normPath] = baseBytes
 			}
-			headRawByPath[ch.Path] = headBytes
+			headRawByPath[normPath] = headBytes
 			headNorm = strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 			added, removed := diffAddedAndRemovedLines(baseNorm, headNorm)
@@ -394,9 +395,11 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if genF := CheckGeneratedHandEdit(ch.Path, baseBytes, headBytes, changedPaths); genF != nil {
 				rep.Findings = append(rep.Findings, *genF)
 			}
-			// Wave 4/14/19: diff-scoped silent error fallback (true Base-vs-Head AST gutted detection!)
+			// Wave 4/14/19/24: diff-scoped silent error fallback (sink-weighted + Base-vs-Head gutted detection)
 			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, baseNorm, headNorm, added, removed, sharedCST)...)
+			// Wave 24: Python async event-loop hazards (blocking I/O & swallowed CancelledError)
+			rep.Findings = append(rep.Findings, checkPyAsyncHazards(ch.Path, headNorm, added, sharedCST)...)
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
@@ -548,6 +551,8 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// Commit-wide AST Integrity, New-Test Quality Gate & Prod Reward-Hacking
 	rep.Findings = append(rep.Findings, CheckASTIntegrity(astPairs, opts.RepoFiles...)...)
+	// Wave 24: Signature drift vs paired test monkeypatch/mock arity
+	rep.Findings = append(rep.Findings, CheckSignatureDriftVsTestMocks(repoRoot, astPairs, opts.RepoFiles, headRawByPath)...)
 	// Wave 8: Algorithmic review v2 (CIRCULAR_DEP_INTRODUCED, PARTIAL_REFACTOR_BROKEN_CALLER, DEPRECATED_SYMBOL_USED, env & OpenAPI drift)
 	rep.ASTPairs = astPairs
 	rep.BaseRawByPath = baseRawByPath
@@ -652,8 +657,8 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		})...)
 	}
 
-	// Spec 10 A5: Diff-scoped AST-anchored memory staleness check (loads .loup/memory.jsonl from HeadRef/:0 when committed/staged!)
-	rep.Findings = append(rep.Findings, CheckMemoryAnchorStaleness(ctx, repo, targetRef, changedPaths, opts.RepoFiles, astPairs)...)
+	// Spec 10 A5 + Wave 24: Diff-scoped AST-anchored memory staleness check (signature + semantic body hash!)
+	rep.Findings = append(rep.Findings, CheckMemoryAnchorStalenessWithRaw(ctx, repo, targetRef, changedPaths, opts.RepoFiles, astPairs, headRawByPath)...)
 	// Spec 10 C2: Diff-aware toolchain/CI config anti-tampering runs on RAW `changes` (never bypassed by exclude_paths!)
 	// Populate base/head raw bytes for any excluded toolchain config file so CheckToolchainConfigTampering sees them.
 	if repo != nil {

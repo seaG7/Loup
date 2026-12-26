@@ -55,7 +55,7 @@ func formatUnifiedSearchOutput(
 			b.WriteString("[Project Memory]\n")
 			for _, m := range memHits {
 				staleTag := ""
-				if stale, _ := docindex.MemoryAnchorDriftStatus(m, filesByPath); stale {
+				if stale, _ := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, diskRawLookup(repoRoot)); stale {
 					staleTag = " [STALE: anchored symbol changed]"
 				}
 				fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)

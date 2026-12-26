@@ -17,6 +17,12 @@ import (
 // In `--ci` / commit-range mode, loads `.loup/memory.jsonl` from HeadRef so a PR that updates/reverifies
 // the memory in the same commit clears cleanly!
 func CheckMemoryAnchorStaleness(ctx context.Context, repo *gitrepo.Repo, headRef string, changedPaths []string, repoFiles []*astcore.FileFacts, pairs []FilePair) []model.Finding {
+	return CheckMemoryAnchorStalenessWithRaw(ctx, repo, headRef, changedPaths, repoFiles, pairs, nil)
+}
+
+// CheckMemoryAnchorStalenessWithRaw checks both signature drift AND semantic body drift using pre-loaded
+// headRawByPath (falling back lazily to repo read for secondary untouched anchors so zero extra I/O occurs).
+func CheckMemoryAnchorStalenessWithRaw(ctx context.Context, repo *gitrepo.Repo, headRef string, changedPaths []string, repoFiles []*astcore.FileFacts, pairs []FilePair, headRawByPath map[string][]byte) []model.Finding {
 	if repo == nil || len(changedPaths) == 0 {
 		return nil
 	}
@@ -43,6 +49,22 @@ func CheckMemoryAnchorStaleness(ctx context.Context, repo *gitrepo.Repo, headRef
 			delete(filesByPath, p)
 		}
 	}
+	rawLookup := func(fp string) []byte {
+		norm := filepath.ToSlash(fp)
+		if b, ok := headRawByPath[norm]; ok {
+			return b
+		}
+		if headRef == ":0" {
+			b, _ := repo.ShowStagedFile(ctx, norm)
+			return b
+		}
+		if headRef != "" {
+			b, _ := repo.ShowFile(ctx, headRef, norm)
+			return b
+		}
+		b, _ := repo.ReadWorkingFile(norm)
+		return b
+	}
 
 	var out []model.Finding
 	for _, rec := range records {
@@ -59,7 +81,7 @@ func CheckMemoryAnchorStaleness(ctx context.Context, repo *gitrepo.Repo, headRef
 		if !touchesAnchor {
 			continue
 		}
-		if stale, reason := docindex.MemoryAnchorDriftStatus(rec, filesByPath); stale {
+		if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(rec, filesByPath, rawLookup); stale {
 			out = append(out, model.Finding{
 				RuleID:       "MEMORY_ANCHOR_STALE",
 				Category:     "doc-integrity",

@@ -259,7 +259,7 @@ func countStaleMemories(repoRoot string, files []*astcore.FileFacts) int {
 		if r.Status == "superseded" || r.Status == "decayed" {
 			continue
 		}
-		if isStale, _ := docindex.MemoryAnchorDriftStatus(r, byPath); isStale {
+		if isStale, _ := docindex.MemoryAnchorDriftStatusWithRaw(r, byPath, diskRawLookup(repoRoot)); isStale {
 			stale++
 		}
 	}

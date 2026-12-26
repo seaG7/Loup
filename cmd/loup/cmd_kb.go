@@ -420,7 +420,7 @@ func cmdKB(ctx context.Context, args []string) int {
 				if len(r.Anchors) == 0 {
 					continue
 				}
-				if stale, detail := docindex.MemoryAnchorDriftStatus(r, filesByPath); stale {
+				if stale, detail := docindex.MemoryAnchorDriftStatusWithRaw(r, filesByPath, diskRawLookup(repo.TopLevel)); stale {
 					rawFindings = append(rawFindings, model.Finding{
 						RuleID:       "MEMORY_ANCHOR_STALE",
 						Category:     "kb",

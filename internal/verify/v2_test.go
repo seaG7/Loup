@@ -22,9 +22,13 @@ func TestV2FrontierSlopAndRustUnwrap(t *testing.T) {
 	if fs := CheckSilentFallbacks("src/load.ts", nil, tsEmpty); len(fs) != 1 || fs[0].RuleID != "SILENT_ERROR_FALLBACK" {
 		t.Fatalf("expected SILENT_ERROR_FALLBACK on empty catch, got: %+v", fs)
 	}
-	goDiscard := []byte("package store\nfunc Save() {\n\t_ = db.Exec(\"DELETE FROM t WHERE id = 1\")\n}\n")
-	if fs := CheckSilentFallbacks("internal/store/save.go", nil, goDiscard); len(fs) != 0 {
-		t.Fatalf("expected 0 BROAD_ERROR_SWALLOW_FALLBACK on `_ = db.Exec` in Wave 3A, got: %+v", fs)
+	goDiscardWrite := []byte("package store\nfunc Save() {\n\t_ = db.Exec(\"DELETE FROM t WHERE id = 1\")\n}\n")
+	if fs := CheckSilentFallbacks("internal/store/save.go", nil, goDiscardWrite); len(fs) != 1 || fs[0].RuleID != "SILENT_ERROR_FALLBACK" {
+		t.Fatalf("expected sink-weighted SILENT_ERROR_FALLBACK on `_ = db.Exec` in Wave 24, got: %+v", fs)
+	}
+	goDiscardCache := []byte("package store\nfunc Save() {\n\t_ = cache.Save(\"k\", 1)\n}\n")
+	if fs := CheckSilentFallbacks("internal/store/save.go", nil, goDiscardCache); len(fs) != 0 {
+		t.Fatalf("expected 0 findings on non-critical `_ = cache.Save`, got: %+v", fs)
 	}
 	pyFallback := []byte("def fetch():\n    try:\n        return call()\n    except Exception as e:\n        print(e)\n        return None\n")
 	if fs := CheckSilentFallbacks("app/client.py", nil, pyFallback); len(fs) != 0 {

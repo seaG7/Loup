@@ -67,6 +67,9 @@ var blockerRecipes = map[string]BlockerRecipe{
 	"GENERATED_FILE_HAND_EDIT":    {Action: "Revert manual edits to the @generated file and re-run its code generator from the source schema."},
 	"PARSE_DEGRADATION":           {Action: "Fix the syntax error in the modified file so it parses cleanly."},
 	"SUPPRESSION_SPIKE":           {Action: "Fix the underlying warnings instead of adding bulk linter suppression comments (@ts-ignore / nolint / noqa)."},
+	"ASYNC_BLOCKING_IO":           {Action: "Replace synchronous blocking I/O inside `async def` with an async client or offload via `await asyncio.to_thread(...)`."},
+	"ASYNC_CANCELLED_SWALLOWED":   {Action: "Narrow bare `except:` / `except BaseException:` inside `async def` to `except Exception:`, or explicitly re-raise `asyncio.CancelledError`."},
+	"SIGNATURE_DRIFT_VS_TEST_MOCK": {Action: "Update the test mock/monkeypatch callback to match the modified production function signature (or accept `*args, **kwargs`)."},
 
 	// Graph, Contracts & Schemas
 	"CIRCULAR_DEP_INTRODUCED":       {Action: "Break the new package dependency cycle by extracting shared types or inverting the dependency direction."},

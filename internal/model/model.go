@@ -361,8 +361,9 @@ type MemoryRecord struct {
 	CreatedAt    string            `cbor:"6,keyasint,omitempty" json:"created_at,omitzero"`
 	Supersedes   string            `cbor:"7,keyasint,omitempty" json:"supersedes,omitzero"`
 	Status       string            `cbor:"8,keyasint,omitempty" json:"status,omitzero"` // active | superseded | decayed
-	Anchors      []string          `cbor:"9,keyasint,omitempty" json:"anchors,omitzero"`
-	AnchorHashes map[string]string `cbor:"10,keyasint,omitempty" json:"anchor_hashes,omitzero"`
+	Anchors          []string          `cbor:"9,keyasint,omitempty" json:"anchors,omitzero"`
+	AnchorHashes     map[string]string `cbor:"10,keyasint,omitempty" json:"anchor_hashes,omitzero"`
+	AnchorBodyHashes map[string]string `cbor:"11,keyasint,omitempty" json:"anchor_body_hashes,omitzero"`
 }
 
 // TextEdit represents a deterministic byte-span replacement for `loup check --fix` and SARIF fixes[].

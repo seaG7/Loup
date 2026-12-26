@@ -647,14 +647,35 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/cache@v4
+          # For >50k-commit repos with network access, you may add "filter: blob:none"
+          # (note: incompatible with LOUP_OFFLINE=1 / air-gapped runners).
+      - name: Restore Loup AST/Graph cache (PR)
+        if: github.event_name != 'push'
+        uses: actions/cache/restore@v4
         with:
-          path: .git/loup
-          key: loup-cache-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/package-lock.json', '**/pnpm-lock.yaml', '**/Cargo.lock', '**/uv.lock', 'loup.toml') }}
+          path: |
+            .git/loup/facts.cbor.zst
+            .git/loup/graph.cbor.zst
+            .git/loup/docs.cbor.zst
+          key: loup-cache-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
           restore-keys: |
+            loup-cache-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-
+            loup-cache-${{ runner.os }}-
+      - name: Cache Loup AST/Graph artifacts (default branch push)
+        if: github.event_name == 'push'
+        uses: actions/cache@v4
+        with:
+          path: |
+            .git/loup/facts.cbor.zst
+            .git/loup/graph.cbor.zst
+            .git/loup/docs.cbor.zst
+          key: loup-cache-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            loup-cache-${{ runner.os }}-${{ github.ref_name }}-
             loup-cache-${{ runner.os }}-
       - uses: seaG7/Loup/action@main
         with:
+          # Pin to a published release tag (e.g. "v0.3.0") for ~2s pre-built binary install; "source" builds from Go source.
           version: "source"
           args: "ci"
           sarif-out: "loup.sarif"

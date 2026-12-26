@@ -390,6 +390,9 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 	if _, err := os.Stat(filepath.Join(repoRoot, "index.scip")); err == nil {
 		scipCount++
 	}
+	if _, err := os.Stat(filepath.Join(repoRoot, ".loup", "index.scip")); err == nil {
+		scipCount++
+	}
 	if matches, err := filepath.Glob(filepath.Join(repoRoot, ".loup", "scip", "*.scip")); err == nil {
 		scipCount += len(matches)
 	}
@@ -400,10 +403,27 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 			Message: fmt.Sprintf("%d SCIP compiler index file(s) active (upgrading graph edges to ConfCompiler)", scipCount),
 		})
 	} else {
+		scipHint := "optional: add SCIP for compiler-exact edges"
+		hasFile := func(name string) bool {
+			_, err := os.Stat(filepath.Join(repoRoot, name))
+			return err == nil
+		}
+		switch {
+		case hasFile("pyproject.toml") || hasFile("uv.lock") || hasFile("requirements.txt"):
+			scipHint = "optional: `scip-python index --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
+		case hasFile("tsconfig.json") || hasFile("package.json"):
+			scipHint = "optional: `npx @sourcegraph/scip-typescript index --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
+		case hasFile("go.mod"):
+			scipHint = "optional: `scip-go --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
+		case hasFile("Cargo.toml"):
+			scipHint = "optional: `rust-analyzer scip . --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
+		case config.DiscoverWorkspace(repoRoot).Kind == config.ArchetypeUnity:
+			scipHint = "optional: `scip-dotnet index --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
+		}
 		out = append(out, setup.DoctorItem{
 			Status:  "PASS",
 			Check:   "scip_index",
-			Message: "No index.scip / .loup/scip/*.scip present (optional: add SCIP for compiler-exact edges)",
+			Message: "No index.scip / .loup/index.scip / .loup/scip/*.scip present (" + scipHint + ")",
 		})
 	}
 

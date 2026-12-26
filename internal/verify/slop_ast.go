@@ -178,22 +178,31 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 					}
 				}
 			}
-			if body != nil && cstBlockIsEmpty(body, tsLang) {
-				gutted := isTrulyGutted(node, ln, endLn)
-				if gutted || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
-					emit(ln, endLn, gutted, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
+			if body != nil {
+				if cstBlockIsEmpty(body, tsLang) {
+					gutted := isTrulyGutted(node, ln, endLn)
+					writeSink := tryBodyHasCriticalWriteSink(node, tsLang, src)
+					if gutted || writeSink || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
+						emit(ln, endLn, gutted || writeSink, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
+					}
+				} else if tryBodyHasCriticalWriteSink(node, tsLang, src) && cstBlockIsSilentFallbackOnly(body, tsLang, src, enclosingFuncReturnsBool(node, tsLang, src)) && !hasSubstantiveCatchRationale(body, tsLang, src) {
+					emit(ln, endLn, false, fmt.Sprintf("`%s` block silently swallows critical state/persistence write error with fallback value", k))
 				}
 			}
 
 		case "except_clause":
 			// Python: flag bare `except:` / broad `except Exception:` / `except BaseException:` with pass/...
-			// Exempt narrow typed ignores, finally-nested cleanups, single best-effort cleanup calls, and
-			// substantive rationale comments (in body OR on the `except` header line), unless gutted!
+			// Also flag silent fallback returns (`return None`/`False`/`continue`) on critical persistence/state write sinks!
 			body := findPyExceptBody(node, tsLang)
-			if body != nil && pyBlockIsPassOnly(body, tsLang, src) && !pyExceptIsNarrowTyped(node, tsLang, src) {
-				gutted := isTrulyGutted(node, ln, endLn)
-				if gutted || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src)) {
-					emit(ln, endLn, gutted, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
+			if body != nil && !pyExceptIsNarrowTyped(node, tsLang, src) {
+				if pyBlockIsPassOnly(body, tsLang, src) {
+					gutted := isTrulyGutted(node, ln, endLn)
+					writeSink := tryBodyHasCriticalWriteSink(node, tsLang, src)
+					if gutted || writeSink || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src)) {
+						emit(ln, endLn, gutted || writeSink, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
+					}
+				} else if tryBodyHasCriticalWriteSink(node, tsLang, src) && pyBlockIsSilentFallbackOnly(body, tsLang, src, enclosingFuncReturnsBool(node, tsLang, src)) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src) {
+					emit(ln, endLn, false, "Python `except` block silently swallows critical state/persistence write error with fallback value")
 				}
 			}
 
@@ -206,7 +215,8 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 					vk := val.Type(tsLang)
 					if (vk == "block" && cstBlockIsEmpty(val, tsLang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()") {
 						gutted := isTrulyGutted(node, ln, endLn)
-						if gutted || (vk != "block" || !hasSubstantiveCatchRationale(val, tsLang, src)) {
+						hasRationale := hasSubstantiveCatchRationale(val, tsLang, src) || lineHasInlineRationale(src, ln)
+						if gutted || !hasRationale {
 							emit(ln, endLn, gutted, "Rust `Err(...) => {}` arm silently discards error")
 						}
 					}
@@ -214,7 +224,7 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 			}
 
 		case "call_expression":
-			// JS/TS: `.catch(() => {})` or `.catch(e => {})`
+			// JS/TS: `.catch(() => {})` or `.catch(() => null/false/[])` on critical write sinks
 			if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {
 				fn := node.ChildByFieldName("function", tsLang)
 				if fn != nil && strings.HasSuffix(fn.Text(src), ".catch") {
@@ -223,14 +233,26 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 						cb := args.NamedChild(0)
 						cbk := cb.Type(tsLang)
 						if cbk == "arrow_function" || cbk == "function_expression" || cbk == "function" {
-							if body := cb.ChildByFieldName("body", tsLang); body != nil && body.Type(tsLang) == "statement_block" && cstBlockIsEmpty(body, tsLang) {
+							body := cb.ChildByFieldName("body", tsLang)
+							if body != nil && body.Type(tsLang) == "statement_block" && cstBlockIsEmpty(body, tsLang) {
 								gutted := isTrulyGutted(node, ln, endLn)
-								if gutted || (!isInsideFinallyBlock(node, tsLang) && !isPromiseReceiverBestEffortCleanup(fn, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
-									emit(ln, endLn, gutted, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
+								writeSink := isPromiseReceiverCriticalWriteSink(fn, tsLang, src)
+								if gutted || writeSink || (!isInsideFinallyBlock(node, tsLang) && !isPromiseReceiverBestEffortCleanup(fn, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
+									emit(ln, endLn, gutted || writeSink, "Empty `.catch(() => {})` callback silently swallows Promise rejection")
 								}
+							} else if body != nil && isPromiseReceiverCriticalWriteSink(fn, tsLang, src) && isJSFalsyArrowFallback(body, tsLang, src) {
+								emit(ln, endLn, false, "`.catch(...)` silently swallows critical state/persistence write rejection with falsy fallback")
 							}
 						}
 					}
+				}
+			}
+
+		case "with_statement":
+			// Python: `with contextlib.suppress(Exception): db.execute(...)`
+			if ext == ".py" && strings.Contains(node.Text(src), "suppress(") {
+				if pyWithSuppressesBroadException(node, tsLang, src) && pyWithBodyHasCriticalWriteSink(node, tsLang, src) {
+					emit(ln, endLn, false, "`contextlib.suppress(Exception)` silently swallows critical state/persistence write error")
 				}
 			}
 		}
@@ -269,6 +291,29 @@ func checkGoSilentErrAST(relPath string, baseSrc, src []byte, added map[int]stri
 	seen := make(map[int]bool)
 	inspectBody := func(fnKey string, body ast.Node) {
 		ast.Inspect(body, func(n ast.Node) bool {
+			// Check Go blank-identifier error discard `_ = tx.Commit()` / `_ = db.Exec(...)` on critical write sinks!
+			if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.ASSIGN && len(as.Rhs) == 1 {
+				if call, isCall := as.Rhs[0].(*ast.CallExpr); isCall && goAllLHSBlank(as.Lhs) {
+					callee := goExprCalleeText(call.Fun)
+					if isCriticalWriteSinkName(callee) && !strings.HasSuffix(strings.ToLower(callee), ".rollback") {
+						ln := fset.Position(as.Pos()).Line
+						if _, isAdded := added[ln]; isAdded && !seen[ln] && !goLineHasRationale(file.Comments, fset, ln) {
+							seen[ln] = true
+							findings = append(findings, model.Finding{
+								RuleID:       "SILENT_ERROR_FALLBACK",
+								Category:     "prod-integrity",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         relPath,
+								Line:         ln,
+								Message:      fmt.Sprintf("Blank assignment `_ = %s(...)` silently discards critical state/persistence write error", callee),
+								FixHint:      "Check and return or log the error from this write operation instead of discarding it with `_`.",
+							})
+						}
+					}
+				}
+				return true
+			}
 			ifs, ok := n.(*ast.IfStmt)
 			if !ok || ifs.Body == nil || !isGoEmptyOrDiscardErrBody(ifs.Body) {
 				return true
@@ -296,13 +341,14 @@ func checkGoSilentErrAST(relPath string, baseSrc, src []byte, added map[int]stri
 				return true
 			}
 			gutted := hasRemoved && checkGoGutted(fnKey)
-			if !gutted && goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) {
+			writeSink := goIfInitIsCriticalWriteSink(ifs)
+			if !gutted && !writeSink && (goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) || goIfInitIsBestEffortCleanup(ifs)) {
 				return true
 			}
 			seen[ln] = true
 			sev := model.SevAdvisory
 			advOnly := true
-			if gutted {
+			if gutted || writeSink {
 				sev = model.SevBlocker
 				advOnly = false
 			}
@@ -580,12 +626,12 @@ func collectRationaleWords(raw string, seen map[string]bool) bool {
 			"fail", "failed", "failure", "failures", "intentionally", "intentional",
 			"just", "this", "that", "these", "those", "for", "now", "not", "the", "and", "but",
 			"with", "from", "into", "here", "there", "nothing", "safe", "safely", "fine", "okay",
-			"needed", "matter", "matters", "expected", "already", "handled", "dont", "care",
+			"needed", "matter", "matters", "expected", "handled", "dont", "care",
 			"never", "mind", "whatever", "temporary", "temp", "will", "fix", "later":
 			continue
 		}
 		seen[w] = true
-		if len(seen) >= 3 {
+		if len(seen) >= 2 {
 			return true
 		}
 	}
@@ -605,9 +651,8 @@ func isInsideFinallyBlock(node *gts.Node, lang *gts.Language) bool {
 	return false
 }
 
-// tryBodyIsBestEffortCleanup returns true ONLY when the sibling `try` body consists of a single
-// simple expression call statement (never `if`/`for`/comma/chained business calls) whose direct callee
-// is an explicit best-effort cleanup primitive (unlink, deleteMessage, clearTimeout, abort, dispose, etc.).
+// tryBodyIsBestEffortCleanup returns true when the sibling `try` body consists of 1..3 simple
+// cleanup/probe/parse/cache/telemetry/optional-import statements (never mixing in critical write sinks!).
 func tryBodyIsBestEffortCleanup(catchNode *gts.Node, lang *gts.Language, src []byte) bool {
 	tryStmt := catchNode.Parent()
 	if tryStmt == nil {
@@ -627,54 +672,117 @@ func tryBodyIsBestEffortCleanup(catchNode *gts.Node, lang *gts.Language, src []b
 	if body == nil {
 		return false
 	}
-	var stmt *gts.Node
-	stmtCount := 0
+	var stmts []*gts.Node
 	for i := range body.NamedChildCount() {
 		ch := body.NamedChild(i)
 		ck := ch.Type(lang)
 		if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
 			continue
 		}
-		stmtCount++
-		if stmtCount > 1 {
+		stmts = append(stmts, ch)
+		if len(stmts) > 3 {
 			return false
 		}
-		stmt = ch
 	}
-	if stmt == nil {
+	if len(stmts) == 0 {
 		return false
 	}
-	// Allow 1-statement guarded best-effort cleanup (`if (x) x.close()` / `if (x) { x.close(); }`)
-	if stmt.Type(lang) == "if_statement" && stmt.ChildByFieldName("alternative", lang) == nil {
-		if cons := stmt.ChildByFieldName("consequence", lang); cons != nil {
-			if cons.Type(lang) == "statement_block" || cons.Type(lang) == "block" {
-				var inner *gts.Node
-				cnt := 0
-				for i := range cons.NamedChildCount() {
-					ch := cons.NamedChild(i)
-					ck := ch.Type(lang)
-					if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
-						continue
+	hasCleanupOrOptional := false
+	for _, stmt := range stmts {
+		sk := stmt.Type(lang)
+		// Optional Python/JS import inside try (e.g. `try: import uvloop except Exception: pass`)
+		if sk == "import_statement" || sk == "import_from_statement" {
+			hasCleanupOrOptional = true
+			continue
+		}
+		// Allow 1-statement guarded best-effort cleanup (`if (x) x.close()` / `if (x) { x.close(); }`)
+		if sk == "if_statement" && stmt.ChildByFieldName("alternative", lang) == nil {
+			if cons := stmt.ChildByFieldName("consequence", lang); cons != nil {
+				if cons.Type(lang) == "statement_block" || cons.Type(lang) == "block" {
+					var inner *gts.Node
+					cnt := 0
+					for i := range cons.NamedChildCount() {
+						ch := cons.NamedChild(i)
+						ck := ch.Type(lang)
+						if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
+							continue
+						}
+						cnt++
+						if cnt > 1 {
+							return false
+						}
+						inner = ch
 					}
-					cnt++
-					if cnt > 1 {
-						return false
+					if inner != nil {
+						stmt = inner
 					}
-					inner = ch
+				} else {
+					stmt = cons
 				}
-				if inner != nil {
-					stmt = inner
-				}
-			} else {
-				stmt = cons
 			}
 		}
-	}
-	call := unwrapSingleCallNode(stmt, lang)
-	if call == nil {
+		call := unwrapSingleCallNode(stmt, lang)
+		if call == nil {
+			// Allow simple local variable assignment of a parse/probe call (`x = json.loads(s)` / `const x = JSON.parse(s)`)
+			call = unwrapAssignedCallNode(stmt, lang)
+		}
+		if call == nil {
+			// Allow a benign follow-up assignment/setter only when it contains zero nested calls
+			// (e.g., `self.closed = True`, NOT `res = charge_card()` or `f(charge_card())`).
+			if (stmt.Type(lang) == "assignment" || stmt.Type(lang) == "expression_statement") && !cstContainsAnyCall(stmt, lang) {
+				continue
+			}
+			return false
+		}
+		if isBestEffortCleanupCallee(call, lang, src) {
+			hasCleanupOrOptional = true
+			continue
+		}
 		return false
 	}
-	return isBestEffortCleanupCallee(call, lang, src)
+	return hasCleanupOrOptional
+}
+
+func cstContainsAnyCall(root *gts.Node, lang *gts.Language) bool {
+	if root == nil {
+		return false
+	}
+	found := false
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		switch n.Type(lang) {
+		case "call_expression", "call", "invocation_expression", "method_invocation", "new_expression":
+			found = true
+			return gts.WalkStop
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func unwrapAssignedCallNode(stmt *gts.Node, lang *gts.Language) *gts.Node {
+	if stmt == nil {
+		return nil
+	}
+	switch stmt.Type(lang) {
+	case "lexical_declaration", "variable_declaration":
+		if stmt.NamedChildCount() == 1 {
+			decl := stmt.NamedChild(0)
+			if val := decl.ChildByFieldName("value", lang); val != nil {
+				return unwrapSingleCallNode(val, lang)
+			}
+		}
+	case "expression_statement":
+		if stmt.NamedChildCount() == 1 && stmt.NamedChild(0).Type(lang) == "assignment" {
+			if rhs := stmt.NamedChild(0).ChildByFieldName("right", lang); rhs != nil {
+				return unwrapSingleCallNode(rhs, lang)
+			}
+		}
+	case "assignment":
+		if rhs := stmt.ChildByFieldName("right", lang); rhs != nil {
+			return unwrapSingleCallNode(rhs, lang)
+		}
+	}
+	return nil
 }
 
 func unwrapSingleCallNode(n *gts.Node, lang *gts.Language) *gts.Node {
@@ -730,10 +838,15 @@ func isBestEffortCleanupCallee(call *gts.Node, lang *gts.Language, src []byte) b
 		return false
 	}
 	low := strings.ToLower(fnTxt)
-	if low == "os.remove" || low == "os.unlink" || low == "fs.unlinksync" || low == "fs.rmsync" ||
+	if low == "os.remove" || low == "os.unlink" || low == "os.makedirs" || low == "shutil.rmtree" ||
+		low == "fs.unlinksync" || low == "fs.rmsync" || low == "fs.statsync" ||
+		low == "json.parse" || low == "json.loads" || low == "url" || low == "new url" ||
 		strings.HasPrefix(low, "localstorage.") || strings.HasPrefix(low, "sessionstorage.") ||
 		strings.HasPrefix(low, "window.localstorage.") || strings.HasPrefix(low, "window.sessionstorage.") ||
-		strings.HasPrefix(low, "navigator.clipboard.") || strings.HasPrefix(low, "window.navigator.clipboard.") {
+		strings.HasPrefix(low, "navigator.clipboard.") || strings.HasPrefix(low, "window.navigator.clipboard.") ||
+		strings.HasPrefix(low, "cache.") || strings.HasPrefix(low, "telemetry.") ||
+		strings.HasPrefix(low, "analytics.") || strings.HasPrefix(low, "metrics.") ||
+		strings.HasPrefix(low, "sentry.") {
 		return true
 	}
 	leaf := low
@@ -741,12 +854,346 @@ func isBestEffortCleanupCallee(call *gts.Node, lang *gts.Language, src []byte) b
 		leaf = leaf[dot+1:]
 	}
 	switch leaf {
-	case "unlink", "unlinksync", "rmsync", "deletemessage", "delete_message",
-		"answercallbackquery", "answer_callback_query",
-		"cleartimeout", "clearinterval", "abort", "disconnect", "dispose",
-		"focus", "blur", "scrollintoview", "close", "remove",
+	case "unlink", "unlinksync", "rmsync", "rmtree", "rmdir", "makedirs", "stat", "statsync",
+		"deletemessage", "delete_message", "answercallbackquery", "answer_callback_query",
+		"cleartimeout", "clearinterval", "abort", "cancel", "kill", "terminate", "shutdown", "flush",
+		"disconnect", "dispose", "focus", "blur", "scrollintoview", "close", "remove",
 		"revokeobjecturl", "releasepointercapture", "play", "vibrate":
 		return true
+	}
+	return false
+}
+
+// isCriticalWriteSinkName enforces strict Receiver+Verb conjunction (or unambiguous compound names)
+// to detect persistence/state/money write operations with near-0% FP (explicitly excluding cache, tmp,
+// localStorage, metrics/telemetry, log, hash, buf, ResponseWriter, regex, and exec.Command).
+func isCriticalWriteSinkName(callee string) bool {
+	s := strings.TrimSpace(callee)
+	if s == "" || len(s) > 100 || strings.ContainsAny(s, "(\n,;") {
+		return false
+	}
+	low := strings.ToLower(s)
+	// Hard exclusions
+	for _, ex := range []string{"cache", "tmp", "temp", "localstorage", "sessionstorage", "metrics", "telemetry", "analytics", "logger", "log.", "hash", "buf.", "builder.", "responsewriter", "regex", "regexp", "exec.command"} {
+		if strings.Contains(low, ex) {
+			return false
+		}
+	}
+	// Strip leading `self.` / `this.`
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(low, "self."), "this.")
+	// 1. Unambiguous compound function/method names (even without a receiver)
+	leaf := trimmed
+	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+		leaf = leaf[dot+1:]
+	}
+	switch leaf {
+	case "set_kv", "save_order", "cancel_order", "place_order", "submit_order",
+		"charge_card", "refund_payment", "commit_tx", "persist_state", "write_state":
+		return true
+	}
+	// 2. Strict Receiver + Mutating Verb conjunction
+	dot := strings.LastIndexByte(trimmed, '.')
+	if dot <= 0 || dot+1 >= len(trimmed) {
+		return false
+	}
+	recv := trimmed[:dot]
+	if rdot := strings.LastIndexByte(recv, '.'); rdot >= 0 && rdot+1 < len(recv) {
+		recv = recv[rdot+1:]
+	}
+	method := trimmed[dot+1:]
+	recvOK := false
+	switch recv {
+	case "db", "tx", "txn", "conn", "cursor", "sql", "sqlite", "pg", "prisma", "knex",
+		"sequelize", "typeorm", "drizzle", "mongoose", "mongo", "ledger", "wallet",
+		"payment", "payments", "billing", "stripe", "broker", "exchange", "order_repo",
+		"orders_repo", "kv", "state_store", "statestore":
+		recvOK = true
+	default:
+		if strings.HasSuffix(recv, "_db") || strings.HasSuffix(recv, "_tx") || strings.HasSuffix(recv, "_store") || strings.HasSuffix(recv, "_ledger") {
+			recvOK = true
+		}
+	}
+	if !recvOK {
+		return false
+	}
+	origMethod := s
+	if odot := strings.LastIndexByte(s, '.'); odot >= 0 && odot+1 < len(s) {
+		origMethod = s[odot+1:]
+	}
+	for _, verb := range []string{"exec", "execute", "commit", "insert", "update", "upsert", "delete", "save", "persist", "create", "put", "set_kv", "charge", "refund", "transfer"} {
+		if method == verb || strings.HasPrefix(method, verb+"_") {
+			return true
+		}
+		if len(origMethod) > len(verb) && strings.ToLower(origMethod[:len(verb)]) == verb && origMethod[len(verb)] >= 'A' && origMethod[len(verb)] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+func tryBodyHasCriticalWriteSink(catchNode *gts.Node, lang *gts.Language, src []byte) bool {
+	tryStmt := catchNode.Parent()
+	if tryStmt == nil {
+		return false
+	}
+	body := tryStmt.ChildByFieldName("body", lang)
+	if body == nil {
+		for i := range tryStmt.NamedChildCount() {
+			ch := tryStmt.NamedChild(i)
+			ck := ch.Type(lang)
+			if ck == "statement_block" || ck == "block" || ck == "compound_statement" {
+				body = ch
+				break
+			}
+		}
+	}
+	if body == nil {
+		return false
+	}
+	found := false
+	gts.Walk(body, func(n *gts.Node, _ int) gts.WalkAction {
+		if found {
+			return gts.WalkStop
+		}
+		k := n.Type(lang)
+		if k == "call_expression" || k == "call" || k == "invocation_expression" || k == "method_invocation" {
+			fn := n.ChildByFieldName("function", lang)
+			if fn == nil {
+				fn = n.ChildByFieldName("name", lang)
+			}
+			if fn != nil && isCriticalWriteSinkName(fn.Text(src)) {
+				found = true
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func isPromiseReceiverCriticalWriteSink(catchFnNode *gts.Node, lang *gts.Language, src []byte) bool {
+	if catchFnNode == nil || catchFnNode.Type(lang) != "member_expression" {
+		return false
+	}
+	obj := catchFnNode.ChildByFieldName("object", lang)
+	if obj == nil {
+		return false
+	}
+	call := unwrapSingleCallNode(obj, lang)
+	if call == nil {
+		return false
+	}
+	fn := call.ChildByFieldName("function", lang)
+	return fn != nil && isCriticalWriteSinkName(fn.Text(src))
+}
+
+func isJSFalsyArrowFallback(body *gts.Node, lang *gts.Language, src []byte) bool {
+	txt := strings.TrimSpace(body.Text(src))
+	switch txt {
+	case "null", "undefined", "false", "0", "[]", "{}", "({})", "void 0":
+		return true
+	}
+	if body.Type(lang) == "statement_block" {
+		return cstBlockIsSilentFallbackOnly(body, lang, src, false)
+	}
+	return false
+}
+
+func enclosingFuncReturnsBool(node *gts.Node, lang *gts.Language, src []byte) bool {
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		switch p.Type(lang) {
+		case "function_definition", "function_declaration", "method_definition", "method_declaration", "arrow_function":
+			if ret := p.ChildByFieldName("return_type", lang); ret != nil {
+				rt := strings.ToLower(strings.TrimSpace(ret.Text(src)))
+				if rt == "bool" || rt == "boolean" || rt == ": boolean" || rt == "-> bool" {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func cstBlockIsSilentFallbackOnly(block *gts.Node, lang *gts.Language, src []byte, fnReturnsBool bool) bool {
+	var stmts []*gts.Node
+	for i := range block.NamedChildCount() {
+		ch := block.NamedChild(i)
+		ck := ch.Type(lang)
+		if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
+			continue
+		}
+		stmts = append(stmts, ch)
+		if len(stmts) > 1 {
+			return false
+		}
+	}
+	if len(stmts) != 1 {
+		return false
+	}
+	st := stmts[0]
+	if st.Type(lang) == "continue_statement" {
+		return true
+	}
+	if st.Type(lang) == "return_statement" {
+		txt := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(st.Text(src)), "return"), ";"))
+		if fnReturnsBool && (txt == "false" || txt == "False") {
+			return false
+		}
+		switch txt {
+		case "", "null", "nil", "None", "undefined", "false", "False", "0", "[]", "{}":
+			return true
+		}
+	}
+	return false
+}
+
+func pyBlockIsSilentFallbackOnly(block *gts.Node, lang *gts.Language, src []byte, fnReturnsBool bool) bool {
+	return cstBlockIsSilentFallbackOnly(block, lang, src, fnReturnsBool)
+}
+
+func pyWithSuppressesBroadException(withNode *gts.Node, lang *gts.Language, src []byte) bool {
+	found := false
+	gts.Walk(withNode, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "block" {
+			return gts.WalkSkipChildren
+		}
+		if n.Type(lang) == "call" {
+			fn := n.ChildByFieldName("function", lang)
+			args := n.ChildByFieldName("arguments", lang)
+			if fn != nil && (fn.Text(src) == "suppress" || strings.HasSuffix(fn.Text(src), ".suppress")) && args != nil {
+				for i := range args.NamedChildCount() {
+					arg := args.NamedChild(i)
+					if arg == nil {
+						continue
+					}
+					t := strings.TrimSpace(arg.Text(src))
+					if t == "Exception" || t == "BaseException" || strings.HasSuffix(t, ".Exception") || strings.HasSuffix(t, ".BaseException") {
+						found = true
+						return gts.WalkStop
+					}
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func pyWithBodyHasCriticalWriteSink(withNode *gts.Node, lang *gts.Language, src []byte) bool {
+	body := withNode.ChildByFieldName("body", lang)
+	if body == nil {
+		for i := range withNode.NamedChildCount() {
+			if ch := withNode.NamedChild(i); ch.Type(lang) == "block" {
+				body = ch
+				break
+			}
+		}
+	}
+	if body == nil {
+		return false
+	}
+	found := false
+	gts.Walk(body, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "call" {
+			if fn := n.ChildByFieldName("function", lang); fn != nil && isCriticalWriteSinkName(fn.Text(src)) {
+				found = true
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
+}
+
+func lineHasInlineRationale(src []byte, lineNum int) bool {
+	if lineNum <= 0 {
+		return false
+	}
+	lines := strings.Split(string(src), "\n")
+	if lineNum > len(lines) {
+		return false
+	}
+	ln := lines[lineNum-1]
+	if idx := strings.Index(ln, "//"); idx >= 0 {
+		return collectRationaleWords(ln[idx:], make(map[string]bool))
+	}
+	return false
+}
+
+func goAllLHSBlank(lhs []ast.Expr) bool {
+	if len(lhs) == 0 {
+		return false
+	}
+	for _, e := range lhs {
+		id, ok := e.(*ast.Ident)
+		if !ok || id.Name != "_" {
+			return false
+		}
+	}
+	return true
+}
+
+func goExprCalleeText(expr ast.Expr) string {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return x.Name
+	case *ast.SelectorExpr:
+		if p := goExprCalleeText(x.X); p != "" {
+			return p + "." + x.Sel.Name
+		}
+		return x.Sel.Name
+	}
+	return ""
+}
+
+func goIfInitIsCriticalWriteSink(ifs *ast.IfStmt) bool {
+	if ifs == nil || ifs.Init == nil {
+		return false
+	}
+	as, ok := ifs.Init.(*ast.AssignStmt)
+	if !ok || len(as.Rhs) != 1 {
+		return false
+	}
+	call, ok := as.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	return isCriticalWriteSinkName(goExprCalleeText(call.Fun))
+}
+
+func goIfInitIsBestEffortCleanup(ifs *ast.IfStmt) bool {
+	if ifs == nil || ifs.Init == nil {
+		return false
+	}
+	as, ok := ifs.Init.(*ast.AssignStmt)
+	if !ok || len(as.Rhs) != 1 {
+		return false
+	}
+	call, ok := as.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	low := strings.ToLower(goExprCalleeText(call.Fun))
+	if low == "os.remove" || low == "os.removeall" || strings.HasSuffix(low, ".close") || strings.HasSuffix(low, ".flush") {
+		return true
+	}
+	return false
+}
+
+func goLineHasRationale(groups []*ast.CommentGroup, fset *token.FileSet, line int) bool {
+	seen := make(map[string]bool)
+	for _, cg := range groups {
+		if cg == nil {
+			continue
+		}
+		for _, c := range cg.List {
+			if fset.Position(c.Pos()).Line == line {
+				if collectRationaleWords(c.Text, seen) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
