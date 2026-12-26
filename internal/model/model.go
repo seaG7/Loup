@@ -327,6 +327,14 @@ type CommitRunEvent struct {
 	AutofixesApplied          int                  `json:"autofixes_applied,omitzero"` // Count of safe --fix edits applied
 	ExternalFindingsByAdapter map[string]int       `json:"ext_findings,omitzero"`      // External findings per adapter/tool category
 	MemoryStaleCount          int                  `json:"memory_stale,omitzero"`      // Count of anchor-drifted stale memory entries
+	DurationMs                int                  `json:"dur_ms,omitzero"`            // Total CLI command wall-clock duration in ms
+	PhaseMs                   map[string]int       `json:"phase_ms,omitzero"`          // Optional per-phase latency breakdown (git, cache, parse, graph, verify, ctx, child)
+	CacheHits                 int                  `json:"cache_hits,omitzero"`        // Count of facts/graph cache hits in this run
+	CacheMisses               int                  `json:"cache_misses,omitzero"`      // Count of facts/graph cache misses in this run
+	BudgetTokens              int                  `json:"budget_tok,omitzero"`        // Requested context budget in tokens (`loup ctx`)
+	Truncated                 bool                 `json:"truncated,omitzero"`         // True when `loup ctx` output hit budget ceiling
+	Stage                     string               `json:"stage,omitzero"`             // Verification stage: local | pr | merge_queue | release
+	RecallOf                  string               `json:"recall_of,omitzero"`         // Original wrapped CmdClass that triggered `wrap_recall`
 }
 
 // DemotedAdvisoriesFileName stores locally auto-demoted noisy advisory rule IDs (never blockers!).

@@ -23,17 +23,30 @@ import (
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-// cmdTest implements `loup test [--base <ref>] [--dry-run] [--keep-going] [--allow-wrappers] [--budget N] [--no-record]`:
+// cmdTest implements `loup test [--base <ref>] [--dry-run] [--list] [--keep-going] [--allow-wrappers] [--budget N] [--no-record]`:
 // computes diff-scoped paired tests via CSR symbol blast radius and runs each structured command directly
 // via exec.CommandContext (zero shell string parsing, monorepo per-package Dir, bounded buffer + heartbeat,
 // and BaseRef wrapper trust verification!) with Loup wrap compression on PASS / Repair Brief on FAIL.
 func cmdTest(ctx context.Context, args []string) int {
 	if len(args) > 0 && args[0] == "changed" {
-		return cmdChanged(ctx, args[1:])
+		// Route `loup test changed --dry-run` / `--list` cleanly into unified `cmdTest` instead of failing in legacy cmdChanged!
+		useUnified := false
+		for _, a := range args[1:] {
+			if a == "--dry-run" || a == "-dry-run" || strings.HasPrefix(a, "--dry-run=") || strings.HasPrefix(a, "-dry-run=") ||
+				a == "--list" || a == "-list" || strings.HasPrefix(a, "--list=") || strings.HasPrefix(a, "-list=") {
+				useUnified = true
+				break
+			}
+		}
+		if !useUnified {
+			return cmdChanged(ctx, args[1:])
+		}
+		args = args[1:]
 	}
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: working tree against HEAD or merge-base)")
 	dryRun := fs.Bool("dry-run", false, "Print selected test files and commands without executing them")
+	listOnly := fs.Bool("list", false, "Print selected paired test file paths (1 per line) without executing them")
 	keepGoing := fs.Bool("keep-going", false, "Continue running remaining test suites after a failure instead of stopping on the first failure")
 	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw)")
 	budget := fs.Int("budget", 1500, "Max token budget for failure Repair Brief (~4 chars/token)")
@@ -53,7 +66,9 @@ func cmdTest(ctx context.Context, args []string) int {
 		return code
 	}
 	if len(changes) == 0 {
-		fmt.Println("loup test: 0 changed files — nothing to test.")
+		if !*listOnly {
+			fmt.Println("loup test: 0 changed files — nothing to test.")
+		}
 		return model.ExitOK
 	}
 
@@ -116,11 +131,16 @@ func cmdTest(ctx context.Context, args []string) int {
 			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
 		}
 	}
+	if *listOnly {
+		for _, pt := range pairedTests {
+			fmt.Println(pt)
+		}
+		return model.ExitOK
+	}
 	if len(specs) == 0 {
 		fmt.Printf("loup test: no paired tests matched %d changed file(s).\n", len(changedPaths))
 		return model.ExitOK
 	}
-
 	if *dryRun {
 		fmt.Printf("loup test --dry-run (%d paired test file(s), %d command(s)):\n", len(pairedTests), len(specs))
 		for _, spec := range specs {
@@ -275,7 +295,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			rendered = brief.FormatTextWithBudget(*budget)
 			logID := ""
 			if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) && len(rendered)+90 < len(cleanRaw) {
-				logID, _ = digest.SaveWrapLog(cacheDir, fullArgs, raw)
+				logID, _ = digest.SaveWrapLogWithMeta(cacheDir, fullArgs, raw, exitCode)
 			}
 			if cacheDir != "" && len(brief.Failures) > 0 {
 				if loopBroken {

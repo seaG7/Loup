@@ -105,6 +105,7 @@ func recordVerifyTelemetry(
 		for _, n := range rep.NumStatByFile {
 			locChanged += n
 		}
+		cacheHits, cacheMisses := consumeLastIndexCacheStats()
 		return model.CommitRunEvent{
 			SchemaVersion:             1,
 			Timestamp:                 ts,
@@ -112,6 +113,7 @@ func recordVerifyTelemetry(
 			CommitSHA:                 headSHA,
 			Passed:                    rep.ExitCode == model.ExitOK,
 			Source:                    src,
+			Stage:                     string(rep.Stage),
 			FailureClasses:            failClasses,
 			FindingsByRule:            byRule,
 			AdvisoriesByRule:          advByRule,
@@ -122,6 +124,8 @@ func recordVerifyTelemetry(
 			AutofixesApplied:          fixes,
 			ExternalFindingsByAdapter: extByAdapter,
 			MemoryStaleCount:          staleMemCount,
+			CacheHits:                 cacheHits,
+			CacheMisses:               cacheMisses,
 		}
 	}
 

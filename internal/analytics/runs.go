@@ -392,12 +392,15 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			maps.Equal(ev.OverridesByRule, prevCheck.OverridesByRule)
 
 		// Aggregate honest ROI proof from measured byte savings only (zero synthetic multipliers!).
-		// Exclude exit-2 hook block messages from TokensInjected so preventing defects never penalizes balance.
-		if ev.TokensSavedEst > 0 {
-			m.TotalTokensSaved += ev.TokensSavedEst
-		}
-		if ev.HookBlocked == 0 {
-			m.TokensInjected += ev.TokensInjectedEst
+		// Exclude exit-2 hook block messages and lightweight `cmd`/`check_noop`/`snapshot` telemetry.
+		isLightTelemetry := src == "cmd" || src == "check_noop" || src == "snapshot"
+		if !isLightTelemetry {
+			if ev.TokensSavedEst > 0 {
+				m.TotalTokensSaved += ev.TokensSavedEst
+			}
+			if ev.HookBlocked == 0 {
+				m.TokensInjected += ev.TokensInjectedEst
+			}
 		}
 		if ev.HookBlocked > 0 {
 			m.PreCICatches += ev.HookBlocked

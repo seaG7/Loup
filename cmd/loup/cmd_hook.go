@@ -159,6 +159,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	var stopDiffErr error
 	var stopDiffPreloaded bool
 	var stopTimedOut bool
+	hookReason := ""
 
 	if phase == "stop" {
 		// Fast exit before any git subprocesses on recursive/looped Stop hooks!
@@ -200,6 +201,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 					wg.Wait()
 					if parCtx.Err() != nil {
 						stopTimedOut = true
+						hookReason = "timeout:diff"
 					}
 					parCancel()
 				}
@@ -258,6 +260,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 				changes, cErr = repo.DiffWorkingTreeFast(stopCtx)
 			}
 			if cErr == nil && len(changes) > 0 {
+				hookReason = fmt.Sprintf("dirty:%d", len(changes))
 				// Adaptive total wall-clock headroom (never additive) for larger diffs.
 				if len(changes) > 15 && cfg.Hooks.StopTimeoutMs <= 0 {
 					stopCancel()
@@ -269,12 +272,18 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 					dec = hooks.HandleStopDiffOnly(stopCtx, repo, cfg, parser, changes, ev)
 					if stopCtx.Err() != nil {
 						stopTimedOut = true
+						hookReason = "timeout:parse"
 					} else if !dec.Blocked {
 						hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
 					}
+				} else {
+					hookReason = "clean_cached"
 				}
+			} else if cErr == nil {
+				hookReason = "clean"
 			} else if stopCtx.Err() != nil {
 				stopTimedOut = true
+				hookReason = "timeout:diff"
 			}
 			stopCancel()
 		}
@@ -315,7 +324,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 
 	if repo != nil && cfg.Analytics.Enabled {
 		runsDir := sharedRunsDir(repo)
-		analytics.AppendHookTrace(runsDir, phase, *agent, hookOutcome, elapsedUs)
+		analytics.AppendHookTraceWithReason(runsDir, phase, *agent, hookOutcome, hookReason, elapsedUs)
 
 		if dec.Blocked || dec.LoopBroken || actualInjected > 0 || stopTimedOut || hookOutcome == "autowrap" {
 			if headSHA == "" {

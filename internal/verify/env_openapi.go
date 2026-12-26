@@ -258,7 +258,7 @@ func CheckEnvAndOpenAPIDrift(ctx context.Context, repo *gitrepo.Repo, headRef st
 						File:         p.Path,
 						Line:         max(1, rt.Line),
 						Message:      fmt.Sprintf("Added route %s %s is not present in %s", hm, rt.Path, oasFile),
-						FixHint:      fmt.Sprintf("Update %s (for breaking schema diffs, run `loup digest --oasdiff`).", oasFile),
+						FixHint:      fmt.Sprintf("Update %s (for breaking schema diffs, run `loup wrap --digest oasdiff:<path>`).", oasFile),
 					})
 				}
 			}

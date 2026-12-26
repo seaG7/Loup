@@ -85,6 +85,8 @@ func ScrubRunEvent(ev *model.CommitRunEvent) {
 	ev.Branch = ScrubPII(ev.Branch)
 	ev.CmdClass = ScrubCmdText(ev.CmdClass)
 	ev.CmdTarget = ScrubCmdText(ev.CmdTarget)
+	ev.RecallOf = ScrubCmdText(ev.RecallOf)
+	ev.Stage = strings.ToLower(strings.TrimSpace(ev.Stage))
 	ev.Agent = strings.ToLower(strings.TrimSpace(ev.Agent))
 }
 
@@ -161,6 +163,12 @@ type HookTraceSummary struct {
 
 // AppendHookTrace appends a ~35-byte TSV line via atomic O_APPEND (<0.15ms, zero JSON, zero lock, zero rotation on hot path!).
 func AppendHookTrace(cacheDir, phase, agent, outcome string, durUs int) {
+	AppendHookTraceWithReason(cacheDir, phase, agent, outcome, "", durUs)
+}
+
+// AppendHookTraceWithReason appends an optional 6th `<reason>` column (e.g. `clean`, `dirty:3`, `timeout:diff`)
+// while remaining 100% backwards-compatible with 5-column historical hook-trace.tsv rows.
+func AppendHookTraceWithReason(cacheDir, phase, agent, outcome, reason string, durUs int) {
 	if cacheDir == "" || phase == "" {
 		return
 	}
@@ -175,13 +183,25 @@ func AppendHookTrace(cacheDir, phase, agent, outcome string, durUs int) {
 		}
 		return s
 	}
-	line := fmt.Sprintf("%d\t%s\t%s\t%s\t%d\n",
-		time.Now().UTC().Unix(),
-		cleanField(phase),
-		cleanField(agent),
-		cleanField(outcome),
-		durUs,
-	)
+	var line string
+	if cleanR := strings.TrimSpace(reason); cleanR != "" {
+		line = fmt.Sprintf("%d\t%s\t%s\t%s\t%d\t%s\n",
+			time.Now().UTC().Unix(),
+			cleanField(phase),
+			cleanField(agent),
+			cleanField(outcome),
+			durUs,
+			cleanField(cleanR),
+		)
+	} else {
+		line = fmt.Sprintf("%d\t%s\t%s\t%s\t%d\n",
+			time.Now().UTC().Unix(),
+			cleanField(phase),
+			cleanField(agent),
+			cleanField(outcome),
+			durUs,
+		)
+	}
 	tracePath := filepath.Join(cacheDir, HookTraceFileName)
 	f, err := os.OpenFile(tracePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {

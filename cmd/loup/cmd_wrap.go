@@ -224,8 +224,11 @@ func isExplicitWrapDigestMode(args []string) ([]string, bool) {
 			out = append(out, args[i+1:]...)
 			return out, true
 		}
-		for _, pref := range []string{"--sarif", "--junit", "--go-test-json", "--squawk", "--oasdiff", "--ast-grep", "--trufflehog", "--biome", "--from-gh", "--stdin"} {
+		for _, pref := range []string{"--digest", "--sarif", "--junit", "--go-test-json", "--squawk", "--oasdiff", "--ast-grep", "--trufflehog", "--biome", "--from-gh", "--stdin"} {
 			if a == pref || strings.HasPrefix(a, pref+"=") {
+				if pref == "--digest" {
+					return rewriteCanonicalDigestArgs(args, i), true
+				}
 				return args, true
 			}
 		}
@@ -259,6 +262,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 	budget := fs.Int("budget", 3000, "Max failure output token budget (~4 chars/token)")
 	record := fs.Bool("record", true, "Record run outcome to local <git-dir>/loup/runs.jsonl (default true)")
 	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
+	_ = fs.String("digest", "", "Digest external report or stdin: [<fmt>:]<path|-> (auto-detects sarif/junit/go-test-json/squawk/oasdiff/ast-grep/trufflehog/biome)")
 	_ = fs.Bool("stdin", false, "Digest raw log from stdin (or pass `-`)")
 	_ = fs.String("sarif", "", "Digest SARIF 2.1.0 report file")
 	_ = fs.String("junit", "", "Digest JUnit XML report file")
@@ -370,7 +374,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 			if rawLines > outLines {
 				footer := fmt.Sprintf("[loup wrap: %s | %d -> %d lines | %s", cmdClass, rawLines, outLines, elapsed)
 				if cacheDir != "" && rawLines > outLines+5 && len(rendered)+len(footer)+40 < len(cleanRaw) {
-					logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+					logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, 0)
 				}
 				if logID != "" {
 					footer += " | recall: loup wrap recall " + logID
@@ -383,7 +387,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 			diagHint := summarizeWrapPassDiagnostics(raw)
 			baseLine := fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", cmdStr, rawLines, elapsed, diagHint)
 			if cacheDir != "" && rawLines > 20 && len(baseLine)+40 < len(cleanRaw) {
-				logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+				logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, 0)
 			}
 			recallHint := ""
 			if logID != "" {
@@ -473,11 +477,11 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 		// Only persist `.log.zst` if the Repair Brief actually compressed cleanRaw (zero orphan logs on fallback!)
 		if !shortLog && len(raw) > 0 && len(rendered)+90 < len(cleanRaw) {
-			logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+			logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, exitCode)
 		}
 		loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
 	} else if !shortLog && cacheDir != "" && len(raw) > 0 && len(rendered)+90 < len(cleanRaw) {
-		logID, _ = digest.SaveWrapLog(cacheDir, childArgs, raw)
+		logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, exitCode)
 	}
 
 	pivotSuffix := ""
@@ -516,12 +520,13 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	linesFlag := fs.String("lines", "", "Line range A:B (1-indexed inclusive)")
 	grepFlag := fs.String("grep", "", "Regex pattern to filter log lines")
 	tailFlag := fs.Int("tail", 80, "Show last N lines (default 80)")
-	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "tail": true})
+	budgetFlag := fs.Int("budget", 2500, "Max recalled output budget in tokens (~4 chars/token, default 2500)")
+	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "tail": true, "budget": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id> [--lines A:B | --grep <pat> | --tail N]")
+		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id> [--lines A:B | --grep <pat> | --tail N] [--budget N]")
 		return model.ExitRuntimeError
 	}
 	cwd, err := os.Getwd()
@@ -549,7 +554,8 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 	}
-	out, err := digest.RecallWrapLog(repo.CacheDir(), fs.Arg(0), startLine, endLine, *grepFlag, *tailFlag)
+	maxChars := max(400, *budgetFlag*4)
+	out, err := digest.RecallWrapLogWithBudget(repo.CacheDir(), fs.Arg(0), startLine, endLine, *grepFlag, *tailFlag, maxChars)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
@@ -561,6 +567,10 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 		}
 		config.NormalizeAndApplyEnv(&cfg)
 		if cfg.Analytics.Enabled {
+			recallOf := ""
+			if meta, ok := digest.LoadWrapLogMeta(repo.CacheDir(), fs.Arg(0)); ok {
+				recallOf = meta.CmdClass
+			}
 			_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 				SchemaVersion:     1,
 				Timestamp:         time.Now().UTC(),
@@ -568,6 +578,7 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 				CommitSHA:         headSHA,
 				Source:            "wrap_recall",
 				CmdClass:          "wrap_recall",
+				RecallOf:          recallOf,
 				Passed:            true,
 				DigestOutLines:    max(1, strings.Count(out, "\n")),
 				TokensInjectedEst: max(1, (len(out)+3)/4),
@@ -576,6 +587,45 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	}
 	fmt.Print(out)
 	return model.ExitOK
+}
+
+// rewriteCanonicalDigestArgs maps `--digest [<fmt>:]<path|->` into the corresponding `cmdDigest` flag.
+func rewriteCanonicalDigestArgs(args []string, idx int) []string {
+	val := ""
+	nextIdx := idx + 1
+	if after, ok := strings.CutPrefix(args[idx], "--digest="); ok {
+		val = after
+	} else if nextIdx < len(args) && (args[nextIdx] == "-" || !strings.HasPrefix(args[nextIdx], "-")) {
+		val = args[nextIdx]
+		nextIdx++
+	}
+	out := make([]string, 0, len(args))
+	out = append(out, args[:idx]...)
+	val = strings.TrimSpace(val)
+	if val == "" || val == "-" {
+		out = append(out, "--stdin")
+	} else if fmtName, pathVal, hasColon := strings.Cut(val, ":"); hasColon && !strings.ContainsAny(fmtName, `/\.`) && len(fmtName) > 1 {
+		switch strings.ToLower(fmtName) {
+		case "sarif", "junit", "go-test-json", "squawk", "oasdiff", "ast-grep", "trufflehog", "biome", "from-gh":
+			out = append(out, "--"+strings.ToLower(fmtName), pathVal)
+		default:
+			out = append(out, "--sarif", val)
+		}
+	} else {
+		low := strings.ToLower(val)
+		switch {
+		case strings.HasSuffix(low, ".sarif") || strings.HasSuffix(low, ".sarif.json"):
+			out = append(out, "--sarif", val)
+		case strings.HasSuffix(low, ".xml"):
+			out = append(out, "--junit", val)
+		default:
+			out = append(out, "--sarif", val)
+		}
+	}
+	if nextIdx < len(args) {
+		out = append(out, args[nextIdx:]...)
+	}
+	return out
 }
 
 func cmdWrapDiscover(ctx context.Context, args []string) int {

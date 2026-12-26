@@ -133,8 +133,8 @@ Core Commands:
   loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--fix] [--worktrees] [--format text|agent|json|sarif]
   loup ci        [range] [--stage ...] [--ingest <fmt>:<path>] [--adapters] [--sarif-out <p>] [--review-out <p>]
   loup ctx       [search "<query>" | --impact | --diff | --refs | --trace | --task "<intent>"] [target...]
-  loup test      [changed | --base <ref>] [--dry-run] [--budget N]
-  loup wrap      [recall <id> | discover | --sarif|--junit|--stdin|--from-gh] -- <cmd> [args...]
+  loup test      [--base <ref>] [--dry-run] [--list] [--budget N]
+  loup wrap      [recall <id> | --digest [<fmt>:]<path|-> | --stdin | --from-gh] -- <cmd> [args...]
   loup map       [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--refresh-metrics] [--open]
   loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
   loup stats     [--gain [--format text|json|markdown]] [--days N] [--open]
@@ -151,15 +151,15 @@ func printUsageAll() {
 All Commands (12):
   loup init      [--team] [--local] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
   loup doctor    [--context [--strict] [--migrate [--apply]]] [--format text|json]
-  loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
+  loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--history N] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ci        [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --task "<intent>" | --diff | --refs|--trace|--impact] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
-  loup test      [changed [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix] | --base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]
-  loup wrap      [discover | recall <id> | --budget N | --sarif|--junit|--go-test-json|--from-gh|--stdin|-] -- <cmd> [args...]
+  loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --task "<intent>" | --diff | --refs|--trace|--impact|--impls | --from-error <path|->] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
+  loup test      [--base <ref>] [--dry-run] [--list] [--keep-going] [--allow-wrappers] [--budget N] [--no-record] | changed [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix]
+  loup wrap      [recall <id> [--tail N|--lines A:B|--grep <pat>|--budget N] | --budget N | --digest [<fmt>:]<path|-> | --from-gh <owner/repo:id> | --stdin|-] -- <cmd> [args...]
   loup map       [--out <path>] [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--reaches <t>] [--deps-of <s>] [--path <from> <to>] [--flow <q>] [--max-domains N] [--refresh-metrics] [--no-abs-paths] [--ide vscode|cursor|zed|idea] [--open]
   loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
   loup stats     [--gain [--format text|json|markdown] | merge <runs.jsonl...> | --days N --open --record --export <path> --format text|json|markdown]
-  loup kb        <add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | new <slug> [--for <target>] | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify <id>>
+  loup kb        <add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | handoff "<note>" | new <slug> [--for <target>] | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify <id>>
   loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
 `)
 }
@@ -306,6 +306,27 @@ type indexOpts struct {
 	SkipJITWarm   bool           // true on read-only commands (`ctx`, `review`, `test`, `map`, `stats`) to avoid blocking on PageRank/JIT warming!
 	TrustedConfig *config.Config // SECURITY P0: BaseRef-trusted config (prevents untrusted working-tree exclude_paths from blinding verify/CI!)
 	StagedOnly    bool           // SECURITY P0: overlay Git index `:0:<path>` blobs for all dirty paths & prune untracked/staged-deleted files!
+}
+
+var (
+	lastIndexCacheMu     sync.Mutex
+	lastIndexCacheHits   int
+	lastIndexCacheMisses int
+)
+
+func recordIndexCacheStats(hits, misses int) {
+	lastIndexCacheMu.Lock()
+	lastIndexCacheHits = hits
+	lastIndexCacheMisses = misses
+	lastIndexCacheMu.Unlock()
+}
+
+func consumeLastIndexCacheStats() (int, int) {
+	lastIndexCacheMu.Lock()
+	h, m := lastIndexCacheHits, lastIndexCacheMisses
+	lastIndexCacheHits, lastIndexCacheMisses = 0, 0
+	lastIndexCacheMu.Unlock()
+	return h, m
 }
 
 func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
@@ -557,6 +578,7 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		}
 	}
 	if opts.SkipGraph {
+		recordIndexCacheStats(len(supported)-len(jobs), len(jobs))
 		return files, nil, paths
 	}
 	specHash := astcore.ParserSpecHash(parser)
@@ -572,6 +594,12 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 			_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
 		}
 	}
+	gHit := 0
+	gMiss := 1
+	if graphCacheHit {
+		gHit, gMiss = 1, 0
+	}
+	recordIndexCacheStats(max(0, len(supported)-len(jobs))+gHit, len(jobs)+gMiss)
 	if !opts.SkipJITWarm && !opts.SkipSave && ctx.Err() == nil {
 		if dirty && !graphCacheHit {
 			_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)

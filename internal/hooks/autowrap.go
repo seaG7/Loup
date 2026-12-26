@@ -117,12 +117,13 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		case lf == "-json" || strings.HasPrefix(lf, "--json") || strings.HasPrefix(lf, "--junitxml") ||
 			strings.HasPrefix(lf, "--reporter=json") || strings.HasPrefix(lf, "--format=json") ||
 			strings.HasPrefix(lf, "--output-format") || lf == "--nocapture" || lf == "--capture=no" || lf == "-s" ||
+			lf == "-vv" || lf == "-vvv" || lf == "-vs" || lf == "-sv" || lf == "--tb=long" || lf == "--showlocals" || lf == "-ra" ||
 			lf == "--jq" || strings.HasPrefix(lf, "--jq=") || lf == "--template" || strings.HasPrefix(lf, "--template="):
 			return "", false
 		case lf == "-v" || lf == "--verbose":
 			hasVerboseFlag = true
 		case lf == "-run" || strings.HasPrefix(lf, "-run=") || lf == "--run" || strings.HasPrefix(lf, "--run=") ||
-			lf == "-k" || strings.HasPrefix(lf, "-k="):
+			lf == "-k" || strings.HasPrefix(lf, "-k=") || strings.Contains(lf, "::"):
 			hasRunFilter = true
 		}
 	}
@@ -436,8 +437,10 @@ func isSafeCompactGHCommand(args []string) bool {
 	}
 	for _, a := range args[2:] {
 		low := strings.ToLower(strings.Trim(a, `"'`))
+		// Exempt `gh run view --log` / `--log-failed` / `--exit-status` (top-truncating CI logs loses the failure tail!).
 		if low == "--web" || low == "-w" || low == "--json" || strings.HasPrefix(low, "--json=") ||
-			low == "--jq" || strings.HasPrefix(low, "--jq=") || low == "--template" || strings.HasPrefix(low, "--template=") {
+			low == "--jq" || strings.HasPrefix(low, "--jq=") || low == "--template" || strings.HasPrefix(low, "--template=") ||
+			low == "--log" || low == "--log-failed" || low == "--exit-status" {
 			return false
 		}
 	}

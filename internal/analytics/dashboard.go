@@ -258,6 +258,12 @@ type GainSummary struct {
 	HookTrace           *HookTraceSummary `json:"hook_trace,omitzero"`
 	TopRules            []RuleHealth      `json:"top_rules,omitzero"`
 	ByClass             []GainClassRow    `json:"by_class,omitzero"`
+	RecallByClass       map[string]int    `json:"recall_by_class,omitzero"`
+	LocalCheckRuns      int               `json:"local_check_runs,omitzero"`
+	LocalCheckPassed    int               `json:"local_check_passed,omitzero"`
+	CICheckRuns         int               `json:"ci_check_runs,omitzero"`
+	CICheckPassed       int               `json:"ci_check_passed,omitzero"`
+	CacheHitPct         float64           `json:"cache_hit_pct,omitzero"`
 }
 
 // BuildGainSummary computes the honest 3-pillar Net-Token Balance Sheet
@@ -292,8 +298,23 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 	}
 	var hookLatUs []int
 	phaseDursUs := make(map[string][]int)
+	recallByClass := make(map[string]int)
+	totalCacheHits, totalCacheMisses := 0, 0
 
 	for _, ev := range events {
+		totalCacheHits += ev.CacheHits
+		totalCacheMisses += ev.CacheMisses
+		if ev.Source == "check" {
+			sum.LocalCheckRuns++
+			if ev.Passed {
+				sum.LocalCheckPassed++
+			}
+		} else if ev.Source == "ci" {
+			sum.CICheckRuns++
+			if ev.Passed {
+				sum.CICheckPassed++
+			}
+		}
 		sum.LoopBreaks += ev.LoopBreaks
 		sum.AutofixesApplied += ev.AutofixesApplied
 		if ev.HookBlocked > 0 {
@@ -317,8 +338,14 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 		}
 
 		switch ev.Source {
+		case "cmd", "check_noop", "snapshot":
+			// Lightweight command invocation/snapshot telemetry must NEVER enter JIT or inflation buckets!
 		case "wrap_recall":
 			sum.TokensRecalled += ev.TokensInjectedEst
+			if ev.TokensInjectedEst > 0 {
+				rc := cmp.Or(ev.RecallOf, "unknown")
+				recallByClass[rc] += ev.TokensInjectedEst
+			}
 		case "wrap", "test", "digest":
 			cls := cmp.Or(ev.CmdClass, ev.Source)
 			a := byCls[cls]
@@ -365,6 +392,12 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 		}
 	}
 
+	if len(recallByClass) > 0 {
+		sum.RecallByClass = recallByClass
+	}
+	if totalCacheHits+totalCacheMisses > 0 {
+		sum.CacheHitPct = float64(totalCacheHits) * 100 / float64(totalCacheHits+totalCacheMisses)
+	}
 	sum.NetCompressionTokens = sum.TokensSaved - sum.TokensRecalled - sum.WrapInflationTokens
 	sum.JITMultiTurnCostEst = sum.JITTokensInjected * defaultJITMultiTurnFactor
 	sum.TokensInjected = sum.JITTokensInjected + sum.TokensRecalled + sum.WrapInflationTokens
@@ -465,6 +498,35 @@ func FormatGainSummaryCLI(s GainSummary) string {
 			fmt.Fprintf(&b, "  %-20s runs=%-4d lines=%d->%d (%.0f%%)  saved~%d tok\n",
 				a.Class, a.Runs, a.RawLines, a.OutLines, pct, a.TokensSaved)
 		}
+	}
+	if len(s.RecallByClass) > 0 {
+		type rcRow struct {
+			cls string
+			tok int
+		}
+		rows := make([]rcRow, 0, len(s.RecallByClass))
+		for k, v := range s.RecallByClass {
+			rows = append(rows, rcRow{cls: k, tok: v})
+		}
+		slices.SortFunc(rows, func(a, b rcRow) int {
+			if c := cmp.Compare(b.tok, a.tok); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.cls, b.cls)
+		})
+		parts := make([]string, 0, min(len(rows), 4))
+		for _, r := range rows[:min(len(rows), 4)] {
+			parts = append(parts, fmt.Sprintf("%s(~%d tok)", r.cls, r.tok))
+		}
+		fmt.Fprintf(&b, "  Recall Offenders:  %s\n", strings.Join(parts, ", "))
+	}
+	if s.LocalCheckRuns > 0 && s.CICheckRuns > 0 {
+		fmt.Fprintf(&b, "  Check Pass Split:  local %d/%d (%.0f%%) | CI %d/%d (%.0f%%)\n",
+			s.LocalCheckPassed, s.LocalCheckRuns, float64(s.LocalCheckPassed)*100/float64(s.LocalCheckRuns),
+			s.CICheckPassed, s.CICheckRuns, float64(s.CICheckPassed)*100/float64(s.CICheckRuns))
+	}
+	if s.CacheHitPct > 0 {
+		fmt.Fprintf(&b, "  Index Cache Hit:   %.1f%%\n", s.CacheHitPct)
 	}
 	if len(s.TopRules) > 0 {
 		b.WriteString("  Top Triggered Rules:\n")

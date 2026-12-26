@@ -203,7 +203,7 @@ func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRe
 		}
 	}
 	if len(existing) >= MaxMemoryRecords {
-		return model.MemoryRecord{}, false, fmt.Errorf("memory cap reached (%d records); run `loup remember --prune` first", MaxMemoryRecords)
+		return model.MemoryRecord{}, false, fmt.Errorf("memory cap reached (%d records); run `loup kb prune` first", MaxMemoryRecords)
 	}
 
 	// Reject symlinks on `.loup` or `.loup/memory.jsonl` and confine write strictly to repoRoot!

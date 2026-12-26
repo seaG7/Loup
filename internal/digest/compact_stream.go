@@ -45,6 +45,23 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 	cmdClass = base0
 	if sub1 != "" && cleanSubcmdRe.MatchString(sub1) {
 		cmdClass = base0 + " " + sub1
+		// Unwrap launcher prefixes (`uv run pytest`, `poetry run ruff`, `pnpm exec vitest`, `bundle exec rspec`)
+		// so telemetry distinguishes `uv run pytest` from `uv run ruff` instead of collapsing into coarse `uv run`!
+		isLauncher := (base0 == "uv" && sub1 == "run") ||
+			(base0 == "poetry" && sub1 == "run") ||
+			(base0 == "pnpm" && sub1 == "exec") ||
+			(base0 == "yarn" && sub1 == "exec") ||
+			(base0 == "bundle" && sub1 == "exec")
+		if isLauncher && sub2 != "" && cleanSubcmdRe.MatchString(sub2) {
+			cmdClass = base0 + " " + sub1 + " " + sub2
+		}
+	}
+	// Handle `python -m pytest` / `python3 -m unittest`
+	if (base0 == "python" || base0 == "python3") && len(args) >= 3 && strings.Trim(args[1], `"'`) == "-m" {
+		mod := strings.ToLower(strings.Trim(args[2], `"'`))
+		if cleanSubcmdRe.MatchString(mod) {
+			cmdClass = "python " + mod
+		}
 	}
 
 	switch base0 {
@@ -56,6 +73,15 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 	case "gh":
 		switch sub1 {
 		case "pr", "issue", "run":
+			if sub1 == "run" && sub2 == "view" {
+				// Never top-truncate `gh run view --log` / `--log-failed` (loses failure tail!).
+				for _, a := range args[2:] {
+					low := strings.ToLower(strings.Trim(a, `"'`))
+					if low == "--log" || low == "--log-failed" {
+						return "gate", "gh run view"
+					}
+				}
+			}
 			if sub2 != "" {
 				return "compact", "gh " + sub1 + " " + sub2
 			}

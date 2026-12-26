@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -213,10 +214,24 @@ func ScrubLogSecrets(raw []byte) []byte {
 	return []byte(s)
 }
 
+// WrapLogMeta stores compact non-secret metadata in `<id>.meta.json` alongside `<id>.log.zst`
+// so `loup wrap recall <id>` can attribute recall token spend back to the exact wrapped `cmd_class`.
+type WrapLogMeta struct {
+	CmdClass string `json:"cmd_class"`
+	ExitCode int    `json:"exit_code,omitzero"`
+	RawBytes int    `json:"raw_bytes,omitzero"`
+	RawLines int    `json:"raw_lines,omitzero"`
+}
+
 // SaveWrapLog persists a secret-scrubbed, zstd-compressed raw command log into `<cacheDir>/wrap-logs/<id>.log.zst`
-// (`0o700` dir / `0o600` files) and prunes oldest logs beyond `maxStoredWrapLogs`.
+// (`0o700` dir / `0o600` files) along with its `<id>.meta.json` sidecar, pruning oldest logs beyond `maxStoredWrapLogs`.
 // Returns ("", nil) for secret-bearing commands or empty logs.
 func SaveWrapLog(cacheDir string, args []string, raw []byte) (string, error) {
+	return SaveWrapLogWithMeta(cacheDir, args, raw, 0)
+}
+
+// SaveWrapLogWithMeta saves a wrap log and writes a `<id>.meta.json` sidecar with CmdClass & exit code.
+func SaveWrapLogWithMeta(cacheDir string, args []string, raw []byte, exitCode int) (string, error) {
 	if cacheDir == "" || len(raw) == 0 || IsSecretBearingCommand(args) {
 		return "", nil
 	}
@@ -258,8 +273,35 @@ func SaveWrapLog(cacheDir string, args []string, raw []byte) (string, error) {
 		_ = os.Remove(tmpName)
 		return "", err
 	}
+	_, cmdClass := ClassifyCommand(args)
+	meta := WrapLogMeta{
+		CmdClass: cmdClass,
+		ExitCode: exitCode,
+		RawBytes: len(raw),
+		RawLines: bytes.Count(raw, []byte{'\n'}) + 1,
+	}
+	if metaBytes, mErr := json.Marshal(meta); mErr == nil {
+		_ = model.AtomicWriteFile(filepath.Join(dir, id+".meta.json"), metaBytes, 0o600)
+	}
 	pruneWrapLogs(dir, maxStoredWrapLogs)
 	return id, nil
+}
+
+// LoadWrapLogMeta loads `<cacheDir>/wrap-logs/<id>.meta.json` if present (strictly validates `id`).
+func LoadWrapLogMeta(cacheDir, id string) (WrapLogMeta, bool) {
+	id = strings.TrimSpace(id)
+	if cacheDir == "" || !wrapLogIDRe.MatchString(id) {
+		return WrapLogMeta{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, wrapLogsDirName, id+".meta.json"))
+	if err != nil {
+		return WrapLogMeta{}, false
+	}
+	var meta WrapLogMeta
+	if json.Unmarshal(raw, &meta) != nil {
+		return WrapLogMeta{}, false
+	}
+	return meta, true
 }
 
 func pruneWrapLogs(dir string, keep int) {
@@ -286,15 +328,44 @@ func pruneWrapLogs(dir string, keep int) {
 	slices.SortFunc(items, func(a, b item) int { return cmp.Compare(b.mtime, a.mtime) })
 	for _, old := range items[keep:] {
 		_ = os.Remove(filepath.Join(dir, old.name))
+		id := strings.TrimSuffix(old.name, ".log.zst")
+		_ = os.Remove(filepath.Join(dir, id+".meta.json"))
 	}
 }
 
-// RecallWrapLog retrieves a filtered slice of a locally stored wrap log (`loup wrap recall <id>`).
-// Strictly validates `id` against `^[a-f0-9]{8,16}$` to guarantee zero path traversal.
+const (
+	defaultRecallBudgetChars = 10000 // ~2500 tokens hard cap (prevents 34k-token recall dumps!)
+	maxRecallLineChars       = 400
+)
+
+func clipRecallLine(ln string) string {
+	if len(ln) <= maxRecallLineChars {
+		return ln
+	}
+	// UTF-8 safe byte boundary truncation
+	cut := maxRecallLineChars
+	for cut > 0 && (ln[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return ln[:cut] + "...(truncated)"
+}
+
+// RecallWrapLog retrieves a filtered slice of a locally stored wrap log (`loup wrap recall <id>`)
+// under the default 2,500-token (~10,000-char) hard ceiling.
 func RecallWrapLog(cacheDir, id string, startLine, endLine int, grepPat string, tailN int) (string, error) {
+	return RecallWrapLogWithBudget(cacheDir, id, startLine, endLine, grepPat, tailN, defaultRecallBudgetChars)
+}
+
+// RecallWrapLogWithBudget retrieves a filtered slice of a locally stored wrap log bounded by BOTH
+// per-line soft cap (`maxRecallLineChars`) and total `maxChars` budget (<=0 uses `defaultRecallBudgetChars`).
+// Strictly validates `id` against `^[a-f0-9]{8,16}$` to guarantee zero path traversal.
+func RecallWrapLogWithBudget(cacheDir, id string, startLine, endLine int, grepPat string, tailN, maxChars int) (string, error) {
 	id = strings.TrimSpace(id)
 	if !wrapLogIDRe.MatchString(id) {
 		return "", fmt.Errorf("invalid wrap log id %q (expected 8-16 lowercase hex chars)", id)
+	}
+	if maxChars <= 0 {
+		maxChars = defaultRecallBudgetChars
 	}
 	full := filepath.Join(cacheDir, wrapLogsDirName, id+".log.zst")
 	compressed, err := os.ReadFile(full)
@@ -326,7 +397,12 @@ func RecallWrapLog(cacheDir, id string, startLine, endLine int, grepPat string, 
 		matches := 0
 		for i, ln := range lines {
 			if re.MatchString(ln) {
-				fmt.Fprintf(&b, "%d: %s\n", i+1, ln)
+				entry := fmt.Sprintf("%d: %s\n", i+1, clipRecallLine(ln))
+				if b.Len() > 0 && b.Len()+len(entry) > maxChars {
+					fmt.Fprintf(&b, "... (capped at %d chars budget; narrow --grep or --lines)\n", maxChars)
+					break
+				}
+				b.WriteString(entry)
 				matches++
 				if matches >= 200 {
 					b.WriteString("... (capped at 200 matching lines)\n")
@@ -354,19 +430,44 @@ func RecallWrapLog(cacheDir, id string, startLine, endLine int, grepPat string, 
 		}
 		var b strings.Builder
 		for i := lo; i <= hi; i++ {
-			fmt.Fprintf(&b, "%d: %s\n", i, lines[i-1])
+			entry := fmt.Sprintf("%d: %s\n", i, clipRecallLine(lines[i-1]))
+			if b.Len() > 0 && b.Len()+len(entry) > maxChars {
+				fmt.Fprintf(&b, "... (capped at %d chars budget at line %d; pass --lines %d:%d or higher --budget)\n", maxChars, i, i, hi)
+				break
+			}
+			b.WriteString(entry)
 		}
 		return b.String(), nil
 	}
 
-	n := cmp.Or(tailN, 80)
+	n := tailN
+	if n <= 0 {
+		n = 80
+	}
 	if n > 400 {
 		n = 400
 	}
 	start := max(0, len(lines)-n)
+	// Build from tail backwards when budget-constrained so the newest failure lines at the bottom are ALWAYS kept!
+	entries := make([]string, 0, len(lines)-start)
+	used := 0
+	truncatedHead := false
+	for i := len(lines) - 1; i >= start; i-- {
+		entry := fmt.Sprintf("%d: %s\n", i+1, clipRecallLine(lines[i]))
+		if len(entries) > 0 && used+len(entry) > maxChars {
+			truncatedHead = true
+			break
+		}
+		entries = append(entries, entry)
+		used += len(entry)
+	}
+	slices.Reverse(entries)
 	var b strings.Builder
-	for i := start; i < len(lines); i++ {
-		fmt.Fprintf(&b, "%d: %s\n", i+1, lines[i])
+	if truncatedHead {
+		fmt.Fprintf(&b, "... (older tail lines omitted to fit %d chars budget; pass --lines or higher --budget)\n", maxChars)
+	}
+	for _, e := range entries {
+		b.WriteString(e)
 	}
 	return b.String(), nil
 }

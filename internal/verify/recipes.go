@@ -30,7 +30,7 @@ var blockerRecipes = map[string]BlockerRecipe{
 	"HOOK_DESTRUCTIVE_CMD":          {Action: "Use a scoped, non-destructive command instead of force-deleting, resetting, or piping untrusted remote scripts to shell."},
 	"ADAPTER_EXECUTION_FAILED":      {Action: "Fix the failing external scanner adapter configuration or install the missing required binary on PATH."},
 	"AST_GREP_MISSING":              {Action: "Install `ast-grep` (`sg`) in CI or remove `.loup/sg-rules/*.yml` if structural ast-grep rules are not used."},
-	"RULE_FIXTURE_FAILED":           {Action: "Fix the failing rule logic or embedded fixture in `.loup/rules/*.toml` and verify with `loup rule test`."},
+	"RULE_FIXTURE_FAILED":           {Action: "Fix the failing rule logic or embedded fixture in `.loup/rules/*.toml` and verify with `loup check rule test`."},
 
 	// Test Integrity & Anti-Cheat
 	"TEST_DELETED":               {Action: "Restore the deleted test or missing table subcases and fix the production defect instead of deleting coverage."},

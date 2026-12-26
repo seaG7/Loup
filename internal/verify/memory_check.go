@@ -68,7 +68,7 @@ func CheckMemoryAnchorStaleness(ctx context.Context, repo *gitrepo.Repo, headRef
 				File:         docindex.MemoryJSONLRelPath,
 				Line:         1,
 				Message:      fmt.Sprintf("Memory %s (%s): %s — review whether invariant still holds", rec.ID, rec.Scope, reason),
-				FixHint:      fmt.Sprintf("Verify the invariant still holds and run `loup remember --reverify %s` (or `--supersede %s`).", rec.ID, rec.ID),
+				FixHint:      fmt.Sprintf("Verify the invariant still holds and run `loup kb reverify %s` (or `loup kb forget %s`).", rec.ID, rec.ID),
 			})
 		}
 	}
