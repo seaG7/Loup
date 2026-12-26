@@ -34,34 +34,47 @@ func cmdCtx(ctx context.Context, args []string) int {
 	taskFlag := fs.String("task", "", "Pre-flight brief for a natural-language task intent (default <=800 tok)")
 	noInlineKB := fs.Bool("no-inline-kb", false, "Show KB note pointers only instead of inlining top 1-2 active KB notes")
 	explainFlag := fs.Bool("explain", false, "Print token budget allocation and ranking rationale")
-	refsFlag := fs.Bool("refs", false, "List 1-hop symbol-resolved callers/references for <file>#<Symbol> or <Symbol>")
+	refsFlag := fs.Bool("refs", false, "List symbol-resolved incoming callers/references for <file>#<Symbol> or <Symbol> (supports --depth 1..4)")
 	traceFlag := fs.Bool("trace", false, "Trace outgoing symbol call chain for <file>#<Symbol>")
-	impactFlag := fs.Bool("impact", false, "1-shot refactor impact brief (callers, 2-hop blast radius, paired tests, rules, invariants, memory)")
-	depthFlag := fs.Int("depth", 4, "Max call-chain depth for --trace (1..6)")
+	implsFlag := fs.Bool("impls", false, "List concrete types implementing/extending <file>#<Interface> or <Interface>")
+	impactFlag := fs.Bool("impact", false, "1-shot refactor impact brief (callers, 2-hop blast radius, paired tests, rules, invariants, memory, recent commits)")
+	fromErrorFlag := fs.String("from-error", "", "Extract repo-local file:line frames from error/stacktrace file path or '-' (stdin) and output bounded enclosing symbols")
+	depthFlag := fs.Int("depth", 4, "Max call-chain depth (default 1 for --refs up to 4; default 4 for --trace up to 6)")
 	offsetFlag := fs.Int("offset", 0, "Start line offset for surgical <file>#<Symbol> body pagination")
 	maxLinesFlag := fs.Int("max-lines", 250, "Max lines per symbol body for <file>#<Symbol> (cap 250)")
-	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "task": true, "depth": true, "offset": true, "max-lines": true})
+	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "task": true, "depth": true, "offset": true, "max-lines": true, "from-error": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
 	posArgs := fs.Args()
 	budgetExplicit := false
+	depthExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "budget" {
 			budgetExplicit = true
 		}
+		if f.Name == "depth" {
+			depthExplicit = true
+		}
 	})
+	if *refsFlag && !depthExplicit {
+		*depthFlag = 1
+	}
 	if *taskFlag != "" && !budgetExplicit {
 		*budget = 800
 	}
-	if len(posArgs) == 0 && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--task \"<intent>\"] [--refs|--trace] [target1 target2 | file#Symbol ...]")
+	if len(posArgs) == 0 && !*diffMode && strings.TrimSpace(*taskFlag) == "" && strings.TrimSpace(*fromErrorFlag) == "" {
+		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--task \"<intent>\"] [--refs|--trace|--impls|--impact] [--from-error <path|->] [target1 target2 | file#Symbol ...]")
 		return model.ExitRuntimeError
 	}
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup ctx: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	// Fast-path stacktrace-to-context (`--from-error <path|->`) BEFORE full-repo indexRepo()!
+	if strings.TrimSpace(*fromErrorFlag) != "" {
+		return runCtxFromError(ctx, repo, cfg, *fromErrorFlag, *budget, *maxLinesFlag)
 	}
 	// Fast-path surgical reads (`file#Symbol`, `file#L10-L40`, `file:line`) BEFORE full-repo indexRepo()!
 	// Parses ONLY the 1..N requested files directly via os.OpenRoot + ParseFileLight (<30ms warm vs 5.8s full-repo graph build).
@@ -78,7 +91,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		return astcore.NewParserWithRepo(repo.TopLevel)
 	}
-	if !*impactFlag && !*refsFlag && !*traceFlag && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
+	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			allHaveFile := true
 			relPaths := make([]string, 0, len(symTargets))
@@ -187,7 +200,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		activeRules, _ := rules.LoadDir(repo.TopLevel)
 		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-		out, iErr := renderImpactReport(repo.TopLevel, g, files, workingFiles, activeRules, memRecs, posArgs)
+		out, iErr := renderImpactReport(ctx, repo, g, files, workingFiles, activeRules, memRecs, posArgs)
 		if iErr != nil {
 			fmt.Fprintf(os.Stderr, "loup ctx --impact: %v\n", iErr)
 			return model.ExitRuntimeError
@@ -216,9 +229,9 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		return model.ExitOK
 	}
-	if *refsFlag || *traceFlag {
+	if *refsFlag || *traceFlag || *implsFlag {
 		if len(posArgs) == 0 {
-			fmt.Fprintln(os.Stderr, "loup ctx: --refs/--trace requires a <file>#<Symbol> or <Symbol> target")
+			fmt.Fprintln(os.Stderr, "loup ctx: --refs/--trace/--impls requires a <file>#<Symbol> or <Symbol> target")
 			return model.ExitRuntimeError
 		}
 		st, ok := parseSymbolTarget(repo.TopLevel, posArgs[0])
@@ -227,10 +240,14 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		var out string
 		cls := "ctx_trace"
-		if *refsFlag {
+		switch {
+		case *implsFlag:
+			cls = "ctx_impls"
+			out = renderSymbolImpls(g, files, buildFilesByPathMap(files), st.RelFile, st.SymName)
+		case *refsFlag:
 			cls = "ctx_refs"
-			out = renderSymbolRefs(g, files, buildFilesByPathMap(files), st.RelFile, st.SymName)
-		} else {
+			out = renderSymbolRefsDepth(g, files, buildFilesByPathMap(files), st.RelFile, st.SymName, *depthFlag)
+		default:
 			out = renderSymbolTrace(g, files, st.RelFile, st.SymName, *depthFlag)
 		}
 		fmt.Print(out)
@@ -596,7 +613,8 @@ func sumRepoFileStats(repoRoot string, paths []string) (rawBytes, rawLines int) 
 }
 
 func renderImpactReport(
-	repoRoot string,
+	ctx context.Context,
+	repo *gitrepo.Repo,
 	g *graph.Graph,
 	files []*astcore.FileFacts,
 	workingFiles []string,
@@ -604,6 +622,10 @@ func renderImpactReport(
 	memRecords []model.MemoryRecord,
 	paths []string,
 ) (string, error) {
+	repoRoot := ""
+	if repo != nil {
+		repoRoot = repo.TopLevel
+	}
 	var rels []string
 	var symTargets [][2]string
 	for _, p := range paths {
@@ -790,6 +812,15 @@ func renderImpactReport(
 				break
 			}
 		}
+	}
+	if commits := recentCommitIntentForPaths(ctx, repo, rels, 3); len(commits) > 0 {
+		b.WriteString("Recent Commits:\n")
+		for _, c := range commits {
+			fmt.Fprintf(&b, "  - %s\n", c)
+		}
+	}
+	if unityRefs := scanUnityMetaGUIDRefsForTargets(repoRoot, rels); unityRefs != "" {
+		b.WriteString(unityRefs)
 	}
 	return b.String(), nil
 }

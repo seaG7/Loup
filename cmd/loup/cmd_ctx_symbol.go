@@ -417,17 +417,34 @@ func renderSymbolReadBatchWithCache(
 
 // renderSymbolRefs lists symbol-resolved 1-hop callers & references across the CSR graph.
 func renderSymbolRefs(g *graph.Graph, files []*astcore.FileFacts, filesByPath map[string]*astcore.FileFacts, relFile, symName string) string {
+	return renderSymbolRefsDepth(g, files, filesByPath, relFile, symName, 1)
+}
+
+// renderSymbolRefsDepth lists symbol-resolved incoming callers up to `depth` (1..4) hops,
+// matching `ParentSym.Method` cleanly as well as bare symbol names.
+func renderSymbolRefsDepth(g *graph.Graph, files []*astcore.FileFacts, filesByPath map[string]*astcore.FileFacts, relFile, symName string, depth int) string {
+	depth = min(max(depth, 1), 4)
 	type refTarget struct {
 		file string
 		sym  string
+	}
+	canonicalSymName := func(s astcore.SymbolDecl) string {
+		if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+			return s.ParentSym + "." + s.Name
+		}
+		return s.Name
+	}
+	matchesSym := func(s astcore.SymbolDecl) bool {
+		qual := canonicalSymName(s)
+		return s.Name == symName || qual == symName || strings.HasSuffix(qual, "."+symName)
 	}
 	var targets []refTarget
 	if relFile != "" {
 		matchedCanonical := false
 		if ff := filesByPath[relFile]; ff != nil {
 			for _, s := range ff.Symbols {
-				if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
-					targets = append(targets, refTarget{file: relFile, sym: s.Name})
+				if matchesSym(s) {
+					targets = append(targets, refTarget{file: relFile, sym: canonicalSymName(s)})
 					matchedCanonical = true
 				}
 			}
@@ -441,8 +458,8 @@ func renderSymbolRefs(g *graph.Graph, files []*astcore.FileFacts, filesByPath ma
 				continue
 			}
 			for _, s := range f.Symbols {
-				if s.Name == symName || strings.HasSuffix(s.Name, "."+symName) {
-					targets = append(targets, refTarget{file: f.Path, sym: s.Name})
+				if matchesSym(s) {
+					targets = append(targets, refTarget{file: f.Path, sym: canonicalSymName(s)})
 				}
 			}
 		}
@@ -453,15 +470,28 @@ func renderSymbolRefs(g *graph.Graph, files []*astcore.FileFacts, filesByPath ma
 	var b strings.Builder
 	total := 0
 	for _, mt := range targets[:min(5, len(targets))] {
-		callers := g.CallersOfSymbol(mt.file, mt.sym)
-		fmt.Fprintf(&b, "=== REFS TO %s#%s (%d caller(s)) ===\n", mt.file, mt.sym, len(callers))
-		for _, c := range callers[:min(25, len(callers))] {
-			enc := ""
-			if c.CallerSym != "" {
-				enc = " in " + c.CallerSym
+		if depth <= 1 {
+			callers := g.CallersOfSymbol(mt.file, mt.sym)
+			fmt.Fprintf(&b, "=== REFS TO %s#%s (%d caller(s)) ===\n", mt.file, mt.sym, len(callers))
+			for _, c := range callers[:min(25, len(callers))] {
+				enc := ""
+				if c.CallerSym != "" {
+					enc = " in " + c.CallerSym
+				}
+				fmt.Fprintf(&b, "- %s:%d%s [%s, conf=%s]\n", c.CallerFile, c.Line, enc, c.Kind, c.Confidence.Label())
+				total++
 			}
-			fmt.Fprintf(&b, "- %s:%d%s [%s, conf=%s]\n", c.CallerFile, c.Line, enc, c.Kind, c.Confidence.Label())
-			total++
+		} else {
+			hops := g.CallersOfSymbolMultiHop(mt.file, mt.sym, depth)
+			fmt.Fprintf(&b, "=== REFS TO %s#%s (depth <= %d, %d edge(s)) ===\n", mt.file, mt.sym, depth, len(hops))
+			for _, h := range hops[:min(40, len(hops))] {
+				enc := ""
+				if h.CallerSym != "" {
+					enc = " in " + h.CallerSym
+				}
+				fmt.Fprintf(&b, "  [d=%d] %s:%d%s -> %s#%s [%s, conf=%s]\n", h.Depth, h.CallerFile, h.Line, enc, h.CalleeFile, h.CalleeSym, h.Kind, h.Confidence.Label())
+				total++
+			}
 		}
 	}
 	if total == 0 {
@@ -470,24 +500,65 @@ func renderSymbolRefs(g *graph.Graph, files []*astcore.FileFacts, filesByPath ma
 	return b.String()
 }
 
+// renderSymbolImpls lists concrete types implementing/extending an interface or base class.
+func renderSymbolImpls(g *graph.Graph, files []*astcore.FileFacts, filesByPath map[string]*astcore.FileFacts, relFile, symName string) string {
+	impls := g.ImplementorsOf(relFile, symName)
+	label := symName
+	if relFile != "" {
+		label = relFile + "#" + symName
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== IMPLEMENTORS OF %s (%d) ===\n", label, len(impls))
+	if len(impls) == 0 {
+		b.WriteString("(0 resolved implementors)\n")
+		return b.String()
+	}
+	for _, im := range impls[:min(30, len(impls))] {
+		fmt.Fprintf(&b, "- %s#%s (L%d, conf=%s)\n", im.File, im.Name, im.Line, im.Confidence.Label())
+	}
+	return b.String()
+}
+
 // renderSymbolTrace traces outgoing call chains from a symbol up to `depth` hops.
 func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symName string, depth int) string {
 	startFile := relFile
 	startSym := strings.TrimSpace(symName)
+	canonicalSymName := func(s astcore.SymbolDecl) string {
+		if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+			return s.ParentSym + "." + s.Name
+		}
+		return s.Name
+	}
 	if startFile == "" {
 		for _, f := range files {
 			if f == nil {
 				continue
 			}
 			for _, s := range f.Symbols {
-				if s.Name == startSym {
+				qual := canonicalSymName(s)
+				if s.Name == startSym || qual == startSym || strings.HasSuffix(qual, "."+startSym) {
 					startFile = f.Path
+					startSym = qual
 					break
 				}
 			}
 			if startFile != "" {
 				break
 			}
+		}
+	} else {
+		for _, f := range files {
+			if f == nil || f.Path != startFile {
+				continue
+			}
+			for _, s := range f.Symbols {
+				qual := canonicalSymName(s)
+				if s.Name == startSym || qual == startSym || strings.HasSuffix(qual, "."+startSym) {
+					startSym = qual
+					break
+				}
+			}
+			break
 		}
 	}
 	depth = min(max(cmp.Or(depth, 4), 1), 6)

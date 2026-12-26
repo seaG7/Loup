@@ -120,9 +120,10 @@ type MapIR struct {
 	Subsystems        []SubsystemFrame    `json:"subsystems,omitempty"`
 	Edges             []layout.LayoutEdge `json:"edges"`
 	AllEdges          []layout.LayoutEdge `json:"all_edges"`
-	DiffAddedEdges    [][2]string         `json:"diff_added_edges,omitempty"`
-	DiffRemovedEdges  [][2]string         `json:"diff_removed_edges,omitempty"`
-	ImpactedTests     []string            `json:"impacted_tests,omitempty"`
+	DiffAddedEdges     [][2]string         `json:"diff_added_edges,omitempty"`
+	DiffRemovedEdges   [][2]string         `json:"diff_removed_edges,omitempty"`
+	ChangedFiles       []string            `json:"changed_files,omitempty"`
+	ImpactedTests      []string            `json:"impacted_tests,omitempty"`
 	Cycles            [][]string          `json:"cycles,omitempty"`
 	CoChanges         []CoChangeArc       `json:"co_changes,omitempty"`
 	Flows              []FlowTrace         `json:"flows,omitempty"`
@@ -188,9 +189,10 @@ type FileCard struct {
 	Nesting      int      `json:"nesting,omitempty"`
 	HotspotScore float64  `json:"hotspot_score,omitempty"`
 	Churn90d     int      `json:"churn_90d,omitempty"`
-	Dependents   int      `json:"dependents,omitempty"`
-	TopSymbols   []string `json:"top_symbols,omitempty"`
-	Routes       []string `json:"routes,omitempty"`
+	Dependents     int      `json:"dependents,omitempty"`
+	TopSymbols     []string `json:"top_symbols,omitempty"`
+	TopSymbolLines []int    `json:"top_symbol_lines,omitempty"`
+	Routes         []string `json:"routes,omitempty"`
 	Tables       []string `json:"tables,omitempty"`
 	Changed      bool     `json:"changed,omitempty"`
 }
@@ -243,13 +245,13 @@ func BuildIR(in Input) MapIR {
 	hop1DomSet := make(map[string]bool)
 	hop2DomSet := make(map[string]bool)
 	if len(in.ChangedFiles) > 0 {
-		for _, f := range in.Graph.BlastRadius(in.ChangedFiles, 1) {
+		for _, f := range in.Graph.SymbolBlastRadius(in.ChangedFiles, 1) {
 			d := in.Graph.FileDomain(f)
 			if !changedDomSet[d] {
 				hop1DomSet[d] = true
 			}
 		}
-		for _, f := range in.Graph.BlastRadius(in.ChangedFiles, 2) {
+		for _, f := range in.Graph.SymbolBlastRadius(in.ChangedFiles, 2) {
 			d := in.Graph.FileDomain(f)
 			if !changedDomSet[d] && !hop1DomSet[d] {
 				hop2DomSet[d] = true
@@ -317,8 +319,10 @@ func BuildIR(in Input) MapIR {
 		expCount := len(expSyms)
 		topN := min(expCount, 12)
 		topSyms := make([]string, 0, topN)
+		topLines := make([]int, 0, topN)
 		for i := range topN {
 			topSyms = append(topSyms, expSyms[i].name)
+			topLines = append(topLines, max(1, expSyms[i].line))
 		}
 		if fh.MaxComplexity > maxCompByDom[d] {
 			maxCompByDom[d] = fh.MaxComplexity
@@ -326,9 +330,11 @@ func BuildIR(in Input) MapIR {
 		if fh.MaxNesting > maxNestByDom[d] {
 			maxNestByDom[d] = fh.MaxNesting
 		}
-		deps := 0
-		if fid, ok := in.Graph.FileNodeID(f.Path); ok {
-			deps = len(in.Graph.InEdges(fid, model.EdgeImports))
+		deps := len(in.Graph.DirectSymbolCallers(f.Path))
+		if deps == 0 {
+			if fid, ok := in.Graph.FileNodeID(f.Path); ok {
+				deps = len(in.Graph.InEdges(fid, model.EdgeImports)) + len(in.Graph.InEdges(fid, model.EdgeTypeImports))
+			}
 		}
 		var rts, tbls []string
 		for _, r := range f.Routes {
@@ -359,9 +365,10 @@ func BuildIR(in Input) MapIR {
 			Nesting:      fh.MaxNesting,
 			HotspotScore: math.Round(fHotspot*10) / 10,
 			Churn90d:     fChurn,
-			Dependents:   deps,
-			TopSymbols:   topSyms,
-			Routes:       rts,
+			Dependents:     deps,
+			TopSymbols:     topSyms,
+			TopSymbolLines: topLines,
+			Routes:         rts,
 			Tables:       tbls,
 			Changed:      changedFileSet[f.Path],
 		})
@@ -716,6 +723,7 @@ func BuildIR(in Input) MapIR {
 		AllEdges:          res.AllEdges,
 		DiffAddedEdges:    diffAdded,
 		DiffRemovedEdges:  diffRemoved,
+		ChangedFiles:      slices.Clone(in.ChangedFiles),
 		ImpactedTests:     in.ImpactedTests,
 		Cycles:            res.Cycles,
 		CoChanges:         in.HiddenCoChange,

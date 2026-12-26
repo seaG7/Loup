@@ -212,10 +212,12 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 	for _, k := range keys {
 		vals := cfg.CompilerOptions.Paths[k]
 		var prefix, suffix string
+		exact := false
 		if pre, suf, ok := strings.Cut(k, "*"); ok {
 			prefix, suffix = pre, suf
 		} else {
 			prefix = k
+			exact = true
 		}
 		targets := make([]string, 0, len(vals))
 		for _, v := range vals {
@@ -225,7 +227,7 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 			}
 			targets = append(targets, t)
 		}
-		rules = append(rules, tsPathRule{prefix: prefix, suffix: suffix, scopeDir: scopeDir, resolveDir: resolveDir, targets: targets})
+		rules = append(rules, tsPathRule{prefix: prefix, suffix: suffix, exact: exact, scopeDir: scopeDir, resolveDir: resolveDir, targets: targets})
 	}
 
 	var parentBase string

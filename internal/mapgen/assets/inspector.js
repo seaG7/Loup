@@ -82,12 +82,26 @@ function renderInspector(){
 
       if (fc.top_symbols && fc.top_symbols.length) {
         const s = el("div", "sec"); s.appendChild(el("h3", null, "Top Exported Symbols"));
-        fc.top_symbols.forEach(sym => s.appendChild(el("div", "item mono", sym)));
+        fc.top_symbols.forEach((sym, idx) => {
+          const ln = (fc.top_symbol_lines && fc.top_symbol_lines[idx]) || 1;
+          const symHref = buildIDELink(fc.path, ln);
+          if (symHref) {
+            const a = el("a", "item mono ide-link", sym + " :L" + ln);
+            a.href = symHref;
+            a.style.display = "block";
+            s.appendChild(a);
+          } else {
+            s.appendChild(el("div", "item mono", sym + " :L" + ln));
+          }
+        });
         inspector.appendChild(s);
       }
       const symEdges = (dom.symbol_edges || []).filter(se => se.from_file === fc.path || se.to_file === fc.path);
       if (symEdges.length) {
         const s = el("div", "sec"); s.appendChild(el("h3", null, "Symbol Call Graph (" + symEdges.length + ")"));
+        if (IR.symbol_edges_trimmed) {
+          s.appendChild(el("span", "badge", "Trimmed (large-repo cap)"));
+        }
         symEdges.slice(0, 24).forEach(se => {
           const arrow = se.kind === "extends" ? " extends " : " -> ";
           s.appendChild(el("div", "item mono", se.from_sym + arrow + se.to_sym + " (" + se.to_file.split("/").pop() + ")"));
@@ -134,8 +148,34 @@ function renderInspector(){
     [["Domains", allNodes.length], ["Primary Edges", (IR.edges || []).length], ["Cycles (SCC)", (IR.cycles || []).length], ["Hidden Co-Changes", (IR.co_changes || []).length], ["Indexed Flows", (IR.flows || []).length]].forEach(([k, v]) => {
       const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
     });
+    if (IR.symbol_edges_trimmed) {
+      s.appendChild(el("span", "badge", "Symbol edges trimmed (large-repo cap)"));
+    }
     s.appendChild(el("p", "muted", "Click domain to focus, Shift+Click two domains for path finder, click edge for boundary_deny TOML, double-click to drill down, or press / for Command Palette."));
     inspector.appendChild(s);
+
+    if (IR.changed_files && IR.changed_files.length) {
+      const cs = el("div", "sec");
+      cs.appendChild(el("h3", null, "Changed Files (" + IR.changed_files.length + ")"));
+      IR.changed_files.slice(0, 24).forEach(cf => {
+        const ownerNode = allNodes.find(dn => (dn.files || []).some(f => f.path === cf));
+        const row = el("div", "item mono", cf);
+        if (ownerNode) {
+          row.style.cursor = "pointer";
+          row.addEventListener("click", () => {
+            clearSelection();
+            state.drillDomain = ownerNode.id;
+            state.selectedID = ownerNode.id;
+            state.selectedFile = cf;
+            overviewCache = null;
+            render();
+            fitView();
+          });
+        }
+        cs.appendChild(row);
+      });
+      inspector.appendChild(cs);
+    }
 
     if (IR.impacted_tests && IR.impacted_tests.length) {
       const ts = el("div", "sec");
@@ -196,6 +236,9 @@ function renderInspector(){
   }
   if (n.symbol_edges && n.symbol_edges.length) {
     const s = el("div", "sec"); s.appendChild(el("h3", null, "Symbol Calls (" + n.symbol_edges.length + ")"));
+    if (IR.symbol_edges_trimmed) {
+      s.appendChild(el("span", "badge", "Trimmed (large-repo cap)"));
+    }
     n.symbol_edges.slice(0, 14).forEach(se => s.appendChild(el("div", "item mono", se.from_sym + " -> " + se.to_sym)));
     inspector.appendChild(s);
   }

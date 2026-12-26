@@ -12,8 +12,13 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-func discoverRustCrates(repoRoot string) map[string]string {
-	crates := make(map[string]string)
+type rustCrateEntry struct {
+	srcDir  string
+	libFile string // explicit `[lib] path` if set (POSIX relative to repo root), else `<srcDir>/lib.rs`
+}
+
+func discoverRustCrates(repoRoot string) map[string]rustCrateEntry {
+	crates := make(map[string]rustCrateEntry)
 	visited := make(map[string]bool)
 	var readCrate func(dir string)
 	readCrate = func(dir string) {
@@ -46,8 +51,11 @@ func discoverRustCrates(repoRoot string) map[string]string {
 		if cargo.Package.Name != "" {
 			name := strings.ReplaceAll(cargo.Package.Name, "-", "_")
 			srcDir := "src"
+			libFile := "src/lib.rs"
 			if cargo.Lib.Path != "" {
-				lp := path.Dir(filepath.ToSlash(cargo.Lib.Path))
+				cleanLib := strings.TrimPrefix(filepath.ToSlash(cargo.Lib.Path), "./")
+				libFile = cleanLib
+				lp := path.Dir(cleanLib)
 				if lp != "." && lp != "" {
 					srcDir = lp
 				} else {
@@ -56,8 +64,9 @@ func discoverRustCrates(repoRoot string) map[string]string {
 			}
 			if dir != "" {
 				srcDir = path.Join(dir, srcDir)
+				libFile = path.Join(dir, libFile)
 			}
-			crates[name] = srcDir
+			crates[name] = rustCrateEntry{srcDir: path.Clean(srcDir), libFile: path.Clean(libFile)}
 		}
 		for _, member := range cargo.Workspace.Members {
 			m := strings.Trim(filepath.ToSlash(strings.TrimSpace(member)), "/")

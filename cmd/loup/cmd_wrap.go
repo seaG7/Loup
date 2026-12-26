@@ -259,6 +259,17 @@ func cmdWrap(ctx context.Context, args []string) int {
 	budget := fs.Int("budget", 3000, "Max failure output token budget (~4 chars/token)")
 	record := fs.Bool("record", true, "Record run outcome to local <git-dir>/loup/runs.jsonl (default true)")
 	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
+	_ = fs.Bool("stdin", false, "Digest raw log from stdin (or pass `-`)")
+	_ = fs.String("sarif", "", "Digest SARIF 2.1.0 report file")
+	_ = fs.String("junit", "", "Digest JUnit XML report file")
+	_ = fs.String("go-test-json", "", "Digest `go test -json` output file")
+	_ = fs.String("squawk", "", "Digest Squawk JSON report file")
+	_ = fs.String("oasdiff", "", "Digest oasdiff JSON report file")
+	_ = fs.String("ast-grep", "", "Digest ast-grep compact JSON report file")
+	_ = fs.String("trufflehog", "", "Digest trufflehog JSON report file")
+	_ = fs.String("biome", "", "Digest biome JSON report file")
+	_ = fs.String("from-gh", "", "Digest failed GitHub Actions run logs: owner/repo:run_id (opt-in network)")
+	_ = fs.String("format", "text", "Output format for digest modes: text | json")
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}

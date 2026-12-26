@@ -71,6 +71,7 @@ type VerifyConfig struct {
 	BuiltinTaint         bool     `toml:"builtin_taint,omitempty"`           // opt-in (default false, 60d Kill Switch): intraprocedural taint; auto-suppressed when Semgrep/gosec/CodeQL adapter active
 	DisabledRules        []string `toml:"disabled_rules"`
 	SQLDialect           string   `toml:"sql_dialect,omitempty"`           // "" | "postgres" | "mysql" | "sqlite"
+	TestCmd              string   `toml:"test_cmd,omitempty"`              // Optional custom test command for `loup test` (e.g. "pnpm turbo test")
 	MutateCmd            string   `toml:"mutate_cmd,omitempty"`            // Optional custom test runner command for --mutate
 	ProtectLinterConfigs *bool    `toml:"protect_linter_configs,omitempty"` // default true: diff-aware anti-tampering on linter/CI configs
 	ProtectedConfigs     []string `toml:"protected_configs,omitempty"`      // optional additional repo-relative linter/CI config globs to protect

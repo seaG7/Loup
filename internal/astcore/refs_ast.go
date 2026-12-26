@@ -39,13 +39,19 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 		}
 	}
 	symIdx := newSymSpanIndex(facts.Symbols)
-	varTypes := collectTSLocalVarTypes(root, lang, src, symIdx)
+	varTypes := collectTSLocalVarTypes(root, lang, src, symIdx, facts.Symbols)
 	impLocals := make(map[string]bool, len(facts.Imports)*2)
 	for _, imp := range facts.Imports {
 		for _, b := range imp.Bindings {
 			if !b.IsReExport && b.LocalName != "" {
 				impLocals[b.LocalName] = true
 			}
+		}
+	}
+	classIdxByName := make(map[string]int16)
+	for i, s := range facts.Symbols {
+		if s.Kind == "class" && s.Name != "" {
+			classIdxByName[s.Name] = int16(i)
 		}
 	}
 
@@ -64,7 +70,17 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			ln := int(node.StartPoint().Row) + 1
 			q, name := tsCalleeQualName(fnNode, lang, src)
 			encIdx := symIdx.find(ln)
-			if q != "" {
+			if strings.HasPrefix(q, "this.") {
+				resolvedThis := ""
+				if encClass := findAncestorClass(node, lang, src); encClass != "" {
+					if cIdx, ok := classIdxByName[encClass]; ok {
+						if ty, ok := varTypes[scopedVarKey{enc: cIdx, name: q}]; ok {
+							resolvedThis = ty
+						}
+					}
+				}
+				q = resolvedThis
+			} else if q != "" {
 				if ty, ok := varTypes[scopedVarKey{enc: encIdx, name: q}]; ok {
 					q = ty
 				} else if !impLocals[q] {
@@ -85,9 +101,11 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 					HasSpread:       hasSpread,
 				})
 			}
-			// Callback value-refs (e.g. `prices.map(formatPrice)`, `router.get("/x", ctrl.handle)`):
-			// strictly limited to imported or locally declared names so arbitrary variables never add noise!
+			// Callback value-refs (e.g. `prices.map(formatPrice)`, `router.get("/x", ctrl.handle)`),
+			// plus NestJS `@Module({ imports, providers, controllers })` & `{ provide: TOKEN, useClass: Impl }` DI wiring!
 			if args := node.ChildByFieldName("arguments", lang); args != nil && len(knownNames) > 0 {
+				inDecorator := node.Parent() != nil && node.Parent().Type(lang) == "decorator"
+				isNestModule := inDecorator && (name == "Module" || (q == "" && strings.HasSuffix(fnNode.Text(src), "Module")))
 				for i := range args.NamedChildCount() {
 					arg := args.NamedChild(i)
 					switch arg.Type(lang) {
@@ -111,6 +129,10 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 								EnclosingSymIdx: encIdx,
 								Line:            int(arg.StartPoint().Row) + 1,
 							})
+						}
+					case "object":
+						if isNestModule {
+							collectNestJSModuleRefs(arg, lang, src, knownNames, encIdx, &rawRefs)
 						}
 					}
 				}
@@ -178,12 +200,19 @@ type scopedVarKey struct {
 	name string
 }
 
-// collectTSLocalVarTypes builds a function-scoped bounded map of `const svc = new Foo()` and `svc: Foo`
-// so `svc.bar()` resolves against `Foo.bar` without cross-function variable shadowing.
-func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symIdx symSpanIndex) map[scopedVarKey]string {
+// collectTSLocalVarTypes builds a function-scoped & class-field-scoped bounded map of `const svc = new Foo()`,
+// `svc: Foo`, class fields (`private readonly svc: PricingService`), and TS constructor parameter properties
+// (`constructor(private readonly svc: PricingService)`) so `this.svc.calc()` resolves cleanly to `PricingService.calc`.
+func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symIdx symSpanIndex, syms []SymbolDecl) map[scopedVarKey]string {
 	out := make(map[scopedVarKey]string)
+	classIdxByName := make(map[string]int16)
+	for i, s := range syms {
+		if s.Kind == "class" && s.Name != "" {
+			classIdxByName[s.Name] = int16(i)
+		}
+	}
 	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-		if len(out) >= 64 {
+		if len(out) >= 128 {
 			return gts.WalkStop
 		}
 		switch n.Type(lang) {
@@ -209,18 +238,145 @@ func collectTSLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symI
 				enc := symIdx.find(int(n.StartPoint().Row) + 1)
 				out[scopedVarKey{enc: enc, name: vName}] = ty
 			}
+		case "public_field_definition", "field_definition":
+			nm := n.ChildByFieldName("name", lang)
+			if nm == nil {
+				return gts.WalkContinue
+			}
+			fName := strings.TrimSpace(nm.Text(src))
+			if fName == "" {
+				return gts.WalkContinue
+			}
+			encClass := findAncestorClass(n, lang, src)
+			cIdx, ok := classIdxByName[encClass]
+			if !ok {
+				return gts.WalkContinue
+			}
+			if ty := extractTSTypeAnnotationIdent(n.ChildByFieldName("type", lang), lang, src); ty != "" {
+				out[scopedVarKey{enc: cIdx, name: "this." + fName}] = ty
+			} else if val := n.ChildByFieldName("value", lang); val != nil && val.Type(lang) == "new_expression" {
+				if ctor := val.ChildByFieldName("constructor", lang); ctor != nil {
+					if _, cName := tsCalleeQualName(ctor, lang, src); cName != "" && cName[0] >= 'A' && cName[0] <= 'Z' {
+						out[scopedVarKey{enc: cIdx, name: "this." + fName}] = cName
+					}
+				}
+			}
 		case "required_parameter", "optional_parameter":
 			pat := n.ChildByFieldName("pattern", lang)
 			if pat != nil && pat.Type(lang) == "identifier" {
 				if ty := extractTSTypeAnnotationIdent(n.ChildByFieldName("type", lang), lang, src); ty != "" {
+					pName := strings.TrimSpace(pat.Text(src))
 					enc := symIdx.find(int(n.StartPoint().Row) + 1)
-					out[scopedVarKey{enc: enc, name: strings.TrimSpace(pat.Text(src))}] = ty
+					out[scopedVarKey{enc: enc, name: pName}] = ty
+					// TS constructor parameter property (`constructor(private readonly svc: PricingService)`)
+					// binds `this.svc` across the entire enclosing class!
+					if isTSConstructorParamProp(n, lang, src) {
+						if encClass := findAncestorClass(n, lang, src); encClass != "" {
+							if cIdx, ok := classIdxByName[encClass]; ok {
+								out[scopedVarKey{enc: cIdx, name: "this." + pName}] = ty
+							}
+						}
+					}
 				}
 			}
 		}
 		return gts.WalkContinue
 	})
 	return out
+}
+
+func isTSConstructorParamProp(paramNode *gts.Node, lang *gts.Language, src []byte) bool {
+	// Must have an accessibility/readonly modifier AND sit inside a `constructor` method_definition!
+	hasMod := false
+	for i := range paramNode.ChildCount() {
+		ch := paramNode.Child(i)
+		if ch == nil {
+			continue
+		}
+		ck := ch.Type(lang)
+		if ck == "accessibility_modifier" || ck == "readonly" || ch.Text(src) == "readonly" {
+			hasMod = true
+			break
+		}
+	}
+	if !hasMod {
+		return false
+	}
+	for cur := paramNode.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "method_definition" {
+			if nm := cur.ChildByFieldName("name", lang); nm != nil && strings.TrimSpace(nm.Text(src)) == "constructor" {
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// collectNestJSModuleRefs captures known provider/controller/import/export symbol references inside
+// `@Module({ imports: [...], providers: [..., { provide: TOKEN, useClass: Impl }], controllers: [...] })`
+// and links `{ provide: TOKEN, useClass/useExisting: Impl }` with `implements` (`EdgeExtends`)!
+func collectNestJSModuleRefs(objNode *gts.Node, lang *gts.Language, src []byte, knownNames map[string]bool, encIdx int16, rawRefs *[]SymbolRef) {
+	if objNode == nil {
+		return
+	}
+	gts.Walk(objNode, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if k == "object" && n != objNode {
+			var provideSym, implSym string
+			var implLine int
+			for i := range n.NamedChildCount() {
+				ch := n.NamedChild(i)
+				if ch.Type(lang) != "pair" {
+					continue
+				}
+				kn := ch.ChildByFieldName("key", lang)
+				vn := ch.ChildByFieldName("value", lang)
+				if kn == nil || vn == nil {
+					continue
+				}
+				kTxt := strings.Trim(strings.TrimSpace(kn.Text(src)), `"'`)
+				if vn.Type(lang) == "identifier" {
+					vTxt := strings.TrimSpace(vn.Text(src))
+					if knownNames[vTxt] {
+						switch kTxt {
+						case "provide":
+							provideSym = vTxt
+						case "useClass", "useExisting":
+							implSym = vTxt
+							implLine = int(vn.StartPoint().Row) + 1
+						}
+					}
+				}
+			}
+			if provideSym != "" && implSym != "" && provideSym != implSym {
+				*rawRefs = append(*rawRefs, SymbolRef{
+					Name:            provideSym,
+					Qualifier:       implSym,
+					Kind:            "di_implements",
+					EnclosingSymIdx: encIdx,
+					Line:            implLine,
+				})
+			}
+			return gts.WalkContinue
+		}
+		if k == "identifier" {
+			// Skip pair keys (e.g. `providers:`, `controllers:`, `useClass:`)
+			if p := n.Parent(); p != nil && p.Type(lang) == "pair" && p.ChildByFieldName("key", lang) == n {
+				return gts.WalkContinue
+			}
+			nm := strings.TrimSpace(n.Text(src))
+			if knownNames[nm] {
+				*rawRefs = append(*rawRefs, SymbolRef{
+					Name:            nm,
+					Kind:            "value",
+					EnclosingSymIdx: encIdx,
+					Line:            int(n.StartPoint().Row) + 1,
+				})
+			}
+		}
+		return gts.WalkContinue
+	})
 }
 
 func extractTSTypeAnnotationIdent(ann *gts.Node, lang *gts.Language, src []byte) string {
@@ -249,8 +405,18 @@ func tsCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, n
 		obj := fnNode.ChildByFieldName("object", lang)
 		prop := fnNode.ChildByFieldName("property", lang)
 		if prop != nil {
-			if obj != nil && obj.Type(lang) == "identifier" {
-				return obj.Text(src), prop.Text(src)
+			if obj != nil {
+				switch obj.Type(lang) {
+				case "identifier":
+					return obj.Text(src), prop.Text(src)
+				case "member_expression":
+					// Unwrap `this.<field>.method()` -> qual="this.<field>", name="method"
+					innerObj := obj.ChildByFieldName("object", lang)
+					innerProp := obj.ChildByFieldName("property", lang)
+					if innerObj != nil && innerProp != nil && innerObj.Type(lang) == "this" {
+						return "this." + strings.TrimSpace(innerProp.Text(src)), prop.Text(src)
+					}
+				}
 			}
 			return "", prop.Text(src)
 		}

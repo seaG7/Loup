@@ -433,7 +433,50 @@ func buildSymbolEdges(
 		}
 		useInvertedImportLookup := !importedHasBarrel && len(importedFiles) > 16
 
+		resolveLocalOrImportedSym := func(localName string) (symDefTarget, bool) {
+			if localName == "" {
+				return symDefTarget{}, false
+			}
+			if binds, ok := bindsByLocal[localName]; ok {
+				for _, rb := range binds {
+					lookup := localName
+					if rb.isDefault {
+						lookup = "default"
+					} else if rb.importedName != "" && !rb.isNamespace {
+						lookup = rb.importedName
+					}
+					for _, tf := range rb.files {
+						if tgt, ok := resolveThroughBarrel(tf, lookup, 0, make(map[string]bool)); ok {
+							return tgt, true
+						}
+						if rb.isDefault {
+							if tgt, ok := resolveThroughBarrel(tf, localName, 0, make(map[string]bool)); ok {
+								return tgt, true
+							}
+						}
+					}
+				}
+			}
+			if m := byFileSym[f.Path]; m != nil {
+				if tgt, ok := m[localName]; ok {
+					return tgt, true
+				}
+			}
+			return symDefTarget{}, false
+		}
+
 		for _, ref := range f.Refs {
+			// NestJS DI binding `{ provide: TOKEN, useClass/useExisting: Impl }`:
+			// Link Impl -> TOKEN directly via EdgeExtends (never attaching TOKEN to the enclosing @Module class!).
+			if ref.Kind == "di_implements" {
+				implTgt, okImpl := resolveLocalOrImportedSym(ref.Qualifier)
+				provTgt, okProv := resolveLocalOrImportedSym(ref.Name)
+				if okImpl && okProv && implTgt.symID != provTgt.symID {
+					addUniqueEdge(implTgt.symID, provTgt.symID, model.EdgeExtends, model.ConfAST)
+				}
+				continue
+			}
+
 			var target symDefTarget
 			var extraTargets []symDefTarget
 			var conf model.EdgeConfidence
@@ -857,6 +900,11 @@ func buildSymbolEdges(
 
 	// 3b. Bounded Go structural interface matcher (with 1-hop embedded interface support):
 	matchGoStructuralInterfaces(g, sorted, resolver, byFileSym, byGoPkgSym, symCallerSeen, filePairCounts, testInSeen, addUniqueEdge)
+
+	// 3c. Capped nominal OOP interface dispatch propagation (TS, C#, Java, Kotlin, Python, Rust):
+	// Propagates callers of `Iface.Method` to `Impl.Method` along existing EdgeExtends edges
+	// (capped at <=12 implementors, skipping generic/lifecycle methods, emitted AFTER direct edges!).
+	propagateNominalInterfaceCallers(g, sorted, byFileSym, symCallerSeen, filePairCounts, testInSeen, addUniqueEdge)
 
 	// 4. Compute Aider-style specificity-weighted file reference adjacency:
 	//    weight(u -> v) = sum_r( (1 / log2(2 + numDefs(r))) * sqrt(freq(u,r)) * genericPenalty(r) )

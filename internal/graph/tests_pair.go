@@ -38,10 +38,13 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 			testFacts[f.Path] = f
 		} else if targetSet[f.Path] {
 			for _, s := range f.Symbols {
-				if len(s.Name) >= 3 {
+				if len(s.Name) >= 3 && !isGenericTestPairSymbol(s.Name) {
 					targetSyms[s.Name] = true
 					if dot := strings.LastIndexByte(s.Name, '.'); dot >= 0 && dot+1 < len(s.Name) {
-						targetSyms[s.Name[dot+1:]] = true
+						leaf := s.Name[dot+1:]
+						if len(leaf) >= 3 && !isGenericTestPairSymbol(leaf) {
+							targetSyms[leaf] = true
+						}
 					}
 				}
 			}
@@ -54,8 +57,20 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		}
 	}
 
+	type scopedStem struct {
+		fam  string
+		dom  string
+		stem string
+	}
 	targetDirs := make(map[string]bool)
-	targetStems := make(map[string]bool)
+	targetScopedStems := make(map[scopedStem]bool)
+	targetFamStems := make(map[[2]string]bool)
+	fileDom := func(p string) string {
+		if g != nil {
+			return g.FileDomain(p)
+		}
+		return InferDomain(p)
+	}
 	for _, tp := range targetPaths {
 		tp = strings.ReplaceAll(filepath.ToSlash(tp), `\`, "/")
 		if astcore.IsTestFile(tp) {
@@ -67,9 +82,11 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		dir := path.Dir(tp)
 		targetDirs[dir] = true
 		base := path.Base(tp)
-		stem := strings.TrimSuffix(base, path.Ext(base))
-		if stem != "" {
-			targetStems[strings.ToLower(stem)] = true
+		stem := strings.ToLower(strings.TrimSuffix(base, path.Ext(base)))
+		if stem != "" && !isGenericTestPairStem(stem) {
+			fam := testPathLangFamily(tp)
+			targetScopedStems[scopedStem{fam: fam, dom: fileDom(tp), stem: stem}] = true
+			targetFamStems[[2]string{fam, stem}] = true
 		}
 		// 1. Direct test importers in CSR graph: for namespace-import languages (Go, C#, Java, Kotlin, Scala),
 		// use exact SymbolTestDependents + SymbolBlastRadius so importing a shared namespace does not drag
@@ -99,10 +116,17 @@ func FindPairedTests(g *Graph, files []*astcore.FileFacts, workingFiles []string
 		tDir := path.Dir(tf)
 		tBase := strings.ToLower(path.Base(tf))
 		tStem := normalizeTestStem(tBase)
+		tFam := testPathLangFamily(tf)
 		strong := testScore[tf] > 0
-		if tStem != "" && targetStems[tStem] {
-			testScore[tf] += 8
-			strong = true
+		if tStem != "" && !isGenericTestPairStem(tStem) {
+			if targetScopedStems[scopedStem{fam: tFam, dom: fileDom(tf), stem: tStem}] {
+				testScore[tf] += 8
+				strong = true
+			} else if targetFamStems[[2]string{tFam, tStem}] && (strings.HasPrefix(tDir, "tests") || strings.HasPrefix(tDir, "test") || strings.Contains(tDir, "/tests") || strings.Contains(tDir, "/__tests__")) {
+				// Separate mirror `tests/` tree in same language family (e.g. `src/billing.py` <-> `tests/test_billing.py`)
+				testScore[tf] += 6
+				strong = true
+			}
 		}
 		if len(targetSyms) > 0 {
 			if ff := testFacts[tf]; ff != nil {
@@ -365,7 +389,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		return nil
 	}
 	goPkgs := make(map[string]struct{})
-	var tsTests, pyTests, rustIntegrationTests, jvmTestClasses, dotnetTestClasses, cppTests []string
+	var tsTests, pyTests, rustTests, rustIntegrationTests, jvmTestFiles, dotnetTestClasses, cppTests []string
 	hasRust := false
 
 	topo := config.DiscoverWorkspace(repoRoot)
@@ -388,12 +412,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			} else {
 				goPkgs["./"+dir] = struct{}{}
 			}
-		case strings.HasSuffix(l, ".test.ts"), strings.HasSuffix(l, ".test.tsx"),
-			strings.HasSuffix(l, ".test.js"), strings.HasSuffix(l, ".test.jsx"),
-			strings.HasSuffix(l, ".spec.ts"), strings.HasSuffix(l, ".spec.tsx"),
-			strings.HasSuffix(l, ".spec.js"), strings.HasSuffix(l, ".spec.jsx"),
-			(strings.Contains(l, "/__tests__/") || strings.HasPrefix(l, "__tests__/")) &&
-				(strings.HasSuffix(l, ".ts") || strings.HasSuffix(l, ".tsx") || strings.HasSuffix(l, ".js") || strings.HasSuffix(l, ".jsx")):
+		case isJSTestFilePath(l):
 			if isJSE2ETestFile(l) {
 				continue // Exclude Playwright/Cypress E2E specs from Vitest/Jest unit test invocations!
 			}
@@ -402,6 +421,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			pyTests = append(pyTests, tf)
 		case strings.HasSuffix(l, ".rs"):
 			hasRust = true
+			rustTests = append(rustTests, tf)
 			if path.Base(path.Dir(l)) == "tests" {
 				stem := strings.TrimSuffix(path.Base(tf), ".rs")
 				if stem != "" && stem != "mod" && stem != "common" && !slices.Contains(rustIntegrationTests, stem) {
@@ -409,10 +429,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 				}
 			}
 		case strings.HasSuffix(l, ".java"), strings.HasSuffix(l, ".kt"):
-			cls := strings.TrimSuffix(path.Base(tf), path.Ext(tf))
-			if cls != "" && !slices.Contains(jvmTestClasses, cls) {
-				jvmTestClasses = append(jvmTestClasses, cls)
-			}
+			jvmTestFiles = append(jvmTestFiles, tf)
 		case strings.HasSuffix(l, ".cs"):
 			// Skip dotnet test ONLY for C# tests belonging to a Unity unit (supports mixed .NET + Unity monorepos!)
 			if u, ok := topo.UnitForPath(tf); ok && u.Kind == config.ArchetypeUnity {
@@ -536,40 +553,80 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		}
 	}
 	if hasRust {
-		args := []string{"test"}
-		// Scope Rust workspace runs to affected crate(s) via `-p <crate>` when Cargo.toml package names exist!
-		if repoRoot != "" {
-			crateSet := make(map[string]bool)
-			for _, tf := range testFiles {
-				if strings.HasSuffix(strings.ToLower(tf), ".rs") {
-					cDir := findNearestManifestDir(repoRoot, path.Dir(tf), "Cargo.toml")
-					if cName := readCargoPackageName(filepath.Join(repoRoot, filepath.FromSlash(cDir), "Cargo.toml")); cName != "" {
+		// Group Rust tests by nearest workspace/crate root `Cargo.toml` so nested Cargo projects get the right Dir!
+		hasRootCargo := repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "Cargo.toml"))
+		byCargoRoot := make(map[string][]string)
+		for _, tf := range rustTests {
+			cDir := ""
+			if repoRoot != "" && !hasRootCargo {
+				cDir = findNearestManifestDir(repoRoot, path.Dir(tf), "Cargo.toml")
+			}
+			byCargoRoot[cDir] = append(byCargoRoot[cDir], tf)
+		}
+		cargoDirs := make([]string, 0, len(byCargoRoot))
+		for cd := range byCargoRoot {
+			cargoDirs = append(cargoDirs, cd)
+		}
+		slices.Sort(cargoDirs)
+		for _, cd := range cargoDirs {
+			args := []string{"test"}
+			if repoRoot != "" {
+				crateSet := make(map[string]bool)
+				for _, tf := range byCargoRoot[cd] {
+					manifestDir := findNearestManifestDir(repoRoot, path.Dir(tf), "Cargo.toml")
+					if cName := readCargoPackageName(filepath.Join(repoRoot, filepath.FromSlash(manifestDir), "Cargo.toml")); cName != "" {
 						crateSet[cName] = true
 					}
 				}
-			}
-			if len(crateSet) > 0 && len(crateSet) <= 4 {
-				crates := make([]string, 0, len(crateSet))
-				for cn := range crateSet {
-					crates = append(crates, cn)
+				if len(crateSet) > 0 && len(crateSet) <= 4 {
+					crates := make([]string, 0, len(crateSet))
+					for cn := range crateSet {
+						crates = append(crates, cn)
+					}
+					slices.Sort(crates)
+					for _, cn := range crates {
+						args = append(args, "-p", cn)
+					}
 				}
-				slices.Sort(crates)
-				for _, cn := range crates {
-					args = append(args, "-p", cn)
+			}
+			if len(rustIntegrationTests) > 0 && len(rustIntegrationTests) <= 4 && len(cargoDirs) == 1 {
+				slices.Sort(rustIntegrationTests)
+				for _, st := range rustIntegrationTests {
+					args = append(args, "--test", st)
 				}
 			}
+			cmds = append(cmds, TestCommand{Dir: cd, Bin: "cargo", Args: args})
 		}
-		if len(rustIntegrationTests) > 0 && len(rustIntegrationTests) <= 4 {
-			slices.Sort(rustIntegrationTests)
-			for _, st := range rustIntegrationTests {
-				args = append(args, "--test", st)
-			}
-		}
-		cmds = append(cmds, TestCommand{Bin: "cargo", Args: args})
 	}
-	if len(jvmTestClasses) > 0 {
-		slices.Sort(jvmTestClasses)
-		cmds = append(cmds, inferJVMTestCommandSpec(repoRoot, jvmTestClasses))
+	if len(jvmTestFiles) > 0 {
+		// Group JVM tests by nearest Gradle/Maven project root so nested monorepo sub-projects resolve `Dir` cleanly!
+		byJVMDir := make(map[string][]string)
+		for _, tf := range jvmTestFiles {
+			jDir := ""
+			if repoRoot != "" {
+				jDir = findNearestManifestDir(repoRoot, path.Dir(tf), "gradlew", "build.gradle", "build.gradle.kts", "mvnw", "pom.xml")
+			}
+			cls := strings.TrimSuffix(path.Base(tf), path.Ext(tf))
+			if cls != "" && !slices.Contains(byJVMDir[jDir], cls) {
+				byJVMDir[jDir] = append(byJVMDir[jDir], cls)
+			}
+		}
+		jDirs := make([]string, 0, len(byJVMDir))
+		for jd := range byJVMDir {
+			jDirs = append(jDirs, jd)
+		}
+		slices.Sort(jDirs)
+		for _, jd := range jDirs {
+			classes := byJVMDir[jd]
+			slices.Sort(classes)
+			effRoot := repoRoot
+			if jd != "" && repoRoot != "" {
+				effRoot = filepath.Join(repoRoot, filepath.FromSlash(jd))
+			}
+			spec := inferJVMTestCommandSpec(effRoot, classes)
+			spec.Dir = jd
+			cmds = append(cmds, spec)
+		}
 	}
 	if len(dotnetTestClasses) > 0 {
 		// Group .NET tests by nearest `.csproj` / `.sln` directory so mixed monorepos pass the right `Dir`!
@@ -601,8 +658,16 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			cmds = append(cmds, TestCommand{Dir: d, Bin: "dotnet", Args: args})
 		}
 	}
-	if len(cppTests) > 0 && repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "CMakeLists.txt")) {
-		cmds = append(cmds, TestCommand{Bin: "ctest", Args: []string{"--output-on-failure"}})
+	if len(cppTests) > 0 && repoRoot != "" {
+		seenCMake := make(map[string]bool)
+		for _, tf := range cppTests {
+			cDir := findNearestManifestDir(repoRoot, path.Dir(tf), "CMakeLists.txt")
+			cmPath := filepath.Join(repoRoot, filepath.FromSlash(cDir), "CMakeLists.txt")
+			if fileExistsSimple(cmPath) && !seenCMake[cDir] {
+				seenCMake[cDir] = true
+				cmds = append(cmds, TestCommand{Dir: cDir, Bin: "ctest", Args: []string{"--output-on-failure"}})
+			}
+		}
 	}
 	return cmds
 }
@@ -711,15 +776,23 @@ func detectJSTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.mjs")) ||
 		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.cjs"))
 	pkgStr := ""
+	pkgTestScript := ""
 	if raw, err := os.ReadFile(filepath.Join(pkgRoot, "package.json")); err == nil {
 		pkgStr = strings.ToLower(string(raw))
+		pkgTestScript = extractPackageJSONTestScript(raw)
 	}
-	pkgPrefersJest := hasPkgJestCfg || (strings.Contains(pkgStr, `"jest"`) && !strings.Contains(pkgStr, `"vitest"`))
+	if strings.Contains(pkgTestScript, "node --test") {
+		return "node", []string{"--test"}
+	}
+	if strings.Contains(pkgTestScript, "bun test") {
+		return "bun", []string{"test"}
+	}
+	pkgPrefersJest := hasPkgJestCfg || strings.Contains(pkgTestScript, "jest") || (strings.Contains(pkgStr, `"jest"`) && !strings.Contains(pkgStr, `"vitest"`))
 	hasVitestCfg := hasPkgVitestCfg || (!pkgPrefersJest && repoRoot != "" && repoRoot != pkgRoot && hasVitestConfigInDir(repoRoot))
 	if hasBun && !hasVitestCfg && !strings.Contains(pkgStr, `"vitest"`) && !strings.Contains(pkgStr, `"jest"`) {
 		return "bun", []string{"test"}
 	}
-	isVitest := hasVitestCfg || strings.Contains(pkgStr, `"vitest"`)
+	isVitest := hasVitestCfg || strings.Contains(pkgTestScript, "vitest") || strings.Contains(pkgStr, `"vitest"`)
 	if !isVitest && !pkgPrefersJest && repoRoot != "" && repoRoot != pkgRoot {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil && strings.Contains(strings.ToLower(string(raw)), `"vitest"`) {
 			isVitest = true
@@ -747,6 +820,108 @@ func hasVitestConfigInDir(dir string) bool {
 		if fileExistsSimple(filepath.Join(dir, name)) {
 			return true
 		}
+	}
+	// Vite projects often configure `test: { ... }` inside `vite.config.{ts,mts,js,mjs}`!
+	for _, name := range []string{"vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"} {
+		if raw, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+			s := string(raw)
+			if strings.Contains(s, "vitest") || strings.Contains(s, "test:") || strings.Contains(s, "test :") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJSTestFilePath(l string) bool {
+	for _, suf := range []string{
+		".test.ts", ".test.tsx", ".test.js", ".test.jsx",
+		".test.mts", ".test.cts", ".test.mjs", ".test.cjs",
+		".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx",
+		".spec.mts", ".spec.cts", ".spec.mjs", ".spec.cjs",
+	} {
+		if strings.HasSuffix(l, suf) {
+			return true
+		}
+	}
+	if strings.Contains(l, "/__tests__/") || strings.HasPrefix(l, "__tests__/") {
+		switch path.Ext(l) {
+		case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+			return true
+		}
+	}
+	return false
+}
+
+func extractPackageJSONTestScript(raw []byte) string {
+	// Lightweight scan for `"scripts": { ... "test": "..." }` without extra json import.
+	s := string(raw)
+	idx := strings.Index(s, `"scripts"`)
+	if idx < 0 {
+		return ""
+	}
+	sub := s[idx:]
+	if len(sub) > 4096 {
+		sub = sub[:4096]
+	}
+	tIdx := strings.Index(sub, `"test"`)
+	if tIdx < 0 {
+		return ""
+	}
+	rest := sub[tIdx+len(`"test"`):]
+	colon := strings.IndexByte(rest, ':')
+	if colon < 0 {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[colon+1:])
+	if len(rest) == 0 || rest[0] != '"' {
+		return ""
+	}
+	rest = rest[1:]
+	if end := strings.IndexByte(rest, '"'); end > 0 {
+		return strings.ToLower(strings.TrimSpace(rest[:end]))
+	}
+	return ""
+}
+
+func testPathLangFamily(p string) string {
+	switch strings.ToLower(path.Ext(p)) {
+	case ".go":
+		return "go"
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".vue", ".svelte":
+		return "js"
+	case ".py":
+		return "py"
+	case ".rs":
+		return "rs"
+	case ".cs":
+		return "cs"
+	case ".java", ".kt", ".kts", ".scala":
+		return "jvm"
+	case ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp":
+		return "c"
+	default:
+		return strings.ToLower(path.Ext(p))
+	}
+}
+
+func isGenericTestPairStem(stem string) bool {
+	switch strings.ToLower(stem) {
+	case "index", "main", "service", "utils", "util", "types", "type",
+		"controller", "handler", "model", "models", "config", "client", "server",
+		"app", "helper", "helpers", "common", "constants", "errors", "error",
+		"schema", "router", "routes", "middleware", "store", "mod", "lib":
+		return true
+	}
+	return false
+}
+
+func isGenericTestPairSymbol(name string) bool {
+	switch strings.ToLower(name) {
+	case "run", "new", "get", "set", "init", "load", "close", "error", "config",
+		"do", "start", "stop", "open", "read", "write", "string", "parse",
+		"build", "save", "check", "test", "reset", "clear", "main", "len", "size":
+		return true
 	}
 	return false
 }

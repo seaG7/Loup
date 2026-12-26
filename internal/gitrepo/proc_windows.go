@@ -134,7 +134,9 @@ func newGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = gitNeutralLocaleEnv()
-	cmd.WaitDelay = 50 * time.Millisecond
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		cmd.WaitDelay = 250 * time.Millisecond
+	}
 	return cmd
 }
 

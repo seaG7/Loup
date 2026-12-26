@@ -103,7 +103,7 @@ func TestWave16RememberLifecycleAndMCPWarmCache(t *testing.T) {
 	files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 	activeRules, _ := rules.LoadDir(repo.TopLevel)
 	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-	impactOut, err := renderImpactReport(repo.TopLevel, g, files, workingFiles, activeRules, memRecs, []string{"pkg/auth/token.go"})
+	impactOut, err := renderImpactReport(context.Background(), repo, g, files, workingFiles, activeRules, memRecs, []string{"pkg/auth/token.go"})
 	if err != nil {
 		t.Fatalf("renderImpactReport: %v", err)
 	}

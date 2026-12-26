@@ -255,7 +255,7 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 	}
 	pkt.DeliveryRisk = computeDeliveryRiskScore(pkt, changes, opts.HotspotScoreByFile)
 	pkt.HumanReviewTier, pkt.HumanReviewReasons = computeHumanReviewTriage(pkt)
-	pkt.SplitSuggestions = buildPRSplitSuggestions(pkt.Items, opts.NumStatByFile, pkt.BehavioralLOC)
+	pkt.SplitSuggestions = buildPRSplitSuggestions(pkt.Items, opts.NumStatByFile, pkt.BehavioralLOC, g)
 	return pkt
 }
 
@@ -594,9 +594,17 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 		out = append(out, SurfaceDeltaItem{Kind: "schema", Action: action, Name: ch.Path, File: ch.Path})
 	}
 
-	callers := 0
-	if g != nil {
-		callers = len(g.SymbolBlastRadius([]string{ch.Path}, 1))
+	qualSymName := func(s astcore.SymbolDecl) string {
+		if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+			return s.ParentSym + "." + s.Name
+		}
+		return s.Name
+	}
+	symCallerCount := func(name string) int {
+		if g == nil {
+			return 0
+		}
+		return len(g.CallersOfSymbol(ch.Path, name))
 	}
 
 	// Key by Kind:ParentSym:Name to prevent method/declaration-merging collisions within a file.
@@ -617,16 +625,23 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 		}
 	}
 	for k, hs := range headExp {
+		qName := qualSymName(hs)
 		bs, existed := baseExp[k]
 		if !existed {
-			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "added", Name: hs.Name, File: ch.Path, AfterSig: hs.Signature})
+			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "added", Name: qName, File: ch.Path, AfterSig: hs.Signature})
 		} else if bs.Signature != hs.Signature {
-			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "changed", Name: hs.Name, File: ch.Path, BeforeSig: bs.Signature, AfterSig: hs.Signature, Callers: callers})
+			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "changed", Name: qName, File: ch.Path, BeforeSig: bs.Signature, AfterSig: hs.Signature, Callers: symCallerCount(qName)})
 		}
 	}
 	for k, bs := range baseExp {
 		if _, exists := headExp[k]; !exists {
-			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "removed", Name: bs.Name, File: ch.Path, BeforeSig: bs.Signature, Callers: callers})
+			qName := qualSymName(bs)
+			c := symCallerCount(qName)
+			if c == 0 && g != nil {
+				// Removed symbol no longer exists in HEAD graph: fall back to file-level 1-hop symbol blast radius.
+				c = len(g.SymbolBlastRadius([]string{ch.Path}, 1))
+			}
+			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "removed", Name: qName, File: ch.Path, BeforeSig: bs.Signature, Callers: c})
 		}
 	}
 

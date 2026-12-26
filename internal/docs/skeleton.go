@@ -594,23 +594,32 @@ func truncateWordSafeDoc(s string, maxRunes int) string {
 }
 
 // formatPrimaryLeidenCluster returns a compact 1-line `[Subsystem Cluster]` summary for the
-// Leiden functional community containing `primaryFile` (suppressing noisy mega-clusters >20 files across >3 domains
-// and ranking peers by same-domain affinity & centrality instead of A-Z).
-func formatPrimaryLeidenCluster(g *graph.Graph, primaryFile string) string {
+// Leiden functional community containing `primaryFile` (suppressing noisy mega-clusters >20 files across >3 domains,
+// suppressing raw-import-only clusters >12 files on tight `--task` briefs, and ranking peers by true `FileDomain` & centrality).
+func formatPrimaryLeidenCluster(g *graph.Graph, primaryFile string, tightTaskMode bool) string {
 	if g == nil || primaryFile == "" {
 		return ""
 	}
 	clusters := g.FunctionalClusters()
-	primDom := graph.InferDomain(primaryFile)
+	primDom := g.FileDomain(primaryFile)
 	cent := g.FileCentrality()
 	for _, cl := range clusters {
 		if len(cl.Files) < 2 || !slices.Contains(cl.Files, primaryFile) {
 			continue
 		}
+		if tightTaskMode {
+			if len(cl.Files) > 12 {
+				return ""
+			}
+			// Require actual symbol-level connection (`symFileOut`/`symFileIn`) between primaryFile and a peer!
+			if !g.HasSymbolLinkToAny(primaryFile, cl.Files) {
+				return ""
+			}
+		}
 		doms := make(map[string]bool)
 		var peers []string
 		for _, pf := range cl.Files {
-			doms[graph.InferDomain(pf)] = true
+			doms[g.FileDomain(pf)] = true
 			if pf != primaryFile {
 				peers = append(peers, pf)
 			}
@@ -622,8 +631,8 @@ func formatPrimaryLeidenCluster(g *graph.Graph, primaryFile string) string {
 			return ""
 		}
 		slices.SortFunc(peers, func(a, b string) int {
-			aSame := graph.InferDomain(a) == primDom
-			bSame := graph.InferDomain(b) == primDom
+			aSame := g.FileDomain(a) == primDom
+			bSame := g.FileDomain(b) == primDom
 			if aSame != bSame {
 				if aSame {
 					return -1

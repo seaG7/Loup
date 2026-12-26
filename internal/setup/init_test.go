@@ -164,7 +164,7 @@ func TestWave9InitClaudeMDTemplateAndDoctorHooks(t *testing.T) {
 		t.Fatalf("CLAUDE.md was not patched non-destructively:\n%s", string(claudeRaw))
 	}
 	tomlRaw, _ := os.ReadFile(filepath.Join(dir, "loup.toml"))
-	if !strings.Contains(string(tomlRaw), `output_mode = "ephemeral"`) || !strings.Contains(string(tomlRaw), "auto_wrap = false") || !strings.Contains(string(tomlRaw), "kb_dirs") {
+	if !strings.Contains(string(tomlRaw), `startup_token_budget = 150`) || !strings.Contains(string(tomlRaw), "auto_wrap = false") || !strings.Contains(string(tomlRaw), "kb_dirs") {
 		t.Fatalf("loup.toml template out of date:\n%s", string(tomlRaw))
 	}
 	ciRaw, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "loup-check.yml"))

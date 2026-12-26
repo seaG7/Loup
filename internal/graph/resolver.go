@@ -83,7 +83,7 @@ type depResolver struct {
 	tsPaths         []tsPathRule
 	tsWorkspaces    map[string]tsWorkspacePkg // npm workspace pkg name -> package dir/entry
 	tsWorkspaceKeys []string                  // sorted longest-first for deterministic prefix resolution
-	rustCrates      map[string]string         // crate_name -> src dir (POSIX)
+	rustCrates      map[string]rustCrateEntry // crate_name -> {srcDir, libFile}
 	pySourceRoots   []string                  // Python import roots from pyproject.toml & __init__.py layout
 	domRes          *domainResolver           // Unity .asmdef reachability filter for C# imports
 	fileByID        map[uint32]string         // fileNodeID -> POSIX path (for .asmdef filtering)
@@ -101,7 +101,7 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		byNamespace:  make(map[langSuffixKey][]uint32, len(files)),
 		byPkgSym:     make(map[langPkgSymKey][]uint32, len(files)*2),
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
-		rustCrates:   make(map[string]string),
+		rustCrates:   make(map[string]rustCrateEntry),
 		csNSCache:    make(map[csNSKey][]uint32),
 	}
 	for fp, id := range byFile {
@@ -407,7 +407,7 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 			}
 		}
 		for _, c := range candidates {
-			for _, ext := range []string{"", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".cts", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs", "/index.cjs"} {
+			for _, ext := range []string{"", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs", ".cts", ".vue", ".svelte", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mts", "/index.mjs", "/index.cjs"} {
 				if id, ok := r.byFile[c+ext]; ok {
 					return []uint32{id}, true
 				}

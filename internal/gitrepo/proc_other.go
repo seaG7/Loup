@@ -18,8 +18,8 @@ func newGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = gitNeutralLocaleEnv()
-	cmd.WaitDelay = 50 * time.Millisecond
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		cmd.WaitDelay = 250 * time.Millisecond
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error {
 			if cmd.Process != nil {

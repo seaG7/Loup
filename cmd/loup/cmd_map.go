@@ -34,6 +34,7 @@ func cmdView(ctx context.Context, args []string) int {
 	reachesFlag := fs.String("reaches", "", "Show reverse transitive dependency slice reaching <target>")
 	depsOfFlag := fs.String("deps-of", "", "Show forward transitive dependency slice from <source>")
 	pathFlag := fs.Bool("path", false, "Show shortest dependency path between two positional targets <from> <to>")
+	outFlag := fs.String("out", "", "Optional output file path (writes ASCII/Mermaid diagram to disk instead of stdout)")
 	// Partition flags before/after positional scope so `loup view internal/graph --format mermaid` works cleanly!
 	valFlags := map[string]bool{
 		"--format": true, "-format": true,
@@ -41,6 +42,7 @@ func cmdView(ctx context.Context, args []string) int {
 		"--base": true, "-base": true,
 		"--reaches": true, "-reaches": true,
 		"--deps-of": true, "-deps-of": true,
+		"--out": true, "-out": true,
 	}
 	var flagArgs, posArgs []string
 	for i := 0; i < len(args); i++ {
@@ -80,25 +82,38 @@ func cmdView(ctx context.Context, args []string) int {
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	_, g, _ := indexRepo(ctx, repo, parser)
 
-	if *reachesFlag != "" {
-		fmt.Print(view.RenderReaches(g, *reachesFlag, fmtMode))
+	emitView := func(content string) int {
+		if strings.TrimSpace(*outFlag) != "" {
+			if err := os.MkdirAll(filepath.Dir(*outFlag), 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "loup view --out: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			if err := os.WriteFile(*outFlag, []byte(content), 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "loup view --out: %v\n", err)
+				return model.ExitRuntimeError
+			}
+			fmt.Printf("loup map: wrote %s diagram -> %s\n", fmtMode, *outFlag)
+			return model.ExitOK
+		}
+		fmt.Print(content)
 		return model.ExitOK
 	}
+
+	if *reachesFlag != "" {
+		return emitView(view.RenderReaches(g, *reachesFlag, fmtMode))
+	}
 	if *depsOfFlag != "" {
-		fmt.Print(view.RenderDepsOf(g, *depsOfFlag, fmtMode))
-		return model.ExitOK
+		return emitView(view.RenderDepsOf(g, *depsOfFlag, fmtMode))
 	}
 	if *pathFlag {
 		if len(posArgs) < 2 {
 			fmt.Fprintln(os.Stderr, "loup view --path requires two arguments: <from> <to>")
 			return model.ExitRuntimeError
 		}
-		fmt.Print(view.RenderShortestPath(g, posArgs[0], posArgs[1], fmtMode))
-		return model.ExitOK
+		return emitView(view.RenderShortestPath(g, posArgs[0], posArgs[1], fmtMode))
 	}
 	if *flowQuery != "" {
-		fmt.Print(view.RenderFlow(g, *flowQuery, fmtMode))
-		return model.ExitOK
+		return emitView(view.RenderFlow(g, *flowQuery, fmtMode))
 	}
 
 	if *diffMode {
@@ -128,28 +143,26 @@ func cmdView(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		fmt.Print(view.RenderDiff(g, view.DiffSummaryInput{
+		return emitView(view.RenderDiff(g, view.DiffSummaryInput{
 			BaseRef:         baseRef,
 			HeadRef:         headRef,
 			ChangedFiles:    changedFiles,
 			HiddenCoChanges: hiddenCC,
 			Format:          fmtMode,
 		}))
-		return model.ExitOK
 	}
 
 	scope := ""
 	if len(posArgs) > 0 {
 		scope = posArgs[0]
 	}
-	fmt.Print(view.Render(g, view.Options{
+	return emitView(view.Render(g, view.Options{
 		Scope:    scope,
 		Format:   fmtMode,
 		MaxNodes: cfg.View.MaxNodes,
 		MaxEdges: cfg.View.MaxEdges,
 		UseELK:   *mermaidELK,
 	}))
-	return model.ExitOK
 }
 
 // cmdMap generates the self-contained, zero-CDN, file://-safe interactive Architecture Map (`map.html`)
@@ -161,15 +174,21 @@ func cmdMap(ctx context.Context, args []string) int {
 	}
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
 	formatFlag := fs.String("format", "html", "Output format: html | mermaid | ascii")
-	outFlag := fs.String("out", "", "Output HTML path (defaults to <git-dir>/loup/map.html)")
+	_ = fs.Bool("ascii", false, "Shorthand for --format ascii")
+	_ = fs.Bool("mermaid", false, "Shorthand for --format mermaid")
+	outFlag := fs.String("out", "", "Output path (HTML default: <git-dir>/loup/map.html; or file path for --format mermaid|ascii)")
 	diffFlag := fs.String("diff", "", "Highlight diff & blast radius (e.g. 'working' or 'HEAD~1..HEAD')")
 	scopeFlag := fs.String("scope", "", "Focus map on a single domain and its 1-hop neighbors")
+	_ = fs.String("reaches", "", "Show reverse transitive dependency slice reaching <target> (ASCII/Mermaid)")
+	_ = fs.String("deps-of", "", "Show forward transitive dependency slice from <source> (ASCII/Mermaid)")
+	_ = fs.Bool("path", false, "Show shortest dependency path between <from> <to> (ASCII/Mermaid)")
+	_ = fs.String("flow", "", "Trace end-to-end execution flow for a route, file, symbol, or domain (ASCII/Mermaid)")
 	maxDomains := fs.Int("max-domains", 40, "Max domain cards before collapsing tail into other (+N)")
 	openFlag := fs.Bool("open", false, "Open generated map.html in default browser")
 	noAbsPaths := fs.Bool("no-abs-paths", false, "Omit local repo_root and IDE deep-links for shareable HTML")
 	ideFlag := fs.String("ide", "vscode", "IDE deep-link scheme: vscode | cursor | zed | idea")
 	refreshMetrics := fs.Bool("refresh-metrics", false, "Run git log to refresh 14d rework, churn hotspots, bus factor, and co-changes")
-	args = reorderFlags(args, map[string]bool{"format": true, "out": true, "diff": true, "scope": true, "max-domains": true, "ide": true})
+	args = reorderFlags(args, map[string]bool{"format": true, "out": true, "diff": true, "scope": true, "max-domains": true, "ide": true, "reaches": true, "deps-of": true, "flow": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}

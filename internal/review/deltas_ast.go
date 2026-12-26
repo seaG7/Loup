@@ -45,30 +45,36 @@ func buildSymbolWalkthrough(relPath string, bf, hf *astcore.FileFacts, g *graph.
 	if bf == nil && hf == nil {
 		return nil
 	}
+	qualSym := func(s astcore.SymbolDecl) string {
+		if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+			return s.ParentSym + "." + s.Name
+		}
+		return s.Name
+	}
 	baseByName := make(map[string]astcore.SymbolDecl)
 	if bf != nil {
 		for _, s := range bf.Symbols {
-			baseByName[s.Name] = s
+			baseByName[qualSym(s)] = s
 		}
 	}
 	headByName := make(map[string]astcore.SymbolDecl)
 	if hf != nil {
 		for _, s := range hf.Symbols {
-			headByName[s.Name] = s
+			headByName[qualSym(s)] = s
 		}
 	}
 
 	var entries []SymbolWalkthroughEntry
-	for _, hs := range headByName {
+	for qName, hs := range headByName {
 		callers := 0
 		if g != nil && hs.Exported {
-			callers = len(g.CallersOfSymbol(relPath, hs.Name))
+			callers = len(g.CallersOfSymbol(relPath, qName))
 		}
-		bs, existed := baseByName[hs.Name]
+		bs, existed := baseByName[qName]
 		if !existed {
 			entries = append(entries, SymbolWalkthroughEntry{
 				Action:  "added",
-				Name:    hs.Name,
+				Name:    qName,
 				Kind:    hs.Kind,
 				Line:    hs.StartLine,
 				Callers: callers,
@@ -80,18 +86,18 @@ func buildSymbolWalkthrough(relPath string, bf, hf *astcore.FileFacts, g *graph.
 		if sigChanged || bodyChanged {
 			entries = append(entries, SymbolWalkthroughEntry{
 				Action:  "modified",
-				Name:    hs.Name,
+				Name:    qName,
 				Kind:    hs.Kind,
 				Line:    hs.StartLine,
 				Callers: callers,
 			})
 		}
 	}
-	for _, bs := range baseByName {
-		if _, ok := headByName[bs.Name]; !ok {
+	for qName, bs := range baseByName {
+		if _, ok := headByName[qName]; !ok {
 			entries = append(entries, SymbolWalkthroughEntry{
 				Action: "removed",
-				Name:   bs.Name,
+				Name:   qName,
 				Kind:   bs.Kind,
 				Line:   bs.StartLine,
 			})
@@ -254,8 +260,8 @@ func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
 }
 
 // buildPRSplitSuggestions produces deterministic sub-PR grouping suggestions when BehavioralLOC > 400
-// by clustering changed files by domain / functional cluster with non-overlapping blast radii.
-func buildPRSplitSuggestions(items []Item, numStat map[string]int, behavioralLOC int) []PRSplitGroup {
+// by clustering changed files by domain and flagging inter-domain coupling via Graph.DomainEdges().
+func buildPRSplitSuggestions(items []Item, numStat map[string]int, behavioralLOC int, g *graph.Graph) []PRSplitGroup {
 	if behavioralLOC <= 400 || len(items) < 4 {
 		return nil
 	}
@@ -272,14 +278,31 @@ func buildPRSplitSuggestions(items []Item, numStat map[string]int, behavioralLOC
 	if len(byDom) < 2 {
 		return nil
 	}
+	coupledWith := make(map[string][]string)
+	if g != nil {
+		_, domEdges := g.DomainEdges()
+		for pair := range domEdges {
+			a, b := pair[0], pair[1]
+			if a != b && len(byDom[a]) > 0 && len(byDom[b]) > 0 {
+				if !slices.Contains(coupledWith[a], b) {
+					coupledWith[a] = append(coupledWith[a], b)
+				}
+			}
+		}
+	}
 	var groups []PRSplitGroup
 	for dom, files := range byDom {
 		slices.Sort(files)
+		reason := fmt.Sprintf("Self-contained %s slice (%d file(s), ~%d LOC)", dom, len(files), locByDom[dom])
+		if deps := coupledWith[dom]; len(deps) > 0 {
+			slices.Sort(deps)
+			reason = fmt.Sprintf("%s slice (%d file(s), ~%d LOC; depends on %s — land dependency first or keep together)", dom, len(files), locByDom[dom], strings.Join(deps, ", "))
+		}
 		groups = append(groups, PRSplitGroup{
 			Name:   "PR: " + dom,
 			LOC:    locByDom[dom],
 			Files:  files,
-			Reason: fmt.Sprintf("Self-contained %s slice (%d file(s), ~%d LOC)", dom, len(files), locByDom[dom]),
+			Reason: reason,
 		})
 	}
 	slices.SortFunc(groups, func(a, b PRSplitGroup) int {

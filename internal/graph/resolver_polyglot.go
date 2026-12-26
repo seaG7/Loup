@@ -143,13 +143,18 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 		}
 		return tryRustPaths(dir, segs[superCount:])
 	default:
-		if crateSrc, ok := r.rustCrates[segs[0]]; ok {
+		if crateEntry, ok := r.rustCrates[segs[0]]; ok {
 			if len(segs) == 1 {
-				if id, ok := r.byFile[path.Join(crateSrc, "lib.rs")]; ok {
+				if crateEntry.libFile != "" {
+					if id, ok := r.byFile[crateEntry.libFile]; ok {
+						return []uint32{id}, true
+					}
+				}
+				if id, ok := r.byFile[path.Join(crateEntry.srcDir, "lib.rs")]; ok {
 					return []uint32{id}, true
 				}
 			}
-			return tryRustPaths(crateSrc, segs[1:])
+			return tryRustPaths(crateEntry.srcDir, segs[1:])
 		}
 	}
 	return nil, false
@@ -177,7 +182,7 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 	// Same-directory relative lookup FIRST for C/C++ `#include "utils.h"`, Ruby `require_relative "helper"`, Zig `@import("foo.zig")`, Dart `part "x.dart"`
 	sameDirCand := path.Clean(path.Join(path.Dir(fromFile), norm))
 	if id, ok := r.byFile[sameDirCand]; ok {
-		return []uint32{id}, model.ConfAST
+		return r.expandCHeaderImplPair(fam, fromFile, []uint32{id}), model.ConfAST
 	}
 	if fam == "ruby" && !hasFileExtension(sameDirCand) {
 		if id, ok := r.byFile[sameDirCand+".rb"]; ok {
@@ -188,7 +193,7 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 	if strings.HasPrefix(norm, "./") || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/") {
 		rel := sameDirCand
 		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: strings.ToLower(rel)}]; len(ids) > 0 && len(ids) <= 4 {
-			return ids, model.ConfAST
+			return r.expandCHeaderImplPair(fam, fromFile, ids), model.ConfAST
 		}
 	}
 
@@ -321,7 +326,7 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 			continue
 		}
 		if ids := filterReachable(r.bySuffix[langSuffixKey{family: fam, suffix: sub}]); len(ids) > 0 && len(ids) <= 4 {
-			return ids, model.ConfAST
+			return r.expandCHeaderImplPair(fam, fromFile, ids), model.ConfAST
 		}
 		if ids := filterReachable(r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]); len(ids) > 0 && len(ids) <= 64 {
 			return ids, model.ConfAST
@@ -334,6 +339,43 @@ func (r *depResolver) resolveUniversal(fromFile string, lang astcore.Language, t
 		}
 	}
 	return nil, model.ConfAST
+}
+
+// expandCHeaderImplPair pairs resolved C/C++ headers (`foo.h`/`foo.hpp`/`foo.hh`) with their
+// sibling implementation file (`foo.cpp`/`foo.cc`/`foo.cxx`/`foo.c`) in the same directory so
+// `#include "pricing.h"` connects callers to both header and implementation for blast-radius & tests!
+func (r *depResolver) expandCHeaderImplPair(fam, fromFile string, ids []uint32) []uint32 {
+	if fam != "c" || len(ids) == 0 {
+		return ids
+	}
+	out := make([]uint32, 0, len(ids)*2)
+	seen := make(map[uint32]bool, len(ids)*2)
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+		fp := r.fileByID[id]
+		if fp == "" {
+			continue
+		}
+		ext := strings.ToLower(path.Ext(fp))
+		if ext != ".h" && ext != ".hpp" && ext != ".hh" && ext != ".hxx" {
+			continue
+		}
+		stem := strings.TrimSuffix(fp, path.Ext(fp))
+		for _, implExt := range []string{".cpp", ".cc", ".cxx", ".c", ".mm", ".m"} {
+			cand := stem + implExt
+			if cand == fromFile {
+				continue
+			}
+			if implID, ok := r.byFile[cand]; ok && !seen[implID] {
+				seen[implID] = true
+				out = append(out, implID)
+			}
+		}
+	}
+	return out
 }
 
 func hasFileExtension(s string) bool {

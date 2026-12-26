@@ -67,6 +67,163 @@ func (g *Graph) SymbolTestDependents(relPath string) []string {
 	return slices.Compact(out)
 }
 
+// SymbolImpl describes one concrete type implementing/extending an interface or base class.
+type SymbolImpl struct {
+	File       string               `json:"file"`
+	Name       string               `json:"name"`
+	Line       int                  `json:"line"`
+	Confidence model.EdgeConfidence `json:"confidence"`
+}
+
+// MultiHopCaller describes one incoming caller edge at `Depth` (1..4) in a reverse symbol call trace.
+type MultiHopCaller struct {
+	Depth      int                  `json:"depth"`
+	CallerFile string               `json:"caller_file"`
+	CallerSym  string               `json:"caller_sym,omitempty"`
+	CalleeFile string               `json:"callee_file"`
+	CalleeSym  string               `json:"callee_sym"`
+	Line       int                  `json:"line"`
+	Kind       string               `json:"kind"`
+	Confidence model.EdgeConfidence `json:"confidence"`
+}
+
+// HasSymbolLinkToAny reports whether primaryFile has at least one direct symbol-level edge
+// (`symFileOut` or `symFileIn`) to another file in candidates.
+func (g *Graph) HasSymbolLinkToAny(primaryFile string, candidates []string) bool {
+	if g == nil || primaryFile == "" {
+		return false
+	}
+	fid, ok := g.FileNodeID(primaryFile)
+	if !ok {
+		return false
+	}
+	outMap := g.symFileOut[fid]
+	inList := g.symFileIn[fid]
+	if len(outMap) == 0 && len(inList) == 0 {
+		return false
+	}
+	inSet := make(map[uint32]bool, len(inList))
+	for _, id := range inList {
+		inSet[id] = true
+	}
+	for _, cand := range candidates {
+		if cand == primaryFile {
+			continue
+		}
+		if cid, exists := g.FileNodeID(cand); exists {
+			if outMap[cid] > 0 || inSet[cid] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CallersOfSymbolMultiHop performs a bounded reverse BFS (depth 1..4) from `file#symName`
+// along resolved incoming symbol callers so agents can trace back to HTTP routes or CLI entrypoints.
+func (g *Graph) CallersOfSymbolMultiHop(file, symName string, maxDepth int) []MultiHopCaller {
+	if g == nil || file == "" || symName == "" {
+		return nil
+	}
+	maxDepth = min(max(maxDepth, 1), 4)
+	type qItem struct {
+		file  string
+		sym   string
+		depth int
+	}
+	q := []qItem{{file: file, sym: symName, depth: 0}}
+	visited := map[string]bool{file + "#" + symName: true}
+	var out []MultiHopCaller
+	for len(q) > 0 && len(out) < 50 {
+		cur := q[0]
+		q = q[1:]
+		if cur.depth >= maxDepth {
+			continue
+		}
+		callers := g.CallersOfSymbol(cur.file, cur.sym)
+		for _, c := range callers {
+			out = append(out, MultiHopCaller{
+				Depth:      cur.depth + 1,
+				CallerFile: c.CallerFile,
+				CallerSym:  c.CallerSym,
+				CalleeFile: cur.file,
+				CalleeSym:  cur.sym,
+				Line:       c.Line,
+				Kind:       c.Kind,
+				Confidence: c.Confidence,
+			})
+			if len(out) >= 50 {
+				break
+			}
+			if c.CallerSym != "" {
+				nextKey := c.CallerFile + "#" + c.CallerSym
+				if !visited[nextKey] {
+					visited[nextKey] = true
+					q = append(q, qItem{file: c.CallerFile, sym: c.CallerSym, depth: cur.depth + 1})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ImplementorsOf returns all concrete types/classes implementing or extending `relFile#symName`
+// (or any matching exported/internal type named `symName` when relFile is empty) via EdgeExtends.
+func (g *Graph) ImplementorsOf(relFile, symName string) []SymbolImpl {
+	if g == nil || symName == "" {
+		return nil
+	}
+	var targetIDs []uint32
+	if relFile != "" {
+		if sid, ok := g.byCanonical["sym:"+relFile+"#"+symName]; ok {
+			targetIDs = append(targetIDs, sid)
+		} else if fid, ok := g.FileNodeID(relFile); ok {
+			// Deterministic O(deg(file)) lookup across defined symbols in relFile (no full byCanonical scan!)
+			for _, e := range g.OutEdges(fid, model.EdgeDefines) {
+				if int(e.To) < len(g.Nodes) {
+					n := g.Nodes[e.To]
+					if n.Name == symName || strings.HasSuffix(n.Name, "."+symName) {
+						targetIDs = append(targetIDs, n.ID)
+					}
+				}
+			}
+		}
+	} else {
+		for _, n := range g.Nodes {
+			if (n.Kind == model.NodeExportedSymbol || n.Kind == model.NodeInternalSymbol) && n.Name == symName {
+				targetIDs = append(targetIDs, n.ID)
+			}
+		}
+	}
+	seen := make(map[uint32]bool)
+	var out []SymbolImpl
+	for _, tid := range targetIDs {
+		for _, e := range g.InEdges(tid, model.EdgeExtends) {
+			if seen[e.From] || int(e.From) >= len(g.Nodes) {
+				continue
+			}
+			seen[e.From] = true
+			fn := g.Nodes[e.From]
+			if fn.Kind != model.NodeExportedSymbol && fn.Kind != model.NodeInternalSymbol {
+				continue
+			}
+			out = append(out, SymbolImpl{
+				File:       fn.File,
+				Name:       fn.Name,
+				Line:       int(fn.StartLine),
+				Confidence: e.Confidence,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b SymbolImpl) int {
+		if a.File != b.File {
+			return strings.Compare(a.File, b.File)
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
 // DirectSymbolCallers returns 1-hop verified production symbol callers from `g.symFileIn[fid]` in O(deg)
 // (zero BFS/map allocations — ideal for O(N) loops like `WriteJITIndex`).
 func (g *Graph) DirectSymbolCallers(filePath string) []string {
@@ -223,15 +380,17 @@ func (g *Graph) TraceSymbolFlow(startFile, startSym string, maxDepth int) []Symb
 		if sid, ok := g.byCanonical["sym:"+startFile+"#"+startSym]; ok {
 			visited[sid] = true
 			q = append(q, qItem{nodeID: sid, depth: 0})
-		} else {
-			// Also support internal symbols (`int:file#name@line`) for private helpers & cmd/*!
-			intPrefix := "int:" + startFile + "#" + startSym + "@"
-			intMethodSuffix := "." + startSym + "@"
-			for cid, sid := range g.byCanonical {
-				if strings.HasPrefix(cid, intPrefix) || (strings.HasPrefix(cid, "int:"+startFile+"#") && strings.Contains(cid, intMethodSuffix)) {
-					if !visited[sid] {
-						visited[sid] = true
-						q = append(q, qItem{nodeID: sid, depth: 0})
+		} else if fid, ok := g.FileNodeID(startFile); ok {
+			// Deterministic O(deg(file)) lookup across exported & internal symbols defined in startFile!
+			for _, e := range g.OutEdges(fid, model.EdgeDefines) {
+				if int(e.To) >= len(g.Nodes) {
+					continue
+				}
+				n := g.Nodes[e.To]
+				if n.Name == startSym || strings.HasSuffix(n.Name, "."+startSym) {
+					if !visited[n.ID] {
+						visited[n.ID] = true
+						q = append(q, qItem{nodeID: n.ID, depth: 0})
 					}
 				}
 			}

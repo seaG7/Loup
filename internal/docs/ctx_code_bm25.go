@@ -244,9 +244,15 @@ func renderHotspotsSection(b *strings.Builder, capChars int, hotspots []string) 
 
 // renderReusableHelpers surfaces BM25-ranked exported helpers in the same domain(s) as focusFiles
 // to prevent AI agents from reinventing existing utilities.
-func renderReusableHelpers(b *strings.Builder, capChars int, files []*astcore.FileFacts, focusFiles []*astcore.FileFacts, focusPaths []string, queryText string) {
+func renderReusableHelpers(b *strings.Builder, capChars int, g *graph.Graph, files []*astcore.FileFacts, focusFiles []*astcore.FileFacts, focusPaths []string, queryText string) {
 	if len(focusPaths) == 0 || b.Len() >= capChars-80 {
 		return
+	}
+	fileDom := func(p string) string {
+		if g != nil {
+			return g.FileDomain(p)
+		}
+		return graph.InferDomain(p)
 	}
 	focusSet := make(map[string]bool, len(focusPaths))
 	domSet := make(map[string]bool)
@@ -256,7 +262,7 @@ func renderReusableHelpers(b *strings.Builder, capChars int, files []*astcore.Fi
 	}
 	for _, mp := range focusPaths {
 		focusSet[mp] = true
-		domSet[graph.InferDomain(mp)] = true
+		domSet[fileDom(mp)] = true
 		queryParts = append(queryParts, mp)
 	}
 	for _, ff := range focusFiles {
@@ -294,7 +300,7 @@ func renderReusableHelpers(b *strings.Builder, capChars int, files []*astcore.Fi
 	df := make(map[string]int)
 	totalLen := 0
 	for _, f := range files {
-		if f == nil || astcore.IsTestFile(f.Path) || focusSet[f.Path] || !domSet[graph.InferDomain(f.Path)] {
+		if f == nil || astcore.IsTestFile(f.Path) || focusSet[f.Path] || !domSet[fileDom(f.Path)] {
 			continue
 		}
 		for _, s := range f.Symbols {

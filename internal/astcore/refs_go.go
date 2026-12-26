@@ -350,9 +350,22 @@ func collectGoFuncVarTypes(fn *ast.FuncDecl) map[string]goVarType {
 						if u, ok := rhs.(*ast.UnaryExpr); ok && u.Op == token.AND {
 							rhs = u.X
 						}
-						if cl, ok := rhs.(*ast.CompositeLit); ok {
-							if _, tn := goExprQualName(cl.Type); tn != "" {
+						switch rv := rhs.(type) {
+						case *ast.CompositeLit:
+							if _, tn := goExprQualName(rv.Type); tn != "" {
 								out[id.Name] = goVarType{typ: tn, declEnd: s.End()}
+							}
+						case *ast.TypeAssertExpr:
+							// `x, ok := v.(*Service)` / `x := v.(Service)`
+							if rv.Type != nil {
+								if _, tn := goExprQualName(rv.Type); tn != "" {
+									out[id.Name] = goVarType{typ: tn, declEnd: s.End()}
+								}
+							}
+						case *ast.CallExpr:
+							// Idiomatic Go constructor `svc := NewService(...)` / `svc, err := pkg.NewService(...)`
+							if _, fnName := goExprQualName(rv.Fun); strings.HasPrefix(fnName, "New") && len(fnName) >= 5 && fnName[3] >= 'A' && fnName[3] <= 'Z' {
+								out[id.Name] = goVarType{typ: fnName[3:], declEnd: s.End()}
 							}
 						}
 					}

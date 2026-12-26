@@ -363,6 +363,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		}
 		facts.Refs = compactSymbolRefs(append(facts.Refs, tagRefs...))
 	}
+	markOOPInterfaceMethodsExported(facts)
 	if !isTest {
 		facts.EnvKeys = extractEnvKeysForLang(facts.Lang, src)
 	}
@@ -663,6 +664,33 @@ func inferUniversalExported(langName, name, text string) bool {
 		return !strings.HasPrefix(lh, "defp ")
 	default:
 		return !strings.Contains(lh, "private ")
+	}
+}
+
+// markOOPInterfaceMethodsExported marks methods/properties enclosed inside exported C# or Java
+// interfaces as Exported: true (they are implicitly public in both languages!) and fills ParentSym.
+func markOOPInterfaceMethodsExported(facts *FileFacts) {
+	if facts == nil || (facts.Lang != "c_sharp" && facts.Lang != "java") || len(facts.Symbols) < 2 {
+		return
+	}
+	for i := range facts.Symbols {
+		s := &facts.Symbols[i]
+		if s.Kind == "interface" || s.Kind == "class" || s.Kind == "struct" || s.Kind == "enum" || s.Kind == "type" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(s.Signature), "private ") {
+			continue
+		}
+		for j := range facts.Symbols {
+			iface := &facts.Symbols[j]
+			if iface.Kind == "interface" && iface.Exported && iface.StartLine < s.StartLine && s.EndLine <= iface.EndLine {
+				s.Exported = true
+				if s.ParentSym == "" {
+					s.ParentSym = iface.Name
+				}
+				break
+			}
+		}
 	}
 }
 

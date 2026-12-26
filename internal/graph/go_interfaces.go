@@ -24,6 +24,245 @@ func isCommonGoSingleMethod(m string) bool {
 	return false
 }
 
+// isGenericNominalLifecycleMethod filters boilerplate/lifecycle OOP interface methods from nominal
+// interface caller propagation so `Dispose`/`ToString`/`Update`/`Awake`/`Render` never fan out blindly.
+func isGenericNominalLifecycleMethod(name string) bool {
+	if isGenericSymName(name) {
+		return true
+	}
+	switch name {
+	case "Dispose", "ToString", "Equals", "GetHashCode", "GetEnumerator", "CompareTo", "Execute",
+		"Awake", "Start", "Update", "LateUpdate", "FixedUpdate", "OnEnable", "OnDisable", "OnDestroy",
+		"Render", "render", "toString", "valueOf", "dispose", "destroy", "onInit", "onDestroy",
+		"ngOnInit", "ngOnDestroy", "constructor", "__init__", "__str__", "__repr__", "__eq__", "__hash__":
+		return true
+	}
+	return false
+}
+
+// propagateNominalInterfaceCallers propagates callers of `Interface.Method` along existing EdgeExtends
+// edges to implementing concrete classes (`Impl.Method`) for nominal OOP languages (TS, C#, Java,
+// Kotlin, Python, Rust), strictly capped at <=12 implementors per interface and emitted AFTER direct edges.
+func propagateNominalInterfaceCallers(
+	g *Graph,
+	sorted []*astcore.FileFacts,
+	byFileSym map[string]map[string]symDefTarget,
+	symCallerSeen map[string]map[string]bool,
+	filePairCounts map[[2]uint32]map[string]int,
+	testInSeen map[uint32]map[uint32]bool,
+	addUniqueEdge func(uint32, uint32, model.EdgeKind, model.EdgeConfidence),
+) {
+	if g == nil || len(g.Edges) == 0 {
+		return
+	}
+	fileLang := make(map[string]astcore.Language, len(sorted))
+	for _, f := range sorted {
+		if f != nil {
+			fileLang[f.Path] = f.Lang
+		}
+	}
+	isNominalOOPLang := func(lang astcore.Language) bool {
+		switch lang {
+		case astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript,
+			astcore.LangPython, astcore.LangRust, "c_sharp", "java", "kotlin":
+			return true
+		}
+		return false
+	}
+
+	// Collect implTypeNodeID -> ifaceTypeNodeID from existing EdgeExtends edges!
+	implsByIface := make(map[uint32][]uint32)
+	seenPair := make(map[[2]uint32]bool)
+	for _, e := range g.Edges {
+		if e.Kind != model.EdgeExtends {
+			continue
+		}
+		if int(e.From) >= len(g.Nodes) || int(e.To) >= len(g.Nodes) {
+			continue
+		}
+		fromN := g.Nodes[e.From]
+		toN := g.Nodes[e.To]
+		if !isNominalOOPLang(fileLang[fromN.File]) {
+			continue
+		}
+		if fromN.Kind != model.NodeExportedSymbol && fromN.Kind != model.NodeInternalSymbol {
+			continue
+		}
+		if toN.Kind != model.NodeExportedSymbol && toN.Kind != model.NodeInternalSymbol {
+			continue
+		}
+		pair := [2]uint32{e.From, e.To}
+		if seenPair[pair] {
+			continue
+		}
+		seenPair[pair] = true
+		implsByIface[e.To] = append(implsByIface[e.To], e.From)
+	}
+	if len(implsByIface) == 0 {
+		return
+	}
+
+	// Snapshot interface method callers deterministically BEFORE mutating g.symCallers / g.Edges!
+	ifaceIDs := make([]uint32, 0, len(implsByIface))
+	for ifaceID := range implsByIface {
+		ifaceIDs = append(ifaceIDs, ifaceID)
+	}
+	slices.Sort(ifaceIDs)
+
+	type propWork struct {
+		ifaceNode model.Node
+		implNodes []model.Node
+	}
+	var work []propWork
+	for _, ifaceID := range ifaceIDs {
+		implIDs := implsByIface[ifaceID]
+		// Cap at <=12 implementors to avoid noisy fan-out on ubiquitous base classes/interfaces!
+		if len(implIDs) == 0 || len(implIDs) > 12 {
+			continue
+		}
+		slices.Sort(implIDs)
+		var implNodes []model.Node
+		for _, iid := range implIDs {
+			implNodes = append(implNodes, g.Nodes[iid])
+		}
+		work = append(work, propWork{ifaceNode: g.Nodes[ifaceID], implNodes: implNodes})
+	}
+
+	// Index methods per (file, ParentSym) -> methodLeaf -> symDefTarget
+	methodsByType := make(map[string]map[string]symDefTarget)
+	for _, f := range sorted {
+		if f == nil || !isNominalOOPLang(f.Lang) {
+			continue
+		}
+		sm := byFileSym[f.Path]
+		if len(sm) == 0 {
+			continue
+		}
+		for _, s := range f.Symbols {
+			if s.Name == "" || !astcore.IsFuncOrMethodKind(s.Kind) {
+				continue
+			}
+			parent := s.ParentSym
+			leaf := s.Name
+			if parent == "" {
+				if p, m, ok := strings.Cut(s.Name, "."); ok {
+					parent, leaf = p, m
+				}
+			}
+			if parent == "" || leaf == "" || isGenericNominalLifecycleMethod(leaf) {
+				continue
+			}
+			qual := parent + "." + leaf
+			tgt, ok := sm[qual]
+			if !ok {
+				tgt, ok = sm[leaf]
+			}
+			if !ok {
+				continue
+			}
+			tk := f.Path + "#" + parent
+			if methodsByType[tk] == nil {
+				methodsByType[tk] = make(map[string]symDefTarget)
+			}
+			methodsByType[tk][leaf] = tgt
+		}
+	}
+
+	// Freeze initial callers snapshot across all interface methods so multi-level hierarchies stay 100% deterministic!
+	initialCallers := make(map[string][]SymbolCaller)
+	for _, w := range work {
+		ifaceKey := w.ifaceNode.File + "#" + w.ifaceNode.Name
+		for _, ifaceMethTgt := range methodsByType[ifaceKey] {
+			ck := ifaceMethTgt.file + "#" + ifaceMethTgt.name
+			if _, ok := initialCallers[ck]; !ok {
+				if list := g.symCallers[ck]; len(list) > 0 {
+					initialCallers[ck] = slices.Clone(list)
+				}
+			}
+		}
+	}
+
+	for _, w := range work {
+		ifaceKey := w.ifaceNode.File + "#" + w.ifaceNode.Name
+		ifaceMethods := methodsByType[ifaceKey]
+		if len(ifaceMethods) == 0 {
+			continue
+		}
+		leaves := make([]string, 0, len(ifaceMethods))
+		for leaf := range ifaceMethods {
+			leaves = append(leaves, leaf)
+		}
+		slices.Sort(leaves)
+		for _, leaf := range leaves {
+			ifaceMethTgt := ifaceMethods[leaf]
+			callers := initialCallers[ifaceMethTgt.file+"#"+ifaceMethTgt.name]
+			if len(callers) == 0 {
+				continue
+			}
+			for _, implNode := range w.implNodes {
+				implMethTgt, ok := methodsByType[implNode.File+"#"+implNode.Name][leaf]
+				if !ok || implMethTgt.symID == ifaceMethTgt.symID {
+					continue
+				}
+				implSymKey := implMethTgt.file + "#" + implMethTgt.name
+				if symCallerSeen[implSymKey] == nil {
+					symCallerSeen[implSymKey] = make(map[string]bool)
+				}
+				for _, c := range callers {
+					if c.CallerFile == implMethTgt.file && c.CallerSym == implMethTgt.name {
+						continue
+					}
+					dedupKey := c.CallerFile + "#" + c.CallerSym
+					if symCallerSeen[implSymKey][dedupKey] {
+						// Already directly called -> never double-count filePairCounts or emit duplicate callers!
+						continue
+					}
+					symCallerSeen[implSymKey][dedupKey] = true
+					g.symCallers[implSymKey] = append(g.symCallers[implSymKey], SymbolCaller{
+						CallerFile: c.CallerFile,
+						CallerSym:  c.CallerSym,
+						Line:       c.Line,
+						Kind:       c.Kind,
+						Confidence: model.ConfAST,
+					})
+					if callerFID, ok := g.byFile[c.CallerFile]; ok {
+						callerNodeID := callerFID
+						if c.CallerSym != "" {
+							if sid, ok := g.byCanonical["sym:"+c.CallerFile+"#"+c.CallerSym]; ok {
+								callerNodeID = sid
+							} else if sm := byFileSym[c.CallerFile]; sm != nil {
+								if ct, ok := sm[c.CallerSym]; ok {
+									callerNodeID = ct.symID
+								}
+							}
+						}
+						if callerNodeID != implMethTgt.symID {
+							addUniqueEdge(callerNodeID, implMethTgt.symID, model.EdgeCalls, model.ConfAST)
+						}
+						if c.CallerFile != implMethTgt.file {
+							if astcore.IsTestFile(c.CallerFile) {
+								if testInSeen[implMethTgt.fileID] == nil {
+									testInSeen[implMethTgt.fileID] = make(map[uint32]bool)
+								}
+								if !testInSeen[implMethTgt.fileID][callerFID] {
+									testInSeen[implMethTgt.fileID][callerFID] = true
+									g.symTestFileIn[implMethTgt.fileID] = append(g.symTestFileIn[implMethTgt.fileID], callerFID)
+								}
+							} else {
+								pair := [2]uint32{callerFID, implMethTgt.fileID}
+								if filePairCounts[pair] == nil {
+									filePairCounts[pair] = make(map[string]int)
+								}
+								filePairCounts[pair][implMethTgt.name]++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // matchGoStructuralInterfaces links concrete Go types implementing 100% of an interface's methods
 // (>= 2 methods or 1 non-generic method, matching arity, 1-hop embedded interfaces, <= 6 concrete matches,
 // same-dir for unexported methods) with EdgeExtends(ConfAST) and propagates interface method callers + EdgeCalls.

@@ -127,7 +127,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 			continue
 		}
 		for _, t := range targets {
-			if fileMatchesCtxTarget(f, t, strings.ToLower(t)) {
+			if fileMatchesCtxTarget(g, f, t, strings.ToLower(t)) {
 				if !matchedSeen[f.Path] {
 					matchedSeen[f.Path] = true
 					matchedFiles = append(matchedFiles, f)
@@ -321,7 +321,15 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	renderConstraintsSections(&b, constraintsCap, g, files, focusFiles, focusPaths, opts)
 
 	// 2. Top 1-2 inline active KB notes (<=15% on --task, <=22% on file targets) BEFORE file contracts.
+	// On --task queries, only inline KB notes that have positive BM25 query overlap OR exact non-wildcard
+	// file/symbol/route/table anchor match (demote broad directory-glob notes like `apps/api/**` to 1-line pointers!).
 	matchedNotes := selectRelevantKBNotes(g, notes, targets, focusFiles, focusPaths, bm25Hits)
+	bm25NoteHit := make(map[string]bool, len(bm25Hits))
+	for _, h := range bm25Hits {
+		if h.IsNote && h.Score > 0 {
+			bm25NoteHit[h.Note.File] = true
+		}
+	}
 	inlinedNoteFiles := make(map[string]bool)
 	var remainingNotes []model.KBNote
 	if len(matchedNotes) > 0 {
@@ -335,8 +343,12 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		inlineUsed := 0
 		inlinedCount := 0
 		for _, n := range matchedNotes {
+			allowInline := true
+			if opts.TaskQuery != "" && !bm25NoteHit[n.File] && !noteHasExactNonWildcardAnchor(n, focusFiles, focusPaths) {
+				allowInline = false
+			}
 			remTotal := min(kbInlineCap-inlineUsed, preFileCeiling-b.Len()-60)
-			if !opts.NoInlineKB && inlinedCount < 2 && remTotal >= 180 {
+			if allowInline && !opts.NoInlineKB && inlinedCount < 2 && remTotal >= 180 {
 				tag := ""
 				if n.Status == "archival" || docindex.IsArchivalKBPath(n.File) {
 					tag = " [ADR]"
@@ -383,7 +395,8 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	renderBlastAndHelpers := func(blastLimit, helpersLimit int) {
 		if len(focusPaths) > 0 {
 			if g != nil && b.Len() < blastLimit-60 {
-				if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0]); clusLine != "" {
+				tightTask := opts.TaskQuery != "" && budgetTokens <= 1000
+				if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0], tightTask); clusLine != "" {
 					b.WriteString(clusLine)
 				}
 			}
@@ -416,7 +429,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 			}
 		}
 		renderHotspotsSection(&b, blastLimit, opts.Hotspots)
-		renderReusableHelpers(&b, helpersLimit, files, focusFiles, focusPaths, queryText)
+		renderReusableHelpers(&b, helpersLimit, g, files, focusFiles, focusPaths, queryText)
 	}
 
 	// Tight-budget mode (<=1000 tok, e.g. `--task` 800-tok brief): prioritize target `[File]` skeletons
@@ -617,8 +630,12 @@ func truncateUTF8Doc(s string, maxBytes int) string {
 	return s[:i]
 }
 
-func fileMatchesCtxTarget(f *astcore.FileFacts, target, targetLower string) bool {
-	if f.Path == target || strings.HasPrefix(f.Path, target+"/") || graph.InferDomain(f.Path) == target {
+func fileMatchesCtxTarget(g *graph.Graph, f *astcore.FileFacts, target, targetLower string) bool {
+	dom := graph.InferDomain(f.Path)
+	if g != nil {
+		dom = g.FileDomain(f.Path)
+	}
+	if f.Path == target || strings.HasPrefix(f.Path, target+"/") || dom == target {
 		return true
 	}
 	for _, s := range f.Symbols {
@@ -638,6 +655,35 @@ func fileMatchesCtxTarget(f *astcore.FileFacts, target, targetLower string) bool
 	}
 	for _, env := range f.EnvKeys {
 		if env == target {
+			return true
+		}
+	}
+	return false
+}
+
+// noteHasExactNonWildcardAnchor returns true iff a KB note explicitly anchors an exact file path
+// (without `*` wildcards), exact symbol (`file#Sym`), route, or SQL table present in focusFiles.
+func noteHasExactNonWildcardAnchor(n model.KBNote, focusFiles []*astcore.FileFacts, focusPaths []string) bool {
+	focusSet := make(map[string]bool, len(focusPaths))
+	for _, fp := range focusPaths {
+		focusSet[fp] = true
+	}
+	for _, ap := range n.AppliesPaths {
+		clean := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ap), `\`, "/"), "./")
+		if clean == "" || strings.ContainsAny(clean, "*?") {
+			continue
+		}
+		if focusSet[clean] {
+			return true
+		}
+	}
+	for _, as := range n.AppliesSyms {
+		if fp, _, ok := strings.Cut(as, "#"); ok && focusSet[fp] {
+			return true
+		}
+	}
+	for _, f := range focusFiles {
+		if f != nil && fileMatchesKBAnchors(f, n) {
 			return true
 		}
 	}

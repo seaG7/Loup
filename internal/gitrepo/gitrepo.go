@@ -138,6 +138,33 @@ func (r *Repo) HeadSHA(ctx context.Context) (string, error) {
 	return r.ResolveCommitSHA(ctx, "HEAD")
 }
 
+// RecentCommitSubjectsForPaths returns up to `limit` compact `<shortSHA> (<YYYY-MM-DD>) <subject>`
+// lines for the given repo-relative paths using the direct git runner (Job Object tree-kill + neutral locale).
+func (r *Repo) RecentCommitSubjectsForPaths(ctx context.Context, rels []string, limit int) []string {
+	if r == nil || len(rels) == 0 || limit <= 0 {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	args := []string{"--no-optional-locks", "log", fmt.Sprintf("-n%d", limit), "--no-merges", "--format=%h (%cs) %s", "--"}
+	args = append(args, rels[:min(len(rels), 10)]...)
+	raw, err := r.gitBytes(cctx, args...)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for ln := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		t := strings.TrimSpace(ln)
+		if t != "" {
+			if rs := []rune(t); len(rs) > 120 {
+				t = string(rs[:117]) + "..."
+			}
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // ResolveCommitSHA resolves any git ref (branch, tag, HEAD~1, SHA) to its full 40-char commit SHA.
 func (r *Repo) ResolveCommitSHA(ctx context.Context, ref string) (string, error) {
 	out, err := r.git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}")

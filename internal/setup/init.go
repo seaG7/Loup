@@ -583,7 +583,6 @@ default_branch = "auto"
 [docs]
 sources = ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"]
 kb_dirs = ["docs/kb", "docs/adr"]
-output_mode = "ephemeral" # ephemeral (zero git churn) | committed | ci-artifact
 startup_token_budget = %d
 
 [verify]
@@ -592,6 +591,7 @@ profile = "auto" # auto | prototype | product | platform
 blockers = "default"
 phantom_package_check = false
 # sql_dialect = "postgres" # optional: postgres | mysql | sqlite
+# test_cmd = "" # optional: custom test command for loup test (e.g. "pnpm turbo test")
 
 [hooks]
 profile = %q # minimal | standard | full

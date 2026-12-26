@@ -187,11 +187,29 @@ func (m *multiStringFlag) Set(v string) error {
 
 func cmdKB(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup kb <add | new <slug> | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify <id>>")
+		fmt.Fprintln(os.Stderr, "usage: loup kb <add | new <slug> | list [--tag <t>] [--for <scope>] | check | handoff \"<note>\" | prune | forget <id> | reverify <id>>")
 		return model.ExitRuntimeError
 	}
 
 	switch args[0] {
+	case "handoff":
+		note := strings.TrimSpace(strings.Join(args[1:], " "))
+		if note == "" {
+			fmt.Fprintln(os.Stderr, "usage: loup kb handoff \"<goal / tried / next step>\"")
+			return model.ExitRuntimeError
+		}
+		repo, _, err := openRepoAndConfig(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb handoff: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		branch := resolveTelemetryBranch(repo)
+		if err := appendBoundedSessionHandoff(repo.CacheDir(), branch, note); err != nil {
+			fmt.Fprintf(os.Stderr, "loup kb handoff: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup kb handoff: saved session handoff note for branch %q (surfaced in `loup ctx --diff`)\n", branch)
+		return model.ExitOK
 	case "add":
 		return cmdRemember(ctx, args[1:])
 	case "prune":

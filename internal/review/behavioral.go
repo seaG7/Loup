@@ -61,27 +61,34 @@ func computeBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFacts 
 		baseLines := strings.Split(strings.ReplaceAll(string(bBytes), "\r\n", "\n"), "\n")
 		headLines := strings.Split(strings.ReplaceAll(string(hBytes), "\r\n", "\n"), "\n")
 
-		// 1. Decreased error-check count inside modified functions/methods.
+		// 1. Decreased error-check count inside modified functions/methods (preserving ParentSym.Method!).
 		if bf, hf := baseFacts[ch.Path], headFacts[ch.Path]; bf != nil && hf != nil {
+			qualName := func(s astcore.SymbolDecl) string {
+				if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+					return s.ParentSym + "." + s.Name
+				}
+				return s.Name
+			}
 			baseBySym := make(map[string]astcore.SymbolDecl, len(bf.Symbols))
 			for _, s := range bf.Symbols {
 				if astcore.IsFuncOrMethodKind(s.Kind) {
-					baseBySym[s.Kind+":"+s.Name] = s
+					baseBySym[s.Kind+":"+qualName(s)] = s
 				}
 			}
 			for _, hs := range hf.Symbols {
 				if !astcore.IsFuncOrMethodKind(hs.Kind) {
 					continue
 				}
-				bs, ok := baseBySym[hs.Kind+":"+hs.Name]
+				qn := qualName(hs)
+				bs, ok := baseBySym[hs.Kind+":"+qn]
 				if !ok {
 					continue
 				}
 				bCnt := countErrChecksInRange(baseLines, bs.StartLine, bs.EndLine)
 				hCnt := countErrChecksInRange(headLines, hs.StartLine, hs.EndLine)
 				if hCnt < bCnt {
-					detail := fmt.Sprintf("`%s`: error checks decreased (%d -> %d)", hs.Name, bCnt, hCnt)
-					key := norm + "|err|" + hs.Name
+					detail := fmt.Sprintf("`%s`: error checks decreased (%d -> %d)", qn, bCnt, hCnt)
+					key := norm + "|err|" + qn
 					if !seen[key] {
 						seen[key] = true
 						out = append(out, BehavioralDeltaItem{
@@ -215,6 +222,10 @@ func extractRiskParams(lines []numberedLine) map[string]riskParamVal {
 		}
 		lhs := strings.TrimSpace(m[1])
 		rhs := strings.TrimSpace(m[2])
+		// Drop CSS/UI dimension layout keys (`maxWidth`, `minHeight`, `max-width`, etc.) so styling edits never pollute risk deltas!
+		if isCSSLayoutDimensionKey(lhs) {
+			continue
+		}
 		if !behavRiskTokenRe.MatchString(lhs) && !behavRiskTokenRe.MatchString(rhs) {
 			continue
 		}
@@ -275,6 +286,22 @@ func countErrChecksInRange(lines []string, startLine, endLine int) int {
 		}
 	}
 	return count
+}
+
+func isCSSLayoutDimensionKey(lhs string) bool {
+	l := strings.ToLower(strings.TrimSpace(lhs))
+	if dot := strings.LastIndexByte(l, '.'); dot >= 0 {
+		l = l[dot+1:]
+	}
+	switch l {
+	case "maxwidth", "minwidth", "maxheight", "minheight",
+		"max-width", "min-width", "max-height", "min-height",
+		"max_width", "min_width", "max_height", "min_height",
+		"maxlines", "minlines", "max-lines", "min-lines",
+		"maxw", "minw", "maxh", "minh":
+		return true
+	}
+	return false
 }
 
 func isReviewDocPath(p string) bool {

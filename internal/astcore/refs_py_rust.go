@@ -35,7 +35,13 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 		}
 	}
 	symIdx := newSymSpanIndex(facts.Symbols)
-	varTypes := collectPyLocalVarTypes(root, lang, src, symIdx)
+	varTypes := collectPyLocalVarTypes(root, lang, src, symIdx, facts.Symbols)
+	classIdxByName := make(map[string]int16)
+	for i, s := range facts.Symbols {
+		if s.Kind == "class" && s.Name != "" {
+			classIdxByName[s.Name] = int16(i)
+		}
+	}
 
 	var rawRefs []SymbolRef
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
@@ -49,7 +55,17 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			ln := int(node.StartPoint().Row) + 1
 			q, name := pyCalleeQualName(fnNode, lang, src)
 			encIdx := symIdx.find(ln)
-			if q != "" {
+			if strings.HasPrefix(q, "self.") {
+				resolvedSelf := ""
+				if cls := enclosingPyClass(node, lang, src); cls != "" {
+					if cIdx, ok := classIdxByName[cls]; ok {
+						if ty, ok := varTypes[scopedVarKey{enc: cIdx, name: q}]; ok {
+							resolvedSelf = ty
+						}
+					}
+				}
+				q = resolvedSelf
+			} else if q != "" {
 				if ty, ok := varTypes[scopedVarKey{enc: encIdx, name: q}]; ok {
 					q = ty
 				} else if !impLocals[q] {
@@ -199,12 +215,19 @@ func markPyInitReExports(root *gts.Node, lang *gts.Language, src []byte, facts *
 	}
 }
 
-// collectPyLocalVarTypes builds a function-scoped bounded map of `svc = BillingService()` and `svc: BillingService`
-// so `svc.charge_card()` resolves cleanly without cross-function shadowing.
-func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symIdx symSpanIndex) map[scopedVarKey]string {
+// collectPyLocalVarTypes builds a function-scoped & class-attr-scoped bounded map of `svc = BillingService()`,
+// `svc: BillingService`, `self.svc = BillingService()`, and class-body `svc: BillingService` annotations
+// so both `svc.charge()` and `self.svc.charge()` resolve cleanly without cross-class/function shadowing.
+func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symIdx symSpanIndex, syms []SymbolDecl) map[scopedVarKey]string {
 	out := make(map[scopedVarKey]string)
+	classIdxByName := make(map[string]int16)
+	for i, s := range syms {
+		if s.Kind == "class" && s.Name != "" {
+			classIdxByName[s.Name] = int16(i)
+		}
+	}
 	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-		if len(out) >= 64 {
+		if len(out) >= 128 {
 			return gts.WalkStop
 		}
 		switch n.Type(lang) {
@@ -213,18 +236,56 @@ func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symI
 			rhs := n.ChildByFieldName("right", lang)
 			if lhs != nil && lhs.Type(lang) == "identifier" {
 				vName := strings.TrimSpace(lhs.Text(src))
+				enc := symIdx.find(int(n.StartPoint().Row) + 1)
+				// Class-body attribute type annotation (`class Order: pricing: PricingService`)
+				isClassBodyAttr := false
+				var classIdx int16 = -1
+				if cls := enclosingPyClass(n, lang, src); cls != "" {
+					if cIdx, ok := classIdxByName[cls]; ok && enc == cIdx {
+						isClassBodyAttr = true
+						classIdx = cIdx
+					}
+				}
 				if tyNode := n.ChildByFieldName("type", lang); tyNode != nil {
 					if ty := extractPySimpleTypeName(tyNode.Text(src)); ty != "" {
-						enc := symIdx.find(int(n.StartPoint().Row) + 1)
 						out[scopedVarKey{enc: enc, name: vName}] = ty
+						if isClassBodyAttr {
+							out[scopedVarKey{enc: classIdx, name: "self." + vName}] = ty
+						}
 						return gts.WalkContinue
 					}
 				}
 				if rhs != nil && rhs.Type(lang) == "call" {
 					if fn := rhs.ChildByFieldName("function", lang); fn != nil {
 						if _, cName := pyCalleeQualName(fn, lang, src); len(cName) >= 2 && cName[0] >= 'A' && cName[0] <= 'Z' {
-							enc := symIdx.find(int(n.StartPoint().Row) + 1)
 							out[scopedVarKey{enc: enc, name: vName}] = cName
+							if isClassBodyAttr {
+								out[scopedVarKey{enc: classIdx, name: "self." + vName}] = cName
+							}
+						}
+					}
+				}
+			} else if lhs != nil && lhs.Type(lang) == "attribute" {
+				// `self.<attr> = ClassName(...)` or `self.<attr>: ClassName = ...` inside `__init__`/methods
+				obj := lhs.ChildByFieldName("object", lang)
+				attr := lhs.ChildByFieldName("attribute", lang)
+				if obj != nil && attr != nil && strings.TrimSpace(obj.Text(src)) == "self" {
+					if cls := enclosingPyClass(n, lang, src); cls != "" {
+						if cIdx, ok := classIdxByName[cls]; ok {
+							attrKey := "self." + strings.TrimSpace(attr.Text(src))
+							if tyNode := n.ChildByFieldName("type", lang); tyNode != nil {
+								if ty := extractPySimpleTypeName(tyNode.Text(src)); ty != "" {
+									out[scopedVarKey{enc: cIdx, name: attrKey}] = ty
+									return gts.WalkContinue
+								}
+							}
+							if rhs != nil && rhs.Type(lang) == "call" {
+								if fn := rhs.ChildByFieldName("function", lang); fn != nil {
+									if _, cName := pyCalleeQualName(fn, lang, src); len(cName) >= 2 && cName[0] >= 'A' && cName[0] <= 'Z' {
+										out[scopedVarKey{enc: cIdx, name: attrKey}] = cName
+									}
+								}
+							}
 						}
 					}
 				}
@@ -273,6 +334,13 @@ func pyCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, n
 		if attr != nil {
 			q := ""
 			if obj != nil {
+				if obj.Type(lang) == "attribute" {
+					innerObj := obj.ChildByFieldName("object", lang)
+					innerAttr := obj.ChildByFieldName("attribute", lang)
+					if innerObj != nil && innerAttr != nil && strings.TrimSpace(innerObj.Text(src)) == "self" {
+						return "self." + strings.TrimSpace(innerAttr.Text(src)), strings.TrimSpace(attr.Text(src))
+					}
+				}
 				q = strings.TrimSpace(obj.Text(src))
 				if q == "self" || q == "cls" {
 					q = ""

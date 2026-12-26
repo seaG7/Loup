@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.sh 
 irm https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.ps1 | iex
 ```
 
-Or build the slim 15-grammar binary from source (Go 1.26+):
+Or build the slim 12-grammar binary from source (Go 1.26+):
 
 ```bash
 # macOS / Linux
@@ -130,9 +130,9 @@ loup stats --gain
 | Capability | Why It Exists | Key Commands & Guarantees |
 | :--- | :--- | :--- |
 | **Deterministic Commit & CI Control Plane** | Catches defects standard linters miss: test deletion/weakening (`TEST_DELETED`, `ASSERTION_WEAKENED`, `SUT_MOCKED`), policy/config & lockfile tampering, broken callers, destructive SQL, secret leaks, and generated file edits. | `loup check` (`--fix`, `--worktrees`, `--ingest`, `--adapters`, `baseline`, `rule`), `loup ci`. Policies load strictly from `BaseRef`; `HardBlocker`s reject inline waivers; 1-step recipes & 3-strike `[ESCALATE TO USER]` circuit breaker; emits SARIF + `AgentFixPacket` v2 + Receipt in one pass. |
-| **On-Demand Graph Context & Structural Search** | Replaces full-file reads and prompt bloat with bounded, pull-based graph facts: exact caller impact, enclosing symbol lookup (`file:line`), batch AST symbol reads (`file#Symbol`), call-chain traces, and trigram/BM25F/`--ast` search. | `loup ctx` (`--impact`, `--diff`, `--task`, `--refs`, `--trace`, `search`). **$0 LLM**, CLI-first with `0` MCP schema tax by default (optional frozen 3-tool read-only `loup mcp` under 60-day Kill Switch). |
-| **Unified Scoped Knowledge Base** | Keeps architectural rules, subtle invariants, and domain terms synced to live AST symbols instead of rotting in a wiki or bloating root prompt files. | `.loup/rules/*.toml`, `// loup:invariant:`, `loup kb` (`add`, `new`, `list`, `check`, `prune`, `forget`, `reverify`), `loup doctor --context`. Automatic `[STALE]` AST anchor verification across both `docs/kb/*.md` and `.loup/memory.jsonl`. |
-| **Diff-Scoped Test Runner & Zero-Inflation Log Compressor** | Eliminates running unrelated test suites and stops thousand-line logs from drowning context windows while never inflating short outputs (`<= 30` lines). | `loup test` (`changed`, monorepo package scoping with BaseRef wrapper trust), `loup wrap` (`recall`, `discover`, `--sarif`, `--junit`, `--stdin`, `--from-gh`). 1-line PASS, clustered Repair Brief + Strike-3 Pivot Brief, exact exit code preserved. |
+| **On-Demand Graph Context & Structural Search** | Replaces full-file reads and prompt bloat with bounded, pull-based graph facts: exact caller impact (with recent commit intent & Unity `.meta` GUID refs), enclosing symbol lookup (`file:line`), batch AST symbol reads (`file#Symbol`), multi-hop callers (`--refs --depth N`), interface implementors (`--impls`), stacktrace context (`--from-error`), and trigram/BM25F/`--ast` search. | `loup ctx` (`--impact`, `--diff`, `--task`, `--refs`, `--trace`, `--impls`, `--from-error`, `search`). **$0 LLM**, strictly CLI-first with `0` MCP schema tax. |
+| **Unified Scoped Knowledge Base** | Keeps architectural rules, subtle invariants, session handoffs, and domain terms synced to live AST symbols instead of rotting in a wiki or bloating root prompt files. | `.loup/rules/*.toml`, `// loup:invariant:`, `loup kb` (`add`, `new`, `list`, `check`, `handoff`, `prune`, `forget`, `reverify`), `loup doctor --context`. Automatic `[STALE]` AST anchor verification across both `docs/kb/*.md` and `.loup/memory.jsonl`. |
+| **Diff-Scoped Test Runner & Zero-Inflation Log Compressor** | Eliminates running unrelated test suites and stops thousand-line logs from drowning context windows while never inflating short outputs (`<= 30` lines). | `loup test` (`changed`, `--keep-going`, `verify.test_cmd`, monorepo package scoping with BaseRef wrapper trust), `loup wrap` (`recall`, `discover`, `--sarif`, `--junit`, `--stdin`, `--from-gh`). 1-line PASS, clustered Repair Brief + Strike-3 Pivot Brief, exact exit code preserved. |
 | **Minimal-Overhead Tier-1 Agent Hooks** | Enforces guardrails and delivers scoped invariants at mutation time across **4 Tier-1 native harnesses** (Claude Code, Codex CLI, Cursor, Google Antigravity) plus open `.agents/skills/loup/SKILL.md` for all other agents and `git pre-commit`. | `loup hook` (`install`, `uninstall`, `git-install`, `pre`, `post`, `stop`, `subagent-stop`). `0 ms` on `Read`/`read_file`, in-process `PreToolUse p95 <= 25 ms`, diff-only `Stop p95 <= 150 ms`, opt-in `PostToolUse` O(1) nudge (`>= 3` deps). |
 | **Human-First Visual Maps & 30-Second PR Review** | Gives engineers an offline interactive architecture graph (with noise filters and objective 4-axis `Hotspots & Debt`) and a 30-second PR summary (`<= 2500 tok`) with `BEFORE -> AFTER` signatures, high-signal behavioral deltas, and `0` advisory PR comment spam. | `loup map` (`--open`, `--refresh-metrics`, `--format mermaid\|ascii`, `--diff`, `--scope`, `--reaches`, `--deps-of`, `--path`, `--flow`), `loup review` (identical `HumanReviewTier` parity with `loup ci`). |
 | **Honest 3-Pillar ROI Analytics & Auto-Demotion** | Surfaces real hotspots (`Churn90d x CC`), 14-day code rework, hidden non-import co-change pairs, RLE-normalized AST clones, slow hook phases, and auto-demotes noisy advisories. | `loup stats --gain` (3-pillar balance sheet, `hook-trace.tsv`, `AUTO_DEMOTE`, scrubbed `--export` and `merge`). 100% local in `<git-common-dir>/loup/`. |
@@ -141,12 +141,12 @@ loup stats --gain
 
 ## Language Support Tiers
 
-Loup ships a single pure-Go slim binary (`CGO_ENABLED=0`, 15 curated grammars in [`scripts/build-tags.txt`](scripts/build-tags.txt)) with honest, tiered depth:
+Loup ships a single pure-Go slim binary (`CGO_ENABLED=0`, 12 curated grammars in [`scripts/build-tags.txt`](scripts/build-tags.txt)) with honest, tiered depth:
 
 1. **Tier 1 — Deep Graph Resolution (Evaluated in CI for Callers / BlastRadius / PairedTests P/R/F1):**
-   - **Go**, **TypeScript / TSX / JavaScript**, **Python**, and **C# / Unity** (including Unity `.asmdef`/`.asmref`/`.uxml`/`.uss`, TS barrels & CJS/tsconfig references, Python `__all__`/PEP 420/`TYPE_CHECKING`/FastAPI `Depends`, Go generics & bounded interface matching).
-2. **Tier 2 — Structural AST & Integrity Checks (9 built-in grammars):**
-   - **Rust**, **Java**, **Kotlin**, **C**, **C++**, **SQL**, **Bash**, **Dockerfile**, **PowerShell** (symbols, imports, tests, security & anti-cheat checks; no full compiler type inference claimed).
+   - **Go**, **TypeScript / TSX / JavaScript**, **Python**, and **C# / Unity** (including Unity `.asmdef`/`.asmref`/`.meta` GUID refs, TS `this.<field>` / NestJS `@Module` / barrels / CJS / tsconfig references, Python `self.<attr>` / `__all__` / PEP 420 / `TYPE_CHECKING` / FastAPI `Depends`, Go generics & bounded interface matching, and capped nominal OOP interface dispatch).
+2. **Tier 2 — Structural AST & Integrity Checks (6 built-in grammars):**
+   - **Rust**, **Java**, **Kotlin**, **C**, **C++**, **SQL** (symbols, imports, C/C++ header-impl pairing, Cargo `[lib] path`, tests, security & anti-cheat checks; no full compiler type inference claimed).
 3. **Configs & Markup (0 tree-sitter grammars):**
    - `JSON`, `YAML`, `TOML`, `XML/UXML`, `CSS/USS`, `HTML` parsed with stdlib/lightweight scanners.
 4. **Tier 3 — Zero-Weight Extensibility:**
@@ -176,7 +176,7 @@ flowchart TD
     L4["internal/rules (TOML & ast-grep) + internal/docindex (KB, Memory & BM25)"]
     L3A["internal/graph (Export-Only CSR, PageRank, Flows, SCIP, CBOR+Zstd Cache)"]
     L3B["internal/layout (Pure-Go Sugiyama Layout — 0 internal deps)"]
-    L2["internal/astcore (15-Grammar Slim Pure-Go AST + .loup/languages) + internal/design"]
+    L2["internal/astcore (12-Grammar Slim Pure-Go AST + .loup/languages)"]
     L1["internal/gitrepo + internal/config"]
     L0["internal/model (Shared Types & Exit Codes)"]
 

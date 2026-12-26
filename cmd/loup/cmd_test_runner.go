@@ -20,9 +20,10 @@ import (
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/verify"
 )
 
-// cmdTest implements `loup test [--base <ref>] [--dry-run] [--allow-wrappers] [--budget N] [--no-record]`:
+// cmdTest implements `loup test [--base <ref>] [--dry-run] [--keep-going] [--allow-wrappers] [--budget N] [--no-record]`:
 // computes diff-scoped paired tests via CSR symbol blast radius and runs each structured command directly
 // via exec.CommandContext (zero shell string parsing, monorepo per-package Dir, bounded buffer + heartbeat,
 // and BaseRef wrapper trust verification!) with Loup wrap compression on PASS / Repair Brief on FAIL.
@@ -33,6 +34,7 @@ func cmdTest(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: working tree against HEAD or merge-base)")
 	dryRun := fs.Bool("dry-run", false, "Print selected test files and commands without executing them")
+	keepGoing := fs.Bool("keep-going", false, "Continue running remaining test suites after a failure instead of stopping on the first failure")
 	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw)")
 	budget := fs.Int("budget", 1500, "Max token budget for failure Repair Brief (~4 chars/token)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry recording")
@@ -78,9 +80,36 @@ func cmdTest(ctx context.Context, args []string) int {
 		pairedTests = append(pairedTests, pt)
 	}
 	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
+	// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml (for custom Turborepo/Nx/Django/Docker runners)!
+	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	if customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd); customCmd != "" {
+		if parts := strings.Fields(customCmd); len(parts) > 0 {
+			bin := parts[0]
+			isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
+			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
+		}
+	}
 	if len(specs) == 0 {
+		// In mixed monorepos (e.g. Unity + backend service), check each changed file's own workspace unit!
+		topo := config.DiscoverWorkspace(repo.TopLevel)
+		allNoCLI := len(changedPaths) > 0
+		noCLIKind := ""
+		for _, cp := range changedPaths {
+			if u, ok := topo.UnitForPath(cp); ok && !u.HasCLITestRunner {
+				if noCLIKind == "" {
+					noCLIKind = string(u.Kind)
+				}
+				continue
+			}
+			allNoCLI = false
+			break
+		}
+		if allNoCLI && noCLIKind != "" {
+			fmt.Printf("loup test: %s unit detected for changed file(s) (no CLI test runner; run tests in the %s editor/runner).\n", noCLIKind, noCLIKind)
+			return model.ExitOK
+		}
 		arch := config.DetectArchetype(repo.TopLevel)
-		if !arch.HasCLITestRunner {
+		if !arch.HasCLITestRunner && len(topo.Units) <= 1 {
 			fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", arch.Kind, arch.Kind)
 			return model.ExitOK
 		}
@@ -103,7 +132,10 @@ func cmdTest(ctx context.Context, args []string) int {
 	}
 	cacheDir := repo.CacheDir()
 
-	for _, spec := range specs {
+	firstFailCode := 0
+	passedSuites := 0
+	failedSuites := 0
+	for specIdx, spec := range specs {
 		if spec.UsesLocalWrapper && !*allowWrappers {
 			if !isLocalWrapperCleanAgainstBase(ctx, repo, diffBase, spec.Dir, spec.Bin) {
 				fmt.Fprintf(os.Stderr, "loup test: refusing to execute modified/untrusted local wrapper %q (against base %q) without --allow-wrappers\n",
@@ -187,6 +219,7 @@ func cmdTest(ctx context.Context, args []string) int {
 				recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, false, digest.IsSecretBearingCommand(fullArgs))
 			}
 			fmt.Print(rendered)
+			passedSuites++
 			continue
 		}
 
@@ -260,7 +293,20 @@ func cmdTest(ctx context.Context, args []string) int {
 			recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, loopBroken, digest.IsSecretBearingCommand(fullArgs))
 		}
 		fmt.Print(rendered)
-		return exitCode
+		failedSuites++
+		if firstFailCode == 0 {
+			firstFailCode = exitCode
+		}
+		if !*keepGoing {
+			if rem := len(specs) - specIdx - 1; rem > 0 {
+				fmt.Fprintf(os.Stderr, "loup test: stopped on first failure (%d remaining suite(s) skipped; pass --keep-going to run all suites)\n", rem)
+			}
+			return exitCode
+		}
+	}
+	if failedSuites > 0 {
+		fmt.Fprintf(os.Stderr, "loup test summary: %d passed, %d failed\n", passedSuites, failedSuites)
+		return firstFailCode
 	}
 	return model.ExitOK
 }
