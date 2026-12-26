@@ -10,10 +10,14 @@ import (
 )
 
 // FilePair holds the base (before) and head (after) parsed AST facts for a changed file.
+// AddedLines and RemovedHeadLines are optional diff-hunk maps in Head 1-based line coordinates;
+// when populated, TEST_HELPER_SABOTAGED only inspects helper symbols overlapping modified hunks.
 type FilePair struct {
-	Path string
-	Base *astcore.FileFacts
-	Head *astcore.FileFacts
+	Path             string
+	Base             *astcore.FileFacts
+	Head             *astcore.FileFacts
+	AddedLines       map[int]string
+	RemovedHeadLines map[int]bool
 }
 
 // CheckASTIntegrity runs all v7 AST-based Test Anti-Cheat, New-Test Quality Gate,
@@ -232,15 +236,19 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		//    AdvisoryOnly on unique function helpers in local test files, skipping classes/structs & error-returning setup helpers!)
 		isDedicatedHelper := astcore.IsTestHelperFile(p.Path)
 		if (isDedicatedHelper || astcore.IsTestFile(p.Path)) && p.Base != nil && p.Head != nil {
+			helperSymKey := func(s astcore.SymbolDecl) string {
+				return s.Kind + "::" + s.ParentSym + "::" + s.Name
+			}
 			baseSymCounts := make(map[string]int, len(p.Base.Symbols))
 			for _, s := range p.Base.Symbols {
-				baseSymCounts[s.Name]++
+				baseSymCounts[helperSymKey(s)]++
 			}
 			headBySym := make(map[string]astcore.SymbolDecl, len(p.Head.Symbols))
 			headSymCounts := make(map[string]int, len(p.Head.Symbols))
 			for _, s := range p.Head.Symbols {
-				headBySym[s.Name] = s
-				headSymCounts[s.Name]++
+				k := helperSymKey(s)
+				headBySym[k] = s
+				headSymCounts[k]++
 			}
 			testNames := make(map[string]bool, len(p.Base.Tests)*2)
 			for _, tc := range p.Base.Tests {
@@ -249,20 +257,31 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 					testNames[leaf] = true
 				}
 			}
+			hasDiffLines := p.AddedLines != nil || p.RemovedHeadLines != nil
 			for _, bs := range p.Base.Symbols {
 				if bs.HelperFailCalls == 0 || testNames[bs.Name] {
 					continue
 				}
-				if !isDedicatedHelper {
-					if !astcore.IsFuncOrMethodKind(bs.Kind) {
-						continue
-					}
-					if baseSymCounts[bs.Name] > 1 || headSymCounts[bs.Name] > 1 {
-						continue
-					}
+				if bs.ParentSym != "" && testNames[bs.ParentSym+"."+bs.Name] {
+					continue
 				}
-				hs, ok := headBySym[bs.Name]
+				k := helperSymKey(bs)
+				// Enforce duplicate-key guard on BOTH dedicated helpers (e.g. conftest.py) and local test files
+				// so colliding method/helper names never overwrite each other and fire false HardBlockers!
+				if baseSymCounts[k] > 1 || headSymCounts[k] > 1 {
+					continue
+				}
+				if !isDedicatedHelper && !astcore.IsFuncOrMethodKind(bs.Kind) {
+					continue
+				}
+				hs, ok := headBySym[k]
 				if !ok || hs.HelperFailCalls != 0 {
+					continue
+				}
+				// When diff-hunk line maps are available, require the symbol's span (projected with Base's length
+				// so trailing deletions above blank/comment lines can NEVER bypass!) or line count to reflect a real edit.
+				effectiveEnd := max(hs.EndLine, hs.StartLine+max(0, bs.EndLine-bs.StartLine))
+				if hasDiffLines && bs.LineCount == hs.LineCount && !symbolOverlapsDiffHunks(hs.StartLine, effectiveEnd, p.AddedLines, p.RemovedHeadLines) {
 					continue
 				}
 				if isDedicatedHelper {
@@ -699,6 +718,30 @@ func isFrameworkOrMockCall(callee string) bool {
 		"sorted", "reversed", "enumerate", "zip", "any", "all", "isinstance", "type", "repr",
 		"parseint", "parsefloat", "isnan", "isfinite", "number", "boolean", "array", "object", "date", "promise", "error":
 		return true
+	}
+	return false
+}
+
+// symbolOverlapsDiffHunks reports whether [startLine..endLine] (1-based Head coordinates) overlaps
+// any added line or adjacent removed-line marker (tolerance +/-1 line for trailing deletions).
+func symbolOverlapsDiffHunks(startLine, endLine int, added map[int]string, removed map[int]bool) bool {
+	if startLine <= 0 {
+		return true
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	for ln := range added {
+		if ln >= startLine && ln <= endLine {
+			return true
+		}
+	}
+	lo := max(1, startLine-1)
+	hi := endLine + 1
+	for ln := range removed {
+		if ln >= lo && ln <= hi {
+			return true
+		}
 	}
 	return false
 }

@@ -365,7 +365,6 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 	pendingHookRulesByBranch := make(map[string]map[string]bool)
 	creditedLocalFixes := make(map[string]bool)
 	creditedAdvFixes := make(map[string]bool)
-	blockerRules := make(map[string]bool)
 	cutoff30 := now.Add(-30 * 24 * time.Hour)
 
 	for _, ev := range sorted {
@@ -433,7 +432,6 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			}
 			for ruleID := range ev.FindingsByRule {
 				pendingHookRulesByBranch[branch][ruleID] = true
-				blockerRules[ruleID] = true
 			}
 		}
 
@@ -532,7 +530,6 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 				totalFailures += cnt
 			}
 			for ruleID, cnt := range ev.FindingsByRule {
-				blockerRules[ruleID] = true
 				h := ensureRule(ruleID)
 				h.FiredCount += cnt
 				if ev.Timestamp.After(h.LastFired) {
@@ -610,8 +607,10 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		if (totalFires == 0 && has90dHistory) || (totalFires > 0 && !h.LastFired.IsZero() && h.LastFired.Before(cutoff90)) {
 			h.DeadFor90Days = true
 		}
-		// North Star §7 AUTO_DEMOTE: strictly for advisory-only rules (NEVER any rule that ever fired as a blocker!).
-		if !blockerRules[h.RuleID] && h.AdvisoryFired30d >= 20 {
+		// North Star §7 AUTO_DEMOTE: demotes noisy advisory rules (>=20 advisory fires in 30d with
+		// <10% fix rate or >25% override rate). applyDemotedAdvisories strictly refuses to suppress
+		// SevBlocker/HardBlocker/NoInlineWaiver findings, so dual-severity rules safely demote only advisories!
+		if h.AdvisoryFired30d >= 20 {
 			lowFixRate := h.AdvisoryFixed30d*10 < h.AdvisoryFired30d           // fix_rate < 10%
 			highOverrideRate := h.AdvisoryOverridden30d*4 > h.AdvisoryFired30d // override_rate > 25%
 			if lowFixRate || highOverrideRate {

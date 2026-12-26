@@ -415,7 +415,13 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if len(headBytes) > 0 {
 				headFacts, _ = parser.ParseFile(ch.Path, headBytes)
 			}
-			astPairs = append(astPairs, FilePair{Path: ch.Path, Base: baseFacts, Head: headFacts})
+			astPairs = append(astPairs, FilePair{
+				Path:             ch.Path,
+				Base:             baseFacts,
+				Head:             headFacts,
+				AddedLines:       addedLinesByPath[ch.Path],
+				RemovedHeadLines: removedLinesByPath[ch.Path],
+			})
 
 			baseExp := make(map[string]astcore.SymbolDecl)
 			if baseFacts != nil {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
@@ -154,21 +155,63 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		return code
 	}
 
-	// Bound `openRepoTrustedFromHead` on Stop so a cold `git show HEAD:loup.toml` can NEVER overrun Stop budget!
-	openCtx := ctx
-	var openCancel context.CancelFunc
+	var stopChanges []gitrepo.FileChange
+	var stopDiffErr error
+	var stopDiffPreloaded bool
+	var stopTimedOut bool
+
 	if phase == "stop" {
-		openCtx, openCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(false))*time.Millisecond))
+		// Fast exit before any git subprocesses on recursive/looped Stop hooks!
+		if ev.StopHookActive || ev.LoopCount > 0 {
+			code, stdoutMsg, stderrMsg := hooks.FormatAgentOutput(*agent, phase, hooks.Decision{})
+			if stdoutMsg != "" {
+				fmt.Println(stdoutMsg)
+			}
+			if stderrMsg != "" {
+				fmt.Fprintln(os.Stderr, stderrMsg)
+			}
+			return code
+		}
+		cfg = config.Default()
+		config.NormalizeAndApplyEnv(&cfg)
+		if cwd, cErr := os.Getwd(); cErr == nil {
+			if r, sha, rErr := gitrepo.OpenFast(ctx, cwd); rErr == nil {
+				repo = r
+				headSHA = sha
+				ev.HeadSHA = headSHA
+				if cachedCfg, ok := hooks.TryLoadHeadConfigFromCache(repo, headSHA); ok {
+					cfg = cachedCfg
+				} else {
+					// Cold head-config.json miss (new commit): run LoadHeadConfigCached + DiffWorkingTreeFast
+					// in parallel under a generous cap so custom `stop_timeout_ms` (e.g. 3000ms) is never cut short!
+					initBudgetMs := max(defaultStopTimeoutMs(true), 3000)
+					parCtx, parCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(initBudgetMs)*time.Millisecond))
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						cfg = hooks.LoadHeadConfigCached(parCtx, repo, headSHA)
+					}()
+					go func() {
+						defer wg.Done()
+						stopChanges, stopDiffErr = repo.DiffWorkingTreeFast(parCtx)
+						stopDiffPreloaded = true
+					}()
+					wg.Wait()
+					if parCtx.Err() != nil {
+						stopTimedOut = true
+					}
+					parCancel()
+				}
+			}
+		}
+	} else {
+		repo, cfg, headSHA = openRepoTrustedFromHead(ctx)
+		ev.HeadSHA = headSHA
 	}
-	repo, cfg, headSHA = openRepoTrustedFromHead(openCtx)
-	if openCancel != nil {
-		openCancel()
-	}
-	ev.HeadSHA = headSHA
 
 	prof := strings.ToLower(strings.TrimSpace(cfg.Hooks.Profile))
 	var dec hooks.Decision
-	stopTimedOut := false
 	switch phase {
 	case "pre":
 		dec = hooks.HandlePre(ctx, repo, cfg, ev, nil)
@@ -182,6 +225,13 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
 	case "session-start":
 		dec = hooks.HandleSessionStart(ctx, repo, ev)
+		// Opportunistically refresh stale kb-cache.json once per session under a tight 500ms budget
+		// (NEVER on Stop!) so PreToolUse stays fresh after commits without delaying Stop turns.
+		if repo != nil && headSHA != "" && cfg.Hooks.JITContext && hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
+			warmCtx, warmCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			hooks.WarmHeadJITCacheLight(warmCtx, repo, headSHA, cfg.Docs.KBDirs)
+			warmCancel()
+		}
 	case "subagent-stop":
 		if prof != "minimal" && !hooks.IsReadOnlySubagentStop(repo, ev, true) {
 			budgetMs := cfg.Hooks.StopTimeoutMs
@@ -195,14 +245,18 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 			subCancel()
 		}
 	case "stop":
-		// Strictly diff-only Stop contour (North Star §4): ZERO full-repo indexRepoWithOpts, ZERO CSR graph build!
-		if repo != nil && !ev.StopHookActive && ev.LoopCount == 0 && !hooks.IsReadOnlySubagentStop(repo, ev, false) {
+		// Strictly diff-only Stop contour (North Star §4): ZERO full-repo indexRepoWithOpts,
+		// ZERO CSR graph build, and ZERO synchronous WarmHeadJITCacheLight on Stop!
+		if repo != nil && !stopTimedOut && !hooks.IsReadOnlySubagentStop(repo, ev, false) {
 			budgetMs := cfg.Hooks.StopTimeoutMs
 			if budgetMs <= 0 {
 				budgetMs = defaultStopTimeoutMs(false)
 			}
 			stopCtx, stopCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
-			changes, cErr := repo.DiffWorkingTreeFast(stopCtx)
+			changes, cErr := stopChanges, stopDiffErr
+			if !stopDiffPreloaded {
+				changes, cErr = repo.DiffWorkingTreeFast(stopCtx)
+			}
 			if cErr == nil && len(changes) > 0 {
 				// Adaptive total wall-clock headroom (never additive) for larger diffs.
 				if len(changes) > 15 && cfg.Hooks.StopTimeoutMs <= 0 {
@@ -218,15 +272,6 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 					} else if !dec.Blocked {
 						hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
 					}
-				}
-			} else if cErr == nil && len(changes) == 0 && headSHA != "" && cfg.Hooks.JITContext && hooks.AgentSupportsAdditionalContext(*agent) {
-				// Clean tree (e.g. right after `git commit`): opportunistically refresh stale kb-cache.json
-				// using the light pathspec-scoped path (never scanning 100k files on Stop!).
-				if hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
-					hooks.WarmHeadJITCacheLight(stopCtx, repo, headSHA, cfg.Docs.KBDirs)
-				}
-				if stopCtx.Err() != nil {
-					stopTimedOut = true
 				}
 			} else if stopCtx.Err() != nil {
 				stopTimedOut = true

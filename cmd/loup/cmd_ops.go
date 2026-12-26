@@ -87,7 +87,14 @@ func cmdStats(ctx context.Context, args []string) int {
 			events = analytics.FilterEventsByDays(events, winDays, time.Now().UTC())
 		}
 		trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
-		sum := analytics.BuildGainSummaryWithTrace(events, trace, winDays)
+		var verdictTrace *analytics.HookTraceSummary
+		if winDays == 0 {
+			rt := analytics.LoadHookTraceRolling(sharedRunsDir(repo), 14, 200)
+			verdictTrace = &rt
+		}
+		largeRepo := isLargeGitIndex(repo)
+		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, largeRepo)
+		sum := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, winDays, stopBudgetMs)
 		switch *format {
 		case "json":
 			if err := writeJSON(sum); err != nil {
@@ -173,6 +180,16 @@ func cmdStats(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
+// isLargeGitIndex estimates >50k-file repositories in <0.1ms (0 git forks) by checking `.git/index` size
+// (~90 bytes per index entry -> 4 MiB ~= 45k-50k tracked files).
+func isLargeGitIndex(repo *gitrepo.Repo) bool {
+	if repo == nil || repo.GitDir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(repo.GitDir, "index"))
+	return err == nil && info.Size() > 4*1024*1024
+}
+
 func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
 	return buildFullAnalyticsReportWithWindow(ctx, repo, days, 0)
 }
@@ -209,11 +226,13 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 	}
 	runM := analytics.AggregateRuns(events, customIDs, now)
 	trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
-	stopBudgetMs := 150
-	if len(files) > 50000 {
-		stopBudgetMs = 300
+	var verdictTrace *analytics.HookTraceSummary
+	if runWindowDays == 0 {
+		rt := analytics.LoadHookTraceRolling(sharedRunsDir(repo), 14, 200)
+		verdictTrace = &rt
 	}
-	gain := analytics.BuildGainSummaryWithOptions(events, trace, runWindowDays, stopBudgetMs)
+	stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, len(files) > 50000 || isLargeGitIndex(repo))
+	gain := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, runWindowDays, stopBudgetMs)
 	hotspots := analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
 	knowledge := analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
 
@@ -286,7 +305,14 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			}
 		}
 	}
-	activeRules, _ := rules.LoadDir(repo.TopLevel)
+	activeRules, ruleWarnings, _ := rules.LoadDirWithWarnings(repo.TopLevel)
+	for _, rw := range ruleWarnings {
+		items = append(items, setup.DoctorItem{
+			Status:  "RISK",
+			Check:   "deprecated_rule",
+			Message: rw,
+		})
+	}
 	auditRep := docs.AuditContextFiles(repo.TopLevel, g, activeRules)
 	if auditRep.Passed {
 		items = append(items, setup.DoctorItem{

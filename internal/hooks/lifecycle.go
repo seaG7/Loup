@@ -820,6 +820,30 @@ func LookupJITCallersAndSUTs(cacheDir string, failPaths []string) (callers []str
 	return callers, sutFiles
 }
 
+// TryLoadHeadConfigFromCache loads `<cacheDir>/head-config.json` in <0.5ms with ZERO git forks
+// if it already matches headSHA. Returns (cfg, true) on hit, or (zero, false) on miss.
+func TryLoadHeadConfigFromCache(repo *gitrepo.Repo, headSHA string) (config.Config, bool) {
+	if repo == nil || headSHA == "" || repo.CacheDir() == "" {
+		return config.Config{}, false
+	}
+	type headConfigCache struct {
+		HeadSHA string        `json:"head_sha"`
+		Config  config.Config `json:"config"`
+	}
+	raw, err := os.ReadFile(filepath.Join(repo.CacheDir(), "head-config.json"))
+	if err != nil {
+		return config.Config{}, false
+	}
+	var c headConfigCache
+	c.Config = config.Default()
+	if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
+		config.NormalizeAndApplyEnv(&c.Config)
+		config.ApplyLocalOverrides(&c.Config, repo.CacheDir())
+		return c.Config, true
+	}
+	return config.Config{}, false
+}
+
 // LoadHeadConfigCached loads HEAD-trusted `loup.toml` from single-file `<cacheDir>/head-config.json` in <0.5ms,
 // falling back to `git show HEAD:loup.toml` only when `headSHA` changes (caching absent loup.toml too
 // without baking transient env overrides into disk cache), then merges UX-only `<cacheDir>/local.toml`!
@@ -834,6 +858,9 @@ func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA strin
 		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
 		return cfg
 	}
+	if cached, ok := TryLoadHeadConfigFromCache(repo, headSHA); ok {
+		return cached
+	}
 	type headConfigCache struct {
 		HeadSHA string        `json:"head_sha"`
 		Config  config.Config `json:"config"`
@@ -841,15 +868,6 @@ func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA strin
 	cacheFile := ""
 	if repo.CacheDir() != "" {
 		cacheFile = filepath.Join(repo.CacheDir(), "head-config.json")
-		if raw, err := os.ReadFile(cacheFile); err == nil {
-			var c headConfigCache
-			c.Config = config.Default()
-			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
-				config.NormalizeAndApplyEnv(&c.Config)
-				config.ApplyLocalOverrides(&c.Config, repo.CacheDir())
-				return c.Config
-			}
-		}
 	}
 
 	resolved := config.Default()

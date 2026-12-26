@@ -504,15 +504,14 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		}
 		slices.Sort(pkgDirs)
 		for _, pd := range pkgDirs {
-			tests := byPkgDir[pd]
-			slices.Sort(tests)
+			tests := capTargetedTestsPreservingRelevance(byPkgDir[pd], 40, 4000)
 			effRoot := repoRoot
 			if pd != "" && repoRoot != "" {
 				effRoot = filepath.Join(repoRoot, filepath.FromSlash(pd))
 			}
 			bin, baseArgs := detectJSTestRunnerSpec(effRoot, repoRoot)
 			args := slices.Clone(baseArgs)
-			if len(tests) <= 24 {
+			if len(tests) > 0 {
 				args = append(args, tests...)
 			}
 			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
@@ -538,15 +537,14 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 		}
 		slices.Sort(pyDirs)
 		for _, pd := range pyDirs {
-			tests := byPyDir[pd]
-			slices.Sort(tests)
+			tests := capTargetedTestsPreservingRelevance(byPyDir[pd], 40, 4000)
 			effRoot := repoRoot
 			if pd != "" && repoRoot != "" {
 				effRoot = filepath.Join(repoRoot, filepath.FromSlash(pd))
 			}
 			bin, baseArgs := detectPythonTestRunnerSpec(effRoot, repoRoot)
 			args := slices.Clone(baseArgs)
-			if len(tests) <= 24 {
+			if len(tests) > 0 {
 				args = append(args, tests...)
 			}
 			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
@@ -949,6 +947,46 @@ func detectPythonTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 	// Keep TestCommand portable (never leak absolute host `.venv` paths into ctx/review/ci/runs.jsonl!);
 	// `cmd_test_runner.go` safely resolves untracked local `.venv/pytest` at execution time.
 	return "pytest", nil
+}
+
+// capTargetedTestsPreservingRelevance preserves FindPairedTests relevance ordering BEFORE sorting
+// alphabetically, deduplicating and capping to maxFiles (and <= maxChars total command-line length).
+// If the input already exceeds maxFiles, returns nil ONLY when > 2*maxFiles so large repo-wide refactors
+// fall back to the package suite while 25..40 paired tests stay laser-targeted!
+func capTargetedTestsPreservingRelevance(tests []string, maxFiles, maxChars int) []string {
+	if len(tests) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(tests))
+	dedup := make([]string, 0, len(tests))
+	for _, t := range tests {
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		dedup = append(dedup, t)
+	}
+	if maxFiles > 0 && len(dedup) > maxFiles*2 {
+		return nil
+	}
+	if maxFiles > 0 && len(dedup) > maxFiles {
+		dedup = dedup[:maxFiles]
+	}
+	if maxChars > 0 {
+		selected := make([]string, 0, len(dedup))
+		used := 0
+		for _, t := range dedup {
+			add := len(t) + 1
+			if len(selected) > 0 && used+add > maxChars {
+				break
+			}
+			selected = append(selected, t)
+			used += add
+		}
+		dedup = selected
+	}
+	slices.Sort(dedup)
+	return dedup
 }
 
 func findNearestManifestDir(repoRoot, relDir string, filenames ...string) string {

@@ -273,8 +273,15 @@ func BuildGainSummaryWithTrace(events []model.CommitRunEvent, trace HookTraceSum
 }
 
 // BuildGainSummaryWithOptions is BuildGainSummaryWithTrace with an explicit Stop hook p95 latency budget
-// (North Star §7: 150ms for <10k-file repos, 300ms for >50k-file repos).
+// (platform- and scale-aware via DefaultStopP95BudgetMs).
 func BuildGainSummaryWithOptions(events []model.CommitRunEvent, trace HookTraceSummary, days, stopP95BudgetMs int) GainSummary {
+	return BuildGainSummaryWithVerdictTrace(events, trace, nil, days, stopP95BudgetMs)
+}
+
+// BuildGainSummaryWithVerdictTrace computes the Net-Token Balance Sheet using `trace` for window totals
+// and an optional rolling `verdictTrace` (when non-nil) for ROI Verdict hook-health checks so old
+// pre-fix timeouts do not permanently poison the verdict.
+func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookTraceSummary, verdictTrace *HookTraceSummary, days, stopP95BudgetMs int) GainSummary {
 	byCls := make(map[string]*GainClassRow)
 	var sum GainSummary
 	sum.WindowDays = days
@@ -366,7 +373,7 @@ func BuildGainSummaryWithOptions(events []model.CommitRunEvent, trace HookTraceS
 		sum.StopP95BudgetMs = 150
 	}
 	populateGainHookStats(&sum, trace, hookLatUs, phaseDursUs)
-	sum.ROIVerdict = computeGainROIVerdict(sum)
+	sum.ROIVerdict = computeGainROIVerdictWithTrace(sum, verdictTrace)
 
 	if len(events) > 0 {
 		agg := AggregateRuns(events, nil, time.Now().UTC())
@@ -503,9 +510,22 @@ func FormatGainSummaryMarkdown(s GainSummary) string {
 }
 
 func computeGainROIVerdict(s GainSummary) string {
+	return computeGainROIVerdictWithTrace(s, nil)
+}
+
+func computeGainROIVerdictWithTrace(s GainSummary, verdictTrace *HookTraceSummary) string {
 	stopBudgetMs := cmp.Or(s.StopP95BudgetMs, 150)
 	var preCalls, preP95Ms, stopCalls, stopTimeouts, stopP95Ms int
-	if s.HookTrace != nil && s.HookTrace.TotalCalls > 0 {
+	rollingSuffix := ""
+	if verdictTrace != nil {
+		// Strictly evaluate hook health against the rolling trace (even if 0 recent calls -> 0 recent timeouts!).
+		rollingSuffix = " [rolling 14d]"
+		preCalls = verdictTrace.PreCalls
+		preP95Ms = verdictTrace.PreP95Ms
+		stopCalls = verdictTrace.StopCalls
+		stopTimeouts = verdictTrace.StopTimeouts
+		stopP95Ms = verdictTrace.StopP95Ms
+	} else if s.HookTrace != nil && s.HookTrace.TotalCalls > 0 {
 		preCalls = s.HookTrace.PreCalls
 		preP95Ms = s.HookTrace.PreP95Ms
 		stopCalls = s.HookTrace.StopCalls
@@ -524,29 +544,43 @@ func computeGainROIVerdict(s GainSummary) string {
 			}
 		}
 	}
+	var degraded []string
+	var warnings []string
 	if stopCalls > 0 {
 		if stopTimeouts > 0 && stopTimeouts*100 >= stopCalls {
-			return "DEGRADED (Stop timeout rate >= 1% — check hook trace)"
+			degraded = append(degraded, fmt.Sprintf("Stop timeout rate %d/%d (>=1%%)", stopTimeouts, stopCalls))
 		}
 		if stopP95Ms > stopBudgetMs {
-			return fmt.Sprintf("DEGRADED (Stop p95 > %dms — check hook trace)", stopBudgetMs)
+			degraded = append(degraded, fmt.Sprintf("Stop p95 %dms > %dms", stopP95Ms, stopBudgetMs))
 		}
 	}
 	if s.WrapInflations > 0 {
-		return "INFLATION WARNING (wrap expanded short output — check Zero-Inflation Contract)"
+		warnings = append(warnings, fmt.Sprintf("%d wrap inflation(s)", s.WrapInflations))
 	}
 	if preCalls >= 5 && preP95Ms > 25 {
-		return "LATENCY WARNING (PreToolUse p95 > 25ms — check hook trace)"
+		warnings = append(warnings, fmt.Sprintf("PreToolUse p95 %dms > 25ms", preP95Ms))
 	}
 	if s.PreCICatches == 0 {
 		if s.JITTokensInjected > 0 && s.JITMultiTurnCostEst > s.NetCompressionTokens {
-			return "OVERHEAD WARNING (JIT multi-turn token cost exceeds compression savings with 0 catches — trim JIT notes or enable auto_wrap)"
-		}
-		if s.NetTokenDelta < 0 {
-			return "OVERHEAD WARNING (net negative tokens with 0 catches — check wrap recalls or enable auto_wrap)"
+			warnings = append(warnings, "JIT multi-turn token cost exceeds compression savings with 0 catches")
+		} else if s.NetTokenDelta < 0 {
+			warnings = append(warnings, "net negative tokens with 0 catches")
 		}
 	} else if s.JITTokensInjected > 0 && s.JITMultiTurnCostEst > s.NetCompressionTokens+s.PreCICatches*1500 {
-		return "OVERHEAD WARNING (JIT multi-turn token cost heavily exceeds compression savings + catch value — trim JIT notes)"
+		warnings = append(warnings, "JIT multi-turn token cost heavily exceeds compression savings + catch value")
+	}
+	if len(degraded) > 0 {
+		all := append(degraded, warnings...)
+		return fmt.Sprintf("DEGRADED%s (%s — check hook trace)", rollingSuffix, strings.Join(all, "; "))
+	}
+	if len(warnings) > 0 {
+		if s.WrapInflations > 0 && len(warnings) == 1 {
+			return "INFLATION WARNING (wrap expanded short output — check Zero-Inflation Contract)"
+		}
+		if preCalls >= 5 && preP95Ms > 25 && len(warnings) == 1 {
+			return "LATENCY WARNING (PreToolUse p95 > 25ms — check hook trace)"
+		}
+		return fmt.Sprintf("OVERHEAD WARNING%s (%s)", rollingSuffix, strings.Join(warnings, "; "))
 	}
 	if s.NetTokenDelta > 0 {
 		return "NET POSITIVE"

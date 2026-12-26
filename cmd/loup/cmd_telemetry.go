@@ -191,8 +191,11 @@ func recordDigestEventFast(
 	tokensInjected := 0
 	if rawBytes > len(rendered) {
 		tokensSaved = (rawBytes - len(rendered)) / 4
-	} else if len(rendered) > rawBytes {
+	} else if rawBytes > 0 && len(rendered) > rawBytes {
 		tokensInjected = (len(rendered) - rawBytes) / 4
+	} else if rawBytes == 0 && strings.Count(strings.TrimRight(rendered, "\n"), "\n") > 0 {
+		// Single-line status markers on silent exit-0 ("PASS\n") or silent non-zero exits are NOT wrap inflations.
+		tokensInjected = len(rendered) / 4
 	}
 	loopBreaks := 0
 	if loopBroken {

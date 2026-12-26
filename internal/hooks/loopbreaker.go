@@ -156,6 +156,7 @@ type headJITCache struct {
 	SchemaVersion      int                 `json:"schema_version"`
 	HeadSHA            string              `json:"head_sha"`
 	KBDirsKey          string              `json:"kb_dirs_key"`
+	SavedAt            time.Time           `json:"saved_at,omitzero"`
 	InvariantsComplete bool                `json:"invariants_complete"`
 	Notes              []model.KBNote      `json:"notes"`
 	Rules              []model.RuleSpec    `json:"rules"`
@@ -163,9 +164,12 @@ type headJITCache struct {
 	Invariants         map[string][]string `json:"invariants,omitempty"`
 }
 
+const headJitCrossCommitTTL = 24 * time.Hour
+
 // loadHeadJITCacheReadOnly reads committed HEAD KB notes, custom rules, memory, and code invariants strictly
 // from the pre-warmed `<git-dir>/loup/kb-cache.json` with ZERO `git.exe` spawns and ZERO writes.
-// On cache miss or stale headSHA it returns nil so PreToolUse stays <1ms silent.
+// Serves the last committed cache matching SchemaVersion + KBDirsKey across commits (bounded by 24h TTL)
+// so PreToolUse invariants never go dark after a commit while Stop skips JIT warming.
 func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []string) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string) {
 	if repo == nil || repo.CacheDir() == "" {
 		return nil, nil, nil, nil
@@ -188,8 +192,10 @@ func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []strin
 		return nil, nil, nil, nil
 	}
 	var c headJITCache
-	if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer && c.HeadSHA == headSHA && c.KBDirsKey == dirsKey {
-		return c.Notes, c.Rules, c.Memory, c.Invariants
+	if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer && c.KBDirsKey == dirsKey && c.HeadSHA != "" {
+		if c.HeadSHA == headSHA || (!c.SavedAt.IsZero() && time.Since(c.SavedAt) <= headJitCrossCommitTTL) {
+			return c.Notes, c.Rules, c.Memory, c.Invariants
+		}
 	}
 	return nil, nil, nil, nil
 }
@@ -476,6 +482,7 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 				SchemaVersion:      headJitSchemaVer,
 				HeadSHA:            headSHA,
 				KBDirsKey:          dirsKey,
+				SavedAt:            time.Now().UTC(),
 				InvariantsComplete: wantCompleteInvariants,
 				Notes:              notes,
 				Rules:              headRules,

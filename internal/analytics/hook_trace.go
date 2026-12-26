@@ -197,6 +197,163 @@ func AppendHookTrace(cacheDir, phase, agent, outcome string, durUs int) {
 	_ = f.Close()
 }
 
+// DefaultStopP95BudgetMs returns the platform- and scale-aware Stop hook p95 latency budget.
+// Windows git.exe process creation + Defender imposes a ~100-200ms baseline floor even on clean trees.
+func DefaultStopP95BudgetMs(goos string, largeRepo bool) int {
+	if goos == "windows" {
+		if largeRepo {
+			return 800
+		}
+		return 500
+	}
+	if largeRepo {
+		return 300
+	}
+	return 150
+}
+
+type hookPhaseAcc struct {
+	st   HookPhaseStats
+	durs []int
+}
+
+func finalizeHookTraceSummary(sum HookTraceSummary, allDurs []int, byPhase map[string]*hookPhaseAcc, byAgent map[string]int) HookTraceSummary {
+	if len(allDurs) > 0 {
+		slices.Sort(allDurs)
+		sum.OverallP50 = allDurs[(len(allDurs)-1)*50/100] / 1000
+		sum.OverallP95 = allDurs[(len(allDurs)-1)*95/100] / 1000
+	}
+	if len(byAgent) > 0 {
+		sum.ByAgent = byAgent
+	}
+	phaseOrder := map[string]int{"pre": 1, "post": 2, "stop": 3, "pre-compact": 4, "session-start": 5, "subagent-stop": 6}
+	rows := make([]HookPhaseStats, 0, len(byPhase))
+	for _, pa := range byPhase {
+		slices.Sort(pa.durs)
+		p50Us := pa.durs[(len(pa.durs)-1)*50/100]
+		p95Us := pa.durs[(len(pa.durs)-1)*95/100]
+		pa.st.P50Us = p50Us
+		pa.st.P95Us = p95Us
+		pa.st.P50Ms = p50Us / 1000
+		pa.st.P95Ms = p95Us / 1000
+		if pa.st.Phase == "pre" {
+			sum.PreCalls = pa.st.Calls
+			sum.PreP95Ms = pa.st.P95Ms
+		}
+		if pa.st.Phase == "stop" {
+			sum.StopCalls = pa.st.Calls
+			sum.StopTimeouts = pa.st.Timeout
+			sum.StopP95Ms = pa.st.P95Ms
+		}
+		rows = append(rows, pa.st)
+	}
+	slices.SortFunc(rows, func(a, b HookPhaseStats) int {
+		oa, ob := phaseOrder[a.Phase], phaseOrder[b.Phase]
+		if oa == 0 {
+			oa = 99
+		}
+		if ob == 0 {
+			ob = 99
+		}
+		if c := cmp.Compare(oa, ob); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Phase, b.Phase)
+	})
+	sum.ByPhase = rows
+	return sum
+}
+
+// LoadHookTraceRolling loads recent hook invocations bounded by BOTH maxAgeDays (e.g. 14d) and
+// at most maxRecentPerPhase (e.g. 200) trailing calls per phase so ROI Verdict reflects live
+// post-fix hook health instead of staying permanently poisoned by old historical timeouts.
+func LoadHookTraceRolling(cacheDir string, maxAgeDays, maxRecentPerPhase int) HookTraceSummary {
+	if cacheDir == "" {
+		return HookTraceSummary{}
+	}
+	tracePath := filepath.Join(cacheDir, HookTraceFileName)
+	f, err := os.Open(tracePath)
+	if err != nil {
+		return HookTraceSummary{}
+	}
+	defer f.Close()
+
+	type traceRow struct {
+		phase   string
+		agent   string
+		outcome string
+		durUs   int
+	}
+	cutoffUnix := int64(0)
+	if maxAgeDays > 0 {
+		cutoffUnix = time.Now().UTC().AddDate(0, 0, -maxAgeDays).Unix()
+	}
+	byPhaseRows := make(map[string][]traceRow)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), "\t")
+		if len(parts) < 5 {
+			continue
+		}
+		ts, err1 := strconv.ParseInt(parts[0], 10, 64)
+		durUs, err2 := strconv.Atoi(parts[4])
+		if err1 != nil || err2 != nil || durUs < 0 {
+			continue
+		}
+		if cutoffUnix > 0 && ts < cutoffUnix {
+			continue
+		}
+		r := traceRow{phase: parts[1], agent: parts[2], outcome: parts[3], durUs: durUs}
+		byPhaseRows[r.phase] = append(byPhaseRows[r.phase], r)
+	}
+
+	byPhase := make(map[string]*hookPhaseAcc, len(byPhaseRows))
+	byAgent := make(map[string]int)
+	var allDurs []int
+	var sum HookTraceSummary
+
+	for ph, rows := range byPhaseRows {
+		if maxRecentPerPhase > 0 && len(rows) > maxRecentPerPhase {
+			rows = rows[len(rows)-maxRecentPerPhase:]
+		}
+		pa := &hookPhaseAcc{st: HookPhaseStats{Phase: ph}}
+		byPhase[ph] = pa
+		for _, r := range rows {
+			pa.st.Calls++
+			pa.durs = append(pa.durs, r.durUs)
+			allDurs = append(allDurs, r.durUs)
+			sum.TotalCalls++
+			sum.TotalWallUs += int64(r.durUs)
+			if r.agent != "" && r.agent != "-" {
+				byAgent[r.agent]++
+			}
+			switch r.outcome {
+			case "noop":
+				pa.st.NoOp++
+				sum.NoOpCalls++
+			case "jit":
+				pa.st.JIT++
+			case "autowrap":
+				pa.st.AutoWrap++
+				sum.AutoWraps++
+			case "block":
+				pa.st.Blocked++
+			case "loopbreak":
+				pa.st.LoopBreak++
+			case "restore":
+				pa.st.Restore++
+				sum.Restores++
+			case "snapshot":
+				pa.st.Snapshot++
+			case "timeout":
+				pa.st.Timeout++
+				sum.Timeouts++
+			}
+		}
+	}
+	return finalizeHookTraceSummary(sum, allDurs, byPhase, byAgent)
+}
+
 // LoadHookTrace reads and aggregates `<cacheDir>/hook-trace.tsv` (filtered to `cutoff` when non-zero),
 // lazily trimming the file if it grew past 512 KiB (strictly off the hook hot path!).
 func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {

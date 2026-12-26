@@ -54,7 +54,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				sym.BodySig, sym.HasBodySig = ComputeProdMinHashForLang(node.Text(src), LangPython)
 			}
 		}
-		if (isHelper || (isTest && clsName == "")) && kind == "function_definition" {
+		if (isHelper || (isTest && clsName == "")) && kind == "function_definition" && !isInsidePyFunctionBody(node, lang) && !pyFuncIsPytestFixture(node, lang, src) {
 			sym.HelperFailCalls = countPyHelperAssertions(node, lang, src)
 		}
 		facts.Symbols = append(facts.Symbols, sym)
@@ -498,15 +498,88 @@ func enclosingPyClass(node *gts.Node, lang *gts.Language, src []byte) string {
 	return ""
 }
 
+func pyFuncIsPytestFixture(node *gts.Node, lang *gts.Language, src []byte) bool {
+	if node == nil {
+		return false
+	}
+	parent := node.Parent()
+	if parent == nil || parent.Type(lang) != "decorated_definition" {
+		return false
+	}
+	for i := 0; i < int(parent.NamedChildCount()); i++ {
+		ch := parent.NamedChild(i)
+		if ch != nil && ch.Type(lang) == "decorator" {
+			t := strings.ToLower(strings.TrimSpace(ch.Text(src)))
+			if strings.Contains(t, "pytest.fixture") || t == "@fixture" || strings.HasPrefix(t, "@fixture(") || strings.Contains(t, ".fixture(") || strings.HasSuffix(t, ".fixture") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isPyBareIdentOrAttr(node *gts.Node, lang *gts.Language) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Type(lang) {
+	case "identifier":
+		return true
+	case "attribute":
+		return isPyBareIdentOrAttr(node.ChildByFieldName("object", lang), lang)
+	default:
+		return false
+	}
+}
+
+func isPyTypeNarrowingAssert(node *gts.Node, lang *gts.Language, src []byte) bool {
+	// Require single-argument assert (no explicit failure message -> `assert x is not None, "must exist"` is a real assertion!).
+	if node == nil || node.NamedChildCount() != 1 {
+		return false
+	}
+	cond := node.NamedChild(0)
+	if cond == nil {
+		return false
+	}
+	switch cond.Type(lang) {
+	case "call":
+		fn := cond.ChildByFieldName("function", lang)
+		args := cond.ChildByFieldName("arguments", lang)
+		if fn == nil || fn.Text(src) != "isinstance" || args == nil || args.NamedChildCount() != 2 {
+			return false
+		}
+		return isPyBareIdentOrAttr(args.NamedChild(0), lang)
+	case "comparison_operator":
+		if cond.NamedChildCount() != 2 {
+			return false
+		}
+		if !isPyBareIdentOrAttr(cond.NamedChild(0), lang) {
+			return false
+		}
+		right := cond.NamedChild(1)
+		if right == nil || right.Type(lang) != "none" {
+			return false
+		}
+		return strings.HasSuffix(strings.TrimSpace(cond.Text(src)), " is not None")
+	default:
+		return false
+	}
+}
+
 func countPyHelperAssertions(root *gts.Node, lang *gts.Language, src []byte) int {
 	n := 0
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
-		k := node.Type(lang)
-		if k == "comment" || k == "string" {
-			return gts.WalkSkipChildren
+		if node != root {
+			k := node.Type(lang)
+			if k == "function_definition" || k == "class_definition" || k == "comment" || k == "string" {
+				return gts.WalkSkipChildren
+			}
 		}
+		k := node.Type(lang)
 		if k == "assert_statement" {
-			n++
+			if !isPyTypeNarrowingAssert(node, lang, src) {
+				n++
+			}
 		} else if k == "raise_statement" {
 			if strings.Contains(node.Text(src), "AssertionError") {
 				n++

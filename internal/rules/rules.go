@@ -36,20 +36,85 @@ type EvalContext struct {
 	AddedLinesByPath map[string]map[int]bool       // optional diff-added lines (nil in `loup rule test` -> whole-file!)
 }
 
+var deprecatedRemovedKinds = map[model.RuleKind]bool{
+	"ui_slop":   true,
+	"copy_slop": true,
+	"text_slop": true,
+}
+
+// IsDeprecatedRemovedKind reports whether kind was removed in core pruning (kept skipped for backward compat).
+func IsDeprecatedRemovedKind(kind model.RuleKind) bool {
+	return deprecatedRemovedKinds[kind]
+}
+
+// hasActiveEnforcementFields guards against covert rule neutering where an attacker flips a real
+// enforcement rule's `kind` to a removed kind (`ui_slop`/`copy_slop`/`text_slop`) to silently disable it.
+func hasActiveEnforcementFields(r model.RuleSpec) bool {
+	if len(r.DenyTargets) > 0 ||
+		len(r.AllowTargets) > 0 ||
+		len(r.DenyExternal) > 0 ||
+		len(r.Layers) > 0 ||
+		len(r.Modules) > 0 ||
+		len(r.Entrypoints) > 0 ||
+		strings.TrimSpace(r.Lang) != "" ||
+		strings.TrimSpace(r.Pattern) != "" ||
+		strings.TrimSpace(r.Not) != "" ||
+		strings.TrimSpace(r.Inside) != "" ||
+		strings.TrimSpace(r.Has) != "" ||
+		strings.TrimSpace(r.Follows) != "" ||
+		strings.TrimSpace(r.Precedes) != "" ||
+		len(r.Constraints) > 0 ||
+		strings.TrimSpace(r.Fix) != "" ||
+		strings.TrimSpace(r.Trigger) != "" ||
+		strings.TrimSpace(r.UnclaimedModules) != "" ||
+		r.AllowTypeOnly ||
+		r.MaxHops > 0 ||
+		len(r.All) > 0 ||
+		len(r.Any) > 0 ||
+		len(r.Target) > 0 {
+		return true
+	}
+	// Guard against 1-line `path_guard` blocker neutering (a path_guard blocker has no target/pattern fields,
+	// only scope + severity="blocker", and zero slop-specific fields like mode/signals).
+	if r.Severity == model.SevBlocker && strings.TrimSpace(r.SlopMode) == "" && len(r.Signals) == 0 {
+		return true
+	}
+	return false
+}
+
 // ParseBytes parses and validates a single TOML rule file buffer with strict unknown-field checking.
+// Removed legacy kinds (`ui_slop`, `copy_slop`) without active enforcement fields are skipped cleanly
+// so existing repositories upgrading Loup never crash.
 func ParseBytes(name string, data []byte) ([]model.RuleSpec, error) {
+	specs, _, err := ParseBytesWithWarnings(name, data)
+	return specs, err
+}
+
+// ParseBytesWithWarnings parses a TOML rule file and also returns non-blocking deprecation notices
+// for skipped legacy rule kinds (`ui_slop`, `copy_slop`).
+func ParseBytesWithWarnings(name string, data []byte) ([]model.RuleSpec, []string, error) {
 	var rf ruleFile
 	dec := toml.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&rf); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", name, enrichStrictRuleTOMLError(err))
+		return nil, nil, fmt.Errorf("parse %s: %w", name, enrichStrictRuleTOMLError(err))
 	}
+	active := make([]model.RuleSpec, 0, len(rf.Rules))
+	var warnings []string
 	for _, r := range rf.Rules {
-		if err := Validate(r); err != nil {
-			return nil, fmt.Errorf("invalid rule %q in %s: %w", r.ID, name, err)
+		if IsDeprecatedRemovedKind(r.Kind) {
+			if hasActiveEnforcementFields(r) {
+				return nil, nil, fmt.Errorf("invalid rule %q in %s: deprecated kind %q cannot carry active enforcement fields", r.ID, name, r.Kind)
+			}
+			warnings = append(warnings, fmt.Sprintf("rule %q in %s uses removed kind %q (skipped; remove or migrate to ast_pattern/path_guard)", r.ID, name, r.Kind))
+			continue
 		}
+		if err := Validate(r); err != nil {
+			return nil, nil, fmt.Errorf("invalid rule %q in %s: %w", r.ID, name, err)
+		}
+		active = append(active, r)
 	}
-	return rf.Rules, nil
+	return active, warnings, nil
 }
 
 var knownRuleFields = []string{
@@ -132,34 +197,43 @@ func ruleLevenshtein(a, b string) int {
 
 // LoadDir loads all *.toml rule files from <repoRoot>/.loup/rules.
 func LoadDir(repoRoot string) ([]model.RuleSpec, error) {
+	all, _, err := LoadDirWithWarnings(repoRoot)
+	return all, err
+}
+
+// LoadDirWithWarnings loads all *.toml rule files from <repoRoot>/.loup/rules and returns any
+// non-blocking deprecation notices for skipped legacy rule kinds.
+func LoadDirWithWarnings(repoRoot string) ([]model.RuleSpec, []string, error) {
 	dir := filepath.Join(repoRoot, filepath.FromSlash(RulesDir))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("read %s: %w", RulesDir, err)
+		return nil, nil, fmt.Errorf("read %s: %w", RulesDir, err)
 	}
 
 	var all []model.RuleSpec
+	var warnings []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".toml") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		specs, err := ParseBytes(RulesDir+"/"+e.Name(), data)
+		specs, w, err := ParseBytesWithWarnings(RulesDir+"/"+e.Name(), data)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		all = append(all, specs...)
+		warnings = append(warnings, w...)
 	}
 	slices.SortFunc(all, func(a, b model.RuleSpec) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
-	return all, nil
+	return all, warnings, nil
 }
 
 // Validate checks rule schema invariants (including fail-closed CST compilation for ast_pattern rules!).

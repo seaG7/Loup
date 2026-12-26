@@ -57,40 +57,18 @@ func cmdTest(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, workingFiles := indexRepo(ctx, repo, parser)
 	changedPaths := make([]string, 0, len(changes))
 	changedSet := make(map[string]bool, len(changes))
 	for _, ch := range changes {
 		changedPaths = append(changedPaths, ch.Path)
 		changedSet[filepath.ToSlash(ch.Path)] = true
 	}
-	impacted := append([]string{}, changedPaths...)
-	if g != nil {
-		// Use symbol-precise 1-hop blast radius so `loup test` stays laser-targeted instead of dragging half the repo!
-		impacted = append(impacted, g.SymbolBlastRadius(changedPaths, 1)...)
-	}
-	rawPaired := graph.FindPairedTests(g, files, workingFiles, impacted)
-	// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
-	pairedTests := make([]string, 0, len(rawPaired))
-	for _, pt := range rawPaired {
-		if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
-			continue
-		}
-		pairedTests = append(pairedTests, pt)
-	}
-	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
-	// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml (for custom Turborepo/Nx/Django/Docker runners)!
+
+	// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml BEFORE early-exiting non-CLI stacks!
 	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
-	if customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd); customCmd != "" {
-		if parts := strings.Fields(customCmd); len(parts) > 0 {
-			bin := parts[0]
-			isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
-			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
-		}
-	}
-	if len(specs) == 0 {
-		// In mixed monorepos (e.g. Unity + backend service), check each changed file's own workspace unit!
+	customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd)
+	if customCmd == "" {
+		// Early-exit BEFORE expensive indexRepo() when all changed files belong to non-CLI units (e.g. Unity)!
 		topo := config.DiscoverWorkspace(repo.TopLevel)
 		allNoCLI := len(changedPaths) > 0
 		noCLIKind := ""
@@ -108,11 +86,37 @@ func cmdTest(ctx context.Context, args []string) int {
 			fmt.Printf("loup test: %s unit detected for changed file(s) (no CLI test runner; run tests in the %s editor/runner).\n", noCLIKind, noCLIKind)
 			return model.ExitOK
 		}
-		arch := config.DetectArchetype(repo.TopLevel)
-		if !arch.HasCLITestRunner && len(topo.Units) <= 1 {
-			fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", arch.Kind, arch.Kind)
+		if !topo.HasCLITestRunner && len(topo.Units) <= 1 {
+			fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", topo.Kind, topo.Kind)
 			return model.ExitOK
 		}
+	}
+
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	files, g, workingFiles := indexRepo(ctx, repo, parser)
+	impacted := append([]string{}, changedPaths...)
+	if g != nil {
+		// Use symbol-precise 1-hop blast radius so `loup test` stays laser-targeted instead of dragging half the repo!
+		impacted = append(impacted, g.SymbolBlastRadius(changedPaths, 1)...)
+	}
+	rawPaired := graph.FindPairedTests(g, files, workingFiles, impacted)
+	// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
+	pairedTests := make([]string, 0, len(rawPaired))
+	for _, pt := range rawPaired {
+		if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
+			continue
+		}
+		pairedTests = append(pairedTests, pt)
+	}
+	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
+	if customCmd != "" {
+		if parts := strings.Fields(customCmd); len(parts) > 0 {
+			bin := parts[0]
+			isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
+			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
+		}
+	}
+	if len(specs) == 0 {
 		fmt.Printf("loup test: no paired tests matched %d changed file(s).\n", len(changedPaths))
 		return model.ExitOK
 	}
