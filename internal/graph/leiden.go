@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"path"
 	"slices"
-	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -69,8 +68,8 @@ func (g *Graph) computeFunctionalClusters() []FunctionalCluster {
 		for _, e := range g.OutEdges(u, model.EdgeImports) {
 			if j, ok := idxOf[e.To]; ok {
 				w := 0.5
-				// Downweight Go package-level import fan-out so symbol-call edges drive cohesive clusters!
-				if strings.HasSuffix(strings.ToLower(g.Nodes[u].File), ".go") {
+				// Downweight package/namespace-level import fan-out (Go, C#, Java, Kotlin, Scala) so symbol-call edges drive cohesive clusters!
+				if isNamespaceDirImportFile(g.Nodes[u].File) {
 					w = 0.08
 				}
 				addSym(i, j, w)

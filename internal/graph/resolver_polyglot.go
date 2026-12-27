@@ -94,13 +94,26 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 		return nil, false
 	}
 
-	tryRustPaths := func(baseDir string, modSegs []string) ([]uint32, bool) {
+	tryRustPaths := func(baseDir string, modSegs []string, allowRootFallback bool) ([]uint32, bool) {
 		for n := len(modSegs); n >= 1; n-- {
 			rel := path.Join(append([]string{baseDir}, modSegs[:n]...)...)
 			rel = path.Clean(rel)
-			for _, cand := range []string{rel + ".rs", rel + "/mod.rs", rel + "/lib.rs"} {
-				if id, ok := r.byFile[cand]; ok {
-					return []uint32{id}, true
+			for _, cand := range []string{rel + ".rs", rel + "/mod.rs", rel + "/lib.rs", rel + "/main.rs"} {
+				if cand != fromFile {
+					if id, ok := r.byFile[cand]; ok {
+						return []uint32{id}, true
+					}
+				}
+			}
+		}
+		if allowRootFallback {
+			// Fallback to the module root itself (`use crate::TopLevelSym`, `use super::ParentSym` -> `lib.rs`/`main.rs`/`mod.rs`/`<dir>.rs`)!
+			cleanBase := path.Clean(baseDir)
+			for _, cand := range []string{cleanBase + "/lib.rs", cleanBase + "/main.rs", cleanBase + "/mod.rs", cleanBase + ".rs"} {
+				if cand != fromFile {
+					if id, ok := r.byFile[cand]; ok {
+						return []uint32{id}, true
+					}
 				}
 			}
 		}
@@ -108,6 +121,15 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 	}
 
 	switch segs[0] {
+	case "modpath":
+		if len(segs) >= 2 {
+			customRel := strings.TrimPrefix(strings.Join(segs[1:], "::"), "./")
+			cand := path.Clean(path.Join(path.Dir(fromFile), customRel))
+			if id, ok := r.byFile[cand]; ok {
+				return []uint32{id}, true
+			}
+		}
+		return nil, false
 	case "mod":
 		if len(segs) >= 2 {
 			modName := segs[1]
@@ -115,18 +137,24 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 			baseFile := path.Base(fromFile)
 			if baseFile != "lib.rs" && baseFile != "main.rs" && baseFile != "mod.rs" {
 				stem := strings.TrimSuffix(baseFile, ".rs")
-				if ids, ok := tryRustPaths(path.Join(baseDir, stem), []string{modName}); ok {
+				if ids, ok := tryRustPaths(path.Join(baseDir, stem), []string{modName}, false); ok {
 					return ids, true
 				}
 			}
-			return tryRustPaths(baseDir, []string{modName})
+			return tryRustPaths(baseDir, []string{modName}, false)
 		}
 		return nil, false
 	case "crate":
 		srcRoot := findNearestRustSrcDir(fromFile)
-		return tryRustPaths(srcRoot, segs[1:])
+		return tryRustPaths(srcRoot, segs[1:], true)
 	case "self":
-		return tryRustPaths(path.Dir(fromFile), segs[1:])
+		baseDir := path.Dir(fromFile)
+		baseFile := path.Base(fromFile)
+		if baseFile != "lib.rs" && baseFile != "main.rs" && baseFile != "mod.rs" {
+			stem := strings.TrimSuffix(baseFile, ".rs")
+			return tryRustPaths(path.Join(baseDir, stem), segs[1:], false)
+		}
+		return tryRustPaths(baseDir, segs[1:], true)
 	case "super":
 		baseName := path.Base(fromFile)
 		dir := path.Dir(fromFile)
@@ -141,7 +169,7 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 		for range hops {
 			dir = path.Dir(dir)
 		}
-		return tryRustPaths(dir, segs[superCount:])
+		return tryRustPaths(dir, segs[superCount:], true)
 	default:
 		if crateEntry, ok := r.rustCrates[segs[0]]; ok {
 			if len(segs) == 1 {
@@ -154,7 +182,7 @@ func (r *depResolver) resolveRustSingle(fromFile, target string) ([]uint32, bool
 					return []uint32{id}, true
 				}
 			}
-			return tryRustPaths(crateEntry.srcDir, segs[1:])
+			return tryRustPaths(crateEntry.srcDir, segs[1:], true)
 		}
 	}
 	return nil, false

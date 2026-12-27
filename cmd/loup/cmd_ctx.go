@@ -93,7 +93,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		return astcore.NewParserWithRepo(repo.TopLevel)
 	}
-	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && strings.TrimSpace(*taskFlag) == "" {
+	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag && strings.TrimSpace(*taskFlag) == "" {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			allHaveFile := true
 			relPaths := make([]string, 0, len(symTargets))
@@ -187,6 +187,42 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
+
+	// Fast-path `loup ctx #Sym` and unique bare `loup ctx UniqueSym` using SkipGraph: true (0 graph build!).
+	// Skipped when `--explain` is requested so budget/ranking rationale always runs full ContextSliceMulti.
+	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag && strings.TrimSpace(*taskFlag) == "" {
+		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
+			filesOnly, _, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
+			out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, filesOnly, symTargets, *offsetFlag, *maxLinesFlag, true, false)
+			if sErr != nil {
+				fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
+				return model.ExitRuntimeError
+			}
+			fmt.Print(out)
+			if cfg.Analytics.Enabled {
+				headSHA, _ := repo.HeadSHA(ctx)
+				recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
+			}
+			return model.ExitOK
+		}
+		if len(posArgs) == 1 && isBareSymbolIdent(posArgs[0]) {
+			if _, statErr := os.Stat(filepath.Join(repo.TopLevel, posArgs[0])); statErr != nil {
+				filesOnly, _, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
+				if uniqueTarget, ok := findUniqueBareSymbolTarget(filesOnly, posArgs[0]); ok {
+					out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, filesOnly, []symbolTarget{uniqueTarget}, *offsetFlag, *maxLinesFlag, true, false)
+					if sErr == nil {
+						fmt.Print(out)
+						if cfg.Analytics.Enabled {
+							headSHA, _ := repo.HeadSHA(ctx)
+							recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
+						}
+						return model.ExitOK
+					}
+				}
+			}
+		}
+	}
+
 	files, g, workingFiles, factsCache := indexRepoFull(ctx, repo, parser, indexOpts{SkipJITWarm: true})
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
@@ -341,6 +377,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		DocsPreloaded: true,
 		ActiveRules:   activeRules,
 		MemoryRecords: memRecs,
+		RawLookup:     diskRawLookup(repo.TopLevel),
 		SearchIndex:   searchIdx,
 		Hotspots:      cachedHotspots,
 		TaskQuery:     *taskFlag,
@@ -417,7 +454,8 @@ func buildDiffContextBundle(
 	// Build concise 1-shot [Branch Handoff] lines (zero extra LLM round-trips when resuming work in a fresh chat!)
 	branch := cmp.Or(repo.CurrentBranch(ctx), "HEAD")
 	handoff = append(handoff, fmt.Sprintf("Branch `%s` vs `%s` (%d changed file(s))", branch, cmp.Or(baseRef, "HEAD"), len(changes)))
-	if len(changes) > 0 {
+	// Only emit `Changed:` manifest when >5 files (<=5 files are already listed verbatim in the `=== LOUP CONTEXT:` header!).
+	if len(changes) > 5 {
 		manifest := make([]string, 0, min(len(changes), 8))
 		for _, ch := range changes[:min(len(changes), 8)] {
 			manifest = append(manifest, ch.Path)
@@ -436,7 +474,7 @@ func buildDiffContextBundle(
 		handoff = append(handoff, "Commits: "+strings.Join(commits, " ; "))
 	}
 
-	// Batched BEFORE -> AFTER exported signature deltas on up to 20 modified non-test code files.
+	// Batched BEFORE -> AFTER exported signature deltas & hunk-scoped changed lines on up to 80 modified non-test code files.
 	if baseRef != "" && parser != nil {
 		filesByPath := make(map[string]*astcore.FileFacts, len(files))
 		for _, f := range files {
@@ -452,7 +490,7 @@ func buildDiffContextBundle(
 		}
 		var mods []modItem
 		for _, ch := range changes {
-			if len(mods) >= 20 {
+			if len(mods) >= 80 {
 				break
 			}
 			if ch.Kind == gitrepo.ChangeAdded || ch.Kind == gitrepo.ChangeDeleted || ch.Untracked || astcore.IsTestFile(ch.Path) {
@@ -886,16 +924,33 @@ func renderImpactReport(
 			}
 		}
 	}
+	rawLookup := diskRawLookup(repoRoot)
+	var freshImpactMems, staleImpactMems []string
 	for _, m := range docindex.SortMemoriesBySpecificity(memRecords) {
 		if docindex.MemoryScopeSpecificity(m.Scope) == 0 {
 			continue // Hide global `*` memories from targeted --impact reports!
 		}
+		matched := false
 		for _, rp := range rels {
 			if docindex.MemoryScopeMatchesPath(rp, m.Scope) {
-				fmt.Fprintf(&b, "Memory [%s:%s]: %s\n", m.Kind, m.Scope, m.Text)
+				matched = true
 				break
 			}
 		}
+		if !matched {
+			continue
+		}
+		if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, rawLookup); stale {
+			staleImpactMems = append(staleImpactMems, fmt.Sprintf("Memory [%s:%s] [STALE: %s]: %s\n", m.Kind, m.Scope, cmp.Or(reason, "anchored symbol changed"), m.Text))
+		} else {
+			freshImpactMems = append(freshImpactMems, fmt.Sprintf("Memory [%s:%s]: %s\n", m.Kind, m.Scope, m.Text))
+		}
+	}
+	for _, line := range freshImpactMems {
+		b.WriteString(line)
+	}
+	for _, line := range staleImpactMems {
+		b.WriteString(line)
 	}
 	if commits := recentCommitIntentForPaths(ctx, repo, rels, 3); len(commits) > 0 {
 		b.WriteString("Recent Commits:\n")
@@ -907,4 +962,76 @@ func renderImpactReport(
 		b.WriteString(unityRefs)
 	}
 	return b.String(), nil
+}
+
+// isBareSymbolIdent matches code-shaped symbol identifiers (requiring at least one uppercase letter
+// or underscore, e.g. `ParseRawLog`, `handle_request`, `httpClient`) so plain lowercase English concept
+// queries (`billing`, `auth`, `retry`) stay concept searches and never trigger double indexing!
+func isBareSymbolIdent(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 3 || strings.ContainsAny(s, `/\.:# `) {
+		return false
+	}
+	hasCodeShape := false
+	for i, r := range s {
+		if i == 0 && !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_') {
+			return false
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+			return false
+		}
+		if (r >= 'A' && r <= 'Z') || r == '_' {
+			hasCodeShape = true
+		}
+	}
+	return hasCodeShape
+}
+
+func findUniqueBareSymbolTarget(files []*astcore.FileFacts, symName string) (symbolTarget, bool) {
+	lowTarget := strings.ToLower(symName)
+	var prodHits, allHits []symbolTarget
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		// Never treat a directory or domain name as a bare symbol!
+		if strings.EqualFold(graph.InferDomain(f.Path), lowTarget) {
+			return symbolTarget{}, false
+		}
+		for seg := range strings.SplitSeq(filepath.ToSlash(f.Path), "/") {
+			if strings.EqualFold(seg, lowTarget) {
+				return symbolTarget{}, false
+			}
+		}
+		isTest := astcore.IsTestFile(f.Path)
+		seenInFile := make(map[string]bool)
+		for _, s := range f.Symbols {
+			qualName := s.Name
+			if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+				qualName = s.ParentSym + "." + s.Name
+			}
+			leaf := qualName
+			if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+				leaf = leaf[dot+1:]
+			}
+			if qualName == symName || s.Name == symName || leaf == symName {
+				if seenInFile[qualName] {
+					continue
+				}
+				seenInFile[qualName] = true
+				st := symbolTarget{RelFile: f.Path, SymName: qualName}
+				allHits = append(allHits, st)
+				if !isTest {
+					prodHits = append(prodHits, st)
+				}
+			}
+		}
+	}
+	if len(prodHits) == 1 {
+		return prodHits[0], true
+	}
+	if len(prodHits) == 0 && len(allHits) == 1 {
+		return allHits[0], true
+	}
+	return symbolTarget{}, false
 }

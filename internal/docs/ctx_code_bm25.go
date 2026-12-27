@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
@@ -104,7 +106,7 @@ func isCodeQueryStopWord(w string) bool {
 
 // renderConstraintsSections emits Shift-Left rules & code-anchored invariants + `.loup/memory.md`
 // BEFORE file contracts so AI agents see hard constraints and invariants first, even under tight budgets.
-func renderConstraintsSections(b *strings.Builder, capChars int, g *graph.Graph, files []*astcore.FileFacts, focusFiles []*astcore.FileFacts, focusPaths []string, opts ContextOptions) {
+func renderConstraintsSections(b *strings.Builder, capChars int, repoRoot string, g *graph.Graph, files []*astcore.FileFacts, focusFiles []*astcore.FileFacts, focusPaths []string, opts ContextOptions) {
 	byPath := make(map[string]*astcore.FileFacts, len(files))
 	for _, f := range files {
 		if f != nil {
@@ -172,7 +174,12 @@ func renderConstraintsSections(b *strings.Builder, capChars int, g *graph.Graph,
 				}
 			}
 		}
+		rawLookup := opts.RawLookup
+		if rawLookup == nil && repoRoot != "" {
+			rawLookup = newLazyConfinedRawLookup(repoRoot)
+		}
 		allMems := docindex.SortMemoriesBySpecificity(mergeMemoryRecords(opts.MemoryRecords, opts.MemoryNotes))
+		var freshMemLines, staleMemLines []string
 		for _, mem := range allMems {
 			matched := false
 			for _, mp := range focusPaths {
@@ -191,11 +198,23 @@ func renderConstraintsSections(b *strings.Builder, capChars int, g *graph.Graph,
 			}
 			if matched {
 				kindTag := cmp.Or(mem.Kind, "memory")
-				staleTag := ""
-				if stale, _ := docindex.MemoryAnchorDriftStatus(mem, byPath); stale {
-					staleTag = " [STALE: anchored symbol changed]"
+				stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(mem, byPath, rawLookup)
+				if stale {
+					staleTag := " [STALE: " + cmp.Or(reason, "anchored symbol changed") + "]"
+					addTo(&staleMemLines, 4, fmt.Sprintf("- `[%s:%s]`%s %s", kindTag, mem.Scope, staleTag, mem.Text))
+				} else {
+					addTo(&freshMemLines, 4, fmt.Sprintf("- `[%s:%s]` %s", kindTag, mem.Scope, mem.Text))
 				}
-				addTo(&memLines, 4, fmt.Sprintf("- `[%s:%s]`%s %s", kindTag, mem.Scope, staleTag, mem.Text))
+			}
+		}
+		for _, l := range freshMemLines {
+			if len(memLines) < 4 {
+				memLines = append(memLines, l)
+			}
+		}
+		for _, l := range staleMemLines {
+			if len(memLines) < 4 {
+				memLines = append(memLines, l)
 			}
 		}
 		combined := make([]string, 0, len(codeLines)+len(memLines)+len(waiverLines))
@@ -263,7 +282,12 @@ func renderReusableHelpers(b *strings.Builder, capChars int, g *graph.Graph, fil
 	for _, mp := range focusPaths {
 		focusSet[mp] = true
 		domSet[fileDom(mp)] = true
-		queryParts = append(queryParts, mp)
+		// Use only the file stem (not directory segments) so sibling files in the same directory
+		// don't self-match trivially on shared folder names!
+		base := filepath.Base(mp)
+		if stem := strings.TrimSuffix(base, filepath.Ext(base)); stem != "" {
+			queryParts = append(queryParts, stem)
+		}
 	}
 	for _, ff := range focusFiles {
 		if ff == nil {
@@ -311,7 +335,8 @@ func renderReusableHelpers(b *strings.Builder, capChars int, g *graph.Graph, fil
 			if len(sig) > 90 {
 				sig = truncateUTF8Doc(sig, 87) + "..."
 			}
-			toks := tokenizeCodeQuery(f.Path + " " + s.Name + " " + s.Signature)
+			// Score strictly on symbol name, signature, and doc summary (no directory-path self-matching!)
+			toks := tokenizeCodeQuery(s.Name + " " + s.Signature + " " + s.DocSummary)
 			tf := make(map[string]int, len(toks))
 			for _, tok := range toks {
 				tf[tok]++
@@ -383,6 +408,33 @@ func renderReusableHelpers(b *strings.Builder, capChars int, g *graph.Graph, fil
 			break
 		}
 		fmt.Fprintf(b, "- `%s:%d` %s\n", cands[i].path, cands[i].line, cands[i].sig)
+	}
+}
+
+func newLazyConfinedRawLookup(repoRoot string) func(string) []byte {
+	cache := make(map[string][]byte)
+	return func(rel string) []byte {
+		norm := filepath.ToSlash(rel)
+		if b, ok := cache[norm]; ok {
+			return b
+		}
+		if !filepath.IsLocal(filepath.FromSlash(norm)) {
+			cache[norm] = nil
+			return nil
+		}
+		root, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			cache[norm] = nil
+			return nil
+		}
+		defer root.Close()
+		b, err := root.ReadFile(filepath.FromSlash(norm))
+		if err != nil {
+			cache[norm] = nil
+			return nil
+		}
+		cache[norm] = b
+		return b
 	}
 }
 

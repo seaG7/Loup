@@ -92,6 +92,10 @@ type depResolver struct {
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
+	return newDepResolverWithDom(repoRoot, files, byFile, nil)
+}
+
+func newDepResolverWithDom(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32, domRes *domainResolver) *depResolver {
 	r := &depResolver{
 		byFile:       byFile,
 		fileByID:     make(map[uint32]string, len(byFile)),
@@ -102,6 +106,7 @@ func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[stri
 		byPkgSym:     make(map[langPkgSymKey][]uint32, len(files)*2),
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
 		rustCrates:   make(map[string]rustCrateEntry),
+		domRes:       domRes,
 		csNSCache:    make(map[csNSKey][]uint32),
 	}
 	for fp, id := range byFile {
@@ -175,7 +180,11 @@ func (r *depResolver) indexFile(f *astcore.FileFacts, id uint32) {
 	noExt := strings.TrimSuffix(f.Path, path.Ext(f.Path))
 	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id, 8)
 	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id, 8)
-	if ns := strings.ToLower(strings.TrimSpace(f.Package)); ns != "" {
+	ns := strings.ToLower(strings.TrimSpace(f.Package))
+	if ns == "" && fam == "c_sharp" && r.domRes != nil {
+		ns = strings.ToLower(strings.TrimSpace(r.domRes.rootNamespaceForFile(f.Path)))
+	}
+	if ns != "" {
 		k := langSuffixKey{family: fam, suffix: ns}
 		if len(r.byNamespace[k]) < 256 {
 			r.byNamespace[k] = append(r.byNamespace[k], id)
@@ -544,12 +553,13 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 }
 
 func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
-	// Strip inline `#` comments per line FIRST so `# import x` never hijacks `importIdx`!
+	// Strip inline `#` comments AND trailing `\` line continuations per line FIRST!
 	var noComments strings.Builder
 	for line := range strings.SplitSeq(target, "\n") {
 		if hash := strings.IndexByte(line, '#'); hash >= 0 {
 			line = line[:hash]
 		}
+		line = strings.TrimSuffix(strings.TrimRight(line, " \t\r"), `\`)
 		noComments.WriteString(line)
 		noComments.WriteByte(' ')
 	}
@@ -588,10 +598,11 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 		}
 	}
 
-	// Relative bare-dot imports: `from . import foo, bar` / `from .. import baz` / `from . import CONST`
+	// Relative bare-dot imports: `from . import foo, bar` / `from .. import baz` / `from . import sub, Sym`
 	if importIdx == 1 && isAllDots(fields[0]) && len(importedNames) > 0 {
 		dir := stepUpDir(path.Dir(fromFile), len(fields[0])-1)
 		var out []uint32
+		unmatchedSym := false
 		for _, name := range importedNames {
 			cand := path.Clean(path.Join(dir, name))
 			if id, ok := r.byFile[cand+".py"]; ok {
@@ -600,10 +611,12 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				out = append(out, id)
 			} else if ids := pyPkg(cand); len(ids) > 0 {
 				out = append(out, ids...)
+			} else {
+				unmatchedSym = true
 			}
 		}
-		if len(out) == 0 {
-			if id, ok := r.byFile[path.Clean(path.Join(dir, "__init__.py"))]; ok {
+		if len(out) == 0 || unmatchedSym {
+			if id, ok := r.byFile[path.Clean(path.Join(dir, "__init__.py"))]; ok && !slices.Contains(out, id) {
 				out = append(out, id)
 			}
 		}
@@ -634,9 +647,10 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 			dir := stepUpDir(path.Dir(fromFile), dots-1)
 			rest := strings.ReplaceAll(tok[dots:], ".", "/")
 			cand := path.Clean(path.Join(dir, rest))
-			// Prefer exact submodule files (`from .sub import mod_b` -> `<dir>/sub/mod_b.py` or `<dir>/sub/mod_b/__init__.py`) before whole package!
+			// Prefer exact submodule files (`from .sub import mod_b`) and mirror `__init__.py` precedence & `unmatchedSym`!
 			if len(importedNames) > 0 && rest != "" {
 				matchedSub := false
+				unmatchedSym := false
 				for _, nm := range importedNames {
 					if id, ok := r.byFile[path.Join(cand, nm)+".py"]; ok {
 						out = append(out, id)
@@ -644,15 +658,28 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 					} else if id, ok := r.byFile[path.Join(cand, nm, "__init__.py")]; ok {
 						out = append(out, id)
 						matchedSub = true
+					} else {
+						unmatchedSym = true
 					}
 				}
 				if matchedSub {
+					if unmatchedSym {
+						if id, ok := r.byFile[path.Join(cand, "__init__.py")]; ok {
+							out = append(out, id)
+						}
+					}
 					continue
 				}
 			}
 			if id, ok := r.byFile[cand+".py"]; ok {
 				out = append(out, id)
 				continue
+			}
+			if len(importedNames) > 0 {
+				if id, ok := r.byFile[path.Join(cand, "__init__.py")]; ok {
+					out = append(out, id)
+					continue
+				}
 			}
 			if ids := pyPkg(cand); len(ids) > 0 {
 				out = append(out, ids...)

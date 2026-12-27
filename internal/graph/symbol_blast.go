@@ -250,6 +250,31 @@ func (g *Graph) DirectSymbolCallers(filePath string) []string {
 	return slices.Compact(out)
 }
 
+// DirectSymbolDeps returns 1-hop verified production symbol dependencies from `g.symFileOut[fid]`.
+func (g *Graph) DirectSymbolDeps(filePath string) []string {
+	if g == nil || g.symFileOut == nil {
+		return nil
+	}
+	fid, ok := g.FileNodeID(filePath)
+	if !ok {
+		return nil
+	}
+	outs := g.symFileOut[fid]
+	if len(outs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(outs))
+	for tid := range outs {
+		if int(tid) < len(g.Nodes) && g.Nodes[tid].Kind == model.NodeFile {
+			if f := g.Nodes[tid].File; f != "" && f != filePath {
+				out = append(out, f)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // IsNamespaceFanoutFile reports whether filePath uses directory/namespace imports (Go, C#, Java, Kotlin, Scala)
 // where raw EdgeImports fan out across siblings and symbol-verified callers should take precedence.
 func IsNamespaceFanoutFile(filePath string) bool {

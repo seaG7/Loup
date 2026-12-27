@@ -4,8 +4,11 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -190,9 +193,20 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 	if g == nil || len(raw) == 0 || int64(len(raw)) > maxSCIPFileBytes {
 		return 0
 	}
-	docs, ok := decodeSCIPIndex(raw)
+	docs, projectRootURI, ok := decodeSCIPIndexWithMeta(raw)
 	if !ok || len(docs) == 0 {
 		return 0
+	}
+	// Resolve sub-unit `project_root` (e.g. `.loup/scip/web.scip` with `file:///repo/apps/web`) into repo-relative doc paths!
+	if prefix := scipProjectRootPrefix(projectRootURI, repoRoot); prefix != "" {
+		for i := range docs {
+			if _, exists := g.byFile[docs[i].relPath]; !exists {
+				prefixed := path.Clean(path.Join(prefix, docs[i].relPath))
+				if _, okPref := g.byFile[prefixed]; okPref {
+					docs[i].relPath = prefixed
+				}
+			}
+		}
 	}
 
 	// Staleness guard: ONLY stat files actually referenced in docs (never walking 10K repo files!).
@@ -344,6 +358,8 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 	// Count cross-file occurrences per (fromID, toID), isolating test files into symTestFileIn!
 	pairCount := make(map[[2]uint32]int)
 	testPairs := make(map[[2]uint32]bool)
+	// Keyed by (def.symKey, callerFile, callerSym) so multiple distinct callers in one file are preserved
+	// AND existing lower-confidence AST callers get upgraded in-place!
 	seenCallerKey := make(map[string]bool)
 	added := 0
 
@@ -354,23 +370,19 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		}
 		fromStale := staleFile[d.relPath]
 		fromIsTest := astcore.IsTestFile(d.relPath)
-		// Emit EdgeExtends from SCIP `SymbolInformation.relationships` (`is_implementation == true`)!
+		// Emit EdgeExtends from SCIP `SymbolInformation.relationships` (`is_implementation == true`) for fresh docs!
 		for _, ir := range d.implRels {
 			implDefs := symDefs[ir.implSymbol]
 			ifaceDefs := symDefs[ir.ifaceSymbol]
 			for _, implD := range implDefs {
-				if !implD.hasSym {
+				if !implD.hasSym || staleFile[implD.file] {
 					continue
 				}
 				for _, ifaceD := range ifaceDefs {
-					if !ifaceD.hasSym || implD.symID == ifaceD.symID {
+					if !ifaceD.hasSym || staleFile[ifaceD.file] || implD.symID == ifaceD.symID {
 						continue
 					}
-					edgeConf := model.ConfCompiler
-					if staleFile[implD.file] || staleFile[ifaceD.file] {
-						edgeConf = model.ConfAST
-					}
-					if addOrUpgradeEdge(implD.symID, ifaceD.symID, model.EdgeExtends, edgeConf) {
+					if addOrUpgradeEdge(implD.symID, ifaceD.symID, model.EdgeExtends, model.ConfCompiler) {
 						added++
 					}
 				}
@@ -385,13 +397,18 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 			if len(defList) == 0 {
 				continue
 			}
-			callerNode, hasCallerSym := findClosestSymAtLine(fromID, occ.startLine)
+			var callerNode model.Node
+			hasCallerSym := false
+			if !fromStale {
+				callerNode, hasCallerSym = findClosestSymAtLine(fromID, occ.startLine)
+			}
 			for _, def := range defList {
 				if def.fileID == fromID {
 					continue
 				}
+				isStalePair := fromStale || staleFile[def.file]
 				edgeConf := model.ConfCompiler
-				if fromStale || staleFile[def.file] {
+				if isStalePair {
 					edgeConf = model.ConfAST
 				}
 				if fromIsTest {
@@ -402,6 +419,10 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 				if addOrUpgradeEdge(fromID, def.fileID, model.EdgeImports, edgeConf) {
 					added++
 				}
+				// On stale SCIP files, emit file-level edges ONLY (do not map stale line numbers to shifted current symbols!).
+				if isStalePair {
+					continue
+				}
 				if def.hasSym {
 					srcID := fromID
 					if hasCallerSym {
@@ -410,20 +431,34 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 					if addOrUpgradeEdge(srcID, def.symID, model.EdgeCalls, edgeConf) {
 						added++
 					}
-					ck := def.symKey + "\x00" + d.relPath
+					cSym := ""
+					if hasCallerSym {
+						cSym = callerNode.Name
+					}
+					ck := def.symKey + "\x00" + d.relPath + "\x00" + cSym
 					if !seenCallerKey[ck] {
 						seenCallerKey[ck] = true
-						cSym := ""
-						if hasCallerSym {
-							cSym = callerNode.Name
+						// Upgrade existing AST/Heuristic caller in-place instead of appending a duplicate!
+						upgraded := false
+						list := g.symCallers[def.symKey]
+						for idx := range list {
+							if list[idx].CallerFile == d.relPath && list[idx].CallerSym == cSym {
+								if list[idx].Confidence < edgeConf {
+									list[idx].Confidence = edgeConf
+								}
+								upgraded = true
+								break
+							}
 						}
-						g.symCallers[def.symKey] = append(g.symCallers[def.symKey], SymbolCaller{
-							CallerFile: d.relPath,
-							CallerSym:  cSym,
-							Line:       max(1, int(occ.startLine)),
-							Kind:       "call",
-							Confidence: edgeConf,
-						})
+						if !upgraded {
+							g.symCallers[def.symKey] = append(g.symCallers[def.symKey], SymbolCaller{
+								CallerFile: d.relPath,
+								CallerSym:  cSym,
+								Line:       max(1, int(occ.startLine)),
+								Kind:       "call",
+								Confidence: edgeConf,
+							})
+						}
 					}
 				}
 			}
@@ -523,11 +558,17 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		slices.Sort(g.symTestFileIn[toID])
 	}
 
-	if added > 0 || pruned {
+	// Post-SCIP interface-caller propagation: propagate SCIP/AST callers along SCIP-discovered EdgeExtends!
+	propChanged := false
+	if added > 0 {
+		propChanged = g.propagatePostSCIPInterfaceCallers()
+	}
+
+	if added > 0 || pruned || propChanged {
 		g.symLeafOnce = sync.Once{}
 		g.symCallersByLeaf = nil
 	}
-	if (added > 0 || pruned) && len(g.outOffsets) > 0 {
+	if (added > 0 || pruned || propChanged) && len(g.outOffsets) > 0 {
 		g.buildCSR()
 	}
 	return added
@@ -535,21 +576,38 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 
 // decodeSCIPIndex implements a strict, bounded pure-Go proto3 wire decoder for `scip.Index`.
 func decodeSCIPIndex(buf []byte) ([]scipDoc, bool) {
+	docs, _, ok := decodeSCIPIndexWithMeta(buf)
+	return docs, ok
+}
+
+func decodeSCIPIndexWithMeta(buf []byte) ([]scipDoc, string, bool) {
 	var docs []scipDoc
+	var projectRoot string
 	totalOcc := 0
 	pos := 0
 	for pos < len(buf) {
 		tag, n := binary.Uvarint(buf[pos:])
 		if n <= 0 {
-			return nil, false
+			return nil, "", false
 		}
 		pos += n
 		fieldNum := tag >> 3
 		wireType := tag & 0x7
+		if fieldNum == 1 && wireType == 2 {
+			sub, nextPos, ok := readProtoBytes(buf, pos)
+			if !ok {
+				return nil, "", false
+			}
+			pos = nextPos
+			if pr, ok := decodeSCIPMetadataProjectRoot(sub); ok && pr != "" {
+				projectRoot = pr
+			}
+			continue
+		}
 		if fieldNum == 2 && wireType == 2 {
 			sub, nextPos, ok := readProtoBytes(buf, pos)
 			if !ok {
-				return nil, false
+				return nil, "", false
 			}
 			pos = nextPos
 			if len(docs) >= maxSCIPDocuments {
@@ -557,7 +615,7 @@ func decodeSCIPIndex(buf []byte) ([]scipDoc, bool) {
 			}
 			d, occCount, ok := decodeSCIPDocument(sub, maxSCIPOccurrences-totalOcc)
 			if !ok {
-				return nil, false
+				return nil, "", false
 			}
 			totalOcc += occCount
 			if d.relPath != "" {
@@ -567,11 +625,78 @@ func decodeSCIPIndex(buf []byte) ([]scipDoc, bool) {
 		}
 		nextPos, ok := skipProtoField(buf, pos, wireType)
 		if !ok {
-			return nil, false
+			return nil, "", false
 		}
 		pos = nextPos
 	}
-	return docs, true
+	return docs, projectRoot, true
+}
+
+func decodeSCIPMetadataProjectRoot(buf []byte) (string, bool) {
+	pos := 0
+	for pos < len(buf) {
+		tag, n := binary.Uvarint(buf[pos:])
+		if n <= 0 {
+			return "", false
+		}
+		pos += n
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+		if fieldNum == 3 && wireType == 2 {
+			sub, nextPos, ok := readProtoBytes(buf, pos)
+			if !ok {
+				return "", false
+			}
+			pos = nextPos
+			return strings.TrimSpace(string(sub)), true
+		}
+		nextPos, ok := skipProtoField(buf, pos, wireType)
+		if !ok {
+			return "", false
+		}
+		pos = nextPos
+	}
+	return "", true
+}
+
+func scipProjectRootPrefix(projectRootURI, repoRoot string) string {
+	if projectRootURI == "" || repoRoot == "" {
+		return ""
+	}
+	raw := strings.TrimSpace(projectRootURI)
+	if u, err := url.Parse(raw); err == nil && u.Scheme == "file" {
+		p := u.Path
+		// Handle Windows `file://C:/repo/sub` (Host == "C:") without turning it into UNC `//C:/...`!
+		if len(u.Host) == 2 && u.Host[1] == ':' {
+			p = u.Host + p
+		} else if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			p = "//" + u.Host + p
+		}
+		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
+		raw = filepath.FromSlash(p)
+	}
+	cleanRepo := filepath.Clean(repoRoot)
+	cleanRaw := filepath.Clean(raw)
+	if rel, err := filepath.Rel(cleanRepo, cleanRaw); err == nil {
+		rel = filepath.ToSlash(rel)
+		if rel != "." && rel != "" && !strings.HasPrefix(rel, "..") && !strings.HasPrefix(rel, "/") {
+			return strings.TrimSuffix(rel, "/")
+		}
+	}
+	// Windows case-insensitive drive/folder mismatch fallback (`file:///d%3A/reps/loup/apps/web` vs `D:\Reps\Loup`)!
+	if runtime.GOOS == "windows" {
+		repoSlash := strings.TrimSuffix(filepath.ToSlash(cleanRepo), "/")
+		rawSlash := strings.TrimSuffix(filepath.ToSlash(cleanRaw), "/")
+		if len(rawSlash) > len(repoSlash)+1 && strings.EqualFold(rawSlash[:len(repoSlash)], repoSlash) && rawSlash[len(repoSlash)] == '/' {
+			rel := strings.TrimPrefix(rawSlash[len(repoSlash)+1:], "/")
+			if rel != "" && !strings.HasPrefix(rel, "..") {
+				return rel
+			}
+		}
+	}
+	return ""
 }
 
 func decodeSCIPDocument(buf []byte, occBudget int) (scipDoc, int, bool) {

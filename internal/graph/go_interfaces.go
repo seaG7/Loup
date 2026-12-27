@@ -48,7 +48,7 @@ func propagateNominalInterfaceCallers(
 	sorted []*astcore.FileFacts,
 	byFileSym map[string]map[string]symDefTarget,
 	symCallerSeen map[string]map[string]bool,
-	filePairCounts map[[2]uint32]map[string]int,
+	filePairCounts map[[2]uint32]map[string]float64,
 	testInSeen map[uint32]map[uint32]bool,
 	addUniqueEdge func(uint32, uint32, model.EdgeKind, model.EdgeConfidence),
 ) {
@@ -251,9 +251,9 @@ func propagateNominalInterfaceCallers(
 							} else {
 								pair := [2]uint32{callerFID, implMethTgt.fileID}
 								if filePairCounts[pair] == nil {
-									filePairCounts[pair] = make(map[string]int)
+									filePairCounts[pair] = make(map[string]float64)
 								}
-								filePairCounts[pair][implMethTgt.name]++
+								filePairCounts[pair][implMethTgt.name] += 1.0
 							}
 						}
 					}
@@ -264,12 +264,12 @@ func propagateNominalInterfaceCallers(
 }
 
 // matchGoStructuralInterfaces links concrete Go types implementing 100% of an interface's methods
-// (>= 2 methods or 1 non-generic method, matching arity, 1-hop embedded interfaces, <= 6 concrete matches,
-// same-dir for unexported methods) with EdgeExtends(ConfAST) and propagates interface method callers + EdgeCalls.
+// (>= 2 methods or 1 non-generic method, exact param arity, 1..4-hop embedded interfaces AND embedded structs,
+// <= 6 concrete matches, same-dir for unexported methods) with EdgeExtends(ConfAST) and propagates interface method callers + EdgeCalls.
 func matchGoStructuralInterfaces(
 	g *Graph, sorted []*astcore.FileFacts, resolver *depResolver,
 	byFileSym map[string]map[string]symDefTarget, byGoPkgSym map[string]map[string][]symDefTarget,
-	symCallerSeen map[string]map[string]bool, filePairCounts map[[2]uint32]map[string]int,
+	symCallerSeen map[string]map[string]bool, filePairCounts map[[2]uint32]map[string]float64,
 	testInSeen map[uint32]map[uint32]bool, addUniqueEdge func(uint32, uint32, model.EdgeKind, model.EdgeConfidence),
 ) {
 	type goMethodMeta struct {
@@ -301,6 +301,13 @@ func matchGoStructuralInterfaces(
 				k := dir + "\x00" + s.Name
 				if ifaces[k] == nil {
 					ifaces[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(dir, s.Name), methods: make(map[string]goMethodMeta)}
+				}
+			} else if s.Kind == "struct" {
+				// Seed concrete structs upfront so structs with 0 own methods that embed another struct
+				// inherit promoted methods and match interfaces!
+				k := dir + "\x00" + s.Name
+				if concretes[k] == nil {
+					concretes[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(dir, s.Name), methods: make(map[string]goMethodMeta)}
 				}
 			}
 		}
@@ -341,62 +348,79 @@ func matchGoStructuralInterfaces(
 			}
 		}
 	}
-	// Expand 1-hop embedded Go interfaces (`type ReadWriter interface { Reader; Write() }`):
-	// inherit embedded repo-interface methods, or mark hasExternalEmbed if the embedded interface is external/stdlib.
+	// Expand 1..4-hop embedded Go interfaces AND embedded structs (`type Service struct { BaseRepo }`):
+	// inherit embedded repo-interface / embedded-struct promoted methods soundly!
 	type embedCopy struct {
 		dst *goTypeMethods
 		src *goTypeMethods
 	}
 	var embedCopies []embedCopy
+	var structEmbedCopies []embedCopy
 	for _, f := range sorted {
 		if f == nil || f.Lang != astcore.LangGo || astcore.IsTestFile(f.Path) {
 			continue
 		}
 		dir := path.Dir(f.Path)
 		var impDirByLocal map[string]string
+		resolveTargetDir := func(qual string) (string, bool) {
+			if qual == "" {
+				return dir, true
+			}
+			if impDirByLocal == nil {
+				impDirByLocal = make(map[string]string, len(f.Imports))
+				for _, imp := range f.Imports {
+					local := imp.Alias
+					if local == "" {
+						local = path.Base(imp.Target)
+					}
+					if local == "" || local == "_" || local == "." || resolver == nil {
+						continue
+					}
+					if tIDs, _ := resolver.resolve(f.Path, f.Lang, imp.Target); len(tIDs) > 0 {
+						impDirByLocal[local] = path.Dir(g.Nodes[tIDs[0]].File)
+					}
+				}
+			}
+			d, ok := impDirByLocal[qual]
+			return d, ok
+		}
 		for _, ref := range f.Refs {
 			if ref.Kind != "extends" || ref.EnclosingSymIdx < 0 || int(ref.EnclosingSymIdx) >= len(f.Symbols) {
 				continue
 			}
 			enc := f.Symbols[ref.EnclosingSymIdx]
-			if enc.Kind != "interface" {
-				continue
-			}
-			outer := ifaces[dir+"\x00"+enc.Name]
-			if outer == nil {
-				continue
-			}
-			targetDir := dir
-			if ref.Qualifier != "" {
-				if impDirByLocal == nil {
-					impDirByLocal = make(map[string]string, len(f.Imports))
-					for _, imp := range f.Imports {
-						local := imp.Alias
-						if local == "" {
-							local = path.Base(imp.Target)
-						}
-						if local == "" || local == "_" || local == "." || resolver == nil {
-							continue
-						}
-						if tIDs, _ := resolver.resolve(f.Path, f.Lang, imp.Target); len(tIDs) > 0 {
-							impDirByLocal[local] = path.Dir(g.Nodes[tIDs[0]].File)
-						}
-					}
+			if enc.Kind == "interface" {
+				outer := ifaces[dir+"\x00"+enc.Name]
+				if outer == nil {
+					continue
 				}
-				d, ok := impDirByLocal[ref.Qualifier]
+				targetDir, ok := resolveTargetDir(ref.Qualifier)
 				if !ok {
 					outer.hasExternalEmbed = true
 					continue
 				}
-				targetDir = d
-			}
-			embedded := ifaces[targetDir+"\x00"+ref.Name]
-			if embedded == nil {
-				outer.hasExternalEmbed = true
-				continue
-			}
-			if embedded != outer {
-				embedCopies = append(embedCopies, embedCopy{dst: outer, src: embedded})
+				embedded := ifaces[targetDir+"\x00"+ref.Name]
+				if embedded == nil {
+					outer.hasExternalEmbed = true
+					continue
+				}
+				if embedded != outer {
+					embedCopies = append(embedCopies, embedCopy{dst: outer, src: embedded})
+				}
+			} else if enc.Kind == "struct" {
+				outer := concretes[dir+"\x00"+enc.Name]
+				if outer == nil {
+					continue
+				}
+				targetDir, ok := resolveTargetDir(ref.Qualifier)
+				if !ok {
+					continue
+				}
+				if embedded := concretes[targetDir+"\x00"+ref.Name]; embedded != nil && embedded != outer {
+					structEmbedCopies = append(structEmbedCopies, embedCopy{dst: outer, src: embedded})
+				} else if embeddedIface := ifaces[targetDir+"\x00"+ref.Name]; embeddedIface != nil {
+					structEmbedCopies = append(structEmbedCopies, embedCopy{dst: outer, src: embeddedIface})
+				}
 			}
 		}
 	}
@@ -434,6 +458,31 @@ func matchGoStructuralInterfaces(
 			break
 		}
 	}
+	// Bounded fixed-point expansion (depth <= 4) of embedded Go structs (promotes embedded methods into concrete structs!)
+	for range 4 {
+		changed := false
+		snapMethods := make(map[*goTypeMethods]map[string]goMethodMeta, len(structEmbedCopies))
+		for _, ec := range structEmbedCopies {
+			if _, ok := snapMethods[ec.src]; !ok {
+				snapMethods[ec.src] = maps.Clone(ec.src.methods)
+			}
+		}
+		for _, ec := range structEmbedCopies {
+			for m, meta := range snapMethods[ec.src] {
+				// Own methods on `dst` take precedence over embedded methods; unexported methods promote only within same pkg!
+				if m != "" && (m[0] < 'A' || m[0] > 'Z') && ec.src.dir != ec.dst.dir {
+					continue
+				}
+				if _, exists := ec.dst.methods[m]; !exists {
+					ec.dst.methods[m] = meta
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 
 	concKeys := slices.Sorted(maps.Keys(concretes))
 	for _, ik := range slices.Sorted(maps.Keys(ifaces)) {
@@ -459,7 +508,7 @@ func matchGoStructuralInterfaces(
 			allOK := true
 			for m, im := range iface.methods {
 				cm, ok := ct.methods[m]
-				if !ok || (im.paramCount > 0 && cm.paramCount > 0 && im.paramCount != cm.paramCount) {
+				if !ok || im.paramCount != cm.paramCount {
 					allOK = false
 					break
 				}
@@ -497,6 +546,10 @@ func matchGoStructuralInterfaces(
 						if c.CallerSym != "" {
 							if sid, ok2 := g.byCanonical["sym:"+c.CallerFile+"#"+c.CallerSym]; ok2 {
 								callerNodeID = sid
+							} else if sm := byFileSym[c.CallerFile]; sm != nil {
+								if ct2, ok3 := sm[c.CallerSym]; ok3 {
+									callerNodeID = ct2.symID
+								}
 							}
 						}
 						addUniqueEdge(callerNodeID, cmTgt.symID, model.EdgeCalls, model.ConfAST)
@@ -512,9 +565,9 @@ func matchGoStructuralInterfaces(
 							} else {
 								pair := [2]uint32{fromID, cmTgt.fileID}
 								if filePairCounts[pair] == nil {
-									filePairCounts[pair] = make(map[string]int)
+									filePairCounts[pair] = make(map[string]float64)
 								}
-								filePairCounts[pair][cmTgt.name]++
+								filePairCounts[pair][cmTgt.name] += 1.0
 							}
 						}
 					}
@@ -522,4 +575,184 @@ func matchGoStructuralInterfaces(
 			}
 		}
 	}
+}
+
+// propagatePostSCIPInterfaceCallers propagates callers of `Interface.Method` along EdgeExtends edges
+// discovered during SCIP overlay (e.g. `is_implementation` relationships) into implementing concrete methods!
+func (g *Graph) propagatePostSCIPInterfaceCallers() bool {
+	if g == nil || len(g.Edges) == 0 || len(g.symCallers) == 0 {
+		return false
+	}
+	if g.symFileOut == nil {
+		g.symFileOut = make(map[uint32]map[uint32]float64)
+	}
+	if g.symFileIn == nil {
+		g.symFileIn = make(map[uint32][]uint32)
+	}
+	if g.symTestFileIn == nil {
+		g.symTestFileIn = make(map[uint32][]uint32)
+	}
+	type eKey struct {
+		from, to uint32
+		kind     model.EdgeKind
+	}
+	edgeSeen := make(map[eKey]bool, len(g.Edges))
+	implsByIface := make(map[uint32][]uint32)
+	seenExtPair := make(map[[2]uint32]bool)
+	for _, e := range g.Edges {
+		edgeSeen[eKey{e.From, e.To, e.Kind}] = true
+		if e.Kind != model.EdgeExtends || int(e.From) >= len(g.Nodes) || int(e.To) >= len(g.Nodes) {
+			continue
+		}
+		fromN, toN := g.Nodes[e.From], g.Nodes[e.To]
+		if (fromN.Kind != model.NodeExportedSymbol && fromN.Kind != model.NodeInternalSymbol) ||
+			(toN.Kind != model.NodeExportedSymbol && toN.Kind != model.NodeInternalSymbol) {
+			continue
+		}
+		pair := [2]uint32{e.From, e.To}
+		if !seenExtPair[pair] {
+			seenExtPair[pair] = true
+			implsByIface[e.To] = append(implsByIface[e.To], e.From)
+		}
+	}
+	if len(implsByIface) == 0 {
+		return false
+	}
+
+	// Build methodsByType[file+"#"+parent][leaf] = node AND symByFileName[file][name] = nodeID
+	methodsByType := make(map[string]map[string]model.Node)
+	symByFileName := make(map[string]map[string]uint32)
+	for _, n := range g.Nodes {
+		if n.Kind != model.NodeExportedSymbol && n.Kind != model.NodeInternalSymbol {
+			continue
+		}
+		if symByFileName[n.File] == nil {
+			symByFileName[n.File] = make(map[string]uint32)
+		}
+		symByFileName[n.File][n.Name] = n.ID
+		if parent, leaf, ok := strings.Cut(n.Name, "."); ok && parent != "" && leaf != "" && !isGenericNominalLifecycleMethod(leaf) {
+			tk := n.File + "#" + parent
+			if methodsByType[tk] == nil {
+				methodsByType[tk] = make(map[string]model.Node)
+			}
+			methodsByType[tk][leaf] = n
+		}
+	}
+
+	// Snapshot callers before mutating g.symCallers
+	ifaceIDs := make([]uint32, 0, len(implsByIface))
+	for id := range implsByIface {
+		ifaceIDs = append(ifaceIDs, id)
+	}
+	slices.Sort(ifaceIDs)
+
+	initialCallers := make(map[string][]SymbolCaller)
+	for _, ifaceID := range ifaceIDs {
+		if len(implsByIface[ifaceID]) == 0 || len(implsByIface[ifaceID]) > 12 {
+			continue
+		}
+		in := g.Nodes[ifaceID]
+		for _, mNode := range methodsByType[in.File+"#"+in.Name] {
+			ck := mNode.File + "#" + mNode.Name
+			if _, ok := initialCallers[ck]; !ok {
+				if list := g.symCallers[ck]; len(list) > 0 {
+					initialCallers[ck] = slices.Clone(list)
+				}
+			}
+		}
+	}
+
+	mutated := false
+	for _, ifaceID := range ifaceIDs {
+		implIDs := implsByIface[ifaceID]
+		if len(implIDs) == 0 || len(implIDs) > 12 {
+			continue
+		}
+		slices.Sort(implIDs)
+		in := g.Nodes[ifaceID]
+		ifaceMethods := methodsByType[in.File+"#"+in.Name]
+		if len(ifaceMethods) == 0 {
+			continue
+		}
+		leaves := make([]string, 0, len(ifaceMethods))
+		for leaf := range ifaceMethods {
+			leaves = append(leaves, leaf)
+		}
+		slices.Sort(leaves)
+		for _, leaf := range leaves {
+			imNode := ifaceMethods[leaf]
+			callers := initialCallers[imNode.File+"#"+imNode.Name]
+			if len(callers) == 0 {
+				continue
+			}
+			for _, implID := range implIDs {
+				implType := g.Nodes[implID]
+				implMeth, ok := methodsByType[implType.File+"#"+implType.Name][leaf]
+				if !ok || implMeth.ID == imNode.ID {
+					continue
+				}
+				implSymKey := implMeth.File + "#" + implMeth.Name
+				existing := make(map[string]bool, len(g.symCallers[implSymKey]))
+				for _, ec := range g.symCallers[implSymKey] {
+					existing[ec.CallerFile+"#"+ec.CallerSym] = true
+				}
+				implFID, hasImplFID := g.byFile[implMeth.File]
+				for _, c := range callers {
+					if c.CallerFile == implMeth.File && c.CallerSym == implMeth.Name {
+						continue
+					}
+					dk := c.CallerFile + "#" + c.CallerSym
+					if existing[dk] {
+						continue
+					}
+					existing[dk] = true
+					conf := c.Confidence
+					if conf < model.ConfAST {
+						conf = model.ConfAST
+					}
+					g.symCallers[implSymKey] = append(g.symCallers[implSymKey], SymbolCaller{
+						CallerFile: c.CallerFile,
+						CallerSym:  c.CallerSym,
+						Line:       c.Line,
+						Kind:       c.Kind,
+						Confidence: conf,
+					})
+					mutated = true
+					if callerFID, ok := g.byFile[c.CallerFile]; ok {
+						callerNodeID := callerFID
+						if c.CallerSym != "" {
+							if sid, ok2 := symByFileName[c.CallerFile][c.CallerSym]; ok2 {
+								callerNodeID = sid
+							}
+						}
+						if callerNodeID != implMeth.ID {
+							ek := eKey{callerNodeID, implMeth.ID, model.EdgeCalls}
+							if !edgeSeen[ek] {
+								edgeSeen[ek] = true
+								g.Edges = append(g.Edges, model.Edge{From: callerNodeID, To: implMeth.ID, Kind: model.EdgeCalls, Confidence: conf})
+							}
+						}
+						if hasImplFID && c.CallerFile != implMeth.File {
+							if astcore.IsTestFile(c.CallerFile) {
+								if !slices.Contains(g.symTestFileIn[implFID], callerFID) {
+									g.symTestFileIn[implFID] = append(g.symTestFileIn[implFID], callerFID)
+									slices.Sort(g.symTestFileIn[implFID])
+								}
+							} else {
+								if g.symFileOut[callerFID] == nil {
+									g.symFileOut[callerFID] = make(map[uint32]float64)
+								}
+								g.symFileOut[callerFID][implFID] += 0.5
+								if !slices.Contains(g.symFileIn[implFID], callerFID) {
+									g.symFileIn[implFID] = append(g.symFileIn[implFID], callerFID)
+									slices.Sort(g.symFileIn[implFID])
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return mutated
 }

@@ -216,6 +216,42 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			}
 		}
 
+	case "method_signature":
+		// Index TypeScript interface method signatures (`export interface Signer { signToken(x: string): string; }`)
+		// so SCIP overlays and nominal interface caller propagation link interface methods cleanly!
+		nameNode := node.ChildByFieldName("name", lang)
+		if nameNode == nil {
+			return
+		}
+		symName := strings.TrimSpace(nameNode.Text(src))
+		if symName == "" {
+			return
+		}
+		parentSym := ""
+		exported := false
+		// Only accept direct `interface_body` -> `interface_declaration` (stop at nested `object_type` literals!).
+		if body := node.Parent(); body != nil && body.Type(lang) == "interface_body" {
+			if iface := body.Parent(); iface != nil && iface.Type(lang) == "interface_declaration" {
+				if iname := iface.ChildByFieldName("name", lang); iname != nil {
+					parentSym = strings.TrimSpace(iname.Text(src))
+				}
+				exported = isTSExported(iface, lang)
+			}
+		}
+		if parentSym == "" {
+			return
+		}
+		facts.Symbols = append(facts.Symbols, SymbolDecl{
+			Name:      symName,
+			Kind:      "method",
+			ParentSym: parentSym,
+			Exported:  exported,
+			Signature: tsDeclSignature(node, lang, src),
+			StartLine: line,
+			EndLine:   endLine,
+			LineCount: max(1, endLine-line+1),
+		})
+
 	case "function_declaration", "method_definition", "class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration":
 		nameNode := node.ChildByFieldName("name", lang)
 		symName := ""

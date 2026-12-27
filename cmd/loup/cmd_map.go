@@ -436,9 +436,7 @@ func cmdMap(ctx context.Context, args []string) int {
 
 	var impactedTests []string
 	if len(changedFiles) > 0 && headGraph != nil {
-		impacted := append([]string{}, changedFiles...)
-		impacted = append(impacted, headGraph.BlastRadius(changedFiles, 2)...)
-		impactedTests = graph.FindPairedTests(headGraph, headFiles, workingFiles, impacted)
+		impactedTests = graph.FindPairedTestsTiered(headGraph, headFiles, workingFiles, changedFiles, headGraph.BlastRadius(changedFiles, 2))
 	}
 	var busByDom map[string]int
 	if knowledge != nil {

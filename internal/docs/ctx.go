@@ -36,7 +36,8 @@ type ContextOptions struct {
 	BranchHandoff []string                // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
 	DiffMode      bool                    // True for `loup ctx --diff`: skips full-repo Leiden/PPR and uses hunk-scoped rendering
 	ChangedLines  map[string]map[int]bool // Optional per-file 1-based changed Head line numbers for hunk-scoped `--diff` skeletons
-	Explain       bool                    // Print deterministic budget allocation & ranking rationale
+	RawLookup     func(path string) []byte // Optional lazy confined raw file loader for memory AnchorBodyHashes parity
+	Explain       bool                     // Print deterministic budget allocation & ranking rationale
 }
 
 // ContextSlice returns sterile, targeted graph+doc context for a file, module, symbol, route, or SQL table.
@@ -319,7 +320,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 
 	// 1. Constraints FIRST: Active Rules + Code Invariants + `.loup/memory.md` (<=25% budget, respecting file floor).
 	constraintsCap := min(b.Len()+max(budgetChars*25/100, 260), preFileCeiling)
-	renderConstraintsSections(&b, constraintsCap, g, files, focusFiles, focusPaths, opts)
+	renderConstraintsSections(&b, constraintsCap, repoRoot, g, files, focusFiles, focusPaths, opts)
 
 	// 2. Top 1-2 inline active KB notes (<=15% on --task, <=22% on file targets) BEFORE file contracts.
 	// On --task queries, only inline KB notes that have positive BM25 query overlap OR exact non-wildcard
@@ -454,7 +455,10 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 			}
 		}
 		renderHotspotsSection(&b, blastLimit, opts.Hotspots)
-		renderReusableHelpers(&b, helpersLimit, g, files, focusFiles, focusPaths, queryText)
+		// Omit [Reusable Domain Helpers] in `--diff` mode unless `--task` is explicitly set (keeps diff briefs laser-focused).
+		if !opts.DiffMode || strings.TrimSpace(opts.TaskQuery) != "" {
+			renderReusableHelpers(&b, helpersLimit, g, files, focusFiles, focusPaths, queryText)
+		}
 	}
 
 	// Tight-budget mode (<=1000 tok, e.g. `--task` 800-tok brief): prioritize target `[File]` skeletons
@@ -495,7 +499,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		}
 		primaryFileCap := filesCharCap
 		neighborBudget := 0
-		if g != nil && filesCharCap-b.Len() >= 600 {
+		if g != nil && len(ppr) > 0 && filesCharCap-b.Len() >= 600 {
 			neighborBudget = (filesCharCap - b.Len()) * 20 / 100
 			primaryFileCap = filesCharCap - neighborBudget
 		}

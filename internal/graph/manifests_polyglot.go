@@ -327,7 +327,8 @@ func pickPackageJSONTarget(v any) string {
 	case string:
 		return strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(x)), "./")
 	case map[string]any:
-		for _, cond := range []string{"types", "import", "module", "node", "browser", "default", "require"} {
+		// Prefer real source/ESM entrypoints over `.d.ts` `"types"` stubs so workspace imports resolve to `.ts` implementations!
+		for _, cond := range []string{"source", "import", "module", "default", "require", "node", "browser", "types"} {
 			if val, ok := x[cond]; ok {
 				if t := pickPackageJSONTarget(val); t != "" {
 					return t

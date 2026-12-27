@@ -308,7 +308,8 @@ func IsTestHelperFile(path string) bool {
 		"vitest.setup.ts", "vitest.setup.js", "jest.setup.ts", "jest.setup.js":
 		return true
 	}
-	if strings.HasPrefix(base, "test_helper.") || strings.HasPrefix(base, "testutil.") ||
+	if strings.HasPrefix(base, "test_helper.") || strings.HasPrefix(base, "test_helpers.") ||
+		strings.HasPrefix(base, "testutil.") || strings.HasPrefix(base, "testutils.") ||
 		strings.HasPrefix(base, "test_utils.") || strings.HasSuffix(base, "_test_helper.go") ||
 		strings.HasSuffix(base, "_testutil.go") || strings.Contains(base, "testhelper") {
 		return true

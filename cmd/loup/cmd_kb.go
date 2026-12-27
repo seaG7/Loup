@@ -222,9 +222,24 @@ func cmdKB(ctx context.Context, args []string) int {
 		}
 		return cmdRemember(ctx, append([]string{"--forget", id}, rest...))
 	case "reverify":
+		// Support `loup kb reverify --stale [--dry-run]` as well as single-record `loup kb reverify <id> [--anchor ...]`.
+		hasStaleFlag := false
+		for _, a := range args[1:] {
+			if a == "--stale" || a == "-stale" {
+				hasStaleFlag = true
+				break
+			}
+		}
+		if hasStaleFlag {
+			if pos, _ := extractFirstPositionalArg(args[1:], map[string]bool{"anchor": true}); pos != "" {
+				fmt.Fprintln(os.Stderr, "loup kb reverify: cannot combine --stale with an explicit record ID")
+				return model.ExitRuntimeError
+			}
+			return cmdRemember(ctx, append([]string{"--reverify-stale"}, args[1:]...))
+		}
 		id, rest := extractFirstPositionalArg(args[1:], map[string]bool{"anchor": true})
 		if id == "" {
-			fmt.Fprintln(os.Stderr, "usage: loup kb reverify <id> [--anchor <path#Sym>]")
+			fmt.Fprintln(os.Stderr, "usage: loup kb reverify <id> [--anchor <path#Sym>] | loup kb reverify --stale [--dry-run]")
 			return model.ExitRuntimeError
 		}
 		return cmdRemember(ctx, append([]string{"--reverify", id}, rest...))
@@ -378,11 +393,43 @@ func cmdKB(ctx context.Context, args []string) int {
 			}
 		}
 		if len(memRecs) > 0 {
-			fmt.Printf("=== SCOPED MEMORY RECORDS (%d in %s) ===\n", len(memRecs), docindex.MemoryJSONLRelPath)
+			var allAnchors []string
 			for _, r := range memRecs {
+				allAnchors = append(allAnchors, r.Anchors...)
+			}
+			anchorFiles := make(map[string]*astcore.FileFacts)
+			if len(allAnchors) > 0 {
+				for _, ff := range parseAnchorFiles(repo.TopLevel, allAnchors) {
+					if ff != nil {
+						anchorFiles[filepath.ToSlash(ff.Path)] = ff
+					}
+				}
+			}
+			rawLookup := diskRawLookup(repo.TopLevel)
+			type memRow struct {
+				rec    model.MemoryRecord
+				stale  bool
+				reason string
+			}
+			var freshRows, staleRows []memRow
+			for _, r := range memRecs {
+				stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(r, anchorFiles, rawLookup)
+				row := memRow{rec: r, stale: stale, reason: reason}
+				if stale {
+					staleRows = append(staleRows, row)
+				} else {
+					freshRows = append(freshRows, row)
+				}
+			}
+			fmt.Printf("=== SCOPED MEMORY RECORDS (%d in %s) ===\n", len(memRecs), docindex.MemoryJSONLRelPath)
+			for _, row := range append(freshRows, staleRows...) {
+				r := row.rec
 				extra := ""
 				if len(r.Anchors) > 0 {
 					extra = " [anchors: " + strings.Join(r.Anchors, ", ") + "]"
+				}
+				if row.stale {
+					extra += " [STALE: " + cmp.Or(row.reason, "anchored symbol changed") + "]"
 				}
 				fmt.Printf("  - [%s] (%s %s)%s %s\n", r.Scope, r.ID, r.Kind, extra, r.Text)
 			}
@@ -416,11 +463,12 @@ func cmdKB(ctx context.Context, args []string) int {
 					filesByPath[filepath.ToSlash(f.Path)] = f
 				}
 			}
+			rawLookup := diskRawLookup(repo.TopLevel)
 			for _, r := range memRecs {
 				if len(r.Anchors) == 0 {
 					continue
 				}
-				if stale, detail := docindex.MemoryAnchorDriftStatusWithRaw(r, filesByPath, diskRawLookup(repo.TopLevel)); stale {
+				if stale, detail := docindex.MemoryAnchorDriftStatusWithRaw(r, filesByPath, rawLookup); stale {
 					rawFindings = append(rawFindings, model.Finding{
 						RuleID:       "MEMORY_ANCHOR_STALE",
 						Category:     "kb",

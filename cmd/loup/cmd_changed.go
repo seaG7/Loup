@@ -58,11 +58,11 @@ func cmdChanged(ctx context.Context, args []string) int {
 			changedPaths = append(changedPaths, ch.Path)
 		}
 		files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-		impacted := append([]string{}, changedPaths...)
+		var transitive []string
 		if g != nil && len(changedPaths) > 0 {
-			impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
+			transitive = g.BlastRadius(changedPaths, 2)
 		}
-		testFiles := graph.FindPairedTests(g, files, workingFiles, impacted)
+		testFiles := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
 		testCmds := graph.InferTestCommands(repo.TopLevel, testFiles)
 
 		switch *format {

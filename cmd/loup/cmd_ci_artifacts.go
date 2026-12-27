@@ -84,9 +84,7 @@ func emitCISinglePassExtras(
 	if sinks.changedTestsOut != "" {
 		var testFiles, testCmds []string
 		if g != nil && len(changedPaths) > 0 {
-			impacted := append([]string{}, changedPaths...)
-			impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
-			testFiles = graph.FindPairedTests(g, files, workingFiles, impacted)
+			testFiles = graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, g.BlastRadius(changedPaths, 2))
 			testCmds = graph.InferTestCommands(repoRoot, testFiles)
 		}
 		var workflows, sqlFiles, openapi, codeChanged bool
@@ -114,9 +112,7 @@ func emitCISinglePassExtras(
 	if sinks.mapOut != "" && g != nil {
 		var impactedTests []string
 		if len(changedPaths) > 0 {
-			impacted := append([]string{}, changedPaths...)
-			impacted = append(impacted, g.BlastRadius(changedPaths, 2)...)
-			impactedTests = graph.FindPairedTests(g, files, workingFiles, impacted)
+			impactedTests = graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, g.BlastRadius(changedPaths, 2))
 		}
 		ir := mapgen.BuildIR(mapgen.Input{
 			RepoName:      filepath.Base(repoRoot),

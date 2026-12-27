@@ -56,11 +56,16 @@ func buildSymbolEdges(
 	g.barrelFiles = make(map[uint32]bool)
 
 	// 1. Index exported symbols & emit EdgeDefines (File -> ExportedSymbol)
+	type langSymKey struct {
+		family string
+		name   string
+	}
 	byFileSym := make(map[string]map[string]symDefTarget, len(sorted))
 	byFileMethodLeaf := make(map[string]map[string][]symDefTarget, len(sorted))
 	byGoPkgSym := make(map[string]map[string][]symDefTarget)
 	byGoPkgMethodLeaf := make(map[string]map[string][]symDefTarget)
-	globalByName := make(map[string][]symDefTarget)
+	globalByLangName := make(map[langSymKey][]symDefTarget)
+	globalDefCount := make(map[string]int)
 	allSymsByName := make(map[string][]symDefTarget)
 	allMethodLeafByName := make(map[string][]symDefTarget)
 	fileByID := make(map[uint32]*astcore.FileFacts, len(sorted))
@@ -133,9 +138,12 @@ func buildSymbolEdges(
 				}
 			}
 			if sym.Exported && !astcore.IsTestFile(f.Path) {
-				globalByName[displayName] = append(globalByName[displayName], tgt)
+				fam := langFamily(f.Lang)
+				globalByLangName[langSymKey{family: fam, name: displayName}] = append(globalByLangName[langSymKey{family: fam, name: displayName}], tgt)
+				globalDefCount[displayName]++
 				if hasDot && methodLeaf != "" {
-					globalByName[methodLeaf] = append(globalByName[methodLeaf], tgt)
+					globalByLangName[langSymKey{family: fam, name: methodLeaf}] = append(globalByLangName[langSymKey{family: fam, name: methodLeaf}], tgt)
+					globalDefCount[methodLeaf]++
 				}
 			}
 		}
@@ -278,6 +286,9 @@ func buildSymbolEdges(
 			continue
 		}
 		ns := strings.ToLower(strings.TrimSpace(f.Package))
+		if ns == "" && g.domRes != nil {
+			ns = strings.ToLower(strings.TrimSpace(g.domRes.rootNamespaceForFile(f.Path)))
+		}
 		if ns != "" {
 			byCSharpNS[ns] = append(byCSharpNS[ns], f.Path)
 		}
@@ -298,7 +309,7 @@ func buildSymbolEdges(
 	}
 
 	// 3. Resolve every AST SymbolRef across all files
-	filePairCounts := make(map[[2]uint32]map[string]int) // (fromFileID, toFileID) -> symName -> count
+	filePairCounts := make(map[[2]uint32]map[string]float64) // (fromFileID, toFileID) -> symName -> weighted count
 	testInSeen := make(map[uint32]map[uint32]bool)
 	symCallerSeen := make(map[string]map[string]bool)
 
@@ -397,7 +408,11 @@ func buildSymbolEdges(
 				}
 			}
 			// Same-namespace & parent-namespace implicit visibility (`Game.Gameplay.Actions` sees `Game.Gameplay` without `using`!)
-			for ns := strings.ToLower(strings.TrimSpace(f.Package)); ns != ""; {
+			csPkg := strings.ToLower(strings.TrimSpace(f.Package))
+			if csPkg == "" && g.domRes != nil {
+				csPkg = strings.ToLower(strings.TrimSpace(g.domRes.rootNamespaceForFile(f.Path)))
+			}
+			for ns := csPkg; ns != ""; {
 				for _, tf := range byCSharpNS[ns] {
 					if tf != f.Path && importedFileRank[tf] == 0 && g.domRes.asmReachable(f.Path, tf) {
 						importedFiles = append(importedFiles, tf)
@@ -437,6 +452,28 @@ func buildSymbolEdges(
 			if localName == "" {
 				return symDefTarget{}, false
 			}
+			isExternalScopedPrefix := false
+			// Handle Rust scoped trait/type names (`traits::Payment`) via module bindings first!
+			if modQual, leaf, hasScope := strings.Cut(localName, "::"); hasScope && modQual != "" && leaf != "" {
+				switch modQual {
+				case "std", "core", "alloc", "fmt", "ops", "io", "cmp", "convert", "iter",
+					"marker", "hash", "error", "future", "sync", "serde", "tokio":
+					isExternalScopedPrefix = true
+				}
+				if binds, ok := bindsByLocal[modQual]; ok {
+					for _, rb := range binds {
+						for _, tf := range rb.files {
+							if tgt, ok := resolveThroughBarrel(tf, leaf, 0, make(map[string]bool)); ok {
+								return tgt, true
+							}
+						}
+					}
+				}
+				if isExternalScopedPrefix {
+					return symDefTarget{}, false
+				}
+				localName = leaf
+			}
 			if binds, ok := bindsByLocal[localName]; ok {
 				for _, rb := range binds {
 					lookup := localName
@@ -461,6 +498,16 @@ func buildSymbolEdges(
 				if tgt, ok := m[localName]; ok {
 					return tgt, true
 				}
+			}
+			// Check directly imported files (e.g. Rust `use crate::traits::*;` or same-crate glob)
+			for _, tf := range importedFiles {
+				if tgt, ok := resolveThroughBarrel(tf, localName, 0, make(map[string]bool)); ok {
+					return tgt, true
+				}
+			}
+			// Unambiguous single-definition same-lang fallback (e.g. Rust `impl Trait for Struct` in separate mod)
+			if defs := globalByLangName[langSymKey{family: langFamily(f.Lang), name: localName}]; len(defs) == 1 {
+				return defs[0], true
 			}
 			return symDefTarget{}, false
 		}
@@ -799,9 +846,15 @@ func buildSymbolEdges(
 				}
 			}
 
-			// Priority 4: Unambiguous single-definition repo-wide symbol fallback (heuristic, respecting C# .asmdef reachability!)
+			// Priority 4: Unambiguous single-definition same-language-family symbol fallback (heuristic, respecting C# .asmdef reachability!)
+			// Partitioned strictly by langFamily (plus explicit `uxml -> c_sharp` binding bridge) so polyglot repos never cross-pollinate!
 			if !found && len(ref.Name) >= 5 && !isGenericStdlibMethodName(ref.Name) && (ref.Qualifier == "" || !externalPkgQuals[ref.Qualifier]) {
-				if defs := globalByName[ref.Name]; len(defs) > 0 {
+				srcFam := langFamily(f.Lang)
+				lookupFam := srcFam
+				if srcFam == "uxml" {
+					lookupFam = "c_sharp"
+				}
+				if defs := globalByLangName[langSymKey{family: lookupFam, name: ref.Name}]; len(defs) > 0 {
 					var reach []symDefTarget
 					for _, d := range defs {
 						if d.file != f.Path && csAllow(d.file) {
@@ -889,9 +942,13 @@ func buildSymbolEdges(
 					} else {
 						pair := [2]uint32{fromFileID, tgt.fileID}
 						if filePairCounts[pair] == nil {
-							filePairCounts[pair] = make(map[string]int)
+							filePairCounts[pair] = make(map[string]float64)
 						}
-						filePairCounts[pair][tgt.name]++
+						if conf == model.ConfHeuristic {
+							filePairCounts[pair][tgt.name] += 0.15
+						} else {
+							filePairCounts[pair][tgt.name] += 1.0
+						}
 					}
 				}
 			}
@@ -913,12 +970,12 @@ func buildSymbolEdges(
 		u, v := pair[0], pair[1]
 		w := 0.0
 		for name, cnt := range symCounts {
-			nDefs := max(1, len(globalByName[name]))
+			nDefs := max(1, globalDefCount[name])
 			spec := 1.0 / math.Log2(float64(2+nDefs))
 			if isGenericSymName(name) {
 				spec *= 0.15
 			}
-			w += spec * math.Sqrt(float64(cnt))
+			w += spec * math.Sqrt(cnt)
 		}
 		if w <= 0 {
 			continue

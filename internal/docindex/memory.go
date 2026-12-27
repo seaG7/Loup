@@ -199,6 +199,38 @@ func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRe
 	for _, e := range existing {
 		baseText := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(e.Text, "")))
 		if strings.EqualFold(e.Scope, rec.Scope) && baseText == normNew {
+			// Merge any new AST anchors / hashes into ALL active JSONL copies of this record
+			// (matching DeduplicateActiveMemories semantics) using symlink-safe os.OpenRoot reads!
+			if merged, changed := mergeRecordAnchors(e, rec); changed {
+				loupDir := filepath.Join(repoRoot, ".loup")
+				if info, lErr := os.Lstat(loupDir); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+					return model.MemoryRecord{}, false, errors.New("refused symlink at .loup")
+				}
+				fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+				if info, lErr := os.Lstat(fullPath); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+					return model.MemoryRecord{}, false, errors.New("refused symlink at .loup/memory.jsonl")
+				}
+				var rawJSONL []byte
+				if rt, oErr := os.OpenRoot(repoRoot); oErr == nil {
+					rawJSONL, _ = rt.ReadFile(MemoryJSONLRelPath)
+					_ = rt.Close()
+				}
+				allJSONL := ParseMemoryJSONL(rawJSONL)
+				updated := false
+				for i := range allJSONL {
+					if allJSONL[i].ID == merged.ID && allJSONL[i].Status != "decayed" && allJSONL[i].Status != "superseded" {
+						allJSONL[i] = merged
+						updated = true
+					}
+				}
+				if !updated {
+					allJSONL = append(allJSONL, merged)
+				}
+				if wErr := writeMemoryJSONLUnlocked(repoRoot, allJSONL); wErr != nil {
+					return model.MemoryRecord{}, false, wErr
+				}
+				return merged, true, nil
+			}
 			return e, true, nil
 		}
 	}
@@ -264,6 +296,70 @@ func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRe
 func WriteMemoryJSONL(repoRoot string, records []model.MemoryRecord) error {
 	memoryWriteMu.Lock()
 	defer memoryWriteMu.Unlock()
+	return writeMemoryJSONLUnlocked(repoRoot, records)
+}
+
+func mergeRecordAnchors(existing, incoming model.MemoryRecord) (model.MemoryRecord, bool) {
+	if len(incoming.Anchors) == 0 && len(incoming.AnchorHashes) == 0 && len(incoming.AnchorBodyHashes) == 0 {
+		return existing, false
+	}
+	merged := existing
+	changed := false
+	seen := make(map[string]bool, len(existing.Anchors)+len(incoming.Anchors))
+	var anchors []string
+	for _, a := range existing.Anchors {
+		if !seen[a] {
+			seen[a] = true
+			anchors = append(anchors, a)
+		}
+	}
+	for _, a := range incoming.Anchors {
+		if !seen[a] {
+			seen[a] = true
+			anchors = append(anchors, a)
+			changed = true
+		}
+	}
+	slices.Sort(anchors)
+	merged.Anchors = anchors
+	if len(incoming.AnchorHashes) > 0 {
+		if merged.AnchorHashes == nil {
+			merged.AnchorHashes = make(map[string]string, len(incoming.AnchorHashes))
+		} else {
+			cp := make(map[string]string, len(merged.AnchorHashes)+len(incoming.AnchorHashes))
+			for k, v := range merged.AnchorHashes {
+				cp[k] = v
+			}
+			merged.AnchorHashes = cp
+		}
+		for k, v := range incoming.AnchorHashes {
+			if merged.AnchorHashes[k] != v {
+				merged.AnchorHashes[k] = v
+				changed = true
+			}
+		}
+	}
+	if len(incoming.AnchorBodyHashes) > 0 {
+		if merged.AnchorBodyHashes == nil {
+			merged.AnchorBodyHashes = make(map[string]string, len(incoming.AnchorBodyHashes))
+		} else {
+			cp := make(map[string]string, len(merged.AnchorBodyHashes)+len(incoming.AnchorBodyHashes))
+			for k, v := range merged.AnchorBodyHashes {
+				cp[k] = v
+			}
+			merged.AnchorBodyHashes = cp
+		}
+		for k, v := range incoming.AnchorBodyHashes {
+			if merged.AnchorBodyHashes[k] != v {
+				merged.AnchorBodyHashes[k] = v
+				changed = true
+			}
+		}
+	}
+	return merged, changed
+}
+
+func writeMemoryJSONLUnlocked(repoRoot string, records []model.MemoryRecord) error {
 
 	loupDir := filepath.Join(repoRoot, ".loup")
 	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {

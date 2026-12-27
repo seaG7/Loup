@@ -232,14 +232,18 @@ func collectGoBodyRefs(
 			case *ast.Ident:
 				emit(SymbolRef{Name: fn.Name, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
 			case *ast.IndexExpr:
-				q, name := goExprQualName(fn.X)
-				if name != "" {
+				if sel, isSel := fn.X.(*ast.SelectorExpr); isSel && sel.Sel != nil {
+					q := resolveGoSelectorReceiver(sel.X, impLocals, structFields, varTypes)
+					emit(SymbolRef{Name: sel.Sel.Name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
+				} else if q, name := goExprQualName(fn.X); name != "" {
 					emit(SymbolRef{Name: name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
 				}
 				collectGoTypeRefs(fset, fn.Index, symIdx, emit)
 			case *ast.IndexListExpr:
-				q, name := goExprQualName(fn.X)
-				if name != "" {
+				if sel, isSel := fn.X.(*ast.SelectorExpr); isSel && sel.Sel != nil {
+					q := resolveGoSelectorReceiver(sel.X, impLocals, structFields, varTypes)
+					emit(SymbolRef{Name: sel.Sel.Name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
+				} else if q, name := goExprQualName(fn.X); name != "" {
 					emit(SymbolRef{Name: name, Qualifier: q, Kind: "call", EnclosingSymIdx: symIdx, Line: ln, ArgCount: argCount, HasSpread: hasSpread})
 				}
 				for _, idx := range fn.Indices {

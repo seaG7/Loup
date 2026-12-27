@@ -84,8 +84,7 @@ func (g *Graph) ensureResolver() *depResolver {
 			slices.SortFunc(sorted, func(a, b *astcore.FileFacts) int {
 				return cmp.Compare(a.Path, b.Path)
 			})
-			res := newDepResolver(g.repoRoot, sorted, g.byFile)
-			res.domRes = g.ensureDomRes()
+			res := newDepResolverWithDom(g.repoRoot, sorted, g.byFile, g.ensureDomRes())
 			g.resolver = res
 		}
 	})
@@ -273,8 +272,7 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 		g.Edges = append(g.Edges, model.Edge{From: from, To: to, Kind: kind, Confidence: conf})
 	}
 
-	resolver := newDepResolver(repoRoot, sorted, g.byFile)
-	resolver.domRes = domRes
+	resolver := newDepResolverWithDom(repoRoot, sorted, g.byFile, domRes)
 	g.resolver = resolver
 	g.isNamespaceFanout = make(map[uint32]bool)
 	for _, f := range sorted {

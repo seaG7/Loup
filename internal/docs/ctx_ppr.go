@@ -41,6 +41,16 @@ func renderPPRNeighborContracts(
 
 	candSet := make(map[string]bool)
 	for _, sp := range shownPaths {
+		// Prefer verified symbol-level dependencies (`symFileOut`) first to avoid Go/C# package fan-out noise!
+		symDeps := g.DirectSymbolDeps(sp)
+		if len(symDeps) > 0 {
+			for _, dep := range symDeps {
+				if !shownSet[dep] && !astcore.IsTestFile(dep) {
+					candSet[dep] = true
+				}
+			}
+			continue
+		}
 		fid, ok := g.FileNodeID(sp)
 		if !ok {
 			continue
@@ -73,7 +83,7 @@ func renderPPRNeighborContracts(
 		if ff == nil || len(ff.Symbols) == 0 {
 			continue
 		}
-		var matched, fallback []astcore.SymbolDecl
+		var matched []astcore.SymbolDecl
 		for _, s := range ff.Symbols {
 			if !s.Exported {
 				continue
@@ -84,24 +94,17 @@ func renderPPRNeighborContracts(
 			}
 			if refNames[s.Name] || refNames[leaf] {
 				matched = append(matched, s)
-			} else if len(fallback) < 3 {
-				fallback = append(fallback, s)
 			}
 		}
-		chosen := matched
-		if len(chosen) == 0 {
-			chosen = fallback
-		}
-		if len(chosen) == 0 {
+		// Require at least one referenced symbol — never emit arbitrary A-Z unreferenced neighbor symbols!
+		if len(matched) == 0 {
 			continue
 		}
+		chosen := matched
 		if len(chosen) > 4 {
 			chosen = chosen[:4]
 		}
-		sc := ppr[fp]
-		if len(matched) > 0 {
-			sc += 0.1 * float64(len(matched))
-		}
+		sc := ppr[fp] + 0.1*float64(len(matched))
 		cands = append(cands, neighbor{file: ff, pprScore: sc, refSyms: chosen})
 	}
 	if len(cands) == 0 {

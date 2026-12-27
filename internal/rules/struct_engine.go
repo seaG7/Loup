@@ -349,6 +349,10 @@ func MatchStructuralSource(r model.RuleSpec, relPath string, src []byte) ([]Stru
 	return rs.matchTree(tree.RootNode(), tsLang, src), nil
 }
 
+func isAnonymousMetaVar(name string) bool {
+	return name == "$_" || name == "$$$" || name == "$$$_"
+}
+
 func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Language, src []byte, binds map[string]string, budget *int) bool {
 	if *budget <= 0 {
 		return false
@@ -358,9 +362,9 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 		return patNode == cand
 	}
 	patText := strings.TrimSpace(patNode.Text(cp.PatternSrc))
-	// Single-node meta-variable capture (`$VAR`, `$$$ARGS`, or anonymous `$$$`)
+	// Single-node meta-variable capture (`$VAR`, `$$$ARGS`, or anonymous wildcards `$_`, `$$$`, `$$$_`)
 	if mv, isMeta := cp.MetaBySent[patText]; isMeta {
-		if mv.Name == "$$$" {
+		if isAnonymousMetaVar(mv.Name) {
 			return true
 		}
 		candText := cand.Text(src)
@@ -445,21 +449,24 @@ func matchNamedChildren(cp *CompiledPattern, pKids, cKids []*gts.Node, lang *gts
 	}
 	firstText := strings.TrimSpace(pKids[0].Text(cp.PatternSrc))
 	if mv, ok := cp.MetaBySent[firstText]; ok && mv.Variadic {
-		// Try consuming 0..len(cKids) candidate nodes for `$$$ARGS` (strictly bounded by *budget!)
+		anon := isAnonymousMetaVar(mv.Name)
+		// Try consuming 0..len(cKids) candidate nodes for `$$$ARGS` / `$$$` / `$$$_` (strictly bounded by *budget!)
 		for take := 0; take <= len(cKids) && *budget > 0; take++ {
 			snap := cloneStringMap(binds)
-			var captured string
-			if take > 0 {
-				sb := cKids[0].StartByte()
-				eb := cKids[take-1].EndByte()
-				if int(eb) <= len(src) && sb <= eb {
-					captured = string(src[sb:eb])
+			if !anon {
+				var captured string
+				if take > 0 {
+					sb := cKids[0].StartByte()
+					eb := cKids[take-1].EndByte()
+					if int(eb) <= len(src) && sb <= eb {
+						captured = string(src[sb:eb])
+					}
 				}
+				if prev, exists := snap[mv.Name]; exists && prev != captured {
+					continue
+				}
+				snap[mv.Name] = captured
 			}
-			if prev, exists := snap[mv.Name]; exists && prev != captured {
-				continue
-			}
-			snap[mv.Name] = captured
 			if matchNamedChildren(cp, pKids[1:], cKids[take:], lang, src, snap, budget) {
 				for k, v := range snap {
 					binds[k] = v
@@ -522,6 +529,12 @@ func FileMatchesLang(filePath, ruleLang string) bool {
 		return true
 	}
 	return fileMatchesRuleLang(filePath, ruleLang)
+}
+
+// SupportsStructFile reports whether filePath has a compiled structural CST grammar in this build.
+func SupportsStructFile(relPath string) bool {
+	_, tsLang := resolveStructLangForFile(relPath, "")
+	return tsLang != nil
 }
 
 func isIdentFamilyNodeType(t string) bool {

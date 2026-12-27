@@ -63,9 +63,16 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 
 		switch kind {
 		case "mod_item":
-			// External module declarations (`mod foo;` with no inline `{ ... }` body) link lib.rs/mod.rs to submodule files!
+			// External module declarations (`mod foo;` or `#[path = "custom/foo.rs"] mod foo;` with no inline `{ ... }` body)
+			// link lib.rs/mod.rs to submodule files!
 			if node.ChildByFieldName("body", tsLang) == nil {
-				if nameNode := node.ChildByFieldName("name", tsLang); nameNode != nil {
+				attrs := rustPrecedingAttrs(node, tsLang, src)
+				if customPath := extractRustModPathAttr(attrs); customPath != "" {
+					facts.Imports = append(facts.Imports, ImportSpec{
+						Target: "modpath::" + customPath,
+						Line:   line,
+					})
+				} else if nameNode := node.ChildByFieldName("name", tsLang); nameNode != nil {
 					if modName := strings.TrimSpace(nameNode.Text(src)); modName != "" {
 						facts.Imports = append(facts.Imports, ImportSpec{
 							Target: "mod::" + modName,
@@ -95,6 +102,29 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 				})
 			}
 
+		case "function_signature_item":
+			// Trait method declarations (`trait Payment { fn charge(&self, amount: u64); }`) so trait callers
+			// propagate to concrete `impl Payment for Stripe` methods!
+			nameNode := node.ChildByFieldName("name", tsLang)
+			if nameNode == nil {
+				return gts.WalkContinue
+			}
+			parentTrait, traitExported := rustEnclosingTrait(node, tsLang, src)
+			if parentTrait == "" {
+				return gts.WalkContinue
+			}
+			inCfgTest := isTestFile || rustInsideCfgTest(node, tsLang, src)
+			facts.Symbols = append(facts.Symbols, SymbolDecl{
+				Name:      nameNode.Text(src),
+				Kind:      "method",
+				Exported:  traitExported && !inCfgTest,
+				ParentSym: parentTrait,
+				Signature: firstLineTrimmed(node.Text(src)),
+				StartLine: line,
+				EndLine:   endLine,
+				LineCount: max(1, endLine-line+1),
+			})
+
 		case "function_item":
 			nameNode := node.ChildByFieldName("name", tsLang)
 			if nameNode == nil {
@@ -103,12 +133,17 @@ func parseRustFile(path string, src []byte) (*FileFacts, error) {
 			name := nameNode.Text(src)
 			parentImpl := rustEnclosingImplType(node, tsLang, src)
 			symKind := "func"
-			if parentImpl != "" {
-				symKind = "method"
-			}
 			fnText := node.Text(src)
 			trimmedFn := strings.TrimSpace(fnText)
 			exported := strings.HasPrefix(trimmedFn, "pub ") || strings.HasPrefix(trimmedFn, "pub(")
+			if parentImpl != "" {
+				symKind = "method"
+			} else if parentTrait, traitExp := rustEnclosingTrait(node, tsLang, src); parentTrait != "" {
+				// Default trait method with body (`pub trait Payment { fn refund(&self) { ... } }`)!
+				parentImpl = parentTrait
+				symKind = "method"
+				exported = traitExp
+			}
 			attrs := rustPrecedingAttrs(node, tsLang, src)
 			hasTestAttr := isRustTestAttr(attrs)
 			inCfgTest := isTestFile || hasTestAttr || rustInsideCfgTest(node, tsLang, src)
@@ -573,6 +608,69 @@ func rustInsideCfgTest(node *gts.Node, lang *gts.Language, src []byte) bool {
 		}
 	}
 	return false
+}
+
+// rustEnclosingTrait returns the enclosing trait name and whether it is `pub` for trait methods.
+func rustEnclosingTrait(node *gts.Node, lang *gts.Language, src []byte) (string, bool) {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "trait_item" {
+			nameNode := cur.ChildByFieldName("name", lang)
+			if nameNode == nil {
+				return "", false
+			}
+			trimmed := strings.TrimSpace(cur.Text(src))
+			exp := strings.HasPrefix(trimmed, "pub ") || strings.HasPrefix(trimmed, "pub(")
+			return strings.TrimSpace(nameNode.Text(src)), exp
+		}
+	}
+	return "", false
+}
+
+// extractRustModPathAttr extracts the path string from `#[path = "sub/foo.rs"]` attribute(s),
+// requiring `path` at attribute key position (after `[` or `,`, outside quotes) so `sub_path` or `#[doc = "..."]` never FP!
+func extractRustModPathAttr(attrs string) string {
+	inStr := false
+	for i := 0; i < len(attrs); i++ {
+		c := attrs[i]
+		if inStr {
+			if c == '\\' && i+1 < len(attrs) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			continue
+		}
+		if (c == '[' || c == ',') && i+1 < len(attrs) {
+			j := i + 1
+			for j < len(attrs) && (attrs[j] == ' ' || attrs[j] == '\t' || attrs[j] == '\n' || attrs[j] == '\r') {
+				j++
+			}
+			if strings.HasPrefix(attrs[j:], "path") {
+				k := j + 4
+				for k < len(attrs) && (attrs[k] == ' ' || attrs[k] == '\t') {
+					k++
+				}
+				if k < len(attrs) && attrs[k] == '=' {
+					k++
+					for k < len(attrs) && (attrs[k] == ' ' || attrs[k] == '\t') {
+						k++
+					}
+					if k < len(attrs) && attrs[k] == '"' {
+						if end := strings.IndexByte(attrs[k+1:], '"'); end > 0 {
+							return strings.TrimSpace(attrs[k+1 : k+1+end])
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // rustEnclosingImplType returns the target type name of an enclosing `impl [Trait for] Type { ... }` block.

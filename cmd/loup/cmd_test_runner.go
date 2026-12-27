@@ -134,12 +134,12 @@ func cmdTest(ctx context.Context, args []string) int {
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
-	impacted := append([]string{}, changedPaths...)
+	var transitive []string
 	if g != nil {
-		// Use symbol-precise 1-hop blast radius so `loup test` stays laser-targeted instead of dragging half the repo!
-		impacted = append(impacted, g.SymbolBlastRadius(changedPaths, 1)...)
+		// Keep directly changed files in Tier 1 and 1-hop symbol blast-radius dependents in Tier 2!
+		transitive = g.SymbolBlastRadius(changedPaths, 1)
 	}
-	rawPaired := graph.FindPairedTests(g, files, workingFiles, impacted)
+	rawPaired := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
 	// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
 	pairedTests := make([]string, 0, len(rawPaired))
 	for _, pt := range rawPaired {

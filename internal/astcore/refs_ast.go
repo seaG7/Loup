@@ -166,7 +166,7 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 					}
 				}
 			}
-		case "extends_clause", "implements_clause":
+		case "extends_clause", "extends_type_clause", "implements_clause":
 			refKind := "extends"
 			if k == "implements_clause" {
 				refKind = "implements"
@@ -174,10 +174,7 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			ln := int(node.StartPoint().Row) + 1
 			enclosing := symIdx.find(ln)
 			for _, ch := range node.Children() {
-				ck := ch.Type(lang)
-				if ck == "identifier" || ck == "type_identifier" {
-					rawRefs = append(rawRefs, SymbolRef{Name: ch.Text(src), Kind: refKind, EnclosingSymIdx: enclosing, Line: ln})
-				}
+				collectTSHeritageTypeRefs(ch, refKind, enclosing, ln, lang, src, &rawRefs)
 			}
 		case "method_definition":
 			ln := int(node.StartPoint().Row) + 1
@@ -193,6 +190,47 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 		return gts.WalkContinue
 	})
 	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func collectTSHeritageTypeRefs(ch *gts.Node, refKind string, enclosing int16, ln int, lang *gts.Language, src []byte, out *[]SymbolRef) {
+	if ch == nil || !ch.IsNamed() {
+		return
+	}
+	switch ch.Type(lang) {
+	case "identifier", "type_identifier":
+		if nm := strings.TrimSpace(ch.Text(src)); nm != "" {
+			*out = append(*out, SymbolRef{Name: nm, Kind: refKind, EnclosingSymIdx: enclosing, Line: ln})
+		}
+	case "nested_type_identifier", "member_expression":
+		txt := strings.TrimSpace(ch.Text(src))
+		if dot := strings.LastIndexByte(txt, '.'); dot > 0 && dot+1 < len(txt) {
+			qual := strings.TrimSpace(txt[:dot])
+			if qdot := strings.LastIndexByte(qual, '.'); qdot >= 0 && qdot+1 < len(qual) {
+				qual = qual[qdot+1:]
+			}
+			*out = append(*out, SymbolRef{Name: strings.TrimSpace(txt[dot+1:]), Qualifier: qual, Kind: refKind, EnclosingSymIdx: enclosing, Line: ln})
+		}
+	case "generic_type":
+		if nm := ch.ChildByFieldName("name", lang); nm != nil {
+			collectTSHeritageTypeRefs(nm, refKind, enclosing, ln, lang, src, out)
+		} else if ch.NamedChildCount() > 0 {
+			collectTSHeritageTypeRefs(ch.NamedChild(0), refKind, enclosing, ln, lang, src, out)
+		}
+		if ta := ch.ChildByFieldName("type_arguments", lang); ta != nil {
+			for i := range ta.NamedChildCount() {
+				collectTSHeritageTypeRefs(ta.NamedChild(i), "type", enclosing, ln, lang, src, out)
+			}
+		}
+	case "expression_with_type_arguments":
+		if ch.NamedChildCount() > 0 {
+			collectTSHeritageTypeRefs(ch.NamedChild(0), refKind, enclosing, ln, lang, src, out)
+		}
+		if ta := ch.ChildByFieldName("type_arguments", lang); ta != nil {
+			for i := range ta.NamedChildCount() {
+				collectTSHeritageTypeRefs(ta.NamedChild(i), "type", enclosing, ln, lang, src, out)
+			}
+		}
+	}
 }
 
 type scopedVarKey struct {
@@ -487,9 +525,19 @@ func parseTSImportBindings(stmt string) []ImportBinding {
 	return out
 }
 
-// parsePyImportBindings parses `from mod import a as b, c` and `import mod as m`.
+// parsePyImportBindings parses `from mod import a as b, c` and `import mod as m`,
+// stripping inline `#` comments and backslash line continuations before collapsing newlines!
 func parsePyImportBindings(stmt string) []ImportBinding {
-	t := strings.TrimSpace(strings.ReplaceAll(stmt, "\n", " "))
+	var cleanLines strings.Builder
+	for line := range strings.SplitSeq(stmt, "\n") {
+		if hash := strings.IndexByte(line, '#'); hash >= 0 {
+			line = line[:hash]
+		}
+		line = strings.TrimSuffix(strings.TrimRight(line, " \t\r"), `\`)
+		cleanLines.WriteString(line)
+		cleanLines.WriteByte(' ')
+	}
+	t := strings.TrimSpace(cleanLines.String())
 	var out []ImportBinding
 	if m := pyFromImportRe.FindStringSubmatch(t); m != nil {
 		rhs := strings.Trim(strings.TrimSpace(m[1]), "()")

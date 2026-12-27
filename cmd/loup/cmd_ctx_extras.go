@@ -227,8 +227,23 @@ func scanUnityMetaGUIDRefsForTargets(repoRoot string, rels []string) string {
 	if len(targets) == 0 {
 		return ""
 	}
-	assetsDir := filepath.Join(repoRoot, "Assets")
-	if info, err := os.Stat(assetsDir); err != nil || !info.IsDir() {
+	var assetsDirs []string
+	topo := config.DiscoverWorkspace(repoRoot)
+	for _, u := range topo.Units {
+		if u.Kind == config.ArchetypeUnity {
+			cand := filepath.Join(repoRoot, filepath.FromSlash(u.Root), "Assets")
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				assetsDirs = append(assetsDirs, cand)
+			}
+		}
+	}
+	if len(assetsDirs) == 0 {
+		cand := filepath.Join(repoRoot, "Assets")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			assetsDirs = append(assetsDirs, cand)
+		}
+	}
+	if len(assetsDirs) == 0 {
 		return ""
 	}
 
@@ -243,47 +258,52 @@ func scanUnityMetaGUIDRefsForTargets(repoRoot string, rels []string) string {
 	partial := false
 	hitsByScript := make(map[string][]string, len(targets))
 
-	_ = filepath.WalkDir(assetsDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	for _, assetsDir := range assetsDirs {
+		if partial {
+			break
 		}
-		if d.IsDir() {
-			name := d.Name()
-			if config.IsEngineCacheDirName(name) || strings.EqualFold(name, "Plugins") {
-				return filepath.SkipDir
+		_ = filepath.WalkDir(assetsDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if config.IsEngineCacheDirName(name) || strings.EqualFold(name, "Plugins") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if scanned >= maxScanFiles || time.Now().After(deadline) {
+				partial = true
+				return fs.SkipAll
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if ext != ".unity" && ext != ".prefab" && ext != ".asset" {
+				return nil
+			}
+			scanned++
+			info, sErr := d.Info()
+			if sErr != nil || info.Size() == 0 || info.Size() > maxAssetBytes {
+				return nil
+			}
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil || !bytes.HasPrefix(raw, []byte(yamlHeaderPrefix)) {
+				return nil
+			}
+			low := bytes.ToLower(raw)
+			relAsset, rErr := filepath.Rel(repoRoot, p)
+			if rErr != nil {
+				return nil
+			}
+			relAsset = filepath.ToSlash(relAsset)
+			for _, t := range targets {
+				if bytes.Contains(low, t.guid) {
+					hitsByScript[t.rel] = append(hitsByScript[t.rel], relAsset)
+				}
 			}
 			return nil
-		}
-		if scanned >= maxScanFiles || time.Now().After(deadline) {
-			partial = true
-			return fs.SkipAll
-		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if ext != ".unity" && ext != ".prefab" && ext != ".asset" {
-			return nil
-		}
-		scanned++
-		info, sErr := d.Info()
-		if sErr != nil || info.Size() == 0 || info.Size() > maxAssetBytes {
-			return nil
-		}
-		raw, rErr := os.ReadFile(p)
-		if rErr != nil || !bytes.HasPrefix(raw, []byte(yamlHeaderPrefix)) {
-			return nil
-		}
-		low := bytes.ToLower(raw)
-		relAsset, rErr := filepath.Rel(repoRoot, p)
-		if rErr != nil {
-			return nil
-		}
-		relAsset = filepath.ToSlash(relAsset)
-		for _, t := range targets {
-			if bytes.Contains(low, t.guid) {
-				hitsByScript[t.rel] = append(hitsByScript[t.rel], relAsset)
-			}
-		}
-		return nil
-	})
+		})
+	}
 
 	var b strings.Builder
 	for _, t := range targets {

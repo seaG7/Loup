@@ -375,6 +375,9 @@ func MemoryAnchorDriftStatusWithRaw(rec model.MemoryRecord, filesByPath map[stri
 		}
 		decl, found := findSymbolDeclInFacts(ff, sym)
 		if !found {
+			if cand := findPossibleRenamedSymbol(ff, sym, rec.AnchorBodyHashes[anchor], normFP, rawLookup); cand != "" {
+				return true, fmt.Sprintf("anchored symbol %s missing (possible rename: %s#%s)", anchor, normFP, cand)
+			}
 			return true, fmt.Sprintf("anchored symbol %s missing", anchor)
 		}
 		sig := strings.TrimSpace(decl.Signature)
@@ -780,6 +783,68 @@ func stripTrailingCommas(toks []string) string {
 		out = append(out, t)
 	}
 	return strings.Join(out, " ")
+}
+
+// findPossibleRenamedSymbol inspects live symbols in the same file when an anchored symbol is missing
+// and returns a unique likely replacement name (matching body hash first, then signature hash, then
+// unambiguous case-insensitive prefix/suffix overlap) to help agents re-anchor cleanly.
+func findPossibleRenamedSymbol(ff *astcore.FileFacts, missingSym, wantBodyHash, normFP string, rawLookup func(string) []byte) string {
+	if ff == nil || len(ff.Symbols) == 0 {
+		return ""
+	}
+	qualNameOf := func(s astcore.SymbolDecl) string {
+		if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+			return s.ParentSym + "." + s.Name
+		}
+		return s.Name
+	}
+	// 1. Exact semantic body hash match (strongest rename signal!)
+	if wantBodyHash != "" && rawLookup != nil {
+		if raw := rawLookup(normFP); len(raw) > 0 {
+			var bodyHits []string
+			for _, s := range ff.Symbols {
+				if !isBodyHashableSymbol(s) {
+					continue
+				}
+				if slice := extractSymbolSourceSlice(raw, s); slice != "" {
+					if HashAnchorBody(ff.Lang, normFP, slice) == wantBodyHash {
+						bodyHits = append(bodyHits, qualNameOf(s))
+					}
+				}
+			}
+			if len(bodyHits) == 1 {
+				return bodyHits[0]
+			}
+		}
+	}
+	// 2. Unambiguous name prefix/suffix match on leaf symbol name (e.g. `ChargeCard` -> `ChargeCardV2`).
+	missLeaf := missingSym
+	if dot := strings.LastIndexByte(missLeaf, '.'); dot >= 0 && dot+1 < len(missLeaf) {
+		missLeaf = missLeaf[dot+1:]
+	}
+	lowMiss := strings.ToLower(missLeaf)
+	if len(lowMiss) >= 4 {
+		var nameHits []string
+		for _, s := range ff.Symbols {
+			qn := qualNameOf(s)
+			leaf := qn
+			if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+				leaf = leaf[dot+1:]
+			}
+			lowLeaf := strings.ToLower(leaf)
+			if len(lowLeaf) < 4 || lowLeaf == lowMiss {
+				continue
+			}
+			if strings.HasPrefix(lowLeaf, lowMiss) || strings.HasPrefix(lowMiss, lowLeaf) ||
+				strings.HasSuffix(lowLeaf, lowMiss) || strings.HasSuffix(lowMiss, lowLeaf) {
+				nameHits = append(nameHits, qn)
+			}
+		}
+		if len(nameHits) == 1 {
+			return nameHits[0]
+		}
+	}
+	return ""
 }
 
 func findSymbolDeclInFacts(ff *astcore.FileFacts, symName string) (astcore.SymbolDecl, bool) {

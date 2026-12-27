@@ -30,6 +30,9 @@ func cmdRemember(ctx context.Context, args []string) int {
 	supersedeID := fs.String("supersede", "", "Supersede an existing memory record ID with a new decision")
 	forgetID := fs.String("forget", "", "Mark an existing memory record ID as decayed/forgotten")
 	reverifyID := fs.String("reverify", "", "Recompute AST anchor hashes for an existing memory record ID against live code")
+	reverifyStale := fs.Bool("reverify-stale", false, "Batch-reverify all stale memory records whose anchored symbols exist in live code")
+	staleAlias := fs.Bool("stale", false, "Alias for --reverify-stale")
+	dryRunFlag := fs.Bool("dry-run", false, "Preview batch reverify updates without writing .loup/memory.jsonl")
 	var anchorFlags stringSliceFlag
 	fs.Var(&anchorFlags, "anchor", "AST symbol anchor (<path#Symbol>, repeatable) for automatic staleness detection")
 	args = reorderFlags(args, map[string]bool{"for": true, "kind": true, "supersede": true, "forget": true, "reverify": true, "anchor": true})
@@ -39,7 +42,7 @@ func cmdRemember(ctx context.Context, args []string) int {
 
 	repo, _, err := openRepoAndConfig(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup remember: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup kb add: %v\n", err)
 		return model.ExitRuntimeError
 	}
 
@@ -58,7 +61,8 @@ func cmdRemember(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		shown := 0
+		rawLookup := diskRawLookup(repo.TopLevel)
+		var freshLines, staleLines []string
 		for _, r := range recs {
 			if scopeFilter != "" && !strings.EqualFold(r.Scope, scopeFilter) &&
 				!docindex.MemoryScopeMatchesPath(scopeFilter, r.Scope) &&
@@ -66,17 +70,35 @@ func cmdRemember(ctx context.Context, args []string) int {
 				continue
 			}
 			extra := ""
+			stale := false
+			reason := ""
 			if len(r.Anchors) > 0 {
 				extra = " [anchors: " + strings.Join(r.Anchors, ", ") + "]"
-				if stale, _ := docindex.MemoryAnchorDriftStatusWithRaw(r, anchorFiles, diskRawLookup(repo.TopLevel)); stale {
-					extra += " [STALE]"
+				stale, reason = docindex.MemoryAnchorDriftStatusWithRaw(r, anchorFiles, rawLookup)
+				if stale {
+					if reason != "" {
+						extra += " [STALE: " + reason + "]"
+					} else {
+						extra += " [STALE]"
+					}
 				}
 			}
-			fmt.Printf("- [%s] (%s %s)%s %s\n", r.Scope, r.ID, r.Kind, extra, r.Text)
-			shown++
+			line := fmt.Sprintf("- [%s] (%s %s)%s %s\n", r.Scope, r.ID, r.Kind, extra, r.Text)
+			if stale {
+				staleLines = append(staleLines, line)
+			} else {
+				freshLines = append(freshLines, line)
+			}
 		}
-		if shown == 0 {
+		if len(freshLines)+len(staleLines) == 0 {
 			fmt.Println("(no matching entries in .loup/memory.jsonl / .loup/memory.md)")
+		} else {
+			for _, l := range freshLines {
+				fmt.Print(l)
+			}
+			for _, l := range staleLines {
+				fmt.Print(l)
+			}
 		}
 		return model.ExitOK
 	}
@@ -144,17 +166,96 @@ func cmdRemember(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
+	if *reverifyStale || (*staleAlias && *reverifyID == "") {
+		if len(fs.Args()) > 0 || *reverifyID != "" {
+			fmt.Fprintln(os.Stderr, "loup kb reverify: cannot combine --stale with an explicit record ID")
+			return model.ExitRuntimeError
+		}
+		rawJSONL, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
+		recs := docindex.ParseMemoryJSONL(rawJSONL)
+		superseded := make(map[string]bool)
+		latestIdx := make(map[string]int, len(recs))
+		for i, r := range recs {
+			latestIdx[r.ID] = i
+			if r.Supersedes != "" {
+				superseded[r.Supersedes] = true
+			}
+		}
+		var allAnchors []string
+		for i, r := range recs {
+			if latestIdx[r.ID] != i || r.Status == "decayed" || r.Status == "superseded" || superseded[r.ID] || len(r.Anchors) == 0 {
+				continue
+			}
+			allAnchors = append(allAnchors, r.Anchors...)
+		}
+		parsedAnchors := parseAnchorFiles(repo.TopLevel, allAnchors)
+		anchorFiles := make(map[string]*astcore.FileFacts, len(parsedAnchors))
+		for _, ff := range parsedAnchors {
+			if ff != nil {
+				anchorFiles[filepath.ToSlash(ff.Path)] = ff
+			}
+		}
+		rawLookup := diskRawLookup(repo.TopLevel)
+		updatedCnt := 0
+		skippedCnt := 0
+		for i := range recs {
+			r := &recs[i]
+			if latestIdx[r.ID] != i || r.Status == "decayed" || r.Status == "superseded" || superseded[r.ID] || len(r.Anchors) == 0 {
+				continue
+			}
+			stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(*r, anchorFiles, rawLookup)
+			if !stale {
+				continue
+			}
+			hashes, missing := docindex.ComputeAnchorHashes(r.Anchors, parsedAnchors)
+			if len(missing) > 0 {
+				skippedCnt++
+				fmt.Printf("  [SKIP] %s (%s): %s\n", r.ID, r.Scope, reason)
+				continue
+			}
+			bodyHashes := docindex.ComputeAnchorBodyHashes(r.Anchors, parsedAnchors, rawLookup)
+			updatedCnt++
+			if *dryRunFlag {
+				fmt.Printf("  [DRY-RUN] would reverify %s (%s): %s\n", r.ID, r.Scope, reason)
+			} else {
+				r.AnchorHashes = hashes
+				r.AnchorBodyHashes = bodyHashes
+				fmt.Printf("  [REVERIFIED] %s (%s): %s\n", r.ID, r.Scope, reason)
+			}
+		}
+		if updatedCnt == 0 && skippedCnt == 0 {
+			fmt.Println("loup kb reverify --stale: 0 stale anchored records found.")
+			return model.ExitOK
+		}
+		if !*dryRunFlag && updatedCnt > 0 {
+			if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, recs); wErr != nil {
+				fmt.Fprintf(os.Stderr, "loup kb reverify: %v\n", wErr)
+				return model.ExitRuntimeError
+			}
+		}
+		if *dryRunFlag {
+			fmt.Printf("loup kb reverify --stale --dry-run: %d would be reverified, %d skipped (missing symbols)\n", updatedCnt, skippedCnt)
+		} else {
+			fmt.Printf("loup kb reverify --stale: reverified %d record(s), skipped %d (missing symbols)\n", updatedCnt, skippedCnt)
+		}
+		return model.ExitOK
+	}
+
 	if *reverifyID != "" {
 		targetID := strings.TrimSpace(*reverifyID)
 		rawJSONL, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
 		recs := docindex.ParseMemoryJSONL(rawJSONL)
+		superseded := make(map[string]bool)
 		idx := -1
 		for i, r := range recs {
+			if r.Supersedes != "" {
+				superseded[r.Supersedes] = true
+			}
 			if r.ID == targetID {
 				idx = i
 			}
 		}
-		if idx < 0 || recs[idx].Status == "decayed" || recs[idx].Status == "superseded" {
+		if idx < 0 || recs[idx].Status == "decayed" || recs[idx].Status == "superseded" || superseded[targetID] {
 			fmt.Fprintf(os.Stderr, "loup kb reverify: active record ID %q not found\n", targetID)
 			return model.ExitRuntimeError
 		}
@@ -250,13 +351,13 @@ func cmdRemember(ctx context.Context, args []string) int {
 		}
 	}
 	if strings.TrimSpace(decision) == "" || scope == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup remember \"<decision or term>\" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--supersede <id>] | --forget <id> | --list | --prune")
+		fmt.Fprintln(os.Stderr, "usage: loup kb add \"<decision or term>\" --for <path|glob|domain> [--kind invariant|pitfall|term|decision|convention] [--anchor <file#Sym>] [--supersede <id>]")
 		return model.ExitRuntimeError
 	}
 
 	if workingFiles, wErr := repo.ListWorkingFiles(ctx); wErr == nil && len(workingFiles) > 0 {
 		if !memoryScopeMatchesAnyRepoFile(scope, workingFiles) {
-			fmt.Fprintf(os.Stderr, "loup remember: warning: scope %q matched 0 files/domains in repo\n", scope)
+			fmt.Fprintf(os.Stderr, "loup kb add: warning: scope %q matched 0 files/domains in repo\n", scope)
 		}
 	}
 
@@ -289,14 +390,18 @@ func cmdRemember(ctx context.Context, args []string) int {
 		AnchorBodyHashes: anchorBodyHashes,
 	})
 	if aErr != nil {
-		fmt.Fprintf(os.Stderr, "loup remember: %v\n", aErr)
+		fmt.Fprintf(os.Stderr, "loup kb add: %v\n", aErr)
 		return model.ExitRuntimeError
 	}
 	if dup {
-		fmt.Printf("loup remember: invariant already recorded for `%s` (%s, skipped duplicate)\n", saved.Scope, saved.ID)
+		if len(cleanAnchors) > 0 {
+			fmt.Printf("loup kb add: updated anchors on existing record `%s` for `%s` (%d anchor(s))\n", saved.ID, saved.Scope, len(saved.Anchors))
+			return model.ExitOK
+		}
+		fmt.Printf("loup kb add: invariant already recorded for `%s` (%s, skipped duplicate)\n", saved.Scope, saved.ID)
 		return model.ExitOK
 	}
-	fmt.Printf("loup remember: saved %s `%s` for `%s` in %s\n", saved.Kind, saved.ID, saved.Scope, docindex.MemoryJSONLRelPath)
+	fmt.Printf("loup kb add: saved %s `%s` for `%s` in %s\n", saved.Kind, saved.ID, saved.Scope, docindex.MemoryJSONLRelPath)
 	return model.ExitOK
 }
 

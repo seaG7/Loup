@@ -74,10 +74,11 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 
 func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, map[string]string, []tsPathRule) {
 	visited := make(map[string]bool)
-	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, visited, 0)
+	subBaseURLs := make(map[string]string)
+	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, visited, subBaseURLs, 0)
 	for _, fallbackName := range []string{"tsconfig.base.json", "tsconfig.src.json", "jsconfig.json"} {
 		if baseURL == "" || len(rules) == 0 {
-			if b2, r2 := readSingleTSConfig(repoRoot, "", fallbackName, "", workspaces, visited, 0); b2 != "" || len(r2) > 0 {
+			if b2, r2 := readSingleTSConfig(repoRoot, "", fallbackName, "", workspaces, visited, subBaseURLs, 0); b2 != "" || len(r2) > 0 {
 				if baseURL == "" {
 					baseURL = b2
 				}
@@ -87,7 +88,6 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 	}
 	// Also parse Node.js/TS `package.json` `"imports"` (`#...` subpath imports) at root and workspace packages!
 	rules = append(rules, readPackageJSONImportRules(repoRoot, "")...)
-	subBaseURLs := make(map[string]string)
 	// Also discover nested tsconfig*/jsconfig.json & package.json `"imports"` up to depth 6 across monorepo packages!
 	walkManifestDirs(repoRoot, 6, func(relDir string) {
 		if relDir == "" {
@@ -95,7 +95,7 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 		}
 		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.src.json", "tsconfig.base.json", "jsconfig.json"} {
 			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(relDir), name)); err == nil {
-				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, visited, 0)
+				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, visited, subBaseURLs, 0)
 				if subBase != "" && subBaseURLs[relDir] == "" {
 					subBaseURLs[relDir] = path.Clean(path.Join(relDir, subBase))
 				}
@@ -177,7 +177,7 @@ func isManifestNoiseDir(name string, depth int) bool {
 	return false
 }
 
-func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, visited map[string]bool, depth int) (string, []tsPathRule) {
+func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, visited map[string]bool, subBaseURLs map[string]string, depth int) (string, []tsPathRule) {
 	if depth > 4 {
 		return "", nil
 	}
@@ -278,7 +278,7 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 		if !ok {
 			continue
 		}
-		pBase, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, visited, depth+1)
+		pBase, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, visited, subBaseURLs, depth+1)
 		if parentBase == "" {
 			parentBase = pBase
 		}
@@ -312,7 +312,14 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 			if refDir == "." {
 				refDir = ""
 			}
-			_, refRules := readSingleTSConfig(repoRoot, refDir, refFile, refDir, workspaces, visited, depth+1)
+			refBase, refRules := readSingleTSConfig(repoRoot, refDir, refFile, refDir, workspaces, visited, subBaseURLs, depth+1)
+			if refBase != "" {
+				if refDir == "" && baseURL == "" {
+					baseURL = refBase
+				} else if subBaseURLs != nil && refDir != "" && subBaseURLs[refDir] == "" {
+					subBaseURLs[refDir] = path.Clean(path.Join(refDir, refBase))
+				}
+			}
 			rules = append(rules, refRules...)
 		}
 	}

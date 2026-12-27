@@ -235,7 +235,11 @@ func writeFileSkeletonBlockLazy(b *strings.Builder, repoRoot string, f *astcore.
 		if len(lazyLines) > 0 && memberBudget != nil && *memberBudget > 60 && b.Len() < charCap-60 && isElidableContainerKind(s.Kind) {
 			// Skip Go structs/interfaces whose compact signature ALREADY embeds exported fields (`type Foo struct { ... }`)!
 			if !(f.Lang == astcore.LangGo && strings.Contains(s.Signature, "{")) {
-				writeLazyContainerMembers(b, lazyLines, f.Lang, s, charCap, memberBudget)
+				// Methods never live inside `enum` bodies, nor inside Go/Rust `struct` bodies!
+				skipMethods := len(methodsByParent[s.Name]) > 0 &&
+					s.Kind != "enum" &&
+					!(s.Kind == "struct" && (f.Lang == astcore.LangGo || f.Lang == astcore.LangRust))
+				writeLazyContainerMembers(b, lazyLines, f.Lang, s, charCap, memberBudget, skipMethods)
 			}
 		}
 		if kids := methodsByParent[s.Name]; len(kids) > 0 {
@@ -330,7 +334,8 @@ func loadLazyFileLines(repoRoot, relPath string) []string {
 
 // writeLazyContainerMembers extracts up to 8 top-level member lines (struct fields, interface methods,
 // enum variants, Python class attributes) from a container's StartLine..EndLine span with body elision.
-func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.Language, s astcore.SymbolDecl, charCap int, memberBudget *int) {
+// When skipMethods is true, method declarations already emitted via methodsByParent are skipped to avoid duplication.
+func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.Language, s astcore.SymbolDecl, charCap int, memberBudget *int, skipMethods bool) {
 	if s.StartLine <= 0 || s.EndLine <= s.StartLine || int(s.StartLine) >= len(lines) {
 		return
 	}
@@ -369,6 +374,13 @@ func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.
 			}
 			clean := stripBracesInStringsAndComments(t)
 			if braceDepth == 0 {
+				if skipMethods && isBraceMethodDeclLine(clean, lang) {
+					braceDepth += strings.Count(clean, "{") - strings.Count(clean, "}")
+					if braceDepth < 0 {
+						braceDepth = 0
+					}
+					continue
+				}
 				line := t
 				// Elide multi-line method/block bodies (`foo() {` without closing `}` on the same line)
 				if idx := strings.IndexByte(clean, '{'); idx > 0 && !strings.Contains(clean[idx:], "}") {
@@ -407,6 +419,35 @@ func writeLazyContainerMembers(b *strings.Builder, lines []string, lang astcore.
 			*memberBudget -= len(tail)
 		}
 	}
+}
+
+// isBraceMethodDeclLine identifies method declarations inside a class/interface/trait body
+// while preserving Go func-typed struct fields, Rust enum tuple variants / `pub(crate)` fields,
+// C# tuple fields (`public (int X, int Y) Pos;`), and TS callback properties (`onClick: (e) => void`).
+func isBraceMethodDeclLine(clean string, lang astcore.Language) bool {
+	openP := strings.IndexByte(clean, '(')
+	if openP <= 0 {
+		return false
+	}
+	before := strings.TrimSpace(clean[:openP])
+	if lang == astcore.LangRust {
+		// In Rust traits, methods ALWAYS contain the `fn ` keyword before `(`.
+		return strings.HasPrefix(before, "fn ") || strings.Contains(before, " fn ")
+	}
+	// Exclude field initializers (`x = foo(...)`), TS callback properties (`onClick: (...) => void`), and decorators (`@Attr(...)`).
+	if strings.HasPrefix(before, "@") || strings.HasPrefix(before, "[") || strings.ContainsAny(before, "=:") {
+		return false
+	}
+	// Exclude Go func-typed fields (`OnRetry func(...)`), Rust `pub(crate)`, and C# tuple fields (`public (int X, int Y) Pos;`).
+	fields := strings.Fields(before)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(fields[len(fields)-1]) {
+	case "func", "pub", "public", "private", "protected", "internal", "readonly", "static", "const", "ref", "out", "in", "return", "new":
+		return false
+	}
+	return true
 }
 
 func pyBracketDelta(s string) int {

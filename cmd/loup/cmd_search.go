@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
@@ -53,10 +56,11 @@ func formatUnifiedSearchOutput(
 		memHits := searchIdx.SearchMemories(query, 5)
 		if len(memHits) > 0 {
 			b.WriteString("[Project Memory]\n")
+			rawLookup := diskRawLookup(repoRoot)
 			for _, m := range memHits {
 				staleTag := ""
-				if stale, _ := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, diskRawLookup(repoRoot)); stale {
-					staleTag = " [STALE: anchored symbol changed]"
+				if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, rawLookup); stale {
+					staleTag = " [STALE: " + cmp.Or(reason, "anchored symbol changed") + "]"
 				}
 				fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)
 			}
@@ -102,13 +106,18 @@ func cmdSearch(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup search: %v\n", err)
 		return model.ExitRuntimeError
 	}
-	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, _, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true})
 	lim := min(max(*limit, 1), 25)
 	if strings.TrimSpace(*astPattern) != "" {
-		fmt.Print(runStructuralASTSearch(repo.TopLevel, *astPattern, *langFlag, lim, files))
+		out, astErr := runStructuralASTSearchFast(ctx, repo, cfg, *astPattern, *langFlag, lim, *includeTests)
+		if astErr != nil {
+			fmt.Fprintf(os.Stderr, "loup search --ast: %v\n", astErr)
+			return model.ExitRuntimeError
+		}
+		fmt.Print(out)
 		return model.ExitOK
 	}
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	files, _, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true})
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
 	searchIdx := loadRepoSearchIndex(repo, files, memRecs)
@@ -122,7 +131,140 @@ func cmdSearch(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
-// runStructuralASTSearch reuses internal/rules' gotreesitter CST engine for instant read-only `loup search --ast`.
+var astSearchMetaVarRe = model.NewLazyRegexp(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
+
+// runStructuralASTSearchFast bypasses full-repo indexRepoWithOpts while preserving all exclude/vendored/symlink/size
+// guards, honoring --include-tests, and surfacing CompileStructuralPattern errors directly to stderr!
+func runStructuralASTSearchFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pattern, lang string, limit int, includeTests bool) (string, error) {
+	lang = strings.TrimSpace(lang)
+	if lang != "" {
+		cp, err := rules.CompileStructuralPattern(lang, pattern)
+		if err != nil {
+			return "", err
+		}
+		cp.Close()
+	}
+	workingFiles, err := repo.ListWorkingFiles(ctx)
+	if err != nil {
+		return "", err
+	}
+	arch := config.DetectArchetype(repo.TopLevel)
+	excludeGlobs := make([]string, 0, len(arch.DefaultExcludeGlobs)+len(arch.DefaultVendoredGlobs)+len(cfg.Git.ExcludePaths))
+	excludeGlobs = append(excludeGlobs, arch.DefaultExcludeGlobs...)
+	excludeGlobs = append(excludeGlobs, arch.DefaultVendoredGlobs...)
+	excludeGlobs = append(excludeGlobs, cfg.Git.ExcludePaths...)
+	excludeSet := rules.CompileGlobSet(excludeGlobs)
+	userExcludeSet := rules.CompileGlobSet(cfg.Git.ExcludePaths)
+	includeSet := rules.CompileGlobSet(cfg.Git.IncludePaths)
+
+	root, err := os.OpenRoot(repo.TopLevel)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	spec := model.RuleSpec{
+		ID:        "AST_SEARCH",
+		Kind:      model.RuleASTPattern,
+		Scope:     []string{"**"},
+		ScopeMode: "file",
+		Lang:      lang,
+		Pattern:   pattern,
+		Severity:  model.SevAdvisory,
+	}
+	literals := extractPatternLiterals(pattern)
+
+	type astHit struct {
+		file string
+		line int
+		ev   string
+	}
+	var hits []astHit
+	var firstCompileErr error
+	compiledAny := lang != ""
+
+	slices.Sort(workingFiles)
+	for _, rel := range workingFiles {
+		rel = filepath.ToSlash(rel)
+		if !includeTests && astcore.IsTestFile(rel) {
+			continue
+		}
+		if lang != "" {
+			if !rules.FileMatchesLang(rel, lang) {
+				continue
+			}
+		} else if !rules.SupportsStructFile(rel) {
+			continue // Skip non-code/unsupported extensions BEFORE globs, Lstat, ReadFile, or setting compiledAny!
+		}
+		if !filepath.IsLocal(filepath.FromSlash(rel)) {
+			continue
+		}
+		if excludeSet != nil && excludeSet.Match(rel) {
+			continue
+		}
+		if config.IsVendoredPath(rel) && !userExcludeSet.HasNegationMatch(rel) {
+			continue
+		}
+		if includeSet != nil && !includeSet.Match(rel) {
+			continue
+		}
+		info, lErr := root.Lstat(rel)
+		if lErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > 4*1024*1024 {
+			continue
+		}
+		raw, rErr := root.ReadFile(rel)
+		if rErr != nil || len(raw) == 0 {
+			continue
+		}
+		if !rawMatchesAllLiterals(raw, literals) {
+			continue
+		}
+		norm := gitrepo.NormalizeLF(raw)
+		matches, mErr := rules.MatchStructuralSource(spec, rel, norm)
+		if mErr != nil {
+			if firstCompileErr == nil {
+				firstCompileErr = mErr
+			}
+			continue
+		}
+		compiledAny = true
+		for _, m := range matches {
+			ev := ""
+			if m.StartByte >= 0 && m.EndByte > m.StartByte && m.EndByte <= len(norm) {
+				ev = strings.Join(strings.Fields(string(norm[m.StartByte:m.EndByte])), " ")
+			}
+			hits = append(hits, astHit{file: rel, line: m.StartLine, ev: ev})
+		}
+	}
+	if !compiledAny && firstCompileErr != nil {
+		return "", firstCompileErr
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== LOUP AST SEARCH: %s ===\n", pattern)
+	if len(hits) == 0 {
+		b.WriteString("(no structural CST matches)\n")
+		return b.String(), nil
+	}
+	shown := min(limit, len(hits))
+	for _, h := range hits[:shown] {
+		ev := strings.TrimSpace(h.ev)
+		if runes := []rune(ev); len(runes) > 100 {
+			ev = string(runes[:97]) + "..."
+		}
+		if ev != "" {
+			fmt.Fprintf(&b, "- %s:%d | %s\n", h.file, h.line, ev)
+		} else {
+			fmt.Fprintf(&b, "- %s:%d\n", h.file, h.line)
+		}
+	}
+	if len(hits) > shown {
+		fmt.Fprintf(&b, "...(+%d more matches)\n", len(hits)-shown)
+	}
+	return b.String(), nil
+}
+
+// runStructuralASTSearch preserves compatibility for unit tests passing pre-parsed FileFacts.
 func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*astcore.FileFacts) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP AST SEARCH: %s ===\n", pattern)
@@ -154,7 +296,7 @@ func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*
 		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
 			continue
 		}
-		if raw, rErr := root.ReadFile(f.Path); rErr == nil && len(raw) > 0 && len(raw) <= 512*1024 {
+		if raw, rErr := root.ReadFile(f.Path); rErr == nil && len(raw) > 0 && len(raw) <= 4*1024*1024 {
 			if !rawMatchesAllLiterals(raw, literals) {
 				continue // Fast literal pre-filter skips 95%+ of non-matching files before CST parsing!
 			}
@@ -189,13 +331,15 @@ func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*
 	return b.String()
 }
 
+// extractPatternLiterals strips ONLY true uppercase/wildcard meta-variables matching `metaVarRe`
+// (`$VAR`, `$_`, `$$$`, `$$$ARGS`) so lowercase `$scope`/`$state` in JS/Svelte/PHP stay intact!
 func extractPatternLiterals(pattern string) [][]byte {
+	stripped := astSearchMetaVarRe.ReplaceAllString(pattern, " ")
 	var out [][]byte
 	seen := make(map[string]bool)
 	var cur strings.Builder
-	isMeta := false
 	flush := func() {
-		if !isMeta && cur.Len() >= 2 {
+		if cur.Len() >= 2 {
 			tok := cur.String()
 			if !seen[tok] {
 				seen[tok] = true
@@ -203,15 +347,9 @@ func extractPatternLiterals(pattern string) [][]byte {
 			}
 		}
 		cur.Reset()
-		isMeta = false
 	}
-	for _, r := range pattern {
-		if r == '$' {
-			flush()
-			isMeta = true
-			continue
-		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+	for _, r := range stripped {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$' {
 			cur.WriteRune(r)
 		} else {
 			flush()

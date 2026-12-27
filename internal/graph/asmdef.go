@@ -27,10 +27,11 @@ type domainResolver struct {
 	topo          config.WorkspaceTopology
 	asmdefs       []asmdefEntry              // sorted longest dir first (nearest enclosing .asmdef/.asmref wins)
 	asmDirExact   map[string]string          // POSIX dir -> resolved assembly name ("" for unresolved GUID)
+	asmRootNS     map[string]string          // assemblyName -> .asmdef rootNamespace
 	asmRefsBy     map[string]map[string]bool // assemblyName -> set of directly referenced assembly names
 	asmAutoRefOff map[string]bool            // assemblyName -> true when autoReferenced == false
 	asmMu         sync.RWMutex
-	asmByFile     map[string]string          // memoized relPath -> assemblyName
+	asmByFile     map[string]string // memoized relPath -> assemblyName
 }
 
 func newDomainResolver(repoRoot string) *domainResolver {
@@ -68,11 +69,15 @@ func newDomainResolver(repoRoot string) *domainResolver {
 		return s
 	}
 	asmRefsBy := make(map[string]map[string]bool, len(asmdefs))
+	asmRootNS := make(map[string]string, len(asmdefs))
 	asmAutoRefOff := make(map[string]bool)
 	for i := range asmdefs {
 		if asmdefs[i].isAsmRef {
 			asmdefs[i].name = resolveRefName(asmdefs[i].name)
 			continue
+		}
+		if asmdefs[i].rootNamespace != "" {
+			asmRootNS[asmdefs[i].name] = asmdefs[i].rootNamespace
 		}
 		if !asmdefs[i].autoReferenced {
 			asmAutoRefOff[asmdefs[i].name] = true
@@ -113,10 +118,22 @@ func newDomainResolver(repoRoot string) *domainResolver {
 		topo:          topo,
 		asmdefs:       asmdefs,
 		asmDirExact:   asmDirExact,
+		asmRootNS:     asmRootNS,
 		asmRefsBy:     asmRefsBy,
 		asmAutoRefOff: asmAutoRefOff,
 		asmByFile:     make(map[string]string),
 	}
+}
+
+// rootNamespaceForFile returns the enclosing Unity `.asmdef`'s `rootNamespace` (if declared).
+func (dr *domainResolver) rootNamespaceForFile(relPath string) string {
+	if dr == nil || len(dr.asmRootNS) == 0 {
+		return ""
+	}
+	if asm := dr.assemblyForFile(relPath); asm != "" {
+		return dr.asmRootNS[asm]
+	}
+	return ""
 }
 
 func (dr *domainResolver) lookupAsmByNormalized(norm string) string {
@@ -339,13 +356,34 @@ func discoverUnityAsmdefs(repoRoot, unityRoot string) []asmdefEntry {
 				continue
 			}
 			low := strings.ToLower(name)
-			if config.IsEngineCacheDirName(name) || low == "plugins" || low == "textmesh pro" || low == "streamingassets" || low == "resources" || low == "thirdparty" {
+			if config.IsEngineCacheDirName(name) || isUnityArtOrAssetDir(low, cur.rel) {
 				continue
 			}
 			q = append(q, qItem{rel: cur.rel + "/" + name, depth: cur.depth + 1})
 		}
 	}
 	return out
+}
+
+func isUnityArtOrAssetDir(low, parentRel string) bool {
+	// Pure binary/media asset folders that never host C# `.asmdef` code assemblies.
+	switch low {
+	case "plugins", "textmesh pro", "streamingassets", "resources", "thirdparty",
+		"art", "sounds", "music", "sfx", "textures", "materials", "models", "meshes",
+		"prefabs", "scenes", "shaders", "sprites", "fonts", "videos",
+		"lightmaps", "gizmos", "icons", "ui_art":
+		return true
+	case "audio", "animations", "anim", "vfx", "fx", "particles", "terrain", "lighting", "localization", "addressables":
+		// Preserve code-subsystem folders nested under `Scripts`/`Code`/`Src`/`Runtime`/`Editor`!
+		lp := "/" + strings.ToLower(parentRel) + "/"
+		for _, codeSeg := range []string{"/scripts/", "/code/", "/src/", "/runtime/", "/editor/"} {
+			if strings.Contains(lp, codeSeg) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func readUnityMetaGUID(metaPath string) string {

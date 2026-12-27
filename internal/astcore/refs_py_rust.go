@@ -44,6 +44,7 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 	}
 
 	var rawRefs []SymbolRef
+	var typeRefs []SymbolRef
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		k := node.Type(lang)
 		switch k {
@@ -141,25 +142,105 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 				ln := int(node.StartPoint().Row) + 1
 				enclosing := symIdx.find(ln)
 				for _, ch := range supers.Children() {
-					ck := ch.Type(lang)
-					if ck == "identifier" || ck == "attribute" {
-						q, name := pyCalleeQualName(ch, lang, src)
-						if name != "" && name != "object" && name != "Exception" && name != "BaseModel" {
-							rawRefs = append(rawRefs, SymbolRef{
-								Name:            name,
-								Qualifier:       q,
-								Kind:            "extends",
-								EnclosingSymIdx: enclosing,
-								Line:            ln,
-							})
-						}
-					}
+					emitPySuperclassRefs(ch, lang, src, enclosing, ln, &rawRefs, &typeRefs)
 				}
+			}
+		case "type":
+			// Skip nested `type` nodes (already walked by outermost `type` node!), and collect into
+			// `typeRefs` appended AFTER `rawRefs` so calls/extends always have priority under 512-ref cap!
+			if p := node.Parent(); p != nil && (p.Type(lang) == "type" || p.Type(lang) == "generic_type" || p.Type(lang) == "union_type" || p.Type(lang) == "subscript") {
+				return gts.WalkContinue
+			}
+			ln := int(node.StartPoint().Row) + 1
+			encIdx := symIdx.find(ln)
+			emitPyTypeAnnotationRefs(node, lang, src, encIdx, ln, &typeRefs)
+			return gts.WalkSkipChildren
+		}
+		return gts.WalkContinue
+	})
+	rawRefs = append(rawRefs, typeRefs...)
+	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func emitPySuperclassRefs(ch *gts.Node, lang *gts.Language, src []byte, enclosing int16, ln int, rawRefs, typeRefs *[]SymbolRef) {
+	if ch == nil {
+		return
+	}
+	switch ch.Type(lang) {
+	case "identifier", "attribute":
+		q, name := pyCalleeQualName(ch, lang, src)
+		if name != "" && !isPyBuiltinSuperOrType(name) {
+			*rawRefs = append(*rawRefs, SymbolRef{
+				Name:            name,
+				Qualifier:       q,
+				Kind:            "extends",
+				EnclosingSymIdx: enclosing,
+				Line:            ln,
+			})
+		}
+	case "subscript":
+		// Unwrap `class OrderRepo(BaseRepo[Order]):` -> extends `BaseRepo` + type ref `Order`!
+		if val := ch.ChildByFieldName("value", lang); val != nil {
+			emitPySuperclassRefs(val, lang, src, enclosing, ln, rawRefs, typeRefs)
+		}
+		for i := range ch.NamedChildCount() {
+			sub := ch.NamedChild(i)
+			if sub != nil && sub != ch.ChildByFieldName("value", lang) {
+				emitPyTypeAnnotationRefs(sub, lang, src, enclosing, ln, typeRefs)
+			}
+		}
+	}
+}
+
+func emitPyTypeAnnotationRefs(node *gts.Node, lang *gts.Language, src []byte, encIdx int16, ln int, rawRefs *[]SymbolRef) {
+	if node == nil {
+		return
+	}
+	gts.Walk(node, func(n *gts.Node, _ int) gts.WalkAction {
+		if n == nil {
+			return gts.WalkSkipChildren
+		}
+		switch n.Type(lang) {
+		case "attribute":
+			q, name := pyCalleeQualName(n, lang, src)
+			if len(name) >= 2 && name[0] >= 'A' && name[0] <= 'Z' && !isPyBuiltinSuperOrType(name) {
+				*rawRefs = append(*rawRefs, SymbolRef{
+					Name:            name,
+					Qualifier:       q,
+					Kind:            "type",
+					EnclosingSymIdx: encIdx,
+					Line:            ln,
+				})
+			}
+			return gts.WalkSkipChildren
+		case "identifier":
+			name := strings.TrimSpace(n.Text(src))
+			if len(name) >= 2 && name[0] >= 'A' && name[0] <= 'Z' && !isPyBuiltinSuperOrType(name) {
+				*rawRefs = append(*rawRefs, SymbolRef{
+					Name:            name,
+					Kind:            "type",
+					EnclosingSymIdx: encIdx,
+					Line:            ln,
+				})
 			}
 		}
 		return gts.WalkContinue
 	})
-	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func isPyBuiltinSuperOrType(name string) bool {
+	switch name {
+	case "object", "Exception", "BaseException", "ValueError", "TypeError", "KeyError", "RuntimeError",
+		"BaseModel", "Enum", "IntEnum", "StrEnum", "ABC", "ABCMeta", "Protocol", "Generic",
+		"Optional", "Union", "List", "Dict", "Set", "FrozenSet", "Tuple", "Any", "Callable",
+		"Sequence", "MutableSequence", "Mapping", "MutableMapping", "Iterable", "Iterator", "AsyncIterator",
+		"Generator", "AsyncGenerator", "Awaitable", "Coroutine", "ClassVar", "Final", "Literal",
+		"Annotated", "Type", "TypeVar", "ParamSpec", "TypeAlias", "TypedDict", "NamedTuple",
+		"Self", "Never", "NoReturn", "None", "True", "False", "Path", "UUID", "Decimal",
+		"Pattern", "Match", "IO", "TextIO", "BinaryIO", "Collection", "Container", "Sized", "Hashable":
+		return true
+	}
+	return false
 }
 
 func isInsidePyTypeChecking(node *gts.Node, lang *gts.Language, src []byte) bool {
@@ -380,15 +461,24 @@ func extractRustASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *F
 			}
 		case "impl_item":
 			traitNode := node.ChildByFieldName("trait", lang)
+			typeNode := node.ChildByFieldName("type", lang)
 			if traitNode != nil {
-				tName := strings.TrimSpace(traitNode.Text(src))
-				if idx := strings.IndexByte(tName, '<'); idx > 0 {
-					tName = tName[:idx]
+				tName := normalizeRustImplTypePath(traitNode.Text(src))
+				implName := ""
+				if typeNode != nil {
+					implName = normalizeRustImplTypePath(typeNode.Text(src))
 				}
-				if idx := strings.LastIndex(tName, "::"); idx >= 0 {
-					tName = tName[idx+2:]
-				}
-				if tName != "" {
+				if tName != "" && implName != "" {
+					// Emit `di_implements` carrying (Qualifier=implStruct, Name=trait) so symbol_edges
+					// resolves `MyStruct` -> `Trait` directly via EdgeExtends even when `impl` is top-level!
+					rawRefs = append(rawRefs, SymbolRef{
+						Name:            tName,
+						Qualifier:       implName,
+						Kind:            "di_implements",
+						EnclosingSymIdx: findEnclosingSymIdx(facts.Symbols, ln),
+						Line:            ln,
+					})
+				} else if tName != "" {
 					rawRefs = append(rawRefs, SymbolRef{
 						Name:            tName,
 						Kind:            "implements",
@@ -401,6 +491,41 @@ func extractRustASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *F
 		return gts.WalkContinue
 	})
 	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func normalizeRustImplTypePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	for strings.HasPrefix(s, "&") || strings.HasPrefix(s, "'") || strings.HasPrefix(s, "mut ") {
+		if strings.HasPrefix(s, "&") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "&"))
+			continue
+		}
+		if strings.HasPrefix(s, "'") {
+			// Strip Rust lifetime token (`'a`, `'static`) before `mut` / type name!
+			if sp := strings.IndexAny(s, " \t"); sp > 0 {
+				s = strings.TrimSpace(s[sp+1:])
+				continue
+			}
+			break
+		}
+		if strings.HasPrefix(s, "mut ") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "mut "))
+		}
+	}
+	if idx := strings.IndexByte(s, '<'); idx > 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	// Keep at most `mod::Type` for scoped traits (stripping crate::/self::/super::), or bare `Type`.
+	for _, pref := range []string{"crate::", "self::", "super::"} {
+		for strings.HasPrefix(s, pref) {
+			s = strings.TrimPrefix(s, pref)
+		}
+	}
+	if parts := strings.Split(s, "::"); len(parts) > 2 {
+		s = parts[len(parts)-2] + "::" + parts[len(parts)-1]
+	}
+	return strings.TrimSpace(s)
 }
 
 func rustCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, name string) {

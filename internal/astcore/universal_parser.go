@@ -769,16 +769,43 @@ func extractUniversalMemberCallRef(node *gts.Node, lang *gts.Language, src []byt
 	if len(txt) > 120 || strings.ContainsAny(txt, "(\n") {
 		return SymbolRef{}, false
 	}
+	// Strip balanced generic type arguments across segments BEFORE splitting on `.`
+	// so `svc.Resolve<Models.Order>` splits cleanly into receiver `svc` and method `Resolve`!
+	cleanTxt := stripBalancedAngleArgs(txt)
 	for _, sep := range []string{".", "->", "::"} {
-		if idx := strings.LastIndex(txt, sep); idx > 0 && idx+len(sep) < len(txt) {
-			q := lastIdentSegment(txt[:idx])
-			n := strings.TrimSpace(txt[idx+len(sep):])
+		if idx := strings.LastIndex(cleanTxt, sep); idx > 0 && idx+len(sep) < len(cleanTxt) {
+			q := lastIdentSegment(cleanTxt[:idx])
+			n := strings.TrimSpace(cleanTxt[idx+len(sep):])
 			if q != "" && n != "" && isIdentifierToken(n) {
 				return SymbolRef{Name: n, Qualifier: q, Kind: "call", Line: line, EnclosingSymIdx: -1}, true
 			}
 		}
 	}
 	return SymbolRef{}, false
+}
+
+func stripBalancedAngleArgs(s string) string {
+	if !strings.ContainsRune(s, '<') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func lastIdentSegment(s string) string {
