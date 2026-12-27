@@ -524,6 +524,12 @@ func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 // HandleStopDiffOnly runs strictly diff-only, O(changed_files), EFPR < 1% verification for `loup hook stop`
 // (North Star §4: zero full-repo indexing, zero CSR graph build, zero heuristic complexity/health/taint/UI-slop).
 func HandleStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, changes []gitrepo.FileChange, ev Event) Decision {
+	return HandleStopDiffOnlyWithRaw(ctx, repo, cfg, parser, changes, nil, ev)
+}
+
+// HandleStopDiffOnlyWithRaw reuses pre-read working-tree file bytes from ComputeStopCleanFingerprintWithRaw
+// so Stop never reads the same dirty files from disk twice.
+func HandleStopDiffOnlyWithRaw(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, changes []gitrepo.FileChange, preloadedRaw map[string][]byte, ev Event) Decision {
 	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
 		return Decision{}
 	}
@@ -538,6 +544,7 @@ func HandleStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 		TrustedPolicyLoaded: true,
 		TrustedParserLoaded: true,
 		SkipUnusedAllow:     true,
+		PreloadedWorkingRaw: preloadedRaw,
 	})
 	if err != nil || rep == nil || rep.BlockerCount == 0 {
 		return Decision{}

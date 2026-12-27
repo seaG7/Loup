@@ -100,7 +100,7 @@ func parseChangedCSTs(headRawByPath map[string][]byte) map[string]*astcore.Parse
 		return nil
 	}
 	parsed := make([]*astcore.ParsedCST, len(jobs))
-	workers := min(4, max(1, runtime.NumCPU()), len(jobs))
+	workers := max(1, min(runtime.GOMAXPROCS(0), len(jobs)))
 	if workers <= 1 {
 		for i, j := range jobs {
 			parsed[i] = astcore.ParseCST(j.rel, j.raw)

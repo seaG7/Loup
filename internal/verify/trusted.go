@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -58,12 +59,190 @@ type cachedHeadLangs struct {
 	Scm     map[string][]byte `json:"scm,omitempty"`
 }
 
+// BasePolicyBundle consolidates BaseRef `loup.toml`, `.loup/languages/*`, `.loup/rules/*`,
+// `.loup/sg-rules/*`, and `.loup/baseline.json` discovery into ONE `git ls-tree -r -- .loup` +
+// ONE `git cat-file --batch` call (strictly allowlisted — NEVER slurps `.loup/index.scip`!).
+type BasePolicyBundle struct {
+	BaseRef       string
+	Config        config.Config
+	Parser        astcore.Parser
+	CustomRules   []model.RuleSpec
+	AstGrepRules  map[string][]byte
+	BaselineBytes []byte
+	BaselineFound bool
+	Loaded        bool
+}
+
+// LoadTrustedBaseBundle fetches all trusted BaseRef policy/parser/rules/sg-rules/baseline blobs
+// in at most 2 git spawns (instead of 6 sequential ls-tree/show calls), strictly filtering `.loup/`
+// to config/rule/language extensions so committed `.scip` files are never loaded into RAM.
+func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallbackCfg config.Config, fallbackParser astcore.Parser) BasePolicyBundle {
+	if repo == nil || baseRef == "" {
+		return BasePolicyBundle{
+			BaseRef: baseRef,
+			Config:  fallbackCfg,
+			Parser:  fallbackParser,
+		}
+	}
+	// Run `git show <base>:loup.toml` and `git ls-tree -r <base> -- .loup` in parallel (2 -> 1 RTT!).
+	var (
+		tomlRaw   []byte
+		tomlErr   error
+		loupFiles []string
+		loupErr   error
+		wg        sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tomlRaw, tomlErr = repo.ShowFile(ctx, baseRef, config.DefaultFileName)
+	}()
+	go func() {
+		defer wg.Done()
+		loupFiles, loupErr = repo.ListTreeFiles(ctx, baseRef, ".loup")
+	}()
+	wg.Wait()
+
+	cfg := config.Default()
+	if tomlErr == nil && len(tomlRaw) > 0 {
+		if uErr := toml.Unmarshal(tomlRaw, &cfg); uErr != nil {
+			// Reset cleanly on malformed BaseRef:loup.toml (matches loadTrustedPolicyConfig!).
+			cfg = config.Default()
+		}
+	}
+	config.NormalizeAndApplyEnv(&cfg)
+
+	if ctx.Err() != nil || loupErr != nil {
+		// Fail-closed: do NOT mark bundle Loaded when context cancelled or `.loup` listing failed!
+		return BasePolicyBundle{
+			BaseRef: baseRef,
+			Config:  cfg,
+			Parser:  fallbackParser,
+			Loaded:  false,
+		}
+	}
+
+	blPath := filepath.ToSlash(strings.TrimSpace(cfg.Verify.BaselinePath))
+	if blPath == "" {
+		blPath = DefaultBaselineFile
+	}
+
+	langPrefix := astcore.CustomLangsDir + "/"
+	rulesPrefix := rules.RulesDir + "/"
+	sgPrefix := rules.AstGrepDir + "/"
+	var langFiles, ruleFiles, sgFiles []string
+	var batchSpecs []string
+	seenSpec := make(map[string]bool)
+	addSpec := func(rel string) {
+		spec := baseRef + ":" + rel
+		if !seenSpec[spec] {
+			seenSpec[spec] = true
+			batchSpecs = append(batchSpecs, spec)
+		}
+	}
+	blInLoup := false
+	for _, rel := range loupFiles {
+		norm := filepath.ToSlash(rel)
+		low := strings.ToLower(norm)
+		switch {
+		case strings.HasPrefix(norm, langPrefix) && (strings.HasSuffix(low, ".toml") || strings.HasSuffix(low, ".scm")):
+			langFiles = append(langFiles, norm)
+			addSpec(norm)
+		case strings.HasPrefix(norm, rulesPrefix) && strings.HasSuffix(low, ".toml"):
+			ruleFiles = append(ruleFiles, norm)
+			addSpec(norm)
+		case strings.HasPrefix(norm, sgPrefix) && (strings.HasSuffix(low, ".yml") || strings.HasSuffix(low, ".yaml")):
+			sgFiles = append(sgFiles, norm)
+			addSpec(norm)
+		case norm == blPath:
+			blInLoup = true
+			addSpec(norm)
+		}
+	}
+	// If custom baseline_path lives outside `.loup/`, include it in the exact same batch call!
+	if !blInLoup && !strings.HasPrefix(blPath, ".loup/") {
+		addSpec(blPath)
+	}
+
+	var blobs map[string][]byte
+	var batchErr error
+	if len(batchSpecs) > 0 {
+		blobs, batchErr = repo.BatchShowFiles(ctx, batchSpecs)
+	}
+	fetchBlob := func(rel string) []byte {
+		if batchErr == nil && blobs != nil {
+			return blobs[baseRef+":"+rel]
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		raw, _ := repo.ShowFile(ctx, baseRef, rel)
+		return raw
+	}
+
+	tomlBlobs := make(map[string][]byte, len(langFiles))
+	scmBlobs := make(map[string][]byte, len(langFiles))
+	for _, rel := range langFiles {
+		raw := fetchBlob(rel)
+		if len(raw) == 0 {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(rel), ".toml") {
+			tomlBlobs[rel] = raw
+		} else {
+			scmBlobs[rel] = raw
+		}
+	}
+	parser := astcore.NewParserFromBlobsForRepo(repo.TopLevel, tomlBlobs, scmBlobs)
+
+	var customRules []model.RuleSpec
+	for _, rel := range ruleFiles {
+		if raw := fetchBlob(rel); len(raw) > 0 {
+			if parsed, pErr := rules.ParseBytes(rel, raw); pErr == nil {
+				customRules = append(customRules, parsed...)
+			}
+		}
+	}
+
+	var sgRules map[string][]byte
+	if len(sgFiles) > 0 {
+		sgRules = make(map[string][]byte, len(sgFiles))
+		for _, rel := range sgFiles {
+			if raw := fetchBlob(rel); len(raw) > 0 {
+				sgRules[rel] = raw
+			}
+		}
+	}
+
+	blRaw := fetchBlob(blPath)
+	return BasePolicyBundle{
+		BaseRef:       baseRef,
+		Config:        cfg,
+		Parser:        parser,
+		CustomRules:   customRules,
+		AstGrepRules:  sgRules,
+		BaselineBytes: blRaw,
+		BaselineFound: len(blRaw) > 0,
+		Loaded:        ctx.Err() == nil,
+	}
+}
+
 // LoadTrustedParserCached loads `.loup/languages/*.{toml,scm}` strictly from HEAD with a
 // single-file negative-cached `<cacheDir>/head-langs.json` keyed by headSHA (ZERO `git ls-tree`
 // spawns on steady-state Stop/PostToolUse/SubagentStop hooks!).
 func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string, fallback astcore.Parser) astcore.Parser {
+	return LoadTrustedParserCachedWithUnity(ctx, repo, headSHA, fallback, true)
+}
+
+// LoadTrustedParserCachedWithUnity skips `hasUnityProjectMarker` directory scans when checkUnity == false
+// (e.g. `loup hook stop` when no `.uxml`/`.uss` files changed!).
+func LoadTrustedParserCachedWithUnity(ctx context.Context, repo *gitrepo.Repo, headSHA string, fallback astcore.Parser, checkUnity bool) astcore.Parser {
 	if repo == nil || headSHA == "" {
 		return astcore.NewParser()
+	}
+	repoRootForUnity := ""
+	if checkUnity {
+		repoRootForUnity = repo.TopLevel
 	}
 	cacheDir := repo.CacheDir()
 	cachePath := ""
@@ -72,7 +251,7 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var c cachedHeadLangs
 			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
-				return astcore.NewParserFromBlobsForRepo(repo.TopLevel, c.Toml, c.Scm)
+				return astcore.NewParserFromBlobsForRepo(repoRootForUnity, c.Toml, c.Scm)
 			}
 		}
 	}
@@ -125,10 +304,7 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 			_ = model.AtomicWriteFile(cachePath, enc, 0o600)
 		}
 	}
-	if len(tomlBlobs) == 0 && len(scmBlobs) == 0 {
-		return astcore.NewParserFromBlobsForRepo(repo.TopLevel, nil, nil)
-	}
-	return astcore.NewParserFromBlobsForRepo(repo.TopLevel, tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobsForRepo(repoRootForUnity, tomlBlobs, scmBlobs)
 }
 
 // loadTrustedParser loads `.loup/languages/*.{toml,scm}` strictly from BaseRef so an AI commit

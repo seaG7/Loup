@@ -61,6 +61,26 @@ func cmdTest(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup test: %v\n", err)
 		return model.ExitRuntimeError
 	}
+
+	// Fast fail-closed early-exit for single-unit non-CLI stacks (e.g. Unity/Godot/Unreal) BEFORE DiffWorkingTree!
+	// Validates `--base` and unconditionally loads trusted BaseRef `verify.test_cmd` (never gated on disk loup.toml!).
+	topo := config.DiscoverWorkspace(repo.TopLevel)
+	var preloadedTrustedCfg *config.Config
+	if !topo.HasCLITestRunner && len(topo.Units) <= 1 {
+		diffBase, _, baseCode := resolveDiffBaseOnly(ctx, repo, cfg, *baseFlag)
+		if baseCode != -1 {
+			return baseCode
+		}
+		tc := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		preloadedTrustedCfg = &tc
+		if strings.TrimSpace(tc.Verify.TestCmd) == "" {
+			if !*listOnly {
+				fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", topo.Kind, topo.Kind)
+			}
+			return model.ExitOK
+		}
+	}
+
 	changes, diffBase, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, false)
 	if code != -1 {
 		return code
@@ -79,16 +99,23 @@ func cmdTest(ctx context.Context, args []string) int {
 		changedSet[filepath.ToSlash(ch.Path)] = true
 	}
 
-	// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml BEFORE early-exiting non-CLI stacks!
-	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml BEFORE early-exiting multi-unit non-CLI stacks!
+	var trustedCfg config.Config
+	if preloadedTrustedCfg != nil {
+		trustedCfg = *preloadedTrustedCfg
+	} else {
+		trustedCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+	}
 	customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd)
 	if customCmd == "" {
-		// Early-exit BEFORE expensive indexRepo() when all changed files belong to non-CLI units (e.g. Unity)!
-		topo := config.DiscoverWorkspace(repo.TopLevel)
-		allNoCLI := len(changedPaths) > 0
+		allNoCLI := false
 		noCLIKind := ""
 		for _, cp := range changedPaths {
+			if isNonCodeDocOrConfigPath(cp) {
+				continue
+			}
 			if u, ok := topo.UnitForPath(cp); ok && !u.HasCLITestRunner {
+				allNoCLI = true
 				if noCLIKind == "" {
 					noCLIKind = string(u.Kind)
 				}
@@ -98,11 +125,9 @@ func cmdTest(ctx context.Context, args []string) int {
 			break
 		}
 		if allNoCLI && noCLIKind != "" {
-			fmt.Printf("loup test: %s unit detected for changed file(s) (no CLI test runner; run tests in the %s editor/runner).\n", noCLIKind, noCLIKind)
-			return model.ExitOK
-		}
-		if !topo.HasCLITestRunner && len(topo.Units) <= 1 {
-			fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", topo.Kind, topo.Kind)
+			if !*listOnly {
+				fmt.Printf("loup test: %s unit detected for changed file(s) (no CLI test runner; run tests in the %s editor/runner).\n", noCLIKind, noCLIKind)
+			}
 			return model.ExitOK
 		}
 	}
@@ -442,4 +467,15 @@ func isLocalWrapperCleanAgainstBase(ctx context.Context, repo *gitrepo.Repo, dif
 	}
 	_ = runtime.GOOS
 	return true
+}
+
+func isNonCodeDocOrConfigPath(rel string) bool {
+	// Keep `.json`/`.toml` OUT of this list so `server/package.json` or `server/tsconfig.json`
+	// in mixed Unity+CLI monorepos never falsely skips the CLI unit!
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".md", ".mdx", ".txt", ".rst", ".adoc", ".meta", ".gitignore":
+		return true
+	}
+	base := strings.ToLower(filepath.Base(rel))
+	return base == "license" || base == "readme" || base == "changelog"
 }

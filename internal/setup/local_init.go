@@ -122,6 +122,9 @@ func DetectGlobalAgents() []string {
 		"agy":    "antigravity",
 	}
 	for bin, agent := range binMap {
+		if found[agent] {
+			continue
+		}
 		if _, err := exec.LookPath(bin); err == nil {
 			found[agent] = true
 		}

@@ -30,16 +30,22 @@ type stopCleanCacheEntry struct {
 }
 
 // ComputeStopCleanFingerprint builds a deterministic content-and-policy fingerprint over HEAD,
-// trusted policy fields (excluding UX-only local.toml overrides so `loup check` and `loup hook stop`
-// share cache hits!), and all dirty working-tree files so repeat Stop hooks return in <2ms.
+// trusted policy fields, and all dirty working-tree files so repeat Stop hooks return in <2ms.
 func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.Config, changes []gitrepo.FileChange) string {
+	fp, _ := ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
+	return fp
+}
+
+// ComputeStopCleanFingerprintWithRaw reads non-binary dirty working-tree files ONCE via a single
+// shared os.OpenRoot handle and returns both the clean fingerprint and the pre-read file map for RunStopDiffOnly.
+func ComputeStopCleanFingerprintWithRaw(repo *gitrepo.Repo, headSHA string, cfg config.Config, changes []gitrepo.FileChange) (string, map[string][]byte) {
 	if repo == nil || headSHA == "" {
-		return ""
+		return "", nil
 	}
 	type stopPolicyKey struct {
-		Offline bool                       `json:"offline"`
-		Git     config.GitConfig           `json:"git"`
-		Verify  config.VerifyConfig        `json:"verify"`
+		Offline bool                          `json:"offline"`
+		Git     config.GitConfig              `json:"git"`
+		Verify  config.VerifyConfig           `json:"verify"`
 		Scopes  map[string]config.ScopeConfig `json:"scopes,omitempty"`
 	}
 	h := sha256.New()
@@ -54,19 +60,29 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 	}); err == nil {
 		h.Write(cfgJSON)
 	}
-	// Include baseline file content hash so changing `.loup/baseline.json` invalidates stop-clean.json!
-	blPath := cmp.Or(strings.TrimSpace(cfg.Verify.BaselinePath), ".loup/baseline.json")
-	if blRaw, bErr := repo.ReadWorkingFile(blPath); bErr == nil && len(blRaw) > 0 {
+	blPath := filepath.ToSlash(cmp.Or(strings.TrimSpace(cfg.Verify.BaselinePath), ".loup/baseline.json"))
+
+	sorted := slices.Clone(changes)
+	slices.SortFunc(sorted, func(a, b gitrepo.FileChange) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	readRels := make([]string, 0, len(sorted)+1)
+	readRels = append(readRels, blPath)
+	for _, ch := range sorted {
+		if ch.Kind == gitrepo.ChangeDeleted || isStopBinaryOrAssetPath(ch.Path) {
+			continue
+		}
+		readRels = append(readRels, filepath.ToSlash(ch.Path))
+	}
+	rawByPath := repo.ReadWorkingFiles(readRels, maxStopFingerprintRead)
+
+	if blRaw := rawByPath[blPath]; len(blRaw) > 0 {
 		blSum := sha256.Sum256(blRaw)
 		h.Write([]byte("|bl:"))
 		h.Write(blSum[:])
 	}
 	h.Write([]byte("|"))
 
-	sorted := slices.Clone(changes)
-	slices.SortFunc(sorted, func(a, b gitrepo.FileChange) int {
-		return cmp.Compare(a.Path, b.Path)
-	})
 	for _, ch := range sorted {
 		rel := filepath.ToSlash(ch.Path)
 		h.Write([]byte(rel))
@@ -78,19 +94,35 @@ func ComputeStopCleanFingerprint(repo *gitrepo.Repo, headSHA string, cfg config.
 		if ch.Kind == gitrepo.ChangeDeleted {
 			continue
 		}
-		fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(rel))
-		if info, sErr := os.Lstat(fullPath); sErr == nil && info.Size() > maxStopFingerprintRead {
-			fmt.Fprintf(h, "big:%d:%d", info.Size(), info.ModTime().UnixNano())
-			continue
-		}
-		if raw, err := repo.ReadWorkingFile(rel); err == nil {
+		if raw, ok := rawByPath[rel]; ok {
 			sum := sha256.Sum256(raw)
 			h.Write(sum[:])
-		} else {
-			return ""
+			continue
 		}
+		fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(rel))
+		if info, sErr := os.Lstat(fullPath); sErr == nil && info.Mode().IsRegular() {
+			if isStopBinaryOrAssetPath(rel) || info.Size() > maxStopFingerprintRead {
+				fmt.Fprintf(h, "big:%d:%d", info.Size(), info.ModTime().UnixNano())
+				continue
+			}
+		}
+		return "", rawByPath
 	}
-	return hex.EncodeToString(h.Sum(nil))[:24]
+	return hex.EncodeToString(h.Sum(nil))[:24], rawByPath
+}
+
+func isStopBinaryOrAssetPath(rel string) bool {
+	switch strings.ToLower(filepath.Ext(rel)) {
+	// NOTE: `.svg` is plain XML text scanned for secrets/Trojan-Source in RunStopDiffOnly — NEVER skip it here!
+	case ".meta", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tga", ".psd", ".ico",
+		".wav", ".mp3", ".ogg", ".flac", ".mp4", ".webm", ".mov",
+		".fbx", ".obj", ".blend", ".glb", ".gltf", ".vox", ".mesh", ".anim", ".controller",
+		".prefab", ".unity", ".asset", ".mat", ".physicmaterial", ".lighting", ".cubemap",
+		".ttf", ".otf", ".woff", ".woff2", ".pdf", ".zip", ".gz", ".zst", ".tar", ".7z",
+		".dll", ".so", ".dylib", ".exe", ".pdb", ".wasm", ".bin", ".dat", ".scip":
+		return true
+	}
+	return false
 }
 
 func stopCleanCachePath(cacheDir string) string {
@@ -160,9 +192,12 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	}
 	_ = os.MkdirAll(cacheDir, 0o700)
 	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
-	if info, err := os.Stat(p); err == nil && info.Size() >= maxSessionEditsBytes {
-		now := time.Now()
-		_ = os.Chtimes(p, now, now)
+	info, statErr := os.Stat(p)
+	if statErr == nil && info.Size() >= maxSessionEditsBytes {
+		if time.Since(info.ModTime()) > 2*time.Minute {
+			now := time.Now()
+			_ = os.Chtimes(p, now, now)
+		}
 		return
 	}
 	// Best-effort deduplication: skip appending paths already recorded so long sessions stay <2 KiB!
@@ -176,8 +211,11 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 		}
 	}
 	if b.Len() == 0 {
-		now := time.Now()
-		_ = os.Chtimes(p, now, now)
+		// Throttle NTFS Chtimes to once per 2 minutes (cuts 95% of Windows PreToolUse metadata writes + Defender scans!).
+		if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
+			now := time.Now()
+			_ = os.Chtimes(p, now, now)
+		}
 		return
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -269,7 +307,7 @@ func IsFileCtxRecentlySeen(cacheDir, relPath string) bool {
 
 // PruneCacheDir lazily cleans legacy SHA-keyed files and >24h ephemeral hook markers under `.git/loup/`
 // at most once per 24 hours. Strictly called off-hot-path (check/stats/ctx/init), NEVER on PreToolUse!
-func PruneCacheDir(cacheDir, _ string) {
+func PruneCacheDir(cacheDir, headSHA string) {
 	if cacheDir == "" {
 		return
 	}
@@ -315,11 +353,20 @@ func PruneCacheDir(cacheDir, _ string) {
 			}
 		}
 	}
-	// Prune stale >24h HEAD blob cache files (never cleaned in minimal profile without PostToolUse!).
+	// Prune stale >24h or mismatched-HEAD blob cache files under `head-blobs/`.
 	blobDir := filepath.Join(cacheDir, "head-blobs")
+	keepPrefix := ""
+	if len(headSHA) >= 12 {
+		keepPrefix = headSHA[:12] + "-"
+	}
 	if bEntries, bErr := os.ReadDir(blobDir); bErr == nil {
 		for _, be := range bEntries {
 			if be.IsDir() {
+				continue
+			}
+			staleSHA := keepPrefix != "" && !strings.HasPrefix(be.Name(), keepPrefix)
+			if staleSHA {
+				_ = os.Remove(filepath.Join(blobDir, be.Name()))
 				continue
 			}
 			if info, iErr := be.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {

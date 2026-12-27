@@ -732,22 +732,6 @@ func CheckLockfileManifestDesync(
 	}
 
 	treeSet := make(map[string]bool)
-	if repo != nil && baseRef != "" {
-		if tf, err := repo.ListTreeFiles(ctx, baseRef, ""); err == nil && len(tf) > 0 {
-			for _, f := range tf {
-				treeSet[filepath.ToSlash(f)] = true
-			}
-		}
-	}
-	if len(treeSet) == 0 {
-		for _, f := range workingFiles {
-			treeSet[filepath.ToSlash(f)] = true
-		}
-	}
-	if len(treeSet) == 0 {
-		return nil
-	}
-
 	lockCandidates := func(manifestBase string) []string {
 		switch manifestBase {
 		case "package.json":
@@ -759,6 +743,57 @@ func CheckLockfileManifestDesync(
 		case "pyproject.toml":
 			return []string{"uv.lock", "poetry.lock", "pdm.lock"}
 		}
+		return nil
+	}
+
+	// Probe ONLY candidate ancestor lockfile paths at baseRef via `git ls-tree --name-only`
+	// (0 blob RAM, exact handling of >8 MiB lockfiles & 0-byte `go.sum`, and NO false workingFiles
+	// fallback when baseRef cleanly has 0 lockfiles!).
+	probedBaseOK := false
+	if repo != nil && baseRef != "" {
+		candPaths := make([]string, 0, len(cands)*6)
+		seenCand := make(map[string]bool)
+		for _, mc := range cands {
+			locks := lockCandidates(mc.baseName)
+			dir := path.Dir(mc.path)
+			for {
+				for _, lf := range locks {
+					cand := lf
+					if dir != "" && dir != "." {
+						cand = dir + "/" + lf
+					}
+					if !seenCand[cand] {
+						seenCand[cand] = true
+						candPaths = append(candPaths, cand)
+					}
+				}
+				if mc.baseName == "go.mod" || dir == "" || dir == "." {
+					break
+				}
+				next := path.Dir(dir)
+				if next == dir {
+					break
+				}
+				dir = next
+			}
+		}
+		if len(candPaths) > 0 {
+			if existing, err := repo.ListTreePathsExist(ctx, baseRef, candPaths); err == nil {
+				probedBaseOK = true
+				for p := range existing {
+					treeSet[p] = true
+				}
+			}
+		} else {
+			probedBaseOK = true
+		}
+	}
+	if !probedBaseOK && len(treeSet) == 0 {
+		for _, f := range workingFiles {
+			treeSet[filepath.ToSlash(f)] = true
+		}
+	}
+	if len(treeSet) == 0 {
 		return nil
 	}
 

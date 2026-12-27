@@ -287,12 +287,18 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 		}
 	}
 
-	// Pathspec-scoped tree listing in light mode (avoids enumerating 100k files on Stop!).
+	// Pathspec-scoped tree listing in light mode OR whenever indexedFiles is already supplied
+	// (avoids enumerating 100k+ tracked files via `git ls-tree -r HEAD ""`!).
 	var headFiles []string
-	if !wantCompleteInvariants {
+	scopedOnly := !wantCompleteInvariants || len(indexedFiles) > 0
+	if scopedOnly {
 		seenHF := make(map[string]bool)
-		prefixes := []string{".loup"}
-		for _, kd := range kbDirs {
+		prefixes := []string{".loup", ".claude/rules", ".cursor/rules", ".opencode/rules", ".agents/rules"}
+		effectiveKBDirs := kbDirs
+		if len(effectiveKBDirs) == 0 {
+			effectiveKBDirs = docindex.DefaultKBDirs
+		}
+		for _, kd := range effectiveKBDirs {
 			if clean := strings.Trim(strings.TrimSpace(filepath.ToSlash(kd)), "/"); clean != "" {
 				prefixes = append(prefixes, clean)
 			}
@@ -326,7 +332,7 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 		norm := filepath.ToSlash(hf)
 		headSet[norm] = true
 		low := strings.ToLower(norm)
-		if len(kbCandidates) < maxJITDocFiles && strings.HasSuffix(low, ".md") && docindex.IsKBPath(norm, kbDirs) {
+		if len(kbCandidates) < maxJITDocFiles && (strings.HasSuffix(low, ".md") || strings.HasSuffix(low, ".mdc")) && docindex.IsKBPath(norm, kbDirs) {
 			kbCandidates = append(kbCandidates, norm)
 		}
 		if strings.HasPrefix(norm, rulesPrefix) && strings.HasSuffix(low, ".toml") {
@@ -343,7 +349,8 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 		for _, f := range indexedFiles {
 			if f != nil && len(f.Invariants) > 0 {
 				p := filepath.ToSlash(f.Path)
-				if headSet[p] {
+				// When scopedOnly is true, BatchShowFiles safely ignores untracked/deleted files at HEAD.
+				if scopedOnly || headSet[p] {
 					invCandidates = append(invCandidates, p)
 					if len(invCandidates) >= maxJITDocFiles {
 						break

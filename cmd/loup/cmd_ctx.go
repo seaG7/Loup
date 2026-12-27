@@ -187,7 +187,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	}
 
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
+	files, g, workingFiles, factsCache := indexRepoFull(ctx, repo, parser, indexOpts{SkipJITWarm: true})
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
 	//   - `loup ctx <file>#<Symbol> [<file2>#<Symbol2> ...]` -> batch AST body read + compact imports
@@ -279,11 +279,6 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 	}
 
-	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
-	if g != nil && !*diffMode {
-		g.AttachDocs(sections, notes)
-	}
-
 	var diffNote string
 	var extraSeeds []string
 	var handoff []string
@@ -291,12 +286,17 @@ func cmdCtx(ctx context.Context, args []string) int {
 	if *diffMode {
 		var diffTargets []string
 		var hasChanges bool
-		diffTargets, extraSeeds, diffNote, handoff, changedLines, hasChanges = buildDiffContextBundle(ctx, repo, cfg, parser, files, g, *baseFlag)
+		diffTargets, extraSeeds, diffNote, handoff, changedLines, hasChanges = buildDiffContextBundle(ctx, repo, cfg, parser, files, g, factsCache, *baseFlag)
 		if !hasChanges {
 			fmt.Println("loup ctx --diff: no changed files in working tree or HEAD~1..HEAD.")
 			return model.ExitOK
 		}
 		posArgs = append(diffTargets, posArgs...)
+	}
+
+	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
+	if g != nil && !*diffMode {
+		g.AttachDocs(sections, notes)
 	}
 
 	activeRules, _ := rules.LoadDir(repo.TopLevel)
@@ -371,6 +371,7 @@ func buildDiffContextBundle(
 	parser astcore.Parser,
 	files []*astcore.FileFacts,
 	g *graph.Graph,
+	factsCache *graph.FactsCache,
 	explicitBase string,
 ) (diffTargets, extraSeeds []string, diffNote string, handoff []string, changedLines map[string]map[int]bool, hasChanges bool) {
 	var changes []gitrepo.FileChange
@@ -467,7 +468,10 @@ func buildDiffContextBundle(
 		}
 		if len(specs) > 0 {
 			blobs, _ := repo.BatchShowFiles(ctx, specs)
-			baseLookup := buildBaseFactsLookup(repo, parser)
+			baseLookup := buildBaseFactsLookupFromCache(factsCache)
+			if baseLookup == nil {
+				baseLookup = buildBaseFactsLookup(repo, parser)
+			}
 			changedLines = make(map[string]map[int]bool, len(mods))
 			parsedBase := make([]*astcore.FileFacts, len(mods))
 			modChanged := make([]map[int]bool, len(mods))

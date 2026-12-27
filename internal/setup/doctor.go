@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -322,8 +323,7 @@ func inspectGitScaleStateWithCount(repoRoot string, precomputedTracked int) (tra
 	if precomputedTracked >= 0 {
 		trackedCount = precomputedTracked
 	} else {
-		lsCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
-		lsCmd.Dir = repoRoot
+		lsCmd := gitrepo.NewCommand(ctx, repoRoot, "--no-optional-locks", "ls-files", "-z")
 		out, err := lsCmd.Output()
 		if err != nil {
 			return 0, false, false
@@ -334,8 +334,12 @@ func inspectGitScaleStateWithCount(repoRoot string, precomputedTracked int) (tra
 		return trackedCount, false, true
 	}
 
-	cfgCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "config", "--get", "core.fsmonitor")
-	cfgCmd.Dir = repoRoot
+	// Fast pure-Go `.git/config` read first (0 git forks on repos where core.fsmonitor is set locally!).
+	if enabled, found := readLocalGitFSMonitor(repoRoot); found {
+		return trackedCount, enabled, true
+	}
+
+	cfgCmd := gitrepo.NewCommand(ctx, repoRoot, "--no-optional-locks", "config", "--get", "core.fsmonitor")
 	val, cErr := cfgCmd.Output()
 	if cErr != nil {
 		if ctx.Err() != nil {
@@ -350,6 +354,83 @@ func inspectGitScaleStateWithCount(repoRoot string, precomputedTracked int) (tra
 		fsmonitorEnabled = v != "" && v != "false" && v != "0" && v != "no" && v != "off"
 	}
 	return trackedCount, fsmonitorEnabled, true
+}
+
+func readLocalGitFSMonitor(repoRoot string) (enabled bool, found bool) {
+	gitPath := filepath.Join(repoRoot, ".git")
+	cfgPath := filepath.Join(gitPath, "config")
+	if info, err := os.Stat(gitPath); err == nil && !info.IsDir() {
+		if raw, rErr := os.ReadFile(gitPath); rErr == nil {
+			if line, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:"); ok {
+				dir := strings.TrimSpace(line)
+				if !filepath.IsAbs(dir) {
+					dir = filepath.Join(repoRoot, filepath.FromSlash(dir))
+				}
+				cfgPath = filepath.Join(dir, "config")
+			}
+		}
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false, false
+	}
+	// Honor Git's last-wins semantics AND fall back to `git config` whenever `[include]`/`[includeIf ...]` appears!
+	inCore := false
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		tr := strings.TrimSpace(line)
+		if tr == "" || strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, ";") {
+			continue
+		}
+		if strings.HasPrefix(tr, "[") && strings.HasSuffix(tr, "]") {
+			sec := strings.ToLower(strings.TrimSpace(tr[1 : len(tr)-1]))
+			if sec == "include" || strings.HasPrefix(sec, "includeif ") || strings.HasPrefix(sec, "includeif\t") {
+				return false, false
+			}
+			inCore = sec == "core"
+			continue
+		}
+		if !inCore {
+			continue
+		}
+		k, v, ok := strings.Cut(tr, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "fsmonitor") {
+			val := stripUnquotedGitConfigComment(strings.TrimSpace(v))
+			low := strings.ToLower(strings.TrimSpace(val))
+			enabled = low != "" && low != "false" && low != "0" && low != "no" && low != "off"
+			found = true
+		}
+	}
+	return enabled, found
+}
+
+func stripUnquotedGitConfigComment(v string) string {
+	var b strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if escaped {
+			b.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && (c == '#' || c == ';') {
+			break
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func evaluateLargeRepoScaleHints(cfg config.Config, trackedCount int, fsmonitorEnabled bool, goos string) []DoctorItem {

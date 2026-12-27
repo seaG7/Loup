@@ -3,12 +3,16 @@ package verify
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -147,19 +151,51 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		}
 	}
 
+	// 3b. Load BaseRef blobs: probe `<cacheDir>/head-blobs/` first when BaseRef == HEAD && CurrentSHA != ""
+	// so 2nd+ Stop turns on the same commit pay 0 `git cat-file --batch` spawns!
 	var batchBlobs map[string][]byte
 	if repo != nil && len(batchSpecs) > 0 {
-		if b, err := repo.BatchShowFiles(ctx, batchSpecs); err == nil {
-			batchBlobs = b
+		batchBlobs = loadStopBaseBlobsCached(ctx, repo, rep.BaseRef, opts.CurrentSHA, batchSpecs)
+	}
+
+	// Pre-load working-tree bytes ONCE (reusing PreloadedWorkingRaw from ComputeStopCleanFingerprint when available!).
+	workingRaw := opts.PreloadedWorkingRaw
+	if workingRaw == nil && repo != nil {
+		var diskRels []string
+		for _, ch := range excludedTextChanges {
+			if ch.Kind != gitrepo.ChangeDeleted {
+				diskRels = append(diskRels, ch.Path)
+			}
 		}
+		for _, ch := range excludedToolchain {
+			if ch.Kind != gitrepo.ChangeDeleted {
+				diskRels = append(diskRels, ch.Path)
+			}
+		}
+		for _, ch := range filtered {
+			if ch.Kind != gitrepo.ChangeDeleted {
+				diskRels = append(diskRels, ch.Path)
+			}
+		}
+		workingRaw = repo.ReadWorkingFiles(diskRels, 0)
+	}
+	readWorking := func(rel string) []byte {
+		if b, ok := workingRaw[filepath.ToSlash(rel)]; ok {
+			return b
+		}
+		if repo == nil {
+			return nil
+		}
+		b, _ := repo.ReadWorkingFile(rel)
+		return b
 	}
 
 	for _, ch := range excludedTextChanges {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
 		}
-		hb, err := repo.ReadWorkingFile(ch.Path)
-		if err != nil || len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
+		hb := readWorking(ch.Path)
+		if len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
 			continue
 		}
 		if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
@@ -196,18 +232,19 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 			}
 		}
 		if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
-			headRawByPath[ch.Path], _ = repo.ReadWorkingFile(ch.Path)
+			headRawByPath[ch.Path] = readWorking(ch.Path)
 		}
 	}
 
-	type stopASTJob struct {
-		idx       int
-		path      string
-		baseBytes []byte
-		headBytes []byte
+	// Collect all filtered file work items and execute ONE LCS + text checks + ParseFileLight in parallel!
+	type stopWorkItem struct {
+		ch         gitrepo.FileChange
+		baseBytes  []byte
+		headBytes  []byte
+		isTextHead bool
+		isAST      bool
 	}
-	var astJobs []stopASTJob
-
+	items := make([]stopWorkItem, 0, len(filtered))
 	for _, ch := range filtered {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
@@ -223,7 +260,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 			}
 		}
 		if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
-			headBytes, _ = repo.ReadWorkingFile(ch.Path)
+			headBytes = readWorking(ch.Path)
 		}
 		baseRawByPath[ch.Path] = baseBytes
 		headRawByPath[ch.Path] = headBytes
@@ -231,82 +268,95 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		if ch.Kind != gitrepo.ChangeDeleted {
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
 		}
-
-		// Lean single-pass Stop text checks: ONE LCS diffAddedLines, zero duplicate lockfile/chatbot emissions,
-		// zero unpooled CST fallback parsing or Advisory-only checks dropped by StageLocal!
-		if ch.Kind != gitrepo.ChangeDeleted && len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes) {
-			textFindings, supp := checkStopTextFast(ch.Path, baseBytes, headBytes, policyCfg.Verify.SQLDialect)
-			rep.Findings = append(rep.Findings, textFindings...)
-			for k, v := range supp {
-				rep.SuppressionPressure[k] += v
-			}
-			if f := CheckGeneratedHandEdit(ch.Path, baseBytes, headBytes, changedPaths); f != nil {
-				rep.Findings = append(rep.Findings, *f)
-			}
-		} else if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
+		isTextHead := ch.Kind != gitrepo.ChangeDeleted && len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes)
+		if !isTextHead && isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 		}
-
-		// Collect AST anti-cheat parse jobs to run in parallel via lightweight ParseFileLight!
+		isAST := false
 		if parser != nil {
 			if _, ok := parser.Supports(ch.Path); ok && (len(baseBytes) > 0 || len(headBytes) > 0) {
-				astJobs = append(astJobs, stopASTJob{
-					idx:       len(astJobs),
-					path:      ch.Path,
-					baseBytes: baseBytes,
-					headBytes: headBytes,
-				})
+				isAST = true
 			}
+		}
+		if isTextHead || isAST {
+			items = append(items, stopWorkItem{
+				ch:         ch,
+				baseBytes:  baseBytes,
+				headBytes:  headBytes,
+				isTextHead: isTextHead,
+				isAST:      isAST,
+			})
 		}
 	}
 
-	if len(astJobs) > 0 && ctx.Err() == nil {
-		parsedPairs := make([]FilePair, len(astJobs))
-		workers := max(1, min(runtime.GOMAXPROCS(0), len(astJobs)))
-		jobCh := make(chan stopASTJob, len(astJobs))
-		for _, j := range astJobs {
-			jobCh <- j
+	if len(items) > 0 && ctx.Err() == nil {
+		type stopWorkOut struct {
+			findings []model.Finding
+			supp     map[string]int
+			pair     FilePair
 		}
-		close(jobCh)
+		outs := make([]stopWorkOut, len(items))
+		workers := max(1, min(runtime.GOMAXPROCS(0), len(items)))
+		idxCh := make(chan int, len(items))
+		for i := range items {
+			idxCh <- i
+		}
+		close(idxCh)
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for j := range jobCh {
+				for i := range idxCh {
 					if ctx.Err() != nil {
 						return
 					}
-					var bf, hf *astcore.FileFacts
-					if len(j.baseBytes) > 0 {
-						bf, _ = astcore.ParseFileLight(parser, j.path, j.baseBytes)
+					it := items[i]
+					var o stopWorkOut
+					var added map[int]string
+					var removed map[int]bool
+					var headNorm string
+					if it.isTextHead || (it.isAST && len(it.baseBytes) > 0 && len(it.headBytes) > 0) {
+						headNorm = strings.ReplaceAll(string(it.headBytes), "\r\n", "\n")
+						baseNorm := strings.ReplaceAll(string(it.baseBytes), "\r\n", "\n")
+						added, removed = diffAddedAndRemovedLines(baseNorm, headNorm)
 					}
-					if len(j.headBytes) > 0 {
-						hf, _ = astcore.ParseFileLight(parser, j.path, j.headBytes)
-					}
-					if bf != nil || hf != nil {
-						var added map[int]string
-						var removed map[int]bool
-						if len(j.baseBytes) > 0 && len(j.headBytes) > 0 {
-							baseNorm := strings.ReplaceAll(string(j.baseBytes), "\r\n", "\n")
-							headNorm := strings.ReplaceAll(string(j.headBytes), "\r\n", "\n")
-							added, removed = diffAddedAndRemovedLines(baseNorm, headNorm)
-						}
-						parsedPairs[j.idx] = FilePair{
-							Path:             j.path,
-							Base:             bf,
-							Head:             hf,
-							AddedLines:       added,
-							RemovedHeadLines: removed,
+					if it.isTextHead {
+						o.findings, o.supp = checkStopTextFastWithAdded(it.ch.Path, it.baseBytes, it.headBytes, headNorm, added, policyCfg.Verify.SQLDialect)
+						if f := CheckGeneratedHandEdit(it.ch.Path, it.baseBytes, it.headBytes, changedPaths); f != nil {
+							o.findings = append(o.findings, *f)
 						}
 					}
+					if it.isAST {
+						var bf, hf *astcore.FileFacts
+						if len(it.baseBytes) > 0 {
+							bf, _ = astcore.ParseFileLight(parser, it.ch.Path, it.baseBytes)
+						}
+						if len(it.headBytes) > 0 {
+							hf, _ = astcore.ParseFileLight(parser, it.ch.Path, it.headBytes)
+						}
+						if bf != nil || hf != nil {
+							o.pair = FilePair{
+								Path:             it.ch.Path,
+								Base:             bf,
+								Head:             hf,
+								AddedLines:       added,
+								RemovedHeadLines: removed,
+							}
+						}
+					}
+					outs[i] = o
 				}
 			}()
 		}
 		wg.Wait()
-		for _, p := range parsedPairs {
-			if p.Path != "" {
-				astPairs = append(astPairs, p)
+		for _, o := range outs {
+			rep.Findings = append(rep.Findings, o.findings...)
+			for k, v := range o.supp {
+				rep.SuppressionPressure[k] += v
+			}
+			if o.pair.Path != "" {
+				astPairs = append(astPairs, o.pair)
 			}
 		}
 	}
@@ -372,12 +422,15 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	return rep, nil
 }
 
-// checkStopTextFast executes ONE LCS diffAddedLines pass and only Blocker-eligible text/secret/SQL/lockfile checks
-// for the latency-critical Stop hook (avoiding duplicate emissions and unpooled CST fallback parsing).
+// checkStopTextFast executes ONE LCS diffAddedLines pass and only Blocker-eligible text/secret/SQL/lockfile checks.
 func checkStopTextFast(relPath string, baseBytes, headBytes []byte, sqlDialect string) ([]model.Finding, map[string]int) {
 	headNorm := strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 	baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 	added := diffAddedLines(baseNorm, headNorm)
+	return checkStopTextFastWithAdded(relPath, baseBytes, headBytes, headNorm, added, sqlDialect)
+}
+
+func checkStopTextFastWithAdded(relPath string, baseBytes, headBytes []byte, headNorm string, added map[int]string, sqlDialect string) ([]model.Finding, map[string]int) {
 	findings, supp := checkTextFileWithAdded(relPath, headNorm, added)
 	if isLockfileName(strings.ToLower(filepath.Base(relPath))) {
 		findings = append(findings, CheckLockfileIntegrity(relPath, baseBytes, headBytes)...)
@@ -386,6 +439,128 @@ func checkStopTextFast(relPath string, baseBytes, headBytes []byte, sqlDialect s
 	findings = append(findings, checkSecretsInternalWithAdded(relPath, headNorm, added, true)...)
 	findings = append(findings, checkSQLMigrationSafetyWithAdded(relPath, headNorm, added, sqlDialect, false)...)
 	return findings, supp
+}
+
+const (
+	stopHeadBlobsDirName  = "head-blobs"
+	stopMaxCachedBlobSize = 2 * 1024 * 1024 // 2 MiB max cached HEAD blob
+)
+
+var (
+	stopBlobDecPool = sync.Pool{
+		New: func() any {
+			d, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(8*1024*1024), zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return d
+		},
+	}
+	stopBlobEncPool = sync.Pool{
+		New: func() any {
+			e, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return e
+		},
+	}
+)
+
+// loadStopBaseBlobsCached resolves BaseRef blobs from `<cacheDir>/head-blobs/<headSHA[:12]>-<sha256(rel)>.zst`
+// strictly when baseRef == "HEAD" && len(headSHA) >= 12, fetching ONLY cache misses via BatchShowFiles
+// and atomically persisting hits (0 `git cat-file` forks on 2nd+ Stop turns on the same commit!).
+func loadStopBaseBlobsCached(ctx context.Context, repo *gitrepo.Repo, baseRef, headSHA string, specs []string) map[string][]byte {
+	if repo == nil || len(specs) == 0 {
+		return nil
+	}
+	cacheDir := repo.CacheDir()
+	canCache := baseRef == "HEAD" && len(headSHA) >= 12 && cacheDir != ""
+	if !canCache {
+		b, err := repo.BatchShowFiles(ctx, specs)
+		if err != nil {
+			return nil
+		}
+		return b
+	}
+	prefix := headSHA[:12]
+	blobDir := filepath.Join(cacheDir, stopHeadBlobsDirName)
+	out := make(map[string][]byte, len(specs))
+	var misses []string
+	var missRels []string
+
+	for _, spec := range specs {
+		rel, ok := strings.CutPrefix(spec, "HEAD:")
+		if !ok || rel == "" {
+			misses = append(misses, spec)
+			missRels = append(missRels, "")
+			continue
+		}
+		normRel := filepath.ToSlash(rel)
+		sum := sha256.Sum256([]byte(normRel))
+		key := prefix + "-" + hex.EncodeToString(sum[:])[:16]
+		absentPath := filepath.Join(blobDir, key+".absent")
+		if _, err := os.Stat(absentPath); err == nil {
+			continue
+		}
+		dataPath := filepath.Join(blobDir, key+".zst")
+		if comp, err := os.ReadFile(dataPath); err == nil && len(comp) > 0 {
+			if dec, ok := stopBlobDecPool.Get().(*zstd.Decoder); ok && dec != nil {
+				raw, decErr := dec.DecodeAll(comp, nil)
+				stopBlobDecPool.Put(dec)
+				if decErr == nil {
+					out[spec] = raw
+					continue
+				}
+			}
+		}
+		misses = append(misses, spec)
+		missRels = append(missRels, normRel)
+	}
+
+	if len(misses) == 0 {
+		return out
+	}
+	fetched, err := repo.BatchShowFiles(ctx, misses)
+	if err != nil {
+		// Fail-closed: NEVER return partial `out` missing `misses` (callers only fall back to ShowFile
+		// when batchBlobs == nil!). Returning nil forces exact per-file ShowFile fallback or ctx abort.
+		return nil
+	}
+	if ctx.Err() == nil {
+		_ = os.MkdirAll(blobDir, 0o700)
+		// Immediately prune stale-SHA entries on miss so head-blobs/ stays bounded across commits within 24h!
+		keepPrefix := prefix + "-"
+		if entries, rErr := os.ReadDir(blobDir); rErr == nil {
+			for _, e := range entries {
+				if !e.IsDir() && !strings.HasPrefix(e.Name(), keepPrefix) {
+					_ = os.Remove(filepath.Join(blobDir, e.Name()))
+				}
+			}
+		}
+	}
+	for i, spec := range misses {
+		raw := fetched[spec]
+		if len(raw) > 0 {
+			out[spec] = raw
+		}
+		normRel := missRels[i]
+		if normRel == "" || ctx.Err() != nil {
+			continue
+		}
+		sum := sha256.Sum256([]byte(normRel))
+		key := prefix + "-" + hex.EncodeToString(sum[:])[:16]
+		if len(raw) == 0 {
+			_ = model.AtomicWriteFile(filepath.Join(blobDir, key+".absent"), []byte("0"), 0o600)
+		} else if len(raw) <= stopMaxCachedBlobSize {
+			if enc, ok := stopBlobEncPool.Get().(*zstd.Encoder); ok && enc != nil {
+				comp := enc.EncodeAll(raw, make([]byte, 0, len(raw)/3))
+				stopBlobEncPool.Put(enc)
+				_ = model.AtomicWriteFile(filepath.Join(blobDir, key+".zst"), comp, 0o600)
+			}
+		}
+	}
+	return out
 }
 
 func loadStopBaselineCached(ctx context.Context, repo *gitrepo.Repo, headSHA, baseRef, baselinePath string) *BaselineFile {

@@ -15,33 +15,56 @@ var (
 	ussImportRe   = model.NewLazyRegexp(`(?i)@import\s+(?:url\s*\(\s*)?["']([^"']+)["']`)
 )
 
-// hasUnityProjectMarker checks depth 0..2 for Unity's ProjectSettings/ProjectVersion.txt (handles nested Unity roots).
+// hasUnityProjectMarker checks depth 0..2 via bounded BFS (max 64 dirs, skipping dependency/build/source
+// trees like node_modules/vendor/Library) for Unity's ProjectSettings/ProjectVersion.txt.
 func hasUnityProjectMarker(repoRoot string) bool {
 	if strings.TrimSpace(repoRoot) == "" {
 		return false
 	}
-	var walk func(dir string, depth int) bool
-	walk = func(dir string, depth int) bool {
-		if fi, err := os.Stat(filepath.Join(dir, "ProjectSettings", "ProjectVersion.txt")); err == nil && !fi.IsDir() {
+	type item struct {
+		dir   string
+		depth int
+	}
+	queue := []item{{dir: repoRoot, depth: 0}}
+	visited := 0
+	const maxDirs = 64
+	for len(queue) > 0 && visited < maxDirs {
+		cur := queue[0]
+		queue = queue[1:]
+		visited++
+		if fi, err := os.Stat(filepath.Join(cur.dir, "ProjectSettings", "ProjectVersion.txt")); err == nil && !fi.IsDir() {
 			return true
 		}
-		if depth >= 2 {
-			return false
+		if cur.depth >= 2 {
+			continue
 		}
-		entries, err := os.ReadDir(dir)
+		entries, err := os.ReadDir(cur.dir)
 		if err != nil {
-			return false
+			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() && e.Type()&os.ModeSymlink == 0 && !strings.HasPrefix(e.Name(), ".") {
-				if walk(filepath.Join(dir, e.Name()), depth+1) {
-					return true
-				}
+			if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				continue
 			}
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || isUnityMarkerSkipDir(name) {
+				continue
+			}
+			queue = append(queue, item{dir: filepath.Join(cur.dir, name), depth: cur.depth + 1})
 		}
-		return false
 	}
-	return walk(repoRoot, 0)
+	return false
+}
+
+func isUnityMarkerSkipDir(name string) bool {
+	switch strings.ToLower(name) {
+	case "node_modules", "vendor", "dist", "build", "builds", "target", "out",
+		"__pycache__", "library", "temp", "obj", "logs", "usersettings",
+		"venv", "env", "site-packages", "packages", "assets",
+		"internal", "pkg", "cmd", "docs", "test", "tests", "eval":
+		return true
+	}
+	return false
 }
 
 // parseUnityUIFile is a bounded zero-grammar scanner (<= 115 LOC, ArchetypeUnity only)

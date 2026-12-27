@@ -3,11 +3,16 @@ package verify
 import (
 	"cmp"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -44,6 +49,8 @@ type Options struct {
 	DemotedAdvisoryRules []string                        // Optional explicit auto-demoted advisory rule IDs (never suppresses blockers!)
 	IsMergeCommit        bool                            // True for multi-parent merge commits (guards PR_BLOAT_EXCEEDED)
 	BaseFactsLookup      func(path string, baseBytes []byte) *astcore.FileFacts // Optional cache lookup (facts.cbor.zst) to skip re-parsing unchanged Base snapshots!
+	BaseBundle           *BasePolicyBundle               // Optional pre-fetched BaseRef bundle (skips duplicate ls-tree/show calls!)
+	PreloadedWorkingRaw  map[string][]byte               // Optional pre-read working-tree raw bytes (avoids 2x disk reads on Stop!)
 }
 
 // Report is the structured output of `loup check`.
@@ -66,6 +73,7 @@ type Report struct {
 	HeadRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
 	AddedLinesByPath    map[string]map[int]bool   `json:"-"` // Reused by GitHub PR Review formatter to guarantee zero HTTP 422!
 	NumStatByFile       map[string]int            `json:"-"` // Reused by `cmdCheck`/`cmdCI`/`cmdReview` (avoids 2x git diff --numstat!)
+	ParsedBaseFacts     map[string]*astcore.FileFacts `json:"-"` // Newly parsed `oid:` Base FileFacts for safe post-Run delta persistence!
 }
 
 // CheckPostTextSinglePass runs all text/secret/slop/SQL/lockfile checks for a single edited file
@@ -165,9 +173,10 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	if repo != nil {
 		repoRoot = repo.TopLevel
 	}
-	arch := config.DetectArchetype(repoRoot)
+	topo := config.DiscoverWorkspace(repoRoot)
+	archKind := topo.Kind
 	// SECURITY P0: Derive archetype exclude/vendored globs strictly from BaseRef markers (never untrusted working tree!).
-	archExcludeGlobs := trustedArchetypeExcludeGlobs(ctx, repo, opts.BaseRef, config.DiscoverWorkspace(repoRoot))
+	archExcludeGlobs := trustedArchetypeExcludeGlobs(ctx, repo, opts.BaseRef, topo)
 
 	filtered := make([]gitrepo.FileChange, 0, len(changes))
 	changedPaths := make([]string, 0, len(changes))
@@ -299,7 +308,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	loaded := make([]loadedChange, 0, len(filtered))
 
-	// Phase 1: Load base/head bytes & compute diffs, then parse all changed CSTs ONCE in parallel!
+	// Phase 1: Batch-load working-tree files with ONE shared os.OpenRoot handle when reading live disk files.
+	var workingRaw map[string][]byte
+	if repo != nil && opts.HeadRef == "" && !opts.StagedOnly {
+		var diskRels []string
+		for _, ch := range filtered {
+			if ch.Kind != gitrepo.ChangeDeleted {
+				diskRels = append(diskRels, ch.Path)
+			}
+		}
+		workingRaw = repo.ReadWorkingFiles(diskRels, 0)
+	}
 	for _, ch := range filtered {
 		var baseBytes, headBytes []byte
 		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
@@ -335,7 +354,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 						headFileBytes[ch.Path] = b
 					}
 				}
-			} else {
+			} else if b, hit := workingRaw[filepath.ToSlash(ch.Path)]; hit {
+				headBytes = b
+			} else if repo != nil {
 				if b, err := repo.ReadWorkingFile(ch.Path); err == nil {
 					headBytes = b
 				}
@@ -343,7 +364,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		} else {
 			deletedFiles[ch.Path] = true
 			if len(baseBytes) > 0 && !isBinaryForPath(ch.Path, baseBytes) {
-				baseRawByPath[ch.Path] = baseBytes
+				baseRawByPath[filepath.ToSlash(ch.Path)] = baseBytes
 			}
 		}
 
@@ -355,21 +376,13 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 			headRawByPath[normPath] = headBytes
 			headNorm = strings.ReplaceAll(string(headBytes), "\r\n", "\n")
-			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
-			added, removed := diffAddedAndRemovedLines(baseNorm, headNorm)
-			addedLinesByPath[ch.Path] = added
-			if len(removed) > 0 {
-				removedLinesByPath[ch.Path] = removed
-			}
 		}
 		loaded = append(loaded, loadedChange{ch: ch, baseBytes: baseBytes, headBytes: headBytes, headNorm: headNorm})
 	}
 
-	cstByPath := parseChangedCSTs(headRawByPath)
-	defer releaseCSTMap(cstByPath)
-
-	// Phase 2: Run per-file checks reusing pre-parsed parallel CSTs & trusted cached RepoFiles!
-	repoHasPostgres := detectRepoPostgres(opts.RepoFiles)
+	// Parallel Phase 1b: compute LCS line diffs, changed CSTs, and Base/Head FileFacts misses across GOMAXPROCS!
+	// FactsCache lookup (`opts.BaseFactsLookup`) is strictly read-only during parallel execution; newly parsed
+	// Base entries are collected per-index and merged into `rep.ParsedBaseFacts` AFTER wg.Wait() (zero race!).
 	repoFileByPath := make(map[string]*astcore.FileFacts, len(opts.RepoFiles))
 	if opts.TrustedParserLoaded && !opts.StagedOnly && opts.HeadRef == "" {
 		for _, rf := range opts.RepoFiles {
@@ -378,7 +391,98 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 		}
 	}
-	for _, lc := range loaded {
+	type parFileOut struct {
+		added         map[int]string
+		removed       map[int]bool
+		supported     bool
+		baseFacts     *astcore.FileFacts
+		headFacts     *astcore.FileFacts
+		newBaseOIDKey string
+	}
+	parOuts := make([]parFileOut, len(loaded))
+	var cstByPath map[string]*astcore.ParsedCST
+	{
+		var outerWG sync.WaitGroup
+		outerWG.Add(1)
+		go func() {
+			defer outerWG.Done()
+			cstByPath = parseChangedCSTs(headRawByPath)
+		}()
+		if len(loaded) > 0 {
+			workers := max(1, min(runtime.GOMAXPROCS(0), len(loaded)))
+			idxCh := make(chan int, len(loaded))
+			for i := range loaded {
+				idxCh <- i
+			}
+			close(idxCh)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range idxCh {
+						lc := loaded[i]
+						var po parFileOut
+						if len(lc.headBytes) > 0 && lc.headNorm != "" {
+							baseNorm := strings.ReplaceAll(string(lc.baseBytes), "\r\n", "\n")
+							po.added, po.removed = diffAddedAndRemovedLines(baseNorm, lc.headNorm)
+						}
+						if _, ok := parser.Supports(lc.ch.Path); ok {
+							po.supported = true
+							if len(lc.baseBytes) > 0 {
+								oldP := cmp.Or(lc.ch.OldPath, lc.ch.Path)
+								if opts.TrustedParserLoaded && opts.BaseFactsLookup != nil {
+									po.baseFacts = opts.BaseFactsLookup(oldP, lc.baseBytes)
+								}
+								if po.baseFacts == nil {
+									if bf, pErr := parser.ParseFile(oldP, lc.baseBytes); pErr == nil && bf != nil {
+										po.baseFacts = bf
+										if opts.TrustedParserLoaded && len(lc.baseBytes) <= 2*1024*1024 {
+											oid := gitBlobOIDVerify(lc.baseBytes)
+											bf.BlobOID = oid
+											po.newBaseOIDKey = graph.BlobCacheKey(oldP, oid)
+										}
+									}
+								}
+							}
+							if len(lc.headBytes) > 0 {
+								headLineCount := strings.Count(lc.headNorm, "\n") + 1
+								if cachedHead := repoFileByPath[filepath.ToSlash(lc.ch.Path)]; cachedHead != nil && cachedHead.LineCount == headLineCount && (cachedHead.BlobOID != "" || len(cachedHead.ErrorSpans) == 0) {
+									po.headFacts = cachedHead
+								} else {
+									po.headFacts, _ = parser.ParseFile(lc.ch.Path, lc.headBytes)
+								}
+							}
+						}
+						parOuts[i] = po
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		outerWG.Wait()
+	}
+	defer releaseCSTMap(cstByPath)
+
+	for i, lc := range loaded {
+		po := parOuts[i]
+		if po.added != nil {
+			addedLinesByPath[lc.ch.Path] = po.added
+		}
+		if len(po.removed) > 0 {
+			removedLinesByPath[lc.ch.Path] = po.removed
+		}
+		if po.newBaseOIDKey != "" && po.baseFacts != nil {
+			if rep.ParsedBaseFacts == nil {
+				rep.ParsedBaseFacts = make(map[string]*astcore.FileFacts)
+			}
+			rep.ParsedBaseFacts[po.newBaseOIDKey] = po.baseFacts
+		}
+	}
+
+	// Phase 2: Run per-file checks reusing pre-parsed parallel CSTs & FileFacts!
+	repoHasPostgres := detectRepoPostgres(opts.RepoFiles)
+	for i, lc := range loaded {
 		ch := lc.ch
 		baseBytes := lc.baseBytes
 		headBytes := lc.headBytes
@@ -418,27 +522,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			schemaChanged[ch.Path] = true
 		}
 
-		if _, ok := parser.Supports(ch.Path); ok {
-			var baseFacts, headFacts *astcore.FileFacts
-			if len(baseBytes) > 0 {
-				oldP := cmp.Or(ch.OldPath, ch.Path)
-				if opts.TrustedParserLoaded && opts.BaseFactsLookup != nil {
-					baseFacts = opts.BaseFactsLookup(oldP, baseBytes)
-				}
-				if baseFacts == nil {
-					baseFacts, _ = parser.ParseFile(oldP, baseBytes)
-				}
-			}
-			if len(headBytes) > 0 {
-				// Reuse already-parsed Head FileFacts from opts.RepoFiles on working-tree checks ONLY when
-				// TrustedParserLoaded && line count matches live headBytes (guards concurrent edits & synthetic RepoFiles!).
-				headLineCount := strings.Count(lc.headNorm, "\n") + 1
-				if cachedHead := repoFileByPath[filepath.ToSlash(ch.Path)]; cachedHead != nil && cachedHead.LineCount == headLineCount && (cachedHead.BlobOID != "" || len(cachedHead.ErrorSpans) == 0) {
-					headFacts = cachedHead
-				} else {
-					headFacts, _ = parser.ParseFile(ch.Path, headBytes)
-				}
-			}
+		if parOuts[i].supported {
+			baseFacts := parOuts[i].baseFacts
+			headFacts := parOuts[i].headFacts
 			astPairs = append(astPairs, FilePair{
 				Path:             ch.Path,
 				Base:             baseFacts,
@@ -619,7 +705,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// Docs Integrity: DOC_SYMBOL_OR_PATH_DRIFT (files, exported symbols, diff-delta CLI flags, routes, SQL tables)
 	if len(deletedFiles) > 0 || len(deletedExportedSyms) > 0 || len(deletedCLIFlags) > 0 || len(deletedRoutes) > 0 || len(deletedTables) > 0 {
-		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, targetRef, policyCfg.Docs.Sources, evalGraph, astPairs, opts.RepoFiles, docDriftDelta{
+		rep.Findings = append(rep.Findings, checkDocDrift(ctx, repo, targetRef, policyCfg.Docs.Sources, evalGraph, astPairs, opts.RepoFiles, opts.WorkingFiles, docDriftDelta{
 			deletedFiles:  deletedFiles,
 			deletedSyms:   deletedExportedSyms,
 			deletedCLIs:   deletedCLIFlags,
@@ -642,7 +728,12 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// Declarative custom rules (.loup/rules/*.toml) + BaseRef opt-in Anti-AI-Slop packs (verify.packs):
 	// loaded strictly from BaseRef; ejected user rules with matching canonical IDs override built-in pack rules!
-	trustedRules := loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
+	var trustedRules []model.RuleSpec
+	if opts.BaseBundle != nil && opts.BaseBundle.Loaded && opts.BaseBundle.BaseRef == opts.BaseRef {
+		trustedRules = opts.BaseBundle.CustomRules
+	} else {
+		trustedRules = loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
+	}
 	effectiveRules := rules.ResolveActiveRulesWithPacks(policyCfg.Verify.Packs, trustedRules)
 	if len(effectiveRules) > 0 {
 		rep.Findings = append(rep.Findings, rules.Evaluate(effectiveRules, rules.EvalContext{
@@ -685,7 +776,12 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	// Optional ast-grep structural rules (.loup/sg-rules/*.yml) — loaded from BaseRef and scanned against
 	// HeadRef/working tree, strictly filtered to diff-added/modified lines so legacy files produce 0 noise!
 	if repo != nil && len(changedPaths) > 0 {
-		sgRules := loadTrustedAstGrepRules(ctx, repo, opts.BaseRef)
+		var sgRules map[string][]byte
+		if opts.BaseBundle != nil && opts.BaseBundle.Loaded && opts.BaseBundle.BaseRef == opts.BaseRef {
+			sgRules = opts.BaseBundle.AstGrepRules
+		} else {
+			sgRules = loadTrustedAstGrepRules(ctx, repo, opts.BaseRef)
+		}
 		if len(sgRules) > 0 {
 			if sgFindings, sgErr := rules.RunAstGrepTrusted(ctx, repo.TopLevel, sgRules, headFileBytes, changedPaths, opts.CI); sgErr != nil {
 				return nil, sgErr
@@ -722,7 +818,13 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	var numStat map[string]int
 	if repo != nil && stage != StageLocal {
-		numStat = repo.DiffNumStatByFile(ctx, opts.BaseRef, targetRef)
+		var knownUntracked []string
+		for _, ch := range changes {
+			if ch.Untracked {
+				knownUntracked = append(knownUntracked, ch.Path)
+			}
+		}
+		numStat = repo.DiffNumStatByFileWithUntracked(ctx, opts.BaseRef, targetRef, knownUntracked)
 	}
 	rep.NumStatByFile = numStat
 	risk := graph.AssessDiffRisk(graph.RiskInput{
@@ -732,7 +834,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		ContractChangedFiles:    breakingExports,
 		NumStatByFile:           numStat,
 		HasTestIntegrityFinding: hasTestIntegrity,
-		Archetype:               arch.Kind,
+		Archetype:               archKind,
 	})
 	rep.Stage = stage
 	rep.Profile = profile
@@ -763,7 +865,15 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		slices.Sort(opts.DemotedAdvisoryRules)
 	}
 	rep.Findings = applyStageAndRiskPolicy(rep.Findings, stage, mode, profile, risk)
-	if baseBL, bErr := LoadBaselineFromRef(ctx, repo, opts.BaseRef, policyCfg.Verify.BaselinePath); bErr == nil && baseBL != nil {
+	var baseBL *BaselineFile
+	if opts.BaseBundle != nil && opts.BaseBundle.Loaded && opts.BaseBundle.BaseRef == opts.BaseRef {
+		if opts.BaseBundle.BaselineFound {
+			baseBL, _ = parseBaselineJSON(opts.BaseBundle.BaselineBytes)
+		}
+	} else {
+		baseBL, _ = LoadBaselineFromRef(ctx, repo, opts.BaseRef, policyCfg.Verify.BaselinePath)
+	}
+	if baseBL != nil {
 		lazyLoad := func(rel string) []byte {
 			if repo == nil {
 				return nil
@@ -963,4 +1073,13 @@ func isNonCodeBinaryOrAssetPath(relPath string) bool {
 		return true
 	}
 	return false
+}
+
+func gitBlobOIDVerify(raw []byte) string {
+	h := sha1.New()
+	_, _ = h.Write([]byte("blob "))
+	_, _ = h.Write([]byte(strconv.Itoa(len(raw))))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
 }

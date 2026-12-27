@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,6 @@ import (
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
-	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
@@ -287,25 +287,50 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	// Strictly zero-write Day-0 read-only audit (never creates or mutates .git/loup/).
-	// Count source-file lines directly on disk in parallel (single git ls-files, asset-filtered FIRST)
-	// and reuse warm facts.cbor.zst for symbol audit so `loup doctor` stays <1.5s even on 100k-file repos!
-	files, trackedCount := countSourceLinesFast(ctx, repo, cfg)
+	// Run independent I/O & subprocess probes concurrently (source line count, loup.toml drift,
+	// runtime/spawn diagnostics) so `loup doctor` finishes in <1s small/mid and <2.5s on 104k repos!
+	var (
+		files         []*astcore.FileFacts
+		trackedCount  int
+		configDriftIt *setup.DoctorItem
+		runtimeItems  []setup.DoctorItem
+		docWG         sync.WaitGroup
+	)
+	docWG.Add(3)
+	go func() {
+		defer docWG.Done()
+		files, trackedCount = countSourceLinesFast(ctx, repo, cfg)
+	}()
+	go func() {
+		defer docWG.Done()
+		// Check disk loup.toml FIRST (0 git forks on repos without loup.toml!).
+		diskRaw, dErr := os.ReadFile(filepath.Join(repo.TopLevel, config.DefaultFileName))
+		if dErr != nil {
+			return
+		}
+		if headRaw, hErr := repo.ShowFile(ctx, "HEAD", config.DefaultFileName); hErr == nil && len(headRaw) > 0 {
+			if string(gitrepo.NormalizeLF(headRaw)) != string(gitrepo.NormalizeLF(diskRaw)) {
+				configDriftIt = &setup.DoctorItem{
+					Status:  "RISK",
+					Check:   "config_drift",
+					Message: "Working-tree loup.toml diverges from HEAD:loup.toml — commit loup.toml so hooks/CI enforce your updated policy",
+				}
+			}
+		}
+	}()
+	go func() {
+		defer docWG.Done()
+		runtimeItems = inspectDoctorRuntimeStatus(ctx, repo.TopLevel)
+	}()
+	docWG.Wait()
+
 	var g *graph.Graph
 	if rootContextFilesContainQualifiedSymbols(repo.TopLevel) {
 		g = loadAuditSymbolGraphFast(repo, astcore.NewParserWithRepo(repo.TopLevel))
 	}
 	items := setup.RunDoctorWithTrackedCount(repo.TopLevel, cfg, files, trackedCount)
-	// Warn when working-tree loup.toml diverges from committed HEAD:loup.toml (hooks & CI trust HEAD/BaseRef!).
-	if headRaw, hErr := repo.ShowFile(ctx, "HEAD", config.DefaultFileName); hErr == nil && len(headRaw) > 0 {
-		if diskRaw, dErr := os.ReadFile(filepath.Join(repo.TopLevel, config.DefaultFileName)); dErr == nil {
-			if string(gitrepo.NormalizeLF(headRaw)) != string(gitrepo.NormalizeLF(diskRaw)) {
-				items = append(items, setup.DoctorItem{
-					Status:  "RISK",
-					Check:   "config_drift",
-					Message: "Working-tree loup.toml diverges from HEAD:loup.toml — commit loup.toml so hooks/CI enforce your updated policy",
-				})
-			}
-		}
+	if configDriftIt != nil {
+		items = append(items, *configDriftIt)
 	}
 	activeRules, ruleWarnings, _ := rules.LoadDirWithWarnings(repo.TopLevel)
 	for _, rw := range ruleWarnings {
@@ -333,11 +358,22 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			Message: fmt.Sprintf("%d context hygiene issue(s) found (~%d tokens; run `loup doctor --context` for details)%s", len(auditRep.Issues), auditRep.TotalTokens, firstMsg),
 		})
 	}
-	if red := docindex.FindRedundantProse(repo.TopLevel, activeRules); len(red) > 0 {
+	// Reuse redundant_prose findings already computed inside AuditContextFiles (0 duplicate file reads!).
+	var redCount int
+	var firstRed docs.AuditIssue
+	for _, iss := range auditRep.Issues {
+		if iss.Kind == "redundant_prose" {
+			if redCount == 0 {
+				firstRed = iss
+			}
+			redCount++
+		}
+	}
+	if redCount > 0 {
 		items = append(items, setup.DoctorItem{
 			Status:  "RISK",
 			Check:   "redundant_prose",
-			Message: fmt.Sprintf("%d AI instruction section(s) duplicate active linters/rules (e.g. %s:%d — duplicates %s)", len(red), red[0].DocFile, red[0].StartLine, red[0].Source),
+			Message: fmt.Sprintf("%d AI instruction section(s) duplicate active linters/rules (%s)", redCount, firstRed.Message),
 		})
 	}
 	if lErr := config.ValidateLocalOverrides(repo.CacheDir()); lErr != nil {
@@ -347,7 +383,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			Message: lErr.Error(),
 		})
 	}
-	items = append(items, inspectDoctorRuntimeStatus(ctx, repo.TopLevel)...)
+	items = append(items, runtimeItems...)
 
 	if *format == "json" {
 		if err := writeJSON(items); err != nil {
@@ -483,6 +519,7 @@ func loadAuditSymbolGraphFast(repo *gitrepo.Repo, parser astcore.Parser) *graph.
 		norm := filepath.ToSlash(ff.Path)
 		live, checked := existsCache[norm]
 		if !checked {
+			// Always stat on disk so unstaged deleted files never mask real stale_path/stale_symbol findings!
 			info, sErr := root.Stat(filepath.FromSlash(norm))
 			live = sErr == nil && !info.IsDir()
 			existsCache[norm] = live
@@ -510,10 +547,27 @@ func loadAuditSymbolGraphFast(repo *gitrepo.Repo, parser astcore.Parser) *graph.
 	return graph.NewSymbolLookupGraph(all)
 }
 
+func doctorExtClassify(rel string) (isCode bool, definitive bool) {
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".meta", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tga", ".psd", ".ico", ".svg",
+		".json", ".yaml", ".yml", ".xml", ".md", ".mdx", ".txt", ".lock", ".sum", ".toml", ".ini", ".cfg",
+		".csv", ".tsv", ".css", ".scss", ".less", ".html", ".htm",
+		".prefab", ".unity", ".asset", ".mat", ".anim", ".controller", ".mesh", ".vox", ".fbx", ".obj",
+		".wav", ".mp3", ".ogg", ".mp4", ".ttf", ".otf", ".woff", ".woff2", ".pdf", ".zip", ".gz", ".zst",
+		".dll", ".so", ".dylib", ".exe", ".pdb", ".wasm", ".bin", ".dat", ".scip", ".shadervariants", ".lighting":
+		return false, true
+	case ".go", ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+		".rs", ".cs", ".java", ".kt", ".kts", ".scala", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+		".rb", ".php", ".swift", ".dart", ".lua", ".zig", ".ex", ".exs", ".sql", ".sh":
+		return true, true
+	}
+	return false, false
+}
+
 // countSourceLinesFast scans first-party source files on disk without AST parsing so cold
-// `loup doctor` finishes in <1.5s even on 100k-file repos while still reporting oversized (>1000 LOC) files.
-// Uses a single `git ls-files` (zero `git status`), filters non-source assets FIRST, applies archetype
-// exclude/vendored globs, and reads matching files in parallel.
+// `loup doctor` finishes in <1s small/mid and <2.5s on 104k-file repos while reporting >1000 LOC files.
+// Uses a single `git ls-files`, lock-free extension filtering BEFORE grammars.DetectLanguage,
+// and single `root.Open` + `f.Stat()` + `io.ReadAll` (halving NTFS opens vs Stat+ReadFile!).
 func countSourceLinesFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Config) ([]*astcore.FileFacts, int) {
 	if repo == nil {
 		return nil, -1
@@ -543,9 +597,15 @@ func countSourceLinesFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Co
 	candidates := make([]string, 0, min(len(trackedFiles), 2048))
 	for _, rel := range trackedFiles {
 		norm := filepath.ToSlash(rel)
-		// Fast O(1) extension check FIRST (skips 100k .meta/.png/.prefab/.asset files immediately!)
-		if _, ok := parser.Supports(norm); !ok {
+		// Lock-free extension fast-path BEFORE grammars.DetectLanguage mutex!
+		isCode, def := doctorExtClassify(norm)
+		if def && !isCode {
 			continue
+		}
+		if !def {
+			if _, ok := parser.Supports(norm); !ok {
+				continue
+			}
 		}
 		if astcore.IsTestFile(norm) || config.ClassifyFileRole(norm) != config.RoleFirstParty {
 			continue
@@ -576,11 +636,17 @@ func countSourceLinesFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Co
 		go func() {
 			defer wg.Done()
 			for norm := range ch {
-				info, sErr := root.Stat(filepath.FromSlash(norm))
+				f, oErr := root.Open(filepath.FromSlash(norm))
+				if oErr != nil {
+					continue
+				}
+				info, sErr := f.Stat()
 				if sErr != nil || info.IsDir() || info.Size() < 1000 || info.Size() > 8*1024*1024 {
+					_ = f.Close()
 					continue // <1000 bytes cannot exceed 1000 lines
 				}
-				raw, rErr := root.ReadFile(filepath.FromSlash(norm))
+				raw, rErr := io.ReadAll(f)
+				_ = f.Close()
 				if rErr != nil || len(raw) == 0 {
 					continue
 				}

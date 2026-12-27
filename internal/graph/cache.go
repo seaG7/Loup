@@ -11,6 +11,8 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -254,6 +256,38 @@ func (c *FactsCache) Prune(activeKeys map[string]bool) {
 		if !activeKeys[k] {
 			delete(c.ByContentKey, k)
 		}
+	}
+}
+
+// PruneHysteresis enforces 2-generation OID cache retention with a strict low-water target:
+// evicts non-`oid:` dirty content-hash keys first, then trims excess inactive `oid:` keys down to
+// `len(activeKeys) + budget/2` so `HEAD~1` Base blobs stay warm without causing prune thrash!
+func (c *FactsCache) PruneHysteresis(activeKeys map[string]bool) {
+	budget := max(256, len(activeKeys)/4)
+	lowWater := len(activeKeys) + budget/2
+	if len(c.ByContentKey) <= lowWater {
+		return
+	}
+	// Phase 1: evict inactive non-OID (ephemeral working-tree SHA-256) keys first!
+	for k := range c.ByContentKey {
+		if !activeKeys[k] && !strings.HasPrefix(k, "oid:") {
+			delete(c.ByContentKey, k)
+		}
+	}
+	if len(c.ByContentKey) <= lowWater {
+		return
+	}
+	// Phase 2: trim deterministic excess inactive `oid:` keys down to lowWater.
+	excess := len(c.ByContentKey) - lowWater
+	var inactiveOIDs []string
+	for k := range c.ByContentKey {
+		if !activeKeys[k] {
+			inactiveOIDs = append(inactiveOIDs, k)
+		}
+	}
+	slices.Sort(inactiveOIDs)
+	for i := 0; i < excess && i < len(inactiveOIDs); i++ {
+		delete(c.ByContentKey, inactiveOIDs[i])
 	}
 }
 

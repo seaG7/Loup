@@ -235,15 +235,21 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
+	baseBundle := verify.LoadTrustedBaseBundle(ctx, repo, diffBase, cfg, parser)
 	if !trustedLoaded {
-		trustedCheckCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		trustedCheckCfg = baseBundle.Config
 	}
-	parser = verify.LoadTrustedParser(ctx, repo, diffBase, parser)
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{
+	if baseBundle.Parser != nil {
+		parser = baseBundle.Parser
+	} else {
+		parser = verify.LoadTrustedParser(ctx, repo, diffBase, parser)
+	}
+	files, g, workingFiles, factsCache := indexRepoFull(ctx, repo, parser, indexOpts{
 		TrustedConfig: &trustedCheckCfg,
 		StagedOnly:    *stagedFlag,
+		SkipJITWarm:   *ciFlag || *noRecord,
 	})
-	baseFactsLookup := buildBaseFactsLookup(repo, parser)
+	baseFactsLookup := buildBaseFactsLookupFromCache(factsCache)
 	kbCfg := cfg
 	kbCfg.Docs.KBDirs = trustedCheckCfg.Docs.KBDirs
 	var kbNotes []model.KBNote
@@ -289,10 +295,16 @@ func cmdCheck(ctx context.Context, args []string) int {
 		SupersededRules:     supersededRules,
 		IngestScope:         *ingestScope,
 		BaseFactsLookup:     baseFactsLookup,
+		BaseBundle:          &baseBundle,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	// Persist newly parsed `oid:` Base FileFacts strictly AFTER verify.Run completes (zero race,
+	// skipped on --no-record / --ci / --staged!) so repeat `loup check --base HEAD~1` gets 100% Base hits.
+	if factsCache != nil && len(rep.ParsedBaseFacts) > 0 && len(rep.ParsedBaseFacts) <= 64 && !*noRecord && !*ciFlag && !*stagedFlag {
+		_ = factsCache.AppendDelta(repo.CacheDir(), rep.ParsedBaseFacts)
 	}
 
 	if *checkWT {
@@ -308,7 +320,12 @@ func cmdCheck(ctx context.Context, args []string) int {
 				wtChangedExports[p.Path] = true
 			}
 		}
-		trustedWTRules := verify.LoadTrustedCustomRules(ctx, repo, diffBase, customRules)
+		var trustedWTRules []model.RuleSpec
+		if baseBundle.Loaded && baseBundle.BaseRef == diffBase {
+			trustedWTRules = baseBundle.CustomRules
+		} else {
+			trustedWTRules = verify.LoadTrustedCustomRules(ctx, repo, diffBase, customRules)
+		}
 		conflicts, wtErr := worktree.CheckConflictsWithExports(ctx, repo, defaultBranch, changes, wtChangedExports, g, trustedWTRules)
 		if wtErr != nil {
 			fmt.Fprintf(os.Stderr, "loup check --worktrees: warning: %v\n", wtErr)

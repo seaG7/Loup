@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -271,37 +273,69 @@ func (r *Repo) DiffRange(ctx context.Context, baseRef, headRef string) ([]FileCh
 const EmptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 // DiffWorkingTree compares baseRef against the live working tree (staged + unstaged + untracked).
-// On unborn HEAD (0-commit repositories), falls back cleanly to Git's EmptyTreeSHA.
+// Runs `git diff --raw -z -M40%` in parallel with `--untracked-files=normal` status expansion so
+// `OldOID`/`NewOID` and rename detection remain exact without crawling `node_modules/` / `Library/`.
 func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChange, error) {
+	return r.diffWorkingTreeImpl(ctx, baseRef, true)
+}
+
+// diffWorkingTreeSlow is the fallback path used by DiffWorkingTreeFast when `git status` errors
+// (prevents infinite recursion between DiffWorkingTree and DiffWorkingTreeFast).
+func (r *Repo) diffWorkingTreeSlow(ctx context.Context, baseRef string) ([]FileChange, error) {
+	return r.diffWorkingTreeImpl(ctx, baseRef, false)
+}
+
+func (r *Repo) diffWorkingTreeImpl(ctx context.Context, baseRef string, fastUntracked bool) ([]FileChange, error) {
 	if strings.HasPrefix(baseRef, "-") {
 		return nil, fmt.Errorf("invalid git ref starting with '-'")
 	}
-	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef)
-	if err != nil {
-		if baseRef == "HEAD" && isUnbornHeadErr(err) {
-			raw, err = r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", EmptyTreeSHA)
+	var (
+		raw        []byte
+		diffErr    error
+		untracked  []string
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		raw, diffErr = r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef)
+		if diffErr != nil && baseRef == "HEAD" && isUnbornHeadErr(diffErr) {
+			raw, diffErr = r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", EmptyTreeSHA)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, err)
+	}()
+	go func() {
+		defer wg.Done()
+		if fastUntracked {
+			untracked, _ = r.listUntrackedFast(ctx)
+			return
 		}
+		if rawU, uErr := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); uErr == nil && len(rawU) > 0 {
+			for entry := range bytes.SplitSeq(rawU, []byte{0}) {
+				if len(entry) > 0 {
+					untracked = append(untracked, filepath.ToSlash(string(entry)))
+				}
+			}
+		}
+	}()
+	wg.Wait()
+	if diffErr != nil {
+		return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, diffErr)
 	}
 	changes := parseRawDiffZ(raw)
 
-	// Append untracked non-ignored files so AI-created new files are verified pre-commit.
-	untrackedRaw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
-	if err == nil && len(untrackedRaw) > 0 {
+	if len(untracked) > 0 {
 		seen := make(map[string]struct{}, len(changes))
 		for _, c := range changes {
 			seen[c.Path] = struct{}{}
 		}
-		for entry := range bytes.SplitSeq(untrackedRaw, []byte{0}) {
-			if len(entry) == 0 {
+		for _, p := range untracked {
+			if p == "" {
 				continue
 			}
-			p := filepath.ToSlash(string(entry))
 			if _, ok := seen[p]; ok {
 				continue
 			}
+			seen[p] = struct{}{}
 			changes = append(changes, FileChange{
 				Kind:      ChangeAdded,
 				Path:      p,
@@ -358,11 +392,21 @@ func (r *Repo) DiffNumStat(ctx context.Context, baseRef, headRef string) int {
 // DiffNumStatByFile returns per-file added + deleted text lines across a commit range or working tree
 // (including untracked text files when headRef == "").
 func (r *Repo) DiffNumStatByFile(ctx context.Context, baseRef, headRef string) map[string]int {
+	return r.diffNumStatImpl(ctx, baseRef, headRef, nil, false)
+}
+
+// DiffNumStatByFileWithUntracked reuses already-discovered untracked paths from DiffWorkingTree
+// so callers never pay a second untracked directory crawl on Windows/NTFS.
+func (r *Repo) DiffNumStatByFileWithUntracked(ctx context.Context, baseRef, headRef string, knownUntracked []string) map[string]int {
+	return r.diffNumStatImpl(ctx, baseRef, headRef, knownUntracked, true)
+}
+
+func (r *Repo) diffNumStatImpl(ctx context.Context, baseRef, headRef string, knownUntracked []string, hasKnownUntracked bool) map[string]int {
 	out := make(map[string]int)
 	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
 		return out
 	}
-	args := []string{"-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--numstat", "--ignore-cr-at-eol", "-z", "-M40%"}
+	args := []string{"--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--numstat", "--ignore-cr-at-eol", "-z", "-M40%"}
 	if headRef == ":0" {
 		args = append(args, "--cached")
 		if baseRef != "" {
@@ -399,32 +443,76 @@ func (r *Repo) DiffNumStatByFile(ctx context.Context, baseRef, headRef string) m
 		}
 	}
 	if headRef == "" {
-		if rawUntracked, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); err == nil && len(rawUntracked) > 0 {
-			count := 0
-			for tok := range bytes.SplitSeq(rawUntracked, []byte{0}) {
-				if len(tok) == 0 {
-					continue
-				}
-				count++
-				if count > 256 {
-					break
-				}
-				rel := filepath.ToSlash(string(tok))
-				p := filepath.Join(r.TopLevel, filepath.FromSlash(rel))
-				if info, sErr := os.Stat(p); sErr != nil || info.IsDir() || info.Size() > 512*1024 {
-					continue
-				}
-				if data, rErr := os.ReadFile(p); rErr == nil && len(data) > 0 && !bytes.ContainsRune(data[:min(len(data), 512)], 0) {
-					n := bytes.Count(data, []byte{'\n'})
-					if data[len(data)-1] != '\n' {
-						n++
+		untracked := knownUntracked
+		if !hasKnownUntracked {
+			untracked, _ = r.listUntrackedFast(ctx)
+		}
+		if len(untracked) > 0 {
+			root, openErr := os.OpenRoot(r.TopLevel)
+			if openErr == nil {
+				defer root.Close()
+				count := 0
+				for _, rel := range untracked {
+					if rel == "" {
+						continue
 					}
-					out[rel] += n
+					count++
+					if count > 256 {
+						break
+					}
+					norm := filepath.ToSlash(rel)
+					localRel := filepath.FromSlash(norm)
+					if !filepath.IsLocal(localRel) {
+						continue
+					}
+					info, sErr := root.Lstat(localRel)
+					if sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 512*1024 {
+						continue
+					}
+					if data, rErr := root.ReadFile(localRel); rErr == nil && len(data) > 0 && !bytes.ContainsRune(data[:min(len(data), 512)], 0) {
+						n := bytes.Count(data, []byte{'\n'})
+						if data[len(data)-1] != '\n' {
+							n++
+						}
+						out[norm] += n
+					}
 				}
 			}
 		}
 	}
 	return out
+}
+
+// ListTreePathsExist checks which candidate paths exist as blobs/entries in the tree at `ref`
+// using `git ls-tree -r --name-only -z <ref> -- <candidates...>` (0 blob RAM, handles >8 MiB
+// lockfiles and 0-byte files like empty `go.sum`!).
+func (r *Repo) ListTreePathsExist(ctx context.Context, ref string, candidates []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(candidates) == 0 || ref == "" || strings.HasPrefix(ref, "-") {
+		return out, nil
+	}
+	const chunkSize = 64
+	for start := 0; start < len(candidates); start += chunkSize {
+		end := min(len(candidates), start+chunkSize)
+		args := make([]string, 0, 8+(end-start))
+		args = append(args, "--no-optional-locks", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", ref, "--")
+		for _, c := range candidates[start:end] {
+			norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(c)), "./")
+			if norm != "" && !strings.HasPrefix(norm, "-") {
+				args = append(args, ":(literal)"+norm)
+			}
+		}
+		raw, err := r.gitBytes(ctx, args...)
+		if err != nil {
+			return nil, err
+		}
+		for tok := range bytes.SplitSeq(raw, []byte{0}) {
+			if len(tok) > 0 {
+				out[filepath.ToSlash(string(tok))] = true
+			}
+		}
+	}
+	return out, nil
 }
 
 // ListTreeFiles lists tracked POSIX paths under prefix at a specific git ref.
@@ -501,19 +589,59 @@ func (r *Repo) ShowStagedFile(ctx context.Context, relPath string) ([]byte, erro
 // ListIndexFiles returns all paths currently staged in the Git index (`git ls-files --cached -z`),
 // excluding untracked files and staged deletions (`git rm --cached`).
 func (r *Repo) ListIndexFiles(ctx context.Context) ([]string, error) {
-	out, err := r.gitBytes(ctx, "ls-files", "--cached", "-z")
+	out, err := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--cached", "-z")
 	if err != nil {
 		return nil, err
 	}
 	var files []string
-	for _, entry := range bytes.Split(out, []byte{0}) {
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
 		if len(entry) == 0 {
 			continue
 		}
 		files = append(files, filepath.ToSlash(string(entry)))
 	}
-	slices.Sort(files)
+	if !slices.IsSorted(files) {
+		slices.Sort(files)
+	}
 	return slices.Compact(files), nil
+}
+
+// ReadWorkingFiles reads a batch of regular files from the working tree sharing ONE os.OpenRoot handle
+// (confined, symlink-safe, normalized to LF), cutting N directory-handle opens to 1 on Windows NTFS.
+func (r *Repo) ReadWorkingFiles(rels []string, maxBytes int64) map[string][]byte {
+	out := make(map[string][]byte, len(rels))
+	if len(rels) == 0 {
+		return out
+	}
+	root, err := os.OpenRoot(r.TopLevel)
+	if err != nil {
+		return out
+	}
+	defer root.Close()
+	for _, relPath := range rels {
+		norm := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
+		norm = strings.TrimPrefix(path.Clean(norm), "./")
+		localRel := filepath.FromSlash(norm)
+		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") || !filepath.IsLocal(localRel) {
+			continue
+		}
+		if _, dup := out[norm]; dup {
+			continue
+		}
+		info, lErr := root.Lstat(localRel)
+		if lErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if maxBytes > 0 && info.Size() > maxBytes {
+			continue
+		}
+		raw, rErr := root.ReadFile(localRel)
+		if rErr != nil {
+			continue
+		}
+		out[norm] = NormalizeLF(raw)
+	}
+	return out
 }
 
 // ReadWorkingFile reads a regular file from the working tree confined via os.OpenRoot
@@ -772,4 +900,10 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
+}
+
+// NewCommand constructs a git command using Loup's resolved direct git binary (bypassing Windows
+// `Git\cmd\git.exe` shim double-spawn).
+func NewCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	return newGitCommand(ctx, dir, args...)
 }

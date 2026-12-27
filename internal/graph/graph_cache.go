@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
@@ -47,25 +46,53 @@ type graphCachePayload struct {
 }
 
 // ComputeGraphFingerprint computes a deterministic, fail-closed fingerprint over EVERY input
-// consumed by `graph.Build(repoRoot, files)`:
-//   - schema version + custom parser spec hash + HEAD SHA (for SCIP staleness)
-//   - all manifests read by resolver/domainResolver (go.work, go.mod, tsconfig*/jsconfig,
-//     pnpm-workspace.yaml, package.json, pyproject.toml, Cargo.toml, Unity .asmdef/.asmref/.asmdef.meta)
-//   - SCIP files (.loup/index.scip, index.scip, .loup/scip/*.scip) + .sha sidecars
-//   - loup.toml domain/exclude config + workspace topology
-//   - every FileFacts' structural graph inputs (Path, Lang, Imports, Symbols, Refs, Routes, Tables, Implements/Extends)
-//
-// Because pure function-body edits that leave structural graph inputs unchanged yield the exact same
-// fingerprint, `loup check` / `ctx` / `review` / `test` reuse the cached Graph IR with 0 rebuilds!
+// consumed by `graph.Build(repoRoot, files)`.
 func ComputeGraphFingerprint(repoRoot, specHash, headSHA string, files []*astcore.FileFacts, cfg *config.Config) string {
+	return ComputeGraphFingerprintWithSnapshot(repoRoot, specHash, headSHA, files, cfg, nil, nil, nil)
+}
+
+// ComputeGraphFingerprintWithSnapshot avoids directory walks and disk reads on clean tracked manifests
+// by scanning `workingFiles` in memory and hashing Git `blobOIDs` directly (0 WalkDir / 0 ReadFile on clean manifests),
+// while also probing gitignored root `go.work`, `tsconfig*.json`, and `jsconfig.json` on disk.
+func ComputeGraphFingerprintWithSnapshot(
+	repoRoot, specHash, headSHA string,
+	files []*astcore.FileFacts,
+	cfg *config.Config,
+	workingFiles []string,
+	blobOIDs map[string]string,
+	dirtyMap map[string]bool,
+) string {
 	h := sha256.New()
+	var numBuf [64]byte
 	writeSep := func(s string) {
 		_, _ = h.Write([]byte(s))
 		_, _ = h.Write([]byte{0})
 	}
-	writeSep(fmt.Sprintf("gver=%d|cver=%d", GraphCacheSchemaVersion, model.CacheSchemaVersion))
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{'|'})
+	}
+	writeInt := func(v int) {
+		b := strconv.AppendInt(numBuf[:0], int64(v), 10)
+		_, _ = h.Write(b)
+		_, _ = h.Write([]byte{'|'})
+	}
+	writeBool := func(v bool) {
+		if v {
+			_, _ = h.Write([]byte{'1', '|'})
+		} else {
+			_, _ = h.Write([]byte{'0', '|'})
+		}
+	}
+	writeEnd := func() {
+		_, _ = h.Write([]byte{0})
+	}
+
+	writePart("gver")
+	writeInt(GraphCacheSchemaVersion)
+	writeInt(model.CacheSchemaVersion)
+	writeEnd()
 	writeSep("spec=" + specHash)
-	writeSep("head=" + headSHA)
 
 	if cfg != nil {
 		domKeys := make([]string, 0, len(cfg.Domains))
@@ -84,21 +111,76 @@ func ComputeGraphFingerprint(repoRoot, specHash, headSHA string, files []*astcor
 		}
 	}
 
+	hasSCIP := false
 	if repoRoot != "" {
 		// Workspace topology digest
 		topo := config.DiscoverWorkspace(repoRoot)
-		writeSep(fmt.Sprintf("topo:%s|%s", topo.Kind, topo.PrimaryRoot))
+		writePart("topo")
+		writePart(string(topo.Kind))
+		writePart(topo.PrimaryRoot)
+		writeEnd()
 		for _, u := range topo.Units {
-			writeSep(fmt.Sprintf("unit:%s|%s|%t", u.Kind, u.Root, u.HasCLITestRunner))
+			writePart("unit")
+			writePart(string(u.Kind))
+			writePart(u.Root)
+			writeBool(u.HasCLITestRunner)
+			writeEnd()
 		}
 
-		// Manifests + Unity .asmdef/.asmref/.asmdef.meta digest (sorted deterministically, bounded & ecosystem-aware)
-		manifests := collectGraphManifestPaths(repoRoot, topo)
-		for _, rel := range manifests {
-			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-			if raw, err := os.ReadFile(full); err == nil {
-				sum := sha256.Sum256(raw)
-				writeSep("mf:" + rel + "=" + hex.EncodeToString(sum[:8]))
+		// Manifests + Unity .asmdef/.asmref/.asmdef.meta digest
+		if len(workingFiles) > 0 {
+			manifestSet := make(map[string]bool)
+			var manifests []string
+			addManifest := func(rel string) {
+				rel = filepath.ToSlash(rel)
+				if rel != "" && !manifestSet[rel] {
+					manifestSet[rel] = true
+					manifests = append(manifests, rel)
+				}
+			}
+			for _, rel := range workingFiles {
+				norm := filepath.ToSlash(rel)
+				if isGraphManifestRelPath(norm) {
+					addManifest(norm)
+				}
+			}
+			// Explicitly probe gitignored root manifests (`go.work`, `tsconfig*.json`, `jsconfig.json`) on disk!
+			for _, rootName := range []string{"go.work", "tsconfig.json", "tsconfig.base.json", "tsconfig.src.json", "jsconfig.json"} {
+				if _, sErr := os.Stat(filepath.Join(repoRoot, rootName)); sErr == nil {
+					addManifest(rootName)
+				}
+			}
+			slices.Sort(manifests)
+			for _, rel := range manifests {
+				if dirtyMap != nil && !dirtyMap[rel] {
+					if oid := blobOIDs[rel]; oid != "" {
+						writePart("mfoid")
+						writePart(rel)
+						writePart(oid)
+						writeEnd()
+						continue
+					}
+				}
+				full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+				if raw, err := os.ReadFile(full); err == nil {
+					sum := sha256.Sum256(raw)
+					writePart("mf")
+					writePart(rel)
+					_, _ = h.Write(sum[:8])
+					writeEnd()
+				}
+			}
+		} else {
+			manifests := collectGraphManifestPaths(repoRoot, topo)
+			for _, rel := range manifests {
+				full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+				if raw, err := os.ReadFile(full); err == nil {
+					sum := sha256.Sum256(raw)
+					writePart("mf")
+					writePart(rel)
+					_, _ = h.Write(sum[:8])
+					writeEnd()
+				}
 			}
 		}
 
@@ -113,16 +195,28 @@ func ComputeGraphFingerprint(repoRoot, specHash, headSHA string, files []*astcor
 		}
 		for _, sp := range scipCandidates {
 			if info, err := os.Stat(sp); err == nil && !info.IsDir() {
+				hasSCIP = true
 				rel, _ := filepath.Rel(repoRoot, sp)
-				writeSep(fmt.Sprintf("scip:%s|%d|%d", filepath.ToSlash(rel), info.Size(), info.ModTime().UnixNano()))
+				writePart("scip")
+				writePart(filepath.ToSlash(rel))
+				b := strconv.AppendInt(numBuf[:0], info.Size(), 10)
+				_, _ = h.Write(b)
+				_, _ = h.Write([]byte{'|'})
+				b = strconv.AppendInt(numBuf[:0], info.ModTime().UnixNano(), 10)
+				_, _ = h.Write(b)
+				writeEnd()
 				if shaRaw, sErr := os.ReadFile(sp + ".sha"); sErr == nil {
 					writeSep("scipsha:" + strings.TrimSpace(string(shaRaw)))
 				}
 			}
 		}
 	}
+	// Only couple graph fingerprint to HEAD SHA when SCIP staleness depends on HEAD!
+	if hasSCIP {
+		writeSep("head=" + headSHA)
+	}
 
-	// Sorted structural fingerprint over all FileFacts
+	// Sorted structural fingerprint over all FileFacts (zero fmt.Sprintf allocations!)
 	sorted := make([]*astcore.FileFacts, 0, len(files))
 	for _, f := range files {
 		if f != nil {
@@ -133,29 +227,86 @@ func ComputeGraphFingerprint(repoRoot, specHash, headSHA string, files []*astcor
 		return cmp.Compare(a.Path, b.Path)
 	})
 	for _, f := range sorted {
-		writeSep("F:" + f.Path + "|" + string(f.Lang) + "|" + f.Package + "|" + f.BuildTag)
+		writePart("F")
+		writePart(f.Path)
+		writePart(string(f.Lang))
+		writePart(f.Package)
+		writePart(f.BuildTag)
+		writeEnd()
 		for _, imp := range f.Imports {
-			writeSep(fmt.Sprintf("I:%s|%s|%t|%t", imp.Target, imp.Alias, imp.TypeOnly, imp.Deferred))
+			writePart("I")
+			writePart(imp.Target)
+			writePart(imp.Alias)
+			writeBool(imp.TypeOnly)
+			writeBool(imp.Deferred)
+			writeEnd()
 			for _, ib := range imp.Bindings {
-				writeSep(fmt.Sprintf("IB:%s|%s|%t|%t|%t", ib.LocalName, ib.ImportedName, ib.IsDefault, ib.IsNamespace, ib.IsReExport))
+				writePart("IB")
+				writePart(ib.LocalName)
+				writePart(ib.ImportedName)
+				writeBool(ib.IsDefault)
+				writeBool(ib.IsNamespace)
+				writeBool(ib.IsReExport)
+				writeEnd()
 			}
 		}
 		for _, s := range f.Symbols {
-			writeSep(fmt.Sprintf("S:%s|%s|%s|%t|%t|%d|%d|%d|%s",
-				s.Kind, s.ParentSym, s.Name, s.Exported, s.IsDefaultExport, s.StartLine, s.EndLine, s.ParamCount, s.Signature))
+			writePart("S")
+			writePart(s.Kind)
+			writePart(s.ParentSym)
+			writePart(s.Name)
+			writeBool(s.Exported)
+			writeBool(s.IsDefaultExport)
+			writeInt(s.StartLine)
+			writeInt(s.EndLine)
+			writeInt(s.ParamCount)
+			writePart(s.Signature)
+			writeEnd()
 		}
 		for _, r := range f.Refs {
-			writeSep(fmt.Sprintf("R:%s|%s|%s|%d|%d", r.Kind, r.Name, r.Qualifier, r.EnclosingSymIdx, r.Line))
+			writePart("R")
+			writePart(r.Kind)
+			writePart(r.Name)
+			writePart(r.Qualifier)
+			writeInt(int(r.EnclosingSymIdx))
+			writeInt(r.Line)
+			writeEnd()
 		}
 		for _, rt := range f.Routes {
-			writeSep(fmt.Sprintf("RT:%s|%s|%d", rt.Method, rt.Path, rt.Line))
+			writePart("RT")
+			writePart(rt.Method)
+			writePart(rt.Path)
+			writeInt(rt.Line)
+			writeEnd()
 		}
 		for _, tb := range f.Tables {
-			writeSep(fmt.Sprintf("TB:%s|%d", tb.Name, tb.Line))
+			writePart("TB")
+			writePart(tb.Name)
+			writeInt(tb.Line)
+			writeEnd()
 		}
 	}
 
 	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func isGraphManifestRelPath(rel string) bool {
+	base := filepath.Base(rel)
+	low := strings.ToLower(base)
+	depth := strings.Count(rel, "/")
+	switch {
+	case base == "go.work" || base == "go.mod":
+		return depth <= 6
+	case base == "pnpm-workspace.yaml" || base == "package.json":
+		return depth <= 6
+	case base == "pyproject.toml" || base == "Cargo.toml":
+		return depth <= 4
+	case base == "jsconfig.json" || (strings.HasPrefix(low, "tsconfig") && strings.HasSuffix(low, ".json")):
+		return depth <= 6
+	case strings.HasSuffix(low, ".asmdef") || strings.HasSuffix(low, ".asmref") || strings.HasSuffix(low, ".asmdef.meta"):
+		return true
+	}
+	return false
 }
 
 func collectGraphManifestPaths(repoRoot string, topo config.WorkspaceTopology) []string {
@@ -287,13 +438,17 @@ func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.Fil
 	if err != nil || len(raw) == 0 {
 		return nil, false
 	}
-	dec, err := zstd.NewReader(bytes.NewReader(raw))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
 	if err != nil {
 		return nil, false
 	}
-	defer dec.Close()
+	plain, err := dec.DecodeAll(raw, nil)
+	dec.Close()
+	if err != nil {
+		return nil, false
+	}
 	var payload graphCachePayload
-	if err := cbor.NewDecoder(dec).Decode(&payload); err != nil {
+	if err := cbor.Unmarshal(plain, &payload); err != nil {
 		return nil, false
 	}
 	if payload.SchemaVersion != GraphCacheSchemaVersion || payload.CacheSchemaVer != model.CacheSchemaVersion || payload.Fingerprint != fingerprint {
@@ -399,19 +554,17 @@ func SaveGraphCache(cacheDir, fingerprint string, g *Graph) error {
 		BarrelFiles:       g.barrelFiles,
 	}
 	return withGraphLock(cacheDir, func() error {
-		var buf bytes.Buffer
-		enc, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		plain, err := cbor.Marshal(&payload)
 		if err != nil {
 			return err
 		}
-		if err := cbor.NewEncoder(enc).Encode(&payload); err != nil {
-			_ = enc.Close()
+		enc, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedFastest))
+		if err != nil {
 			return err
 		}
-		if err := enc.Close(); err != nil {
-			return err
-		}
-		return model.AtomicWriteFile(filepath.Join(cacheDir, GraphCacheFileName), buf.Bytes(), 0o600)
+		comp := enc.EncodeAll(plain, make([]byte, 0, len(plain)/3))
+		_ = enc.Close()
+		return model.AtomicWriteFile(filepath.Join(cacheDir, GraphCacheFileName), comp, 0o600)
 	})
 }
 

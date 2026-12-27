@@ -119,37 +119,62 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 	return baseURL, subBaseURLs, rules
 }
 
+// walkManifestDirs traverses repository directories using bounded BFS (maxDirs = 512) so an early
+// deep alphabetical subtree cannot starve sibling monorepo workspace roots (`packages/`, `services/`).
 func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) {
-	var walk func(rel string, depth int)
-	walk = func(rel string, depth int) {
-		if depth > maxDepth {
-			return
+	type item struct {
+		rel   string
+		depth int
+	}
+	queue := []item{{rel: "", depth: 0}}
+	visited := 0
+	const maxDirs = 512
+	for len(queue) > 0 && visited < maxDirs {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.depth >= maxDepth {
+			continue
 		}
 		dir := repoRoot
-		if rel != "" {
-			dir = filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if cur.rel != "" {
+			dir = filepath.Join(repoRoot, filepath.FromSlash(cur.rel))
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return
+			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() {
+			if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			name := e.Name()
-			if config.IsEngineCacheDirName(name) {
+			if config.IsEngineCacheDirName(name) || isManifestNoiseDir(name, cur.depth+1) {
 				continue
 			}
 			child := name
-			if rel != "" {
-				child = rel + "/" + name
+			if cur.rel != "" {
+				child = cur.rel + "/" + name
 			}
+			visited++
 			visit(child)
-			walk(child, depth+1)
+			if visited >= maxDirs {
+				return
+			}
+			queue = append(queue, item{rel: child, depth: cur.depth + 1})
 		}
 	}
-	walk("", 1)
+}
+
+func isManifestNoiseDir(name string, depth int) bool {
+	switch strings.ToLower(name) {
+	case "fixtures", "__tests__", "__mocks__", "assets", "resources", "testdata":
+		return true
+	case "components", "docs":
+		// Keep top-level workspace packages like `packages/components` or `apps/docs` (depth <= 2),
+		// skipping deep nested `src/components` / `app/docs` subtrees at depth >= 3.
+		return depth >= 3
+	}
+	return false
 }
 
 func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, visited map[string]bool, depth int) (string, []tsPathRule) {

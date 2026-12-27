@@ -162,7 +162,7 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return r.DiffWorkingTree(ctx, "HEAD")
+		return r.diffWorkingTreeSlow(ctx, "HEAD")
 	}
 	if len(rawStatus) == 0 {
 		return nil, nil
@@ -244,6 +244,59 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 		return strings.Compare(a.Path, b.Path)
 	})
 	return out, nil
+}
+
+// listUntrackedFast lists untracked non-ignored working-tree files via `git status --porcelain=v1 -unormal`
+// + bounded `expandUntrackedEntries`, avoiding full-tree `git ls-files --others` crawls over `node_modules/` / `Library/`.
+func (r *Repo) listUntrackedFast(ctx context.Context) ([]string, error) {
+	rawStatus, err := r.gitBytes(
+		ctx,
+		"--no-optional-locks",
+		"-c", "core.quotepath=false",
+		"status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
+	)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rawU, uErr := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
+		if uErr != nil {
+			return nil, uErr
+		}
+		var fallback []string
+		for entry := range bytes.SplitSeq(rawU, []byte{0}) {
+			if len(entry) > 0 {
+				fallback = append(fallback, filepath.ToSlash(string(entry)))
+			}
+		}
+		return fallback, nil
+	}
+	if len(rawStatus) == 0 {
+		return nil, nil
+	}
+	tokens := bytes.Split(rawStatus, []byte{0})
+	var untrackedEntries []string
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 || tok[2] != ' ' {
+			continue
+		}
+		x, y := tok[0], tok[1]
+		if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(tokens) {
+			i++
+			continue
+		}
+		if x == '?' && y == '?' {
+			p := strings.ReplaceAll(filepath.ToSlash(string(tok[3:])), `\`, "/")
+			if p != "" {
+				untrackedEntries = append(untrackedEntries, p)
+			}
+		}
+	}
+	if len(untrackedEntries) == 0 {
+		return nil, nil
+	}
+	return r.expandUntrackedEntries(ctx, untrackedEntries)
 }
 
 // expandUntrackedEntries lazily expands directory entries (`dir/`) returned by `git status -unormal`

@@ -124,6 +124,12 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | antigravity")
 	_ = fs.Parse(flagArgs)
 
+	// Read stdin BEFORE starting the hook timer so host-pipe delays never inflate in-process p95,
+	// and never hang when invoked interactively on a terminal TTY (os.ModeCharDevice)!
+	stdinT0 := time.Now()
+	raw := readHookStdin(os.Stdin, time.Second)
+	stdinMs := int(time.Since(stdinT0).Milliseconds())
+
 	startTime := time.Now()
 	var repo *gitrepo.Repo
 	var cfg config.Config
@@ -143,7 +149,6 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		}
 	}()
 
-	raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2*1024*1024))
 	ev := hooks.ParseEvent(raw)
 	ev.Agent = *agent
 	// North Star Law: 0ms and 0 git/disk I/O on read-only PreToolUse tools (`Read`, `Glob`, `Grep`, `LS`).
@@ -161,6 +166,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	var stopTimedOut bool
 	hookReason := ""
 
+	var preColdCfg bool
 	if phase == "stop" {
 		// Fast exit before any git subprocesses on recursive/looped Stop hooks!
 		if ev.StopHookActive || ev.LoopCount > 0 {
@@ -208,7 +214,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 			}
 		}
 	} else {
-		repo, cfg, headSHA = openRepoTrustedFromHead(ctx)
+		repo, cfg, headSHA, preColdCfg = openRepoTrustedFromHeadInfo(ctx)
 		ev.HeadSHA = headSHA
 	}
 
@@ -266,10 +272,10 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 					stopCancel()
 					stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(true))*time.Millisecond))
 				}
-				stopFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, changes)
+				stopFP, preloadedRaw := hooks.ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
 				if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
-					parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
-					dec = hooks.HandleStopDiffOnly(stopCtx, repo, cfg, parser, changes, ev)
+					parser := loadTrustedHookParserCachedWithUnity(stopCtx, repo, headSHA, anyChangedUnityUI(changes))
+					dec = hooks.HandleStopDiffOnlyWithRaw(stopCtx, repo, cfg, parser, changes, preloadedRaw, ev)
 					if stopCtx.Err() != nil {
 						stopTimedOut = true
 						hookReason = "timeout:parse"
@@ -294,6 +300,18 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	elapsed := time.Since(startTime)
 	elapsedMs := int(elapsed.Milliseconds())
 	elapsedUs := max(1, int(elapsed.Microseconds()))
+	if phase == "pre" && hookReason == "" && elapsedMs >= 20 {
+		switch {
+		case preColdCfg:
+			hookReason = "cold_cfg"
+		case stdinMs >= 20:
+			hookReason = "stdin_wait"
+		case dec.StdoutJSON != "":
+			hookReason = "autowrap_lp"
+		default:
+			hookReason = "slow_pre"
+		}
+	}
 
 	actualInjected := 0
 	if dec.Blocked {
@@ -382,23 +400,83 @@ func resolveHookRepoRoot(ctx context.Context) (string, error) {
 // openRepoTrustedFromHead loads loup.toml strictly from HEAD via pure-Go OpenFast + SHA-keyed cache (<1ms!)
 // and returns headSHA directly (zero redundant git rev-parse fork!).
 func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config, string) {
+	r, c, s, _ := openRepoTrustedFromHeadInfo(ctx)
+	return r, c, s
+}
+
+func openRepoTrustedFromHeadInfo(ctx context.Context) (*gitrepo.Repo, config.Config, string, bool) {
 	cfg := config.Default()
 	config.NormalizeAndApplyEnv(&cfg)
 	cwd, err := os.Getwd()
 	if err != nil {
-		return nil, cfg, ""
+		return nil, cfg, "", false
 	}
 	repo, headSHA, err := gitrepo.OpenFast(ctx, cwd)
 	if err != nil {
-		return nil, cfg, ""
+		return nil, cfg, "", false
 	}
-	return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA), headSHA
+	if cached, hit := hooks.TryLoadHeadConfigFromCache(repo, headSHA); hit {
+		return repo, cached, headSHA, false
+	}
+	return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA), headSHA, true
 }
 
 // loadTrustedHookParserCached loads `.loup/languages/*.{toml,scm}` strictly from HEAD with a
 // single-file SHA-keyed cache (`head-langs.json`, 0 `git ls-tree` spawns on steady-state hooks!).
 func loadTrustedHookParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string) astcore.Parser {
 	return verify.LoadTrustedParserCached(ctx, repo, headSHA, astcore.NewParser())
+}
+
+func loadTrustedHookParserCachedWithUnity(ctx context.Context, repo *gitrepo.Repo, headSHA string, checkUnity bool) astcore.Parser {
+	return verify.LoadTrustedParserCachedWithUnity(ctx, repo, headSHA, astcore.NewParser(), checkUnity)
+}
+
+func anyChangedUnityUI(changes []gitrepo.FileChange) bool {
+	for _, ch := range changes {
+		ext := strings.ToLower(filepath.Ext(ch.Path))
+		if ext == ".uxml" || ext == ".uss" {
+			return true
+		}
+	}
+	return false
+}
+
+// readHookStdin reads up to 2 MiB from hook stdin without ever hanging on interactive terminals
+// (`os.ModeCharDevice`) or stalled non-closing pipes (bounded fail-open timeout).
+// Regular files read directly on the calling goroutine (no leaked goroutines in tests).
+func readHookStdin(r io.Reader, timeout time.Duration) []byte {
+	if r == nil {
+		return nil
+	}
+	if f, ok := r.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil {
+			mode := fi.Mode()
+			if mode&os.ModeCharDevice != 0 {
+				return nil // Interactive TTY: treat as empty `{}` immediately!
+			}
+			if mode.IsRegular() {
+				b, _ := io.ReadAll(io.LimitReader(f, 2*1024*1024))
+				return b
+			}
+		}
+	}
+	if timeout <= 0 {
+		b, _ := io.ReadAll(io.LimitReader(r, 2*1024*1024))
+		return b
+	}
+	ch := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(r, 2*1024*1024))
+		ch <- b
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case b := <-ch:
+		return b
+	case <-timer.C:
+		return nil
+	}
 }
 
 func loadTrustedParserAtRef(ctx context.Context, repo *gitrepo.Repo, ref string) astcore.Parser {

@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"slices"
 	"strings"
@@ -83,7 +84,7 @@ type docDriftDelta struct {
 	deletedTables map[string]bool
 }
 
-func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docSources []string, g *graph.Graph, pairs []FilePair, repoFiles []*astcore.FileFacts, delta docDriftDelta) []model.Finding {
+func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docSources []string, g *graph.Graph, pairs []FilePair, repoFiles []*astcore.FileFacts, workingFiles []string, delta docDriftDelta) []model.Finding {
 	survivingSyms := make(map[string]bool)
 	survivingRoutes := make(map[string]bool)
 	survivingTables := make(map[string]bool)
@@ -254,16 +255,23 @@ func checkDocDrift(ctx context.Context, repo *gitrepo.Repo, headRef string, docS
 	if repo == nil {
 		return nil
 	}
-	workingFiles, err := repo.ListWorkingFiles(ctx)
-	if err == nil {
-		for _, rel := range workingFiles {
-			if !strings.HasSuffix(strings.ToLower(rel), ".md") || docindex.IsExcludedDocPath(rel) {
-				continue
-			}
-			if len(docSources) > 0 && !rules.MatchAnyGlob(docSources, rel) {
-				continue
-			}
-			if raw, rErr := repo.ReadWorkingFile(rel); rErr == nil {
+	if len(workingFiles) == 0 {
+		workingFiles, _ = repo.ListWorkingFiles(ctx)
+	}
+	var mdPaths []string
+	for _, rel := range workingFiles {
+		if !strings.HasSuffix(strings.ToLower(rel), ".md") || docindex.IsExcludedDocPath(rel) {
+			continue
+		}
+		if len(docSources) > 0 && !rules.MatchAnyGlob(docSources, rel) {
+			continue
+		}
+		mdPaths = append(mdPaths, rel)
+	}
+	if len(mdPaths) > 0 {
+		rawByPath := repo.ReadWorkingFiles(mdPaths, 2*1024*1024)
+		for _, rel := range mdPaths {
+			if raw := rawByPath[filepath.ToSlash(rel)]; len(raw) > 0 {
 				findings = append(findings, inspectDoc(rel, raw)...)
 			}
 		}

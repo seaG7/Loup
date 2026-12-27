@@ -334,12 +334,17 @@ func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) (
 }
 
 func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string) {
+	files, g, paths, _ := indexRepoFull(ctx, repo, parser, opts)
+	return files, g, paths
+}
+
+func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string, *graph.FactsCache) {
 	// Single 2-command parallel round-trip (`ls-files --stage -z` + `status --porcelain=v1 -z`)
 	// returns working files, blob OIDs, and dirty map together (eliminates 5.5s `ls-files -d -o`!).
 	snap, err := repo.ListWorkingSnapshot(ctx)
 	if err != nil {
 		invalidateRepoSnapshot()
-		return nil, graph.Build(repo.TopLevel, nil), nil
+		return nil, graph.Build(repo.TopLevel, nil), nil, nil
 	}
 	paths := snap.Files
 	blobOIDs := snap.BlobOIDs
@@ -542,7 +547,7 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		if ctx.Err() != nil {
 			// Cooperative timeout: abort cleanly WITHOUT saving a partial cache, returning an empty non-nil Graph!
 			invalidateRepoSnapshot()
-			return nil, graph.Build(repo.TopLevel, nil), paths
+			return nil, graph.Build(repo.TopLevel, nil), paths, nil
 		}
 		for r := range outCh {
 			activeKeys[r.key] = true
@@ -557,7 +562,7 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 
 	if ctx.Err() != nil {
 		invalidateRepoSnapshot()
-		return nil, graph.Build(repo.TopLevel, nil), paths
+		return nil, graph.Build(repo.TopLevel, nil), paths, nil
 	}
 	files := make([]*astcore.FileFacts, 0, len(supported))
 	for _, f := range results {
@@ -566,27 +571,34 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 		}
 	}
 	if !opts.SkipSave {
-		needsPrune := len(cache.ByContentKey) > len(activeKeys)+50
-		if dirty && !needsPrune && len(newEntries) > 0 && len(newEntries) <= 32 && len(cache.ByContentKey) >= 200 {
+		budget := max(256, len(activeKeys)/4)
+		needsPrune := len(cache.ByContentKey) > len(activeKeys)+budget
+		if dirty && !needsPrune && len(newEntries) > 0 && len(newEntries) <= 64 && len(cache.ByContentKey) >= 64 {
 			if err := cache.AppendDelta(repo.CacheDir(), newEntries); err != nil {
-				cache.Prune(activeKeys)
+				cache.PruneHysteresis(activeKeys)
 				_ = cache.Save(repo.CacheDir())
 			}
 		} else if dirty || needsPrune {
-			cache.Prune(activeKeys)
+			cache.PruneHysteresis(activeKeys)
 			_ = cache.Save(repo.CacheDir())
 		}
 	}
 	if opts.SkipGraph {
 		recordIndexCacheStats(len(supported)-len(jobs), len(jobs))
-		return files, nil, paths
+		return files, nil, paths, cache
 	}
 	specHash := astcore.ParserSpecHash(parser)
 	fastHeadSHA := ""
 	if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
 		fastHeadSHA = sha
 	}
-	graphFP := graph.ComputeGraphFingerprint(repo.TopLevel, specHash, fastHeadSHA, files, effectiveCfg)
+	var snapOIDs map[string]string
+	var snapDirty map[string]bool
+	if canUseBlobOID {
+		snapOIDs = blobOIDs
+		snapDirty = dirtyMap
+	}
+	graphFP := graph.ComputeGraphFingerprintWithSnapshot(repo.TopLevel, specHash, fastHeadSHA, files, effectiveCfg, paths, snapOIDs, snapDirty)
 	g, graphCacheHit := graph.LoadGraphCache(repo.CacheDir(), graphFP, repo.TopLevel, files)
 	if !graphCacheHit || g == nil {
 		g = graph.Build(repo.TopLevel, files)
@@ -612,7 +624,7 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 			hooks.PruneCacheDir(repo.CacheDir(), fastHeadSHA)
 		}
 	}
-	return files, g, paths
+	return files, g, paths, cache
 }
 
 // gitBlobOID computes the exact Git SHA-1 blob object ID in pure Go (0 git forks!)
@@ -626,13 +638,9 @@ func gitBlobOID(raw []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// buildBaseFactsLookup returns a read-only cache lookup backed by `<cacheDir>/facts.cbor.zst`
-// so `verify.Run` skips re-parsing unchanged Base snapshots when their Git blob OID or content key is cached.
-func buildBaseFactsLookup(repo *gitrepo.Repo, parser astcore.Parser) func(path string, baseBytes []byte) *astcore.FileFacts {
-	if repo == nil || repo.CacheDir() == "" {
-		return nil
-	}
-	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
+// buildBaseFactsLookupFromCache wraps an already-loaded read-only `*graph.FactsCache` (zero duplicate
+// disk reads or zstd+CBOR decodes!). Safe for concurrent read-only calls inside parallel workers.
+func buildBaseFactsLookupFromCache(cache *graph.FactsCache) func(path string, baseBytes []byte) *astcore.FileFacts {
 	if cache == nil || len(cache.ByContentKey) == 0 {
 		return nil
 	}
@@ -649,6 +657,45 @@ func buildBaseFactsLookup(repo *gitrepo.Repo, parser astcore.Parser) func(path s
 		}
 		return nil
 	}
+}
+
+// buildBaseFactsLookup returns a read-only cache lookup backed by `<cacheDir>/facts.cbor.zst`
+// so `verify.Run` skips re-parsing unchanged Base snapshots when their Git blob OID or content key is cached.
+func buildBaseFactsLookup(repo *gitrepo.Repo, parser astcore.Parser) func(path string, baseBytes []byte) *astcore.FileFacts {
+	if repo == nil || repo.CacheDir() == "" {
+		return nil
+	}
+	return buildBaseFactsLookupFromCache(graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser)))
+}
+
+// resolveDiffBaseOnly validates baseFlag and resolves diffBase/headSHA WITHOUT calling DiffWorkingTree,
+// allowing non-CLI repos (e.g. Unity) to early-exit `loup test` after checking BaseRef:loup.toml!
+func resolveDiffBaseOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, baseFlag string) (diffBase, headSHA string, code int) {
+	if strings.HasPrefix(baseFlag, "-") {
+		fmt.Fprintf(os.Stderr, "loup: invalid git ref starting with '-': %q\n", baseFlag)
+		return "", "", model.ExitRuntimeError
+	}
+	// Resolve via ResolveDefaultBranch FIRST so remote-only checkouts (`origin/<ref>`) work identically to resolveDiffChanges!
+	baseRef := repo.ResolveDefaultBranch(ctx, baseFlag, cfg.Git.DefaultBranch)
+	if baseFlag != "" {
+		if _, err := repo.ResolveCommitSHA(ctx, baseRef); err != nil {
+			fmt.Fprintf(os.Stderr, "loup: invalid base ref %q: %v\n", baseFlag, err)
+			return "", "", model.ExitRuntimeError
+		}
+	}
+	headSHA, _ = repo.HeadSHA(ctx)
+	curBranch := repo.CurrentBranch(ctx)
+	if curBranch == baseRef || baseRef == "HEAD" {
+		diffBase = "HEAD"
+	} else if mb, mbErr := repo.MergeBase(ctx, baseRef, "HEAD"); mbErr == nil {
+		diffBase = mb
+	} else {
+		diffBase = "HEAD"
+	}
+	if headSHA == "" {
+		diffBase = gitrepo.EmptyTreeSHA
+	}
+	return diffBase, headSHA, -1
 }
 
 func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, baseFlag string, ciFlag bool) ([]gitrepo.FileChange, string, string, string, int) {

@@ -232,7 +232,9 @@ func (e Event) IsPatchTool() bool {
 // isReadOnlyTool reports whether the tool is strictly read-only (must NEVER trigger edit guards, JIT markers, or PostToolUse).
 func isReadOnlyTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "read", "read_file", "view_file", "glob", "grep", "ripgrep", "rg", "ls", "list", "list_dir", "find", "search", "webfetch", "websearch":
+	case "read", "read_file", "view_file", "glob", "grep", "ripgrep", "rg", "ls", "list", "list_dir", "find", "search", "webfetch", "websearch",
+		"grep_search", "find_by_name", "view_file_outline", "view_code_item", "command_status", "read_terminal",
+		"list_resources", "read_resource", "search_web", "read_url_content":
 		return true
 	}
 	return false
