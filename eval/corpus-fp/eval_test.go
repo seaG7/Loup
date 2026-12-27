@@ -336,14 +336,14 @@ func TestCorpusFP_ASTAnchoredMemoryDriftAndReverify(t *testing.T) {
 		t.Fatalf("expected 1 AdvisoryOnly MEMORY_ANCHOR_STALE, got: %+v", staleFindings)
 	}
 
-	// `loup ctx` must annotate the drifted memory with `[STALE: anchored symbol changed]`!
+	// `loup ctx` must annotate the drifted memory with its explicit `[STALE: ...]` drift reason!
 	ctxOut := docs.ContextSliceWithOptions(dir, nil, []*astcore.FileFacts{newFF}, nil, "pkg/calc.go", docs.ContextOptions{
 		Targets:       []string{"pkg/calc.go"},
 		BudgetTokens:  1200,
 		MemoryRecords: []model.MemoryRecord{rec},
 	})
-	if !strings.Contains(ctxOut, "[STALE: anchored symbol changed]") {
-		t.Fatalf("expected [STALE: anchored symbol changed] annotation in loup ctx:\n%s", ctxOut)
+	if !strings.Contains(ctxOut, "[STALE: anchored symbol pkg/calc.go#Compute signature changed]") {
+		t.Fatalf("expected explicit [STALE: anchored symbol pkg/calc.go#Compute signature changed] annotation in loup ctx:\n%s", ctxOut)
 	}
 }
 

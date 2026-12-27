@@ -48,6 +48,7 @@ type AuditReport struct {
 	TotalTokens       int                `json:"total_tokens"`
 	TotalDirectives   int                `json:"total_directives"`
 	Passed            bool               `json:"passed"`
+	ColdASTNote       string             `json:"cold_ast_note,omitzero"`
 }
 
 // AuditContextFiles audits AGENTS.md, CLAUDE.md, .cursorrules, and .github/copilot-instructions.md
@@ -102,7 +103,7 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 		return false
 	}
 
-	agentFiles := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".github/copilot-instructions.md"}
+	agentFiles := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".clinerules", ".windsurfrules", ".github/copilot-instructions.md"}
 	for _, sub := range []struct {
 		dir string
 		ext string
@@ -110,6 +111,8 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 		{".claude/rules", ".md"},
 		{".agents/rules", ".md"},
 		{".cursor/rules", ".mdc"},
+		{".clinerules", ".md"},
+		{".windsurf/rules", ".md"},
 	} {
 		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(sub.dir))); err == nil {
 			for _, e := range entries {
@@ -192,7 +195,11 @@ func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.Rule
 
 	// Verify backtick path references against disk/graph (skip globs & URLs & generated/ephemeral paths).
 	for _, rel := range agentFiles {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if info, sErr := os.Stat(fullPath); sErr != nil || info.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(fullPath)
 		if err != nil {
 			continue
 		}
@@ -429,11 +436,17 @@ func (r AuditReport) FormatText() string {
 	}
 	if len(r.Issues) == 0 {
 		b.WriteString("PASS: AI context files are lean, non-redundant, and aligned with the live AST.\n")
+		if r.ColdASTNote != "" {
+			fmt.Fprintf(&b, "Note: %s\n", r.ColdASTNote)
+		}
 		return b.String()
 	}
 	fmt.Fprintf(&b, "\nFindings (%d):\n", len(r.Issues))
 	for _, it := range r.Issues {
 		fmt.Fprintf(&b, "  [%s] %s:%d — %s\n    fix: %s\n", it.Kind, it.File, it.Line, it.Message, it.FixHint)
+	}
+	if r.ColdASTNote != "" {
+		fmt.Fprintf(&b, "\nNote: %s\n", r.ColdASTNote)
 	}
 	return b.String()
 }

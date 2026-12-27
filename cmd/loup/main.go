@@ -41,6 +41,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) int {
+	resetIndexTelemetry()
 	if len(args) == 0 {
 		printUsage()
 		return model.ExitOK
@@ -137,8 +138,8 @@ Core Commands:
   loup wrap      [recall <id> | --digest [<fmt>:]<path|-> | --stdin | --from-gh] -- <cmd> [args...]
   loup map       [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--refresh-metrics] [--open]
   loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
-  loup stats     [--gain [--format text|json|markdown]] [--days N] [--open]
-  loup kb        <add | new | list | check | prune | forget | reverify>
+  loup stats     [--gain | --health | --adapt [--apply] | --reset-window] [--days N | --all-time] [--open]
+  loup kb        <add | new | list | check | prune | forget | reverify [--stale]>
   loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--profile minimal|standard|full]
 
 Run 'loup help --all' for full flags and subcommand details.
@@ -158,8 +159,8 @@ All Commands (12):
   loup wrap      [recall <id> [--tail N|--lines A:B|--grep <pat>|--budget N] | --budget N | --digest [<fmt>:]<path|-> | --from-gh <owner/repo:id> | --stdin|-] -- <cmd> [args...]
   loup map       [--out <path>] [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--reaches <t>] [--deps-of <s>] [--path <from> <to>] [--flow <q>] [--max-domains N] [--refresh-metrics] [--no-abs-paths] [--ide vscode|cursor|zed|idea] [--open]
   loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
-  loup stats     [--gain [--format text|json|markdown] | merge <runs.jsonl...> | --days N --open --record --export <path> --format text|json|markdown]
-  loup kb        <add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | handoff "<note>" | new <slug> [--for <target>] | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify <id>>
+  loup stats     [--gain [--format text|json|markdown] | --health [--format text|json] | --adapt [--apply] [--format text|json] | --reset-window | merge <runs.jsonl...> | --days N [--all-time] --open --record --export <path> --format text|json|markdown]
+  loup kb        <add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | handoff "<note>" | new <slug> [--for <target>] | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify [<id> | --stale [--dry-run]]>
   loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
 `)
 }
@@ -309,24 +310,67 @@ type indexOpts struct {
 }
 
 var (
-	lastIndexCacheMu     sync.Mutex
-	lastIndexCacheHits   int
-	lastIndexCacheMisses int
+	lastIndexCacheMu      sync.Mutex
+	lastIndexCacheByKind  map[string]model.CacheKindStat
+	lastIndexPhaseMs      map[string]int
 )
 
-func recordIndexCacheStats(hits, misses int) {
+func resetIndexTelemetry() {
 	lastIndexCacheMu.Lock()
-	lastIndexCacheHits = hits
-	lastIndexCacheMisses = misses
+	lastIndexCacheByKind = nil
+	lastIndexPhaseMs = nil
+	lastIndexCacheMu.Unlock()
+}
+
+func recordIndexCacheStats(hits, misses int) {
+	recordCacheKindStats("facts", hits, misses)
+}
+
+func recordCacheKindStats(kind string, hits, misses int) {
+	if kind == "" || (hits == 0 && misses == 0) {
+		return
+	}
+	lastIndexCacheMu.Lock()
+	if lastIndexCacheByKind == nil {
+		lastIndexCacheByKind = make(map[string]model.CacheKindStat, 3)
+	}
+	cur := lastIndexCacheByKind[kind]
+	cur.Hits += hits
+	cur.Misses += misses
+	lastIndexCacheByKind[kind] = cur
+	lastIndexCacheMu.Unlock()
+}
+
+func recordIndexPhaseMs(phase string, ms int) {
+	if phase == "" || ms <= 0 {
+		return
+	}
+	lastIndexCacheMu.Lock()
+	if lastIndexPhaseMs == nil {
+		lastIndexPhaseMs = make(map[string]int, 4)
+	}
+	lastIndexPhaseMs[phase] += ms
 	lastIndexCacheMu.Unlock()
 }
 
 func consumeLastIndexCacheStats() (int, int) {
-	lastIndexCacheMu.Lock()
-	h, m := lastIndexCacheHits, lastIndexCacheMisses
-	lastIndexCacheHits, lastIndexCacheMisses = 0, 0
-	lastIndexCacheMu.Unlock()
+	h, m, _, _ := consumeLastIndexTelemetry()
 	return h, m
+}
+
+func consumeLastIndexTelemetry() (int, int, map[string]model.CacheKindStat, map[string]int) {
+	lastIndexCacheMu.Lock()
+	byKind := lastIndexCacheByKind
+	phases := lastIndexPhaseMs
+	lastIndexCacheByKind = nil
+	lastIndexPhaseMs = nil
+	lastIndexCacheMu.Unlock()
+	totalH, totalM := 0, 0
+	for _, st := range byKind {
+		totalH += st.Hits
+		totalM += st.Misses
+	}
+	return totalH, totalM, byKind, phases
 }
 
 func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
@@ -339,9 +383,12 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 }
 
 func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string, *graph.FactsCache) {
+	resetIndexTelemetry()
 	// Single 2-command parallel round-trip (`ls-files --stage -z` + `status --porcelain=v1 -z`)
 	// returns working files, blob OIDs, and dirty map together (eliminates 5.5s `ls-files -d -o`!).
+	gitT0 := time.Now()
 	snap, err := repo.ListWorkingSnapshot(ctx)
+	recordIndexPhaseMs("git", int(time.Since(gitT0).Milliseconds()))
 	if err != nil {
 		invalidateRepoSnapshot()
 		return nil, graph.Build(repo.TopLevel, nil), nil, nil
@@ -474,6 +521,7 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 
 	dirty := false
 	newEntries := make(map[string]*astcore.FileFacts)
+	parseT0 := time.Now()
 	if len(jobs) > 0 {
 		type parseOut struct {
 			idx   int
@@ -558,6 +606,7 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 			}
 			results[r.idx] = r.facts
 		}
+		recordIndexPhaseMs("parse", int(time.Since(parseT0).Milliseconds()))
 	}
 
 	if ctx.Err() != nil {
@@ -583,10 +632,11 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 			_ = cache.Save(repo.CacheDir())
 		}
 	}
+	recordCacheKindStats("facts", max(0, len(supported)-len(jobs)), len(jobs))
 	if opts.SkipGraph {
-		recordIndexCacheStats(len(supported)-len(jobs), len(jobs))
 		return files, nil, paths, cache
 	}
+	graphT0 := time.Now()
 	specHash := astcore.ParserSpecHash(parser)
 	fastHeadSHA := ""
 	if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
@@ -606,12 +656,13 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 			_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
 		}
 	}
+	recordIndexPhaseMs("graph", int(time.Since(graphT0).Milliseconds()))
 	gHit := 0
 	gMiss := 1
 	if graphCacheHit {
 		gHit, gMiss = 1, 0
 	}
-	recordIndexCacheStats(max(0, len(supported)-len(jobs))+gHit, len(jobs)+gMiss)
+	recordCacheKindStats("graph", gHit, gMiss)
 	if !opts.SkipJITWarm && !opts.SkipSave && ctx.Err() == nil {
 		if dirty && !graphCacheHit {
 			_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)

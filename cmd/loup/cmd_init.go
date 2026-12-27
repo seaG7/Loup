@@ -120,6 +120,9 @@ func cmdInit(ctx context.Context, args []string) int {
 	}
 
 	if *localOnly {
+		if *writeAgents {
+			fmt.Fprintln(os.Stderr, "loup init: warning: --write-agents only applies in --team mode (ignored in --local mode to preserve 0 tracked files; pass --team --write-agents to create AGENTS.md)")
+		}
 		arch := config.DetectArchetype(repo.TopLevel)
 		localFiles, lErr := setup.InitLocalWithOptions(repo.CacheDir(), hookProf, *autoWrapFlag, *dryRun)
 		if lErr != nil {
@@ -415,7 +418,7 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 		}
 	}
 	risks := 0
-	for _, it := range setup.RunDoctor(repoRoot, cfg, files) {
+	for _, it := range setup.RunDoctorWithTrackedCount(repoRoot, cfg, files, len(workingFiles)) {
 		if it.Status == "RISK" || it.Status == "GAP" {
 			risks++
 		}
@@ -430,7 +433,7 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	}
 	fmt.Printf("Day-1 Scan: %d prod/test files | oversized(>1000 LOC)=%d | top hubs: %s | doctor findings=%d\n",
 		len(files), oversized, hubStr, risks)
-	if linters := detectInstalledLinters(repoRoot); len(linters) > 0 {
+	if linters := detectInstalledLinters(repoRoot, workingFiles); len(linters) > 0 {
 		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml or run `loup check --ingest <report>`\n",
 			strings.Join(linters, ", "))
 		if snippet := adapterHintSnippet(linters[0]); snippet != "" {
@@ -439,24 +442,53 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	}
 }
 
-func detectInstalledLinters(repoRoot string) []string {
+func detectInstalledLinters(repoRoot string, workingFiles []string) []string {
+	topo := config.DiscoverWorkspace(repoRoot)
+	hasStack := make(map[string]bool)
+	for _, u := range topo.Units {
+		for _, s := range u.Stacks {
+			hasStack[strings.ToLower(s)] = true
+		}
+	}
+	hasSQL, hasOpenAPI := false, false
+	for _, wf := range workingFiles {
+		low := strings.ToLower(filepath.ToSlash(wf))
+		switch {
+		case strings.HasSuffix(low, ".go"):
+			hasStack["go"] = true
+		case strings.HasSuffix(low, ".py"):
+			hasStack["python"] = true
+		case strings.HasSuffix(low, ".ts") || strings.HasSuffix(low, ".tsx") || strings.HasSuffix(low, ".js") || strings.HasSuffix(low, ".jsx"):
+			hasStack["js/ts"] = true
+		case strings.HasSuffix(low, ".sql"):
+			hasSQL = true
+		}
+		base := filepath.Base(low)
+		if strings.HasPrefix(base, "openapi.") || strings.HasPrefix(base, "swagger.") {
+			hasOpenAPI = true
+		}
+	}
 	candidates := []struct {
-		bin     string
-		cfgFile string
+		bin      string
+		cfgFile  string
+		relevant bool
 	}{
-		{"gitleaks", ".gitleaks.toml"},
-		{"golangci-lint", ".golangci.yml"},
-		{"ruff", "ruff.toml"},
-		{"biome", "biome.json"},
-		{"squawk", ".squawk.toml"},
-		{"oasdiff", ""},
-		{"opengrep", ""},
-		{"trivy", ""},
+		{"gitleaks", ".gitleaks.toml", true},
+		{"golangci-lint", ".golangci.yml", hasStack["go"]},
+		{"ruff", "ruff.toml", hasStack["python"]},
+		{"biome", "biome.json", hasStack["js/ts"] || hasStack["node/ts"] || hasStack["typescript"] || hasStack["javascript"]},
+		{"squawk", ".squawk.toml", hasSQL},
+		{"oasdiff", "", hasOpenAPI},
+		{"opengrep", "", true},
+		{"trivy", "", true},
 	}
 	var found []string
 	for _, c := range candidates {
-		_, inPath := exec.LookPath(c.bin)
 		hasCfg := c.cfgFile != "" && func() bool { _, err := os.Stat(filepath.Join(repoRoot, c.cfgFile)); return err == nil }()
+		if !c.relevant && !hasCfg {
+			continue
+		}
+		_, inPath := exec.LookPath(c.bin)
 		if inPath == nil || hasCfg {
 			found = append(found, c.bin)
 		}

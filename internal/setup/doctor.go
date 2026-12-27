@@ -205,18 +205,27 @@ func RunDoctorWithTrackedCount(repoRoot string, cfg config.Config, files []*astc
 		}
 	}
 
-	// 4. Context Hygiene: check root AI instruction size against startup_token_budget
+	// 4. Context Hygiene: check root AI instruction size using unified thresholds
+	//    (PASS <= startup_token_budget [default 150], GAP 151..800, RISK > 800 matching `loup doctor --context`).
 	budget := cmp.Or(cfg.Docs.StartupTokenBudget, 150)
+	riskCeiling := max(budget, 800)
 	for _, doc := range []string{"AGENTS.md", "CLAUDE.md"} {
 		if raw, err := os.ReadFile(filepath.Join(repoRoot, doc)); err == nil {
 			toks := max(1, len(raw)/4)
-			if toks > budget {
+			switch {
+			case toks > riskCeiling:
 				items = append(items, DoctorItem{
 					Status:  "RISK",
 					Check:   "context_budget",
-					Message: fmt.Sprintf("%s is ~%d tokens (exceeds %d token startup budget — risk of Context Rot)", doc, toks, budget),
+					Message: fmt.Sprintf("%s is ~%d tokens (exceeds %d-token ceiling — risk of Context Rot)", doc, toks, riskCeiling),
 				})
-			} else {
+			case toks > budget:
+				items = append(items, DoctorItem{
+					Status:  "GAP",
+					Check:   "context_budget",
+					Message: fmt.Sprintf("%s is ~%d tokens (above %d-token ideal startup budget, below %d-token ceiling)", doc, toks, budget, riskCeiling),
+				})
+			default:
 				items = append(items, DoctorItem{
 					Status:  "PASS",
 					Check:   "context_budget",

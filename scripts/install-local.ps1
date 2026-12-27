@@ -27,6 +27,7 @@ try {
         -gcflags="encoding/...=-l" `
         -gcflags="go/...=-l" `
         -gcflags="github.com/yuin/...=-l" `
+        -gcflags="github.com/odvcencio/gotreesitter/...=-l" `
         -ldflags="-s -w -buildid=" -o $OutExe ./cmd/loup
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE

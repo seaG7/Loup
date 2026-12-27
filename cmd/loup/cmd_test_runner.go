@@ -28,6 +28,7 @@ import (
 // via exec.CommandContext (zero shell string parsing, monorepo per-package Dir, bounded buffer + heartbeat,
 // and BaseRef wrapper trust verification!) with Loup wrap compression on PASS / Repair Brief on FAIL.
 func cmdTest(ctx context.Context, args []string) int {
+	cmdStart := time.Now()
 	if len(args) > 0 && args[0] == "changed" {
 		// Route `loup test changed --dry-run` / `--list` cleanly into unified `cmdTest` instead of failing in legacy cmdChanged!
 		useUnified := false
@@ -265,7 +266,12 @@ func cmdTest(ctx context.Context, args []string) int {
 			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
 			if !*noRecord {
 				brief := &digest.Brief{RawLines: rawLines, OutLines: max(1, strings.Count(rendered, "\n")), FailureClasses: map[model.FailureClass]int{}}
-				recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, false, digest.IsSecretBearingCommand(fullArgs))
+				childMs := max(1, int(elapsed.Milliseconds()))
+				recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, false, digest.IsSecretBearingCommand(fullArgs), cmdTelemetryMeta{
+					DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
+					PhaseMs:      map[string]int{"child": childMs},
+					BudgetTokens: *budget,
+				})
 			}
 			fmt.Print(rendered)
 			passedSuites++
@@ -330,7 +336,13 @@ func cmdTest(ctx context.Context, args []string) int {
 				}
 			}
 			if logID != "" {
-				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
+				linesHint := "--tail 80"
+				if len(brief.Failures) > 0 && brief.Failures[0].RawStartLine > 0 {
+					lo := max(1, brief.Failures[0].RawStartLine-5)
+					hi := max(lo, brief.Failures[0].RawEndLine+15)
+					linesHint = fmt.Sprintf("--lines %d:%d", lo, hi)
+				}
+				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", logID, linesHint)
 			}
 		}
 		rendered, _ = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
@@ -339,7 +351,13 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 		brief.OutLines = max(1, strings.Count(rendered, "\n"))
 		if !*noRecord {
-			recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, loopBroken, digest.IsSecretBearingCommand(fullArgs))
+			childMs := max(1, int(elapsed.Milliseconds()))
+			recordDigestEventFast(ctx, repo, &cfg, testHeadSHA, wrapBranch, "test", "test:"+cmdClass, cmdStr, brief, len(cleanRaw), rendered, false, loopBroken, digest.IsSecretBearingCommand(fullArgs), cmdTelemetryMeta{
+				DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
+				PhaseMs:      map[string]int{"child": childMs},
+				BudgetTokens: *budget,
+				Truncated:    strings.Contains(rendered, "truncated to --budget"),
+			})
 		}
 		fmt.Print(rendered)
 		failedSuites++

@@ -50,6 +50,11 @@ func cmdStats(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	days := fs.Int("days", 104, "Git history lookback window in days")
 	gainOnly := fs.Bool("gain", false, "Show per-command-class token savings from loup wrap/digest")
+	healthOnly := fs.Bool("health", false, "Show operational harness health (hook budgets, cache hit rates, rule signal, CLI latencies)")
+	adaptOnly := fs.Bool("adapt", false, "Evaluate telemetry & backtest safe self-tuning recommendations (read-only by default)")
+	applyFlag := fs.Bool("apply", false, "With --adapt, apply ONLY safe local config / clean-tree backtested advisory rules")
+	resetWindow := fs.Bool("reset-window", false, "Start a fresh metrics window in stats-window.json without deleting historical runs")
+	allTime := fs.Bool("all-time", false, "Ignore stats-window.json soft-reset cutoff and inspect full history")
 	openHTML := fs.Bool("open", false, "Generate and open standalone SVG HTML dashboard")
 	record := fs.Bool("record", false, "Append a repository snapshot CommitRunEvent to local runs.jsonl")
 	exportOut := fs.String("export", "", "Export local runs.jsonl artifact to path (or auto when analytics.storage = \"artifact\")")
@@ -73,30 +78,104 @@ func cmdStats(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup stats: %v\n", err)
 		return model.ExitRuntimeError
 	}
+	runsDir := sharedRunsDir(repo)
+	if *resetWindow {
+		now := time.Now().UTC()
+		if wErr := analytics.SaveStatsWindow(runsDir, now, "manual --reset-window"); wErr != nil {
+			fmt.Fprintf(os.Stderr, "loup stats --reset-window: %v\n", wErr)
+			return model.ExitRuntimeError
+		}
+		fmt.Printf("loup stats: active metrics window reset to %s (historical events preserved; pass --all-time for full history)\n", now.Format(time.RFC3339))
+		return model.ExitOK
+	}
+	if *applyFlag && !*adaptOnly {
+		fmt.Fprintln(os.Stderr, "loup stats: --apply requires --adapt")
+		return model.ExitRuntimeError
+	}
+
 	winDays := 0
 	var traceCutoff time.Time
+	windowLabel := "all time"
+	now := time.Now().UTC()
 	if daysExplicit && *days > 0 {
 		winDays = *days
-		traceCutoff = time.Now().UTC().AddDate(0, 0, -winDays)
+		traceCutoff = now.AddDate(0, 0, -winDays)
+		windowLabel = fmt.Sprintf("last %dd", winDays)
 	}
+	if !*allTime {
+		if sw, ok := analytics.LoadStatsWindow(runsDir); ok {
+			if traceCutoff.IsZero() || sw.ResetAt.After(traceCutoff) {
+				traceCutoff = sw.ResetAt
+				windowLabel = "since " + sw.ResetAt.Format("2006-01-02")
+			}
+		}
+	}
+
+	if *adaptOnly {
+		if err := validateFormat(*format, "text", "json"); err != nil {
+			fmt.Fprintf(os.Stderr, "loup stats --adapt: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		return runStatsAdapt(ctx, repo, cfg, *applyFlag, *format, traceCutoff)
+	}
+
+	if *healthOnly {
+		if err := validateFormat(*format, "text", "json"); err != nil {
+			fmt.Fprintf(os.Stderr, "loup stats --health: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		events, lErr := loadRepoRunEvents(repo)
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "loup stats --health: %v\n", lErr)
+			return model.ExitRuntimeError
+		}
+		if !traceCutoff.IsZero() {
+			events = analytics.FilterEventsSince(events, traceCutoff)
+		}
+		activeRules, _ := rules.LoadDir(repo.TopLevel)
+		customIDs := make([]string, 0, len(activeRules))
+		for _, r := range activeRules {
+			customIDs = append(customIDs, r.ID)
+		}
+		runM := analytics.AggregateRuns(events, customIDs, now)
+		trace := analytics.LoadHookTrace(runsDir, traceCutoff)
+		var verdictTrace *analytics.HookTraceSummary
+		if traceCutoff.IsZero() {
+			rt := analytics.LoadHookTraceRolling(runsDir, 14, 200)
+			verdictTrace = &rt
+		}
+		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, isLargeGitIndex(repo))
+		gain := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, winDays, stopBudgetMs)
+		health := analytics.BuildHealthReport(events, trace, verdictTrace, runM, gain, analytics.LoadDemotedAdvisoryRules(runsDir), windowLabel)
+		if *format == "json" {
+			if err := writeJSON(health); err != nil {
+				return model.ExitRuntimeError
+			}
+		} else {
+			fmt.Print(health.FormatCLI())
+		}
+		return model.ExitOK
+	}
+
 	if *gainOnly {
 		events, lErr := loadRepoRunEvents(repo)
 		if lErr != nil {
 			fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", lErr)
 			return model.ExitRuntimeError
 		}
-		if winDays > 0 {
-			events = analytics.FilterEventsByDays(events, winDays, time.Now().UTC())
+		if !traceCutoff.IsZero() {
+			events = analytics.FilterEventsSince(events, traceCutoff)
 		}
-		trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
+		trace := analytics.LoadHookTrace(runsDir, traceCutoff)
 		var verdictTrace *analytics.HookTraceSummary
-		if winDays == 0 {
-			rt := analytics.LoadHookTraceRolling(sharedRunsDir(repo), 14, 200)
+		if traceCutoff.IsZero() {
+			rt := analytics.LoadHookTraceRolling(runsDir, 14, 200)
 			verdictTrace = &rt
 		}
 		largeRepo := isLargeGitIndex(repo)
 		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, largeRepo)
 		sum := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, winDays, stopBudgetMs)
+		sum.WindowLabel = windowLabel
 		switch *format {
 		case "json":
 			if err := writeJSON(sum); err != nil {
@@ -110,7 +189,7 @@ func cmdStats(ctx context.Context, args []string) int {
 		}
 		return model.ExitOK
 	}
-	fullRep, files, g, workingFiles := buildFullAnalyticsReportWithWindow(ctx, repo, *days, winDays)
+	fullRep, files, g, workingFiles := buildFullAnalyticsReportWithCutoff(ctx, repo, *days, winDays, traceCutoff)
 
 	if *record && cfg.Analytics.Enabled {
 		headSHA, _ := repo.HeadSHA(ctx)
@@ -197,6 +276,14 @@ func buildFullAnalyticsReport(ctx context.Context, repo *gitrepo.Repo, days int)
 }
 
 func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo, survivalDays, runWindowDays int) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
+	var cutoff time.Time
+	if runWindowDays > 0 {
+		cutoff = time.Now().UTC().AddDate(0, 0, -runWindowDays)
+	}
+	return buildFullAnalyticsReportWithCutoff(ctx, repo, survivalDays, runWindowDays, cutoff)
+}
+
+func buildFullAnalyticsReportWithCutoff(ctx context.Context, repo *gitrepo.Repo, survivalDays, runWindowDays int, runCutoff time.Time) (*analytics.FullReport, []*astcore.FileFacts, *graph.Graph, []string) {
 	files, g, workingFiles := indexRepoWithOpts(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipJITWarm: true})
 	activeRules, rErr := rules.LoadDir(repo.TopLevel)
 	if rErr != nil {
@@ -221,15 +308,13 @@ func buildFullAnalyticsReportWithWindow(ctx context.Context, repo *gitrepo.Repo,
 	if lErr != nil {
 		fmt.Fprintf(os.Stderr, "loup analytics: warning: load runs.jsonl: %v\n", lErr)
 	}
-	var traceCutoff time.Time
-	if runWindowDays > 0 {
-		events = analytics.FilterEventsByDays(events, runWindowDays, now)
-		traceCutoff = now.AddDate(0, 0, -runWindowDays)
+	if !runCutoff.IsZero() {
+		events = analytics.FilterEventsSince(events, runCutoff)
 	}
 	runM := analytics.AggregateRuns(events, customIDs, now)
-	trace := analytics.LoadHookTrace(sharedRunsDir(repo), traceCutoff)
+	trace := analytics.LoadHookTrace(sharedRunsDir(repo), runCutoff)
 	var verdictTrace *analytics.HookTraceSummary
-	if runWindowDays == 0 {
+	if runCutoff.IsZero() {
 		rt := analytics.LoadHookTraceRolling(sharedRunsDir(repo), 14, 200)
 		verdictTrace = &rt
 	}
@@ -444,16 +529,30 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 			_, err := os.Stat(filepath.Join(repoRoot, name))
 			return err == nil
 		}
+		topo := config.DiscoverWorkspace(repoRoot)
+		unitHasStack := func(needles ...string) bool {
+			for _, u := range topo.Units {
+				for _, st := range u.Stacks {
+					low := strings.ToLower(strings.TrimSpace(st))
+					for _, nd := range needles {
+						if low == nd {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
 		switch {
-		case hasFile("pyproject.toml") || hasFile("uv.lock") || hasFile("requirements.txt"):
+		case hasFile("pyproject.toml") || hasFile("uv.lock") || hasFile("requirements.txt") || unitHasStack("python"):
 			scipHint = "optional: `scip-python index --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
-		case hasFile("tsconfig.json") || hasFile("package.json"):
+		case hasFile("tsconfig.json") || hasFile("package.json") || unitHasStack("node", "node/ts", "typescript", "javascript", "ts", "js"):
 			scipHint = "optional: `npx @sourcegraph/scip-typescript index --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
-		case hasFile("go.mod"):
+		case hasFile("go.mod") || hasFile("go.work") || unitHasStack("go"):
 			scipHint = "optional: `scip-go --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
-		case hasFile("Cargo.toml"):
+		case hasFile("Cargo.toml") || unitHasStack("rust"):
 			scipHint = "optional: `rust-analyzer scip . --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
-		case config.DiscoverWorkspace(repoRoot).Kind == config.ArchetypeUnity:
+		case topo.Kind == config.ArchetypeUnity || unitHasStack("unity", "dotnet", "dotnet/csharp", "csharp"):
 			scipHint = "optional: `scip-dotnet index --output .loup/index.scip && git rev-parse HEAD > .loup/index.scip.sha`"
 		}
 		out = append(out, setup.DoctorItem{

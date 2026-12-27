@@ -26,6 +26,7 @@ import (
 )
 
 func cmdCheck(ctx context.Context, args []string) int {
+	cmdStart := time.Now()
 	if len(args) > 0 {
 		switch args[0] {
 		case "baseline":
@@ -273,6 +274,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	}
 	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag)
 	extFindings := append(slices.Clone(ingestedFindings), adapterFindings...)
+	verifyStart := time.Now()
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:             diffBase,
 		HeadRef:             headRef,
@@ -301,6 +303,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
 		return model.ExitRuntimeError
 	}
+	verifyDurMs := max(1, int(time.Since(verifyStart).Milliseconds()))
 	// Persist newly parsed `oid:` Base FileFacts strictly AFTER verify.Run completes (zero race,
 	// skipped on --no-record / --ci / --staged!) so repeat `loup check --base HEAD~1` gets 100% Base hits.
 	if factsCache != nil && len(rep.ParsedBaseFacts) > 0 && len(rep.ParsedBaseFacts) <= 64 && !*noRecord && !*ciFlag && !*stagedFlag {
@@ -437,7 +440,10 @@ func cmdCheck(ctx context.Context, args []string) int {
 		if *ciFlag {
 			src = "ci"
 		}
-		recordVerifyTelemetry(repo, cfg, src, headSHA, preFixRep, rep, changes, g, appliedFixes, countStaleMemories(repo.TopLevel, files), *record)
+		recordVerifyTelemetry(repo, cfg, src, headSHA, preFixRep, rep, changes, g, appliedFixes, countStaleMemories(repo.TopLevel, files), *record, cmdTelemetryMeta{
+			DurationMs: max(1, int(time.Since(cmdStart).Milliseconds())),
+			PhaseMs:    map[string]int{"verify": verifyDurMs},
+		})
 	}
 
 	if *reviewFlag {

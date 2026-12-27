@@ -71,10 +71,14 @@ func cmdDocsAudit(ctx context.Context, args []string) int {
 	// Zero-write read-only path: read exported symbols directly from warm facts.cbor.zst (<50ms, 0 parses!)
 	// so `loup doctor --context` never stalls for 50s running an uncached full-repo parse on 100k-file repos.
 	var g *graph.Graph
-	if repo != nil && rootContextFilesContainQualifiedSymbols(root) {
+	hasQualifiedSyms := rootContextFilesContainQualifiedSymbols(root)
+	if repo != nil && hasQualifiedSyms {
 		g = loadAuditSymbolGraphFast(repo, astcore.NewParserWithRepo(repo.TopLevel))
 	}
 	rep := docs.AuditContextFiles(root, g, activeRules)
+	if hasQualifiedSyms && g == nil {
+		rep.ColdASTNote = "facts.cbor.zst cache is cold — skipped live AST stale-symbol resolution for qualified symbols (run `loup check` or `loup ctx` once to warm cache)."
+	}
 	if *format == "json" {
 		if err := writeJSON(rep); err != nil {
 			return model.ExitRuntimeError
@@ -89,11 +93,13 @@ func cmdDocsAudit(ctx context.Context, args []string) int {
 }
 
 func rootContextFilesContainQualifiedSymbols(repoRoot string) bool {
-	candidates := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".github/copilot-instructions.md"}
+	candidates := []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".clinerules", ".windsurfrules", ".github/copilot-instructions.md"}
 	for _, sub := range []struct{ dir, ext string }{
 		{".claude/rules", ".md"},
 		{".agents/rules", ".md"},
 		{".cursor/rules", ".mdc"},
+		{".clinerules", ".md"},
+		{".windsurf/rules", ".md"},
 	} {
 		if entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(sub.dir))); err == nil {
 			for _, e := range entries {
@@ -104,7 +110,11 @@ func rootContextFilesContainQualifiedSymbols(repoRoot string) bool {
 		}
 	}
 	for _, rel := range candidates {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		if info, sErr := os.Stat(full); sErr != nil || info.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(full)
 		if err == nil && qualifiedSymBacktickRe.Match(raw) {
 			return true
 		}

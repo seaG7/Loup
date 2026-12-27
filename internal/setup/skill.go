@@ -13,6 +13,8 @@ const (
 	claudeSkillRelPath    = ".claude/skills/loup/SKILL.md"
 	agentsSkillRelPath    = ".agents/skills/loup/SKILL.md"
 	cursorRuleRelPath     = ".cursor/rules/loup.mdc"
+	clineRuleRelPath      = ".clinerules/loup.md"
+	windsurfRuleRelPath   = ".windsurf/rules/loup.md"
 	mcpConfigRelPath      = ".mcp.json"
 	cursorMCPRelPath      = ".cursor/mcp.json"
 	opencodeConfigRelPath = "opencode.json"
@@ -34,7 +36,6 @@ func InstallSkillAuto(repoRoot string, dryRun bool) ([]string, error) {
 // InstallLocalAgentSkill writes ONLY the open-standard `.agents/skills/loup/SKILL.md`
 // (intended for zero-footprint local init alongside `.git/info/exclude`).
 func InstallLocalAgentSkill(repoRoot string, dryRun bool) ([]string, error) {
-	hasMCP := hasLoupMCPConfig(repoRoot)
 	hasCLITests := config.DetectArchetype(repoRoot).HasCLITestRunner
 	files := []string{agentsSkillRelPath}
 	if dryRun {
@@ -44,20 +45,22 @@ func InstallLocalAgentSkill(repoRoot string, dryRun bool) ([]string, error) {
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(full, []byte(claudeSkillMD(hasMCP, hasCLITests)), 0o644); err != nil {
+	if err := os.WriteFile(full, []byte(claudeSkillMD(hasCLITests)), 0o644); err != nil {
 		return nil, err
 	}
 	return files, nil
 }
 
 func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]string, error) {
-	hasMCP := hasLoupMCPConfig(repoRoot)
 	hasCLITests := config.DetectArchetype(repoRoot).HasCLITestRunner
+	hasClineDir := dirExists(filepath.Join(repoRoot, ".clinerules"))
+	hasWindsurfDir := dirExists(filepath.Join(repoRoot, ".windsurf"))
 	hasUniversalDir := dirExists(filepath.Join(repoRoot, ".agents")) ||
 		dirExists(filepath.Join(repoRoot, ".codex")) ||
 		dirExists(filepath.Join(repoRoot, ".opencode")) ||
 		dirExists(filepath.Join(repoRoot, ".gemini")) ||
-		dirExists(filepath.Join(repoRoot, ".windsurf")) ||
+		hasWindsurfDir || fileExists(filepath.Join(repoRoot, ".windsurfrules")) ||
+		dirExists(filepath.Join(repoRoot, ".cline")) || hasClineDir || fileExists(filepath.Join(repoRoot, ".clinerules")) ||
 		dirExists(filepath.Join(repoRoot, ".grok"))
 	var files []string
 	targets := []struct {
@@ -65,9 +68,11 @@ func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]str
 		content string
 		when    bool
 	}{
-		{claudeSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
-		{agentsSkillRelPath, claudeSkillMD(hasMCP, hasCLITests), forceClaude || hasUniversalDir},
-		{cursorRuleRelPath, cursorRuleMDC(hasMCP, hasCLITests), dirExists(filepath.Join(repoRoot, ".cursor"))},
+		{claudeSkillRelPath, claudeSkillMD(hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
+		{agentsSkillRelPath, claudeSkillMD(hasCLITests), forceClaude || hasUniversalDir},
+		{cursorRuleRelPath, cursorRuleMDC(hasCLITests), dirExists(filepath.Join(repoRoot, ".cursor"))},
+		{clineRuleRelPath, claudeSkillMD(hasCLITests), hasClineDir},
+		{windsurfRuleRelPath, claudeSkillMD(hasCLITests), hasWindsurfDir},
 	}
 	for _, t := range targets {
 		if !t.when {
@@ -155,7 +160,7 @@ func stripCodexMCPSection(text string) (string, bool) {
 // entries from `.mcp.json`, `.cursor/mcp.json`, `opencode.json`, and `.codex/config.toml`.
 func UninstallSkillAndMCP(repoRoot string) []string {
 	var removed []string
-	for _, rel := range []string{claudeSkillRelPath, agentsSkillRelPath, cursorRuleRelPath} {
+	for _, rel := range []string{claudeSkillRelPath, agentsSkillRelPath, cursorRuleRelPath, clineRuleRelPath, windsurfRuleRelPath} {
 		if err := os.Remove(filepath.Join(repoRoot, filepath.FromSlash(rel))); err == nil {
 			removed = append(removed, rel)
 		}
@@ -189,11 +194,18 @@ func UninstallSkillAndMCP(repoRoot string) []string {
 		{".agents/skills/loup", ".agents/skills", ".agents"},
 		{".claude/skills/loup", ".claude/skills", ".claude"},
 		{".cursor/rules", ".cursor"},
+		{".windsurf/rules", ".windsurf"},
+		{".clinerules"},
 		{".codex"},
 		{".gemini"},
 	} {
 		for _, relDir := range chain {
-			if os.Remove(filepath.Join(repoRoot, filepath.FromSlash(relDir))) != nil {
+			fullDir := filepath.Join(repoRoot, filepath.FromSlash(relDir))
+			info, sErr := os.Lstat(fullDir)
+			if sErr != nil || !info.IsDir() {
+				break // Never remove regular files (e.g. a user's single `.clinerules` file) or symlinks!
+			}
+			if os.Remove(fullDir) != nil {
 				break
 			}
 		}
@@ -218,11 +230,7 @@ func stripTOMLInlineComment(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func hasLoupMCPConfig(_ string) bool {
-	return false
-}
-
-func claudeSkillMD(_, hasCLITests bool) string {
+func claudeSkillMD(hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
 		testTrigger = "- **Noisy tests/builds:** `loup test` or `loup wrap -- <cmd>`\n"
@@ -237,7 +245,7 @@ Use native file read/grep for routine lookups. Use Loup only when needed:
 `
 }
 
-func cursorRuleMDC(_, hasCLITests bool) string {
+func cursorRuleMDC(hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
 		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"

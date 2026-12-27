@@ -69,6 +69,7 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 
 	activeKeys := make(map[string]bool)
 	cacheDirty := false
+	docHits, docMisses := 0, 0
 	var notes []model.KBNote
 	var sections []model.DocSection
 
@@ -83,6 +84,7 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 				key = docindex.BlobCacheKey(rel, oid)
 				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
 					entry = cached
+					docHits++
 				}
 			}
 		}
@@ -96,7 +98,9 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 			}
 			if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
 				entry = cached
+				docHits++
 			} else {
+				docMisses++
 				secs := docindex.ParseMarkdown(rel, raw)
 				var notePtr *model.KBNote
 				if n, ok := docindex.ParseKBNote(rel, raw, kbDirs); ok {
@@ -117,6 +121,7 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 			notes = append(notes, *entry.Note)
 		}
 	}
+	recordCacheKindStats("docs", docHits, docMisses)
 
 	if cacheDirty || len(cache.ByContentKey) > len(activeKeys) {
 		cache.Prune(activeKeys)

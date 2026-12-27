@@ -17,25 +17,23 @@ func TestWave6B_CompactSkillUnder120TokensAnd150StartupBudget(t *testing.T) {
 		t.Errorf("defaultLoupTOML must emit startup_token_budget = 150")
 	}
 
-	for _, hasMCP := range []bool{false, true} {
-		for _, hasCLI := range []bool{false, true} {
-			sk := claudeSkillMD(hasMCP, hasCLI)
-			toks := len(sk) / 4
-			if toks > 120 {
-				t.Errorf("claudeSkillMD(mcp=%v, cli=%v) is ~%d tok (> 120 tok budget):\n%s", hasMCP, hasCLI, toks, sk)
-			}
-			if !strings.Contains(sk, "Use native file read/grep") {
-				t.Errorf("claudeSkillMD missing explicit anti-trigger")
-			}
-			if strings.Contains(sk, "loup remember") {
-				t.Errorf("claudeSkillMD still uses deprecated `loup remember` instead of `loup kb add`")
-			}
+	for _, hasCLI := range []bool{false, true} {
+		sk := claudeSkillMD(hasCLI)
+		toks := len(sk) / 4
+		if toks > 120 {
+			t.Errorf("claudeSkillMD(cli=%v) is ~%d tok (> 120 tok budget):\n%s", hasCLI, toks, sk)
+		}
+		if !strings.Contains(sk, "Use native file read/grep") {
+			t.Errorf("claudeSkillMD missing explicit anti-trigger")
+		}
+		if strings.Contains(sk, "loup remember") {
+			t.Errorf("claudeSkillMD still uses deprecated `loup remember` instead of `loup kb add`")
+		}
 
-			mdc := cursorRuleMDC(hasMCP, hasCLI)
-			mdcToks := len(mdc) / 4
-			if mdcToks > 120 {
-				t.Errorf("cursorRuleMDC(mcp=%v, cli=%v) is ~%d tok (> 120 tok budget):\n%s", hasMCP, hasCLI, mdcToks, mdc)
-			}
+		mdc := cursorRuleMDC(hasCLI)
+		mdcToks := len(mdc) / 4
+		if mdcToks > 120 {
+			t.Errorf("cursorRuleMDC(cli=%v) is ~%d tok (> 120 tok budget):\n%s", hasCLI, mdcToks, mdc)
 		}
 	}
 

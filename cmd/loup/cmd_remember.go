@@ -22,7 +22,7 @@ import (
 // plus `--list [--for <scope>]` and `--prune` lifecycle hygiene.
 // Persists into `.loup/memory.jsonl` (merge-conflict free across parallel branches) while transparently reading legacy `.loup/memory.md`.
 func cmdRemember(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("remember", flag.ContinueOnError)
+	fs := flag.NewFlagSet("kb add", flag.ContinueOnError)
 	forScope := fs.String("for", "", "Path, glob, or domain this decision applies to (e.g. internal/verify/**)")
 	kindFlag := fs.String("kind", "invariant", "Record kind: invariant | pitfall | term | decision | convention")
 	listFlag := fs.Bool("list", false, "List saved records from .loup/memory.jsonl + .loup/memory.md")
@@ -106,12 +106,12 @@ func cmdRemember(ctx context.Context, args []string) int {
 	if *pruneFlag {
 		recs := docindex.LoadMemoryRecords(repo.TopLevel)
 		if len(recs) == 0 {
-			fmt.Println("loup remember --prune: 0 entries in .loup/memory.jsonl")
+			fmt.Println("loup kb prune: 0 entries in .loup/memory.jsonl")
 			return model.ExitOK
 		}
 		workingFiles, wErr := repo.ListWorkingFiles(ctx)
 		if wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup remember --prune: failed to list repo files: %v\n", wErr)
+			fmt.Fprintf(os.Stderr, "loup kb prune: failed to list repo files: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
 		legacyRaw, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryMDRelPath)))
@@ -262,13 +262,13 @@ func cmdRemember(ctx context.Context, args []string) int {
 		if len(anchorFlags) > 0 {
 			clean, aErr := docindex.ValidateMemoryAnchors(anchorFlags)
 			if aErr != nil {
-				fmt.Fprintf(os.Stderr, "loup remember --reverify: %v\n", aErr)
+				fmt.Fprintf(os.Stderr, "loup kb reverify: %v\n", aErr)
 				return model.ExitRuntimeError
 			}
 			recs[idx].Anchors = clean
 		}
 		if len(recs[idx].Anchors) == 0 {
-			fmt.Fprintf(os.Stderr, "loup remember --reverify: record %q has no --anchor symbols to reverify\n", targetID)
+			fmt.Fprintf(os.Stderr, "loup kb reverify: record %q has no --anchor symbols to reverify\n", targetID)
 			return model.ExitRuntimeError
 		}
 		parsedAnchors := parseAnchorFiles(repo.TopLevel, recs[idx].Anchors)

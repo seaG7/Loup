@@ -574,10 +574,15 @@ func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symN
 	return b.String()
 }
 
-func recordSymbolReadSavings(runsDir, branch, headSHA, source, cmdClass string, rawBytes, rawLines int, rendered string, outLines, offsetLine int) {
+func recordSymbolReadSavings(runsDir, branch, headSHA, source, cmdClass string, rawBytes, rawLines int, rendered string, outLines, offsetLine int, metaOpt ...cmdTelemetryMeta) {
 	if runsDir == "" || len(rendered) == 0 {
 		return
 	}
+	var meta cmdTelemetryMeta
+	if len(metaOpt) > 0 {
+		meta = metaOpt[0]
+	}
+	cacheHits, cacheMisses, cacheByKind, indexPhases := consumeLastIndexTelemetry()
 	// Never double-credit full-file savings on paginated `--offset` follow-up reads!
 	saved := 0
 	if offsetLine <= 1 && rawBytes > len(rendered) {
@@ -587,16 +592,23 @@ func recordSymbolReadSavings(runsDir, branch, headSHA, source, cmdClass string, 
 		rawLines = max(outLines, rawBytes/40)
 	}
 	_ = analytics.AppendRunEvent(runsDir, model.CommitRunEvent{
-		SchemaVersion:  1,
-		Timestamp:      time.Now().UTC(),
-		Branch:         branch,
-		CommitSHA:      headSHA,
-		Source:         source,
-		CmdClass:       cmdClass,
-		Passed:         true,
-		DigestRawLines: rawLines,
-		DigestOutLines: max(1, outLines),
-		TokensSavedEst: saved,
+		SchemaVersion:    1,
+		Timestamp:        time.Now().UTC(),
+		Branch:           branch,
+		CommitSHA:        headSHA,
+		Source:           source,
+		CmdClass:         cmdClass,
+		Passed:           true,
+		DigestRawLines:   rawLines,
+		DigestOutLines:   max(1, outLines),
+		TokensSavedEst:   saved,
+		DurationMs:       meta.DurationMs,
+		PhaseMs:          mergePhaseMaps(indexPhases, meta.PhaseMs),
+		CacheHits:        cacheHits,
+		CacheMisses:      cacheMisses,
+		CacheStatsByKind: cacheByKind,
+		BudgetTokens:     meta.BudgetTokens,
+		Truncated:        meta.Truncated,
 	})
 }
 

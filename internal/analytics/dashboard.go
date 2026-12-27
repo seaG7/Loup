@@ -180,8 +180,8 @@ func (r *FullReport) FormatCLI() string {
 						status = "NOISY"
 					}
 				}
-				fmt.Fprintf(&b, "    • %-32s fired=%-4d fixed=%-4d overridden=%-4d [%s]\n",
-					rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, rh.OverriddenCount, status)
+				fmt.Fprintf(&b, "    • %-32s fired=%-4d fixed=%-4d(%3.0f%%) overridden=%-4d(%3.0f%%) [%s]\n",
+					rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, ruleFixPct(rh), rh.OverriddenCount, ruleOvrPct(rh), status)
 			}
 		}
 	} else {
@@ -220,13 +220,26 @@ type GainClassRow struct {
 // defaultJITMultiTurnFactor estimates multi-turn KV input re-read cost for persistent JIT context injections (North Star §3).
 const defaultJITMultiTurnFactor = 10
 
+// WindowTrendDelta compares trailing 7d telemetry against the preceding 7d window.
+type WindowTrendDelta struct {
+	CurrRuns        int `json:"curr_runs"`
+	PrevRuns        int `json:"prev_runs"`
+	CurrTokensSaved int `json:"curr_tokens_saved"`
+	PrevTokensSaved int `json:"prev_tokens_saved"`
+	TokensDelta     int `json:"tokens_delta"`
+	CurrCatches     int `json:"curr_catches"`
+	PrevCatches     int `json:"prev_catches"`
+	CatchesDelta    int `json:"catches_delta"`
+}
+
 // GainSummary is the transparent 3-Pillar Net-Token Balance Sheet for `loup stats --gain`:
 //   1. Compression Efficiency (TokensSaved - TokensRecalled - WrapInflationTokens)
 //   2. JIT Context Cost (JITTokensInjected + multi-turn estimate, excluding exit-2 blocks)
 //   3. Guardrail Value (PreCICatches, BlockTokensExcluded, LoopBreaks, AutofixesApplied)
 type GainSummary struct {
-	WindowDays int `json:"window_days,omitzero"`
-	TotalRuns  int `json:"total_runs"`
+	WindowDays  int    `json:"window_days,omitzero"`
+	WindowLabel string `json:"window_label,omitzero"`
+	TotalRuns   int    `json:"total_runs"`
 
 	// Pillar 1: Compression Efficiency
 	TokensSaved          int `json:"tokens_saved"`
@@ -245,25 +258,29 @@ type GainSummary struct {
 	ROIVerdict     string `json:"roi_verdict,omitzero"`
 
 	// Pillar 3: Guardrail Value (Prevented Defects)
-	PreCICatches        int               `json:"pre_ci_catches"`
-	BlockTokensExcluded int               `json:"block_tokens_excluded,omitzero"`
-	LoopBreaks          int               `json:"loop_breaks"`
-	AutofixesApplied    int               `json:"autofixes_applied"`
-	HookSamples         int               `json:"hook_samples"`
-	HookP50Ms           int               `json:"hook_p50_ms"`
-	HookP95Ms           int               `json:"hook_p95_ms"`
-	StopP95BudgetMs     int               `json:"stop_p95_budget_ms,omitzero"`
-	HookTotalWallMs     int               `json:"hook_total_wall_ms,omitzero"`
-	HookByPhase         []HookPhaseStats  `json:"hook_by_phase,omitzero"`
-	HookTrace           *HookTraceSummary `json:"hook_trace,omitzero"`
-	TopRules            []RuleHealth      `json:"top_rules,omitzero"`
-	ByClass             []GainClassRow    `json:"by_class,omitzero"`
-	RecallByClass       map[string]int    `json:"recall_by_class,omitzero"`
-	LocalCheckRuns      int               `json:"local_check_runs,omitzero"`
-	LocalCheckPassed    int               `json:"local_check_passed,omitzero"`
-	CICheckRuns         int               `json:"ci_check_runs,omitzero"`
-	CICheckPassed       int               `json:"ci_check_passed,omitzero"`
-	CacheHitPct         float64           `json:"cache_hit_pct,omitzero"`
+	PreCICatches        int                `json:"pre_ci_catches"`
+	BlockTokensExcluded int                `json:"block_tokens_excluded,omitzero"`
+	LoopBreaks          int                `json:"loop_breaks"`
+	AutofixesApplied    int                `json:"autofixes_applied"`
+	HookSamples         int                `json:"hook_samples"`
+	HookP50Ms           int                `json:"hook_p50_ms"`
+	HookP95Ms           int                `json:"hook_p95_ms"`
+	StopP95BudgetMs     int                `json:"stop_p95_budget_ms,omitzero"`
+	HookTotalWallMs     int                `json:"hook_total_wall_ms,omitzero"`
+	HookByPhase         []HookPhaseStats   `json:"hook_by_phase,omitzero"`
+	HookTrace           *HookTraceSummary  `json:"hook_trace,omitzero"`
+	TopRules            []RuleHealth       `json:"top_rules,omitzero"`
+	ByClass             []GainClassRow     `json:"by_class,omitzero"`
+	RecallByClass       map[string]int     `json:"recall_by_class,omitzero"`
+	LocalCheckRuns      int                `json:"local_check_runs,omitzero"`
+	LocalCheckPassed    int                `json:"local_check_passed,omitzero"`
+	CICheckRuns         int                `json:"ci_check_runs,omitzero"`
+	CICheckPassed       int                `json:"ci_check_passed,omitzero"`
+	CacheHitPct         float64            `json:"cache_hit_pct,omitzero"`
+	CacheHitByKind      map[string]float64 `json:"cache_hit_by_kind,omitzero"`
+	AvgDurationBySource map[string]int     `json:"avg_dur_ms,omitzero"`
+	CtxTruncatedCount   int                `json:"ctx_truncated,omitzero"`
+	Trend7d             *WindowTrendDelta  `json:"trend_7d,omitzero"`
 }
 
 // BuildGainSummary computes the honest 3-pillar Net-Token Balance Sheet
@@ -300,10 +317,27 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 	phaseDursUs := make(map[string][]int)
 	recallByClass := make(map[string]int)
 	totalCacheHits, totalCacheMisses := 0, 0
+	cacheByKind := make(map[string][2]int)
+	durSumBySrc := make(map[string]int)
+	durCntBySrc := make(map[string]int)
 
 	for _, ev := range events {
 		totalCacheHits += ev.CacheHits
 		totalCacheMisses += ev.CacheMisses
+		for k, st := range ev.CacheStatsByKind {
+			cur := cacheByKind[k]
+			cur[0] += st.Hits
+			cur[1] += st.Misses
+			cacheByKind[k] = cur
+		}
+		if ev.DurationMs > 0 {
+			srcKey := cmp.Or(ev.Source, "check")
+			durSumBySrc[srcKey] += ev.DurationMs
+			durCntBySrc[srcKey]++
+		}
+		if ev.Source == "ctx" && ev.Truncated {
+			sum.CtxTruncatedCount++
+		}
 		if ev.Source == "check" {
 			sum.LocalCheckRuns++
 			if ev.Passed {
@@ -398,6 +432,21 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 	if totalCacheHits+totalCacheMisses > 0 {
 		sum.CacheHitPct = float64(totalCacheHits) * 100 / float64(totalCacheHits+totalCacheMisses)
 	}
+	if len(cacheByKind) > 0 {
+		sum.CacheHitByKind = make(map[string]float64, len(cacheByKind))
+		for k, hm := range cacheByKind {
+			if hm[0]+hm[1] > 0 {
+				sum.CacheHitByKind[k] = float64(hm[0]) * 100 / float64(hm[0]+hm[1])
+			}
+		}
+	}
+	if len(durCntBySrc) > 0 {
+		sum.AvgDurationBySource = make(map[string]int, len(durCntBySrc))
+		for k, cnt := range durCntBySrc {
+			sum.AvgDurationBySource[k] = durSumBySrc[k] / cnt
+		}
+	}
+	sum.Trend7d = computeWindowTrend7d(events, time.Now().UTC())
 	sum.NetCompressionTokens = sum.TokensSaved - sum.TokensRecalled - sum.WrapInflationTokens
 	sum.JITMultiTurnCostEst = sum.JITTokensInjected * defaultJITMultiTurnFactor
 	sum.TokensInjected = sum.JITTokensInjected + sum.TokensRecalled + sum.WrapInflationTokens
@@ -448,9 +497,12 @@ func FormatGainCLI(events []model.CommitRunEvent) string {
 // FormatGainSummaryCLI renders a precomputed GainSummary (with optional --days window & hook trace).
 func FormatGainSummaryCLI(s GainSummary) string {
 	var b strings.Builder
-	winLabel := "all time"
-	if s.WindowDays > 0 {
-		winLabel = fmt.Sprintf("last %dd", s.WindowDays)
+	winLabel := s.WindowLabel
+	if winLabel == "" {
+		winLabel = "all time"
+		if s.WindowDays > 0 {
+			winLabel = fmt.Sprintf("last %dd", s.WindowDays)
+		}
 	}
 	fmt.Fprintf(&b, "=== LOUP TOKEN GAIN SUMMARY [%s] (%d compressed/ctx runs, ~%d tokens saved) ===\n", winLabel, s.TotalRuns, s.TokensSaved)
 	sign := "+"
@@ -481,6 +533,12 @@ func FormatGainSummaryCLI(s GainSummary) string {
 			s.HookTrace.TotalCalls, noopPct, s.HookTrace.AutoWraps, s.HookTrace.Restores, s.HookTrace.Timeouts)
 		for _, ph := range s.HookByPhase {
 			fmt.Fprintf(&b, "    %-15s calls=%-4d p50=%dms p95=%dms\n", ph.Phase, ph.Calls, ph.P50Ms, ph.P95Ms)
+		}
+		if len(s.HookTrace.TimeoutReasons) > 0 {
+			fmt.Fprintf(&b, "  Timeout Reasons:   %s\n", formatTopCountMap(s.HookTrace.TimeoutReasons, 4))
+		}
+		if len(s.HookTrace.SlowReasons) > 0 {
+			fmt.Fprintf(&b, "  Slow Hook Reasons: %s\n", formatTopCountMap(s.HookTrace.SlowReasons, 4))
 		}
 	} else if len(s.HookByPhase) > 0 {
 		for _, ph := range s.HookByPhase {
@@ -524,16 +582,40 @@ func FormatGainSummaryCLI(s GainSummary) string {
 		fmt.Fprintf(&b, "  Check Pass Split:  local %d/%d (%.0f%%) | CI %d/%d (%.0f%%)\n",
 			s.LocalCheckPassed, s.LocalCheckRuns, float64(s.LocalCheckPassed)*100/float64(s.LocalCheckRuns),
 			s.CICheckPassed, s.CICheckRuns, float64(s.CICheckPassed)*100/float64(s.CICheckRuns))
+	} else if s.LocalCheckRuns > 0 {
+		fmt.Fprintf(&b, "  Check Pass Rate:   local %d/%d (%.0f%%)\n",
+			s.LocalCheckPassed, s.LocalCheckRuns, float64(s.LocalCheckPassed)*100/float64(s.LocalCheckRuns))
+	} else if s.CICheckRuns > 0 {
+		fmt.Fprintf(&b, "  Check Pass Rate:   CI %d/%d (%.0f%%)\n",
+			s.CICheckPassed, s.CICheckRuns, float64(s.CICheckPassed)*100/float64(s.CICheckRuns))
 	}
 	if s.CacheHitPct > 0 {
-		fmt.Fprintf(&b, "  Index Cache Hit:   %.1f%%\n", s.CacheHitPct)
+		kindStr := ""
+		if len(s.CacheHitByKind) > 0 {
+			var parts []string
+			for _, k := range []string{"facts", "graph", "docs"} {
+				if v, ok := s.CacheHitByKind[k]; ok {
+					parts = append(parts, fmt.Sprintf("%s=%.0f%%", k, v))
+				}
+			}
+			if len(parts) > 0 {
+				kindStr = " (" + strings.Join(parts, " ") + ")"
+			}
+		}
+		fmt.Fprintf(&b, "  Index Cache Hit:   %.1f%%%s\n", s.CacheHitPct, kindStr)
+	}
+	if s.Trend7d != nil && s.Trend7d.PrevRuns > 0 {
+		fmt.Fprintf(&b, "  7d vs Prev 7d:     saved %+d tok (%d vs %d) | catches %+d (%d vs %d) | runs %d vs %d\n",
+			s.Trend7d.TokensDelta, s.Trend7d.CurrTokensSaved, s.Trend7d.PrevTokensSaved,
+			s.Trend7d.CatchesDelta, s.Trend7d.CurrCatches, s.Trend7d.PrevCatches,
+			s.Trend7d.CurrRuns, s.Trend7d.PrevRuns)
 	}
 	if len(s.TopRules) > 0 {
 		b.WriteString("  Top Triggered Rules:\n")
 		for _, rh := range s.TopRules {
 			st := cmp.Or(rh.Status, "Healthy")
-			fmt.Fprintf(&b, "    %-32s fired=%-4d fixed=%-4d overridden=%-4d [%s]\n",
-				rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, rh.OverriddenCount, st)
+			fmt.Fprintf(&b, "    %-32s fired=%-4d fixed=%-4d(%3.0f%%) overridden=%-4d(%3.0f%%) [%s]\n",
+				rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, ruleFixPct(rh), rh.OverriddenCount, ruleOvrPct(rh), st)
 		}
 	}
 	return b.String()

@@ -38,6 +38,35 @@ func resolveTelemetryBranch(repo *gitrepo.Repo) string {
 	return cmp.Or(br, "HEAD")
 }
 
+// cmdTelemetryMeta carries optional per-invocation duration, phase timings, budget, and truncation flags.
+type cmdTelemetryMeta struct {
+	DurationMs   int
+	PhaseMs      map[string]int
+	BudgetTokens int
+	Truncated    bool
+}
+
+func mergePhaseMaps(base, extra map[string]int) map[string]int {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(base)+len(extra))
+	for k, v := range base {
+		if v > 0 {
+			out[k] = v
+		}
+	}
+	for k, v := range extra {
+		if v > 0 {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // recordVerifyTelemetry records unified, honest verification telemetry across `loup check`, `loup ci`,
 // early tampering/fixture blocks, and MCP `loup_verify`:
 //   - Counts overridden blockers in BOTH `FindingsByRule` AND `OverridesByRule` so `OverriddenCount <= FiredCount`
@@ -58,9 +87,14 @@ func recordVerifyTelemetry(
 	appliedFixes int,
 	staleMemCount int,
 	logErrors bool,
+	metaOpt ...cmdTelemetryMeta,
 ) {
 	if repo == nil || !cfg.Analytics.Enabled || finalRep == nil {
 		return
+	}
+	var meta cmdTelemetryMeta
+	if len(metaOpt) > 0 {
+		meta = metaOpt[0]
 	}
 	branch := resolveTelemetryBranch(repo)
 	changedPaths := make([]string, 0, len(changes))
@@ -71,7 +105,9 @@ func recordVerifyTelemetry(
 	if g != nil && len(changedPaths) > 0 {
 		blastNodes = len(g.BlastRadius(changedPaths, 1))
 	}
-	buildEvent := func(rep *verify.Report, ts time.Time, fixes int) model.CommitRunEvent {
+	cacheHits, cacheMisses, cacheByKind, indexPhases := consumeLastIndexTelemetry()
+	mergedPhases := mergePhaseMaps(indexPhases, meta.PhaseMs)
+	buildEvent := func(rep *verify.Report, ts time.Time, fixes int, includeMeta bool) model.CommitRunEvent {
 		byRule := make(map[string]int)
 		advByRule := make(map[string]int)
 		overrides := make(map[string]int)
@@ -105,8 +141,7 @@ func recordVerifyTelemetry(
 		for _, n := range rep.NumStatByFile {
 			locChanged += n
 		}
-		cacheHits, cacheMisses := consumeLastIndexCacheStats()
-		return model.CommitRunEvent{
+		ev := model.CommitRunEvent{
 			SchemaVersion:             1,
 			Timestamp:                 ts,
 			Branch:                    branch,
@@ -124,9 +159,15 @@ func recordVerifyTelemetry(
 			AutofixesApplied:          fixes,
 			ExternalFindingsByAdapter: extByAdapter,
 			MemoryStaleCount:          staleMemCount,
-			CacheHits:                 cacheHits,
-			CacheMisses:               cacheMisses,
 		}
+		if includeMeta {
+			ev.DurationMs = meta.DurationMs
+			ev.PhaseMs = mergedPhases
+			ev.CacheHits = cacheHits
+			ev.CacheMisses = cacheMisses
+			ev.CacheStatsByKind = cacheByKind
+		}
+		return ev
 	}
 
 	now := time.Now().UTC()
@@ -135,9 +176,9 @@ func recordVerifyTelemetry(
 	// followed by the post-fix verification result (1ms later) so PreCICatches, RuleHealth.FiredCount,
 	// FixedInNextCommit, FirstGreenRate, AND AutofixesApplied are ALL 100% honest!
 	if appliedFixes > 0 && preFixRep != nil && preFixRep.ExitCode != model.ExitOK {
-		_ = analytics.AppendRunEvent(runsDir, buildEvent(preFixRep, now.Add(-time.Millisecond), 0))
+		_ = analytics.AppendRunEvent(runsDir, buildEvent(preFixRep, now.Add(-time.Millisecond), 0, false))
 	}
-	if wErr := analytics.AppendRunEvent(runsDir, buildEvent(finalRep, now, appliedFixes)); wErr != nil && logErrors {
+	if wErr := analytics.AppendRunEvent(runsDir, buildEvent(finalRep, now, appliedFixes, true)); wErr != nil && logErrors {
 		fmt.Fprintf(os.Stderr, "loup %s --record: %v\n", src, wErr)
 	}
 	demotePath := runsDir + "/" + model.DemotedAdvisoriesFileName
@@ -165,6 +206,7 @@ func recordDigestEventFast(
 	logErrors bool,
 	loopBroken bool,
 	secretBearing bool,
+	metaOpt ...cmdTelemetryMeta,
 ) {
 	if repo == nil || cfg == nil {
 		var err error
@@ -177,6 +219,10 @@ func recordDigestEventFast(
 	}
 	if !cfg.Analytics.Enabled {
 		return
+	}
+	var meta cmdTelemetryMeta
+	if len(metaOpt) > 0 {
+		meta = metaOpt[0]
 	}
 	if headSHA == "" {
 		if _, sha, err := gitrepo.OpenFast(ctx, repo.TopLevel); err == nil {
@@ -205,6 +251,12 @@ func recordDigestEventFast(
 	if loopBroken {
 		loopBreaks = 1
 	}
+	var cacheHits, cacheMisses int
+	var cacheByKind map[string]model.CacheKindStat
+	var indexPhases map[string]int
+	if source == "test" {
+		cacheHits, cacheMisses, cacheByKind, indexPhases = consumeLastIndexTelemetry()
+	}
 	if wErr := analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
 		SchemaVersion:     1,
 		Timestamp:         time.Now().UTC(),
@@ -220,6 +272,13 @@ func recordDigestEventFast(
 		DigestOutLines:    outLines,
 		TokensSavedEst:    tokensSaved,
 		TokensInjectedEst: tokensInjected,
+		DurationMs:        meta.DurationMs,
+		PhaseMs:           mergePhaseMaps(indexPhases, meta.PhaseMs),
+		CacheHits:         cacheHits,
+		CacheMisses:       cacheMisses,
+		CacheStatsByKind:  cacheByKind,
+		BudgetTokens:      meta.BudgetTokens,
+		Truncated:         meta.Truncated,
 	}); wErr != nil && logErrors {
 		fmt.Fprintf(os.Stderr, "loup %s: record telemetry: %v\n", source, wErr)
 	}
@@ -227,24 +286,36 @@ func recordDigestEventFast(
 
 // recordContextStatsSavings records honest token savings for `loup ctx` (file/dir, --task, --diff, concept)
 // and MCP `loup_context` strictly from the exact files actually selected and skeletonized by ContextSliceMulti!
-func recordContextStatsSavings(runsDir, branch, headSHA, source, cmdClass string, stats docs.ContextStats, rendered string) {
+func recordContextStatsSavings(runsDir, branch, headSHA, source, cmdClass string, stats docs.ContextStats, rendered string, metaOpt ...cmdTelemetryMeta) {
 	if runsDir == "" || len(rendered) == 0 || stats.SelectedRawBytes <= 0 {
 		return
 	}
+	var meta cmdTelemetryMeta
+	if len(metaOpt) > 0 {
+		meta = metaOpt[0]
+	}
+	cacheHits, cacheMisses, cacheByKind, indexPhases := consumeLastIndexTelemetry()
 	rawTok := stats.SelectedRawBytes / 4
 	outTok := max(1, (len(rendered)+3)/4)
 	saved := max(0, rawTok-outTok)
 	_ = analytics.AppendRunEvent(runsDir, model.CommitRunEvent{
-		SchemaVersion:  1,
-		Timestamp:      time.Now().UTC(),
-		Branch:         branch,
-		CommitSHA:      headSHA,
-		Source:         source,
-		CmdClass:       cmdClass,
-		Passed:         true,
-		DigestRawLines: stats.SelectedRawLines,
-		DigestOutLines: max(1, strings.Count(rendered, "\n")),
-		TokensSavedEst: saved,
+		SchemaVersion:    1,
+		Timestamp:        time.Now().UTC(),
+		Branch:           branch,
+		CommitSHA:        headSHA,
+		Source:           source,
+		CmdClass:         cmdClass,
+		Passed:           true,
+		DigestRawLines:   stats.SelectedRawLines,
+		DigestOutLines:   max(1, strings.Count(rendered, "\n")),
+		TokensSavedEst:   saved,
+		DurationMs:       meta.DurationMs,
+		PhaseMs:          mergePhaseMaps(indexPhases, meta.PhaseMs),
+		CacheHits:        cacheHits,
+		CacheMisses:      cacheMisses,
+		CacheStatsByKind: cacheByKind,
+		BudgetTokens:     meta.BudgetTokens,
+		Truncated:        meta.Truncated,
 	})
 }
 

@@ -23,15 +23,19 @@ var (
 	ansiRe          = model.NewLazyRegexp(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	ghTsRe          = model.NewLazyRegexp(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+`)
 	infraRe         = model.NewLazyRegexp(`(?i)(ETIMEDOUT|ECONNRESET|502 Bad Gateway|503 Service Unavailable|rate limit exceeded|TLS handshake timeout|Killed\s*$|exit (code|status) 137|OOMKilled|signal: killed|out of memory|connection refused|context deadline exceeded)`)
-	compileRe       = model.NewLazyRegexp(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|error\s+(?:CS|MSB|C|LNK|FS)\d{4}:|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types|undefined reference to)`)
-	failStartRe     = model.NewLazyRegexp(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|ERROR at (?:setup|teardown) of \S|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|fatal error:|SIGSEGV:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*×\s+\S|^\s*\d+\)\s+\[|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+:\s+(?:(?:fatal\s+)?error\b|[A-Z]\d+\s|lint/\S+|.*\([a-z0-9_-]+\)$|\S)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|^[A-Z]{1,4}\d{3,4}\s+\S)`)
-	blockSplitRe    = model.NewLazyRegexp(`^(--- FAIL:|ERROR at (?:setup|teardown) of \S|WARNING:\s+DATA RACE|Failure/Error:|fatal error:|SIGSEGV:|●\s+\S|FAIL\s{2,}\S|×\s+\S|\d+\)\s+\[|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|\d+:\d+\s+error\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+:\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|[A-Z]{1,4}\d{3,4}\s+\S)`)
+	compileRe       = model.NewLazyRegexp(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|error\s+(?:CS|MSB|C|LNK|FS)\d{4}:|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types|undefined reference to|\.py:\d+(?::\d+)?:\s+error:\s+.*\[[a-z0-9_-]+\])`)
+	failStartRe     = model.NewLazyRegexp(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|ERROR at (?:setup|teardown) of \S|ERROR collecting \S+|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|fatal error:|SIGSEGV:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*×\s+\S|^\s*\d+\)\s+\[|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+:\s+(?:(?:fatal\s+)?error\b|[A-Z]{1,4}\d{3,4}\b|lint/\S+|.*\([a-z0-9_-]+\)$|\S)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.py:\d+:\s+(?:error:|E\s+|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|^[A-Z]{1,4}\d{3,4}\s+\S)`)
+	blockSplitRe    = model.NewLazyRegexp(`^(--- FAIL:|ERROR at (?:setup|teardown) of \S|ERROR collecting \S+|WARNING:\s+DATA RACE|Failure/Error:|fatal error:|SIGSEGV:|●\s+\S|FAIL\s{2,}\S|×\s+\S|\d+\)\s+\[|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|\d+:\d+\s+(?:error|warning)\s+\S|(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+:\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.py:\d+:\s+(?:error:|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|[A-Z]{1,4}\d{3,4}\s+\S)`)
 	noiseLineRe     = model.NewLazyRegexp(`(?i)^(\s*--- PASS:|\s*PASS(?:\s+\S|$)|go: downloading |Downloading |npm warn |added \d+ packages|Resolved \d+ packages? in |Prepared \d+ packages? in |Installed \d+ packages? in |Uninstalled \d+ packages? in |Built \S+ @ |Audited \d+ packages? in |##\[endgroup\]|\s*ok\s+\S+\s+\d|\s*[✓✔√]\s+|\S+::\S+\s+PASSED\b|.*?\bPASSED\s+\[\s*\d+%\]|error:\s+(?:could not compile|aborting due to)\b)`)
 	goFailPkgRe     = model.NewLazyRegexp(`^FAIL\t(\S+)\s+`)
+	goRunTestRe     = model.NewLazyRegexp(`^=== (?:RUN|CONT)\s+(\S+)`)
 	goBuildHdrRe    = model.NewLazyRegexp(`^#\s+\S+`)
-	eslintFileRe    = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|svelte)$`)
-	eslintDiagRe    = model.NewLazyRegexp(`^\s*(\d+):(\d+)\s+error\s+`)
-	prefixedLintRe  = model.NewLazyRegexp(`:\d+:\d+:\s+(?:error\b|warning\b|[A-Z]\d+\b|lint/\S+|.*\([a-z0-9_-]+\)$)`)
+	eslintFileRe    = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|svelte)$`)
+	eslintDiagRe    = model.NewLazyRegexp(`^\s*(\d+):(\d+)\s+(error|warning)\s+`)
+	prefixedLintRe  = model.NewLazyRegexp(`:\d+:\d+:\s+(?:error\b|warning\b|[A-Z]{1,4}\d{3,4}\b|lint/\S+|.*\([a-z0-9_-]+\)$)`)
+	pyLineErrRe     = model.NewLazyRegexp(`\.py:\d+:\s+(?:error:|E\s+|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)`)
+	cargoFailLineRe = model.NewLazyRegexp(`^test\s+(\S+)\s+\.\.\.\s+FAILED$`)
+	cargoStdoutRe   = model.NewLazyRegexp(`^----\s+(\S+)\s+stdout\s+----$`)
 	failHeaderRe    = model.NewLazyRegexp(`^FAIL\s+\S+`)
 	pytestSummaryRe = model.NewLazyRegexp(`^=+\s*short test summary info\s*=+$`)
 	ownerRepoRe     = model.NewLazyRegexp(`^[\w.-]+/[\w.-]+$`)
@@ -53,6 +57,8 @@ type FailureItem struct {
 	ReproCmd      string             `json:"repro_cmd,omitzero"`
 	Occurrences   int                `json:"occurrences,omitzero"`
 	RelatedTitles []string           `json:"related_titles,omitzero"`
+	RawStartLine  int                `json:"raw_start_line,omitzero"`
+	RawEndLine    int                `json:"raw_end_line,omitzero"`
 }
 
 // Brief is the LogDx-CI distilled Repair Brief.
@@ -79,6 +85,10 @@ func ParseRawLog(raw []byte) *Brief {
 	var lastRunCmd string
 	var currentBlock []string
 	var lastLintFile string
+	var lastGoRunTest string
+	var blockPanicGoTest string
+	blockStartLine := 0
+	blockEndLine := 0
 	inFailure := false
 	truncated := false
 	blankStreak := 0
@@ -96,16 +106,25 @@ func ParseRawLog(raw []byte) *Brief {
 		}
 		text := strings.Join(currentBlock, "\n")
 		fc := classifyText(text)
+		title := strings.TrimSpace(currentBlock[0])
+		if blockPanicGoTest != "" && (strings.HasPrefix(title, "panic:") || strings.HasPrefix(title, "fatal error:") || strings.HasPrefix(title, "SIGSEGV:")) {
+			title = "--- FAIL: " + blockPanicGoTest + " (panic)"
+		}
 		brief.FailureClasses[fc]++
 		brief.Failures = append(brief.Failures, FailureItem{
 			Source:       "raw-log",
 			FailureClass: fc,
-			Title:        strings.TrimSpace(currentBlock[0]),
+			Title:        title,
 			Details:      text,
 			ReproCmd:     lastRunCmd,
+			RawStartLine: blockStartLine,
+			RawEndLine:   blockEndLine,
 		})
 		brief.OutLines += len(currentBlock)
 		currentBlock = nil
+		blockPanicGoTest = ""
+		blockStartLine = 0
+		blockEndLine = 0
 		inFailure = false
 		truncated = false
 		blankStreak = 0
@@ -124,6 +143,7 @@ func ParseRawLog(raw []byte) *Brief {
 			flushBlock()
 			lastRunCmd = ""
 			lastLintFile = ""
+			lastGoRunTest = ""
 			sawPytestDetail = false
 			inPytestSummary = false
 			goBlockStartIdx = len(brief.Failures)
@@ -133,6 +153,7 @@ func ParseRawLog(raw []byte) *Brief {
 		if cmd, ok := strings.CutPrefix(strings.TrimSpace(line), "##[group]Run "); ok {
 			flushBlock()
 			lastLintFile = ""
+			lastGoRunTest = ""
 			sawPytestDetail = false
 			inPytestSummary = false
 			goBlockStartIdx = len(brief.Failures)
@@ -146,7 +167,29 @@ func ParseRawLog(raw []byte) *Brief {
 
 		trimmed := strings.TrimSpace(line)
 
-		// Track ESLint stylish file headers (`src/app.ts` followed by `  12:5  error  ...`) across multiple files!
+		// Track active Go test name (`=== RUN` / `=== CONT`) so panics without `--- FAIL:` keep test identity!
+		// When a child subtest passes (`--- PASS: TestParent/sub1`), pop back to `TestParent` instead of clearing!
+		if m := goRunTestRe.FindStringSubmatch(trimmed); len(m) >= 2 {
+			lastGoRunTest = m[1]
+		} else if rest, ok := strings.CutPrefix(trimmed, "--- PASS:"); ok {
+			if fields := strings.Fields(rest); len(fields) > 0 && fields[0] == lastGoRunTest {
+				if slash := strings.LastIndexByte(lastGoRunTest, '/'); slash > 0 {
+					lastGoRunTest = lastGoRunTest[:slash]
+				} else {
+					lastGoRunTest = ""
+				}
+			}
+		} else if rest, ok := strings.CutPrefix(trimmed, "--- SKIP:"); ok {
+			if fields := strings.Fields(rest); len(fields) > 0 && fields[0] == lastGoRunTest {
+				if slash := strings.LastIndexByte(lastGoRunTest, '/'); slash > 0 {
+					lastGoRunTest = lastGoRunTest[:slash]
+				} else {
+					lastGoRunTest = ""
+				}
+			}
+		}
+
+		// Track ESLint stylish file headers (`src/app.ts` or `app/(group)/page.tsx`) across multiple files!
 		if eslintFileRe.MatchString(trimmed) && (!inFailure || lastLintFile != "" || blankStreak >= 1) {
 			if inFailure {
 				flushBlock()
@@ -161,6 +204,8 @@ func ParseRawLog(raw []byte) *Brief {
 		if goBuildHdrRe.MatchString(trimmed) && !strings.HasPrefix(trimmed, "##[") {
 			flushBlock()
 			inFailure = true
+			blockStartLine = brief.RawLines
+			blockEndLine = brief.RawLines
 			currentBlock = append(currentBlock, line)
 			blankStreak = 0
 			tailRing[tailCount%tailCap] = line
@@ -173,6 +218,7 @@ func ParseRawLog(raw []byte) *Brief {
 		// AND emit a package failure if no `--- FAIL:` item was captured (e.g. build failure or TestMain os.Exit(1))!
 		if m := goFailPkgRe.FindStringSubmatch(line); len(m) >= 2 {
 			flushBlock()
+			lastGoRunTest = ""
 			pkg := strings.TrimSpace(m[1])
 			if len(brief.Failures) == goBlockStartIdx {
 				fc := classifyText(line)
@@ -183,6 +229,8 @@ func ParseRawLog(raw []byte) *Brief {
 					Title:        strings.TrimSpace(line),
 					Details:      line,
 					ReproCmd:     lastRunCmd,
+					RawStartLine: brief.RawLines,
+					RawEndLine:   brief.RawLines,
 				})
 				brief.OutLines++
 			} else if pkg != "" {
@@ -213,6 +261,10 @@ func ParseRawLog(raw []byte) *Brief {
 					nodeID := fields[1]
 					if _, testLeaf, ok := strings.Cut(nodeID, "::"); ok && testLeaf != "" {
 						pytestReproByTest[testLeaf] = nodeID
+						// Pytest detail headers render class methods with `.` (`TestAuth.test_login`), while summary uses `::` (`TestAuth::test_login`).
+						if dotLeaf := strings.ReplaceAll(testLeaf, "::", "."); dotLeaf != testLeaf {
+							pytestReproByTest[dotLeaf] = nodeID
+						}
 					}
 				}
 				continue
@@ -228,6 +280,7 @@ func ParseRawLog(raw []byte) *Brief {
 		if isFrameworkNoiseFrame(line) {
 			if inFailure && (len(currentBlock) == 0 || !strings.HasPrefix(currentBlock[len(currentBlock)-1], "  [...")) {
 				currentBlock = append(currentBlock, "  [... framework/runtime frames collapsed]")
+				blockEndLine = brief.RawLines
 			}
 			continue
 		}
@@ -238,30 +291,35 @@ func ParseRawLog(raw []byte) *Brief {
 			sawPytestDetail = true
 		}
 
-		// Attach file path prefix to ESLint stylish diagnostic lines (`  12:5  error  ...`) for clustering & snippets!
+		// Attach file path prefix to ESLint stylish diagnostic lines (`  12:5  error|warning  ...`) for clustering & snippets!
 		diagLine := line
+		isEslintDiag := false
 		if lastLintFile != "" && eslintDiagRe.MatchString(line) {
-			if m := eslintDiagRe.FindStringSubmatch(line); len(m) >= 3 {
+			if m := eslintDiagRe.FindStringSubmatch(line); len(m) >= 4 {
 				rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), m[1]+":"+m[2]))
 				diagLine = fmt.Sprintf("%s:%s:%s: %s", lastLintFile, m[1], m[2], rest)
+				isEslintDiag = true
 			}
 		}
 
-		if failStartRe.MatchString(line) || compileRe.MatchString(line) || infraRe.MatchString(line) ||
+		if isEslintDiag || failStartRe.MatchString(line) || compileRe.MatchString(line) || infraRe.MatchString(line) ||
 			integrityBlockRe.MatchString(line) || contractBreakRe.MatchString(line) || lintStyleRe.MatchString(line) {
-			if inFailure && blockSplitRe.MatchString(trimmed) {
+			if inFailure && (isEslintDiag || blockSplitRe.MatchString(trimmed)) {
 				// 1. Do NOT flush a 1-line Jest/Vitest `FAIL  src/a.test.ts` file banner as an orphan failure
 				//    when followed immediately by `● Suite > test` or `× test`!
 				if len(currentBlock) == 1 && failHeaderRe.MatchString(strings.TrimSpace(currentBlock[0])) &&
 					(strings.HasPrefix(trimmed, "● ") || strings.HasPrefix(trimmed, "× ")) {
 					currentBlock[0] = diagLine
+					blockEndLine = brief.RawLines
 					blankStreak = 0
 					continue
 				}
-				// 2. Do NOT let a generic `error: ...` stdout line split an active test failure block in half!
-				if strings.HasPrefix(trimmed, "error:") && isActiveTestBlock(currentBlock) {
+				// 2. Do NOT let a generic `error: ...` or pytest traceback tail (`tests/x.py:10: AssertionError`)
+				//    split an active test failure block (`--- FAIL:`, `____ test ____`, etc.) in half!
+				if (strings.HasPrefix(trimmed, "error:") || pyLineErrRe.MatchString(trimmed)) && isActiveTestBlock(currentBlock) {
 					if len(currentBlock) < 120 {
 						currentBlock = append(currentBlock, diagLine)
+						blockEndLine = brief.RawLines
 					} else {
 						truncated = true
 					}
@@ -272,6 +330,7 @@ func ParseRawLog(raw []byte) *Brief {
 				if len(currentBlock) > 0 && goBuildHdrRe.MatchString(strings.TrimSpace(currentBlock[0])) {
 					if len(currentBlock) < 120 {
 						currentBlock = append(currentBlock, diagLine)
+						blockEndLine = brief.RawLines
 					} else {
 						truncated = true
 					}
@@ -280,10 +339,17 @@ func ParseRawLog(raw []byte) *Brief {
 				}
 				flushBlock()
 			}
+			if !inFailure {
+				blockStartLine = brief.RawLines
+				if lastGoRunTest != "" && (strings.HasPrefix(trimmed, "panic:") || strings.HasPrefix(trimmed, "fatal error:") || strings.HasPrefix(trimmed, "SIGSEGV:")) {
+					blockPanicGoTest = lastGoRunTest
+				}
+			}
 			inFailure = true
 			blankStreak = 0
 			if len(currentBlock) < 120 {
 				currentBlock = append(currentBlock, diagLine)
+				blockEndLine = brief.RawLines
 			} else {
 				truncated = true
 			}
@@ -292,7 +358,7 @@ func ParseRawLog(raw []byte) *Brief {
 		if inFailure {
 			if trimmed == "" {
 				blankStreak++
-				// Single blank line ends single-line compiler/linter blocks (rustc, tsc, ruff, eslint) cleanly!
+				// Single blank line ends single-line compiler/linter blocks (rustc, tsc, ruff, eslint, mypy) cleanly!
 				if blankStreak >= 2 || (blankStreak >= 1 && isSingleBlankTerminatedBlock(currentBlock)) {
 					flushBlock()
 					continue
@@ -302,6 +368,7 @@ func ParseRawLog(raw []byte) *Brief {
 			}
 			if len(currentBlock) < 120 {
 				currentBlock = append(currentBlock, diagLine)
+				blockEndLine = brief.RawLines
 			} else {
 				truncated = true
 			}
@@ -344,9 +411,41 @@ func ParseRawLog(raw []byte) *Brief {
 		}
 	}
 	brief.dedupGoSubtestParents()
+	brief.dedupCargoTestSummaries()
 	brief.synthesizeSingleTestRepros(pytestReproByTest)
 	brief.ClusterFailures()
 	return brief
+}
+
+// dedupCargoTestSummaries removes redundant 1-line `test mod::fn ... FAILED` rows when a detailed
+// `---- mod::fn stdout ----` block was already captured for the same Rust test.
+func (b *Brief) dedupCargoTestSummaries() {
+	if len(b.Failures) < 2 {
+		return
+	}
+	hasDetailed := make(map[string]bool)
+	for _, f := range b.Failures {
+		if m := cargoStdoutRe.FindStringSubmatch(strings.TrimSpace(f.Title)); len(m) >= 2 {
+			hasDetailed[m[1]] = true
+		}
+	}
+	if len(hasDetailed) == 0 {
+		return
+	}
+	kept := make([]FailureItem, 0, len(b.Failures))
+	for _, f := range b.Failures {
+		if m := cargoFailLineRe.FindStringSubmatch(strings.TrimSpace(f.Title)); len(m) >= 2 && hasDetailed[m[1]] {
+			if b.FailureClasses[f.FailureClass] > 0 {
+				b.FailureClasses[f.FailureClass]--
+				if b.FailureClasses[f.FailureClass] == 0 {
+					delete(b.FailureClasses, f.FailureClass)
+				}
+			}
+			continue
+		}
+		kept = append(kept, f)
+	}
+	b.Failures = kept
 }
 
 // dedupGoSubtestParents removes redundant bare parent `--- FAIL: TestFoo` (and intermediate `TestFoo/group`)
@@ -427,12 +526,30 @@ func (b *Brief) synthesizeSingleTestRepros(pytestReproByTest map[string]string) 
 				continue
 			}
 		}
-		// Pytest full failure header `____ test_foo ____` backfilled from short test summary info!
+		// Pytest full failure header `____ test_foo ____` or `____ TestCls.test_foo ____` backfilled from short test summary info!
 		if len(pytestReproByTest) > 0 && strings.HasPrefix(f.Title, "____") && strings.HasSuffix(f.Title, "____") {
 			leaf := strings.TrimSpace(strings.Trim(f.Title, "_ "))
 			if nodeID := pytestReproByTest[leaf]; nodeID != "" && !strings.ContainsAny(nodeID, "\r\n") {
 				f.ReproCmd = "pytest " + quoteReproArg(nodeID)
+				continue
 			}
+		}
+		// Pytest collection failure (`ERROR collecting tests/test_x.py`)
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(f.Title), "ERROR collecting "); ok {
+			fields := strings.Fields(rest)
+			if len(fields) > 0 && !strings.ContainsAny(fields[0], "\r\n") {
+				f.ReproCmd = "pytest " + quoteReproArg(fields[0])
+				continue
+			}
+		}
+		// Cargo test detailed stdout or summary failure (`---- mod::fn stdout ----` / `test mod::fn ... FAILED`)
+		if m := cargoStdoutRe.FindStringSubmatch(strings.TrimSpace(f.Title)); len(m) >= 2 && !strings.ContainsAny(m[1], "\r\n") {
+			f.ReproCmd = "cargo test " + quoteReproArg(m[1]) + " -- --exact"
+			continue
+		}
+		if m := cargoFailLineRe.FindStringSubmatch(strings.TrimSpace(f.Title)); len(m) >= 2 && !strings.ContainsAny(m[1], "\r\n") {
+			f.ReproCmd = "cargo test " + quoteReproArg(m[1]) + " -- --exact"
+			continue
 		}
 	}
 }
@@ -753,7 +870,8 @@ func isActiveTestBlock(lines []string) bool {
 	first := strings.TrimSpace(lines[0])
 	return strings.HasPrefix(first, "--- FAIL:") || strings.HasPrefix(first, "● ") ||
 		strings.HasPrefix(first, "× ") || strings.HasPrefix(first, "____") ||
-		strings.HasPrefix(first, "---- ")
+		strings.HasPrefix(first, "---- ") ||
+		strings.HasPrefix(first, "ERROR collecting ") || strings.HasPrefix(first, "ERROR at ")
 }
 
 func isSingleBlankTerminatedBlock(lines []string) bool {
@@ -763,15 +881,27 @@ func isSingleBlankTerminatedBlock(lines []string) bool {
 	first := strings.TrimSpace(lines[0])
 	return strings.HasPrefix(first, "error[E") || strings.HasPrefix(first, "error:") ||
 		eslintDiagRe.MatchString(first) || prefixedLintRe.MatchString(first) ||
+		pyLineErrRe.MatchString(first) ||
+		strings.Contains(first, " - error TS") ||
 		strings.Contains(first, "): error ") || strings.Contains(first, "): fatal error ")
 }
 
 func isFrameworkNoiseFrame(line string) bool {
 	l := strings.ToLower(line)
 	return strings.Contains(l, "/node_modules/") || strings.Contains(l, `\node_modules\`) ||
+		strings.Contains(l, "node:internal/") || strings.Contains(l, "(internal/modules/") ||
+		strings.Contains(l, "at processticksandrejections") || strings.Contains(l, "jest-circus/") || strings.Contains(l, "vitest/dist/") ||
 		strings.Contains(l, "/site-packages/") || strings.Contains(l, `\site-packages\`) ||
 		strings.Contains(l, "/_pytest/") || strings.Contains(l, `\_pytest\`) ||
 		strings.Contains(l, "/pluggy/") || strings.Contains(l, `\pluggy\`) ||
-		strings.Contains(l, "runtime/panic.go:") ||
-		strings.Contains(l, "testing/testing.go:")
+		strings.Contains(l, "/unittest/case.py") || strings.Contains(l, `\unittest\case.py`) ||
+		strings.Contains(l, "/unittest/runner.py") || strings.Contains(l, `\unittest\runner.py`) ||
+		strings.Contains(l, "importlib/_bootstrap") || strings.Contains(l, `importlib\_bootstrap`) ||
+		strings.Contains(l, "runtime/panic.go:") || strings.Contains(l, "runtime/debug.go:") ||
+		strings.Contains(l, "runtime/proc.go:") || strings.Contains(l, "runtime/asm_") ||
+		strings.Contains(l, "testing/testing.go:") ||
+		strings.Contains(l, "/rustc/") || strings.Contains(l, `\rustc\`) ||
+		strings.Contains(l, "core::panicking::") || strings.Contains(l, "std::panicking::") ||
+		strings.Contains(l, "at system.runtimemethodhandle.") || strings.Contains(l, "at xunit.sdk.") ||
+		strings.Contains(l, "at nunit.framework.internal.") || strings.Contains(l, "at org.junit.jupiter.")
 }

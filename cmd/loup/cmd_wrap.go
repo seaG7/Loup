@@ -373,7 +373,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 			rendered = compact
 			if rawLines > outLines {
 				footer := fmt.Sprintf("[loup wrap: %s | %d -> %d lines | %s", cmdClass, rawLines, outLines, elapsed)
-				if cacheDir != "" && rawLines > outLines+5 && len(rendered)+len(footer)+40 < len(cleanRaw) {
+				if cacheDir != "" && rawLines > 3 && rawLines > outLines+2 && len(rendered)+len(footer)+42 < len(cleanRaw) {
 					logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, 0)
 				}
 				if logID != "" {
@@ -385,26 +385,39 @@ func cmdWrap(ctx context.Context, args []string) int {
 			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, true)
 		} else {
 			diagHint := summarizeWrapPassDiagnostics(raw)
-			baseLine := fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", cmdStr, rawLines, elapsed, diagHint)
-			if cacheDir != "" && rawLines > 20 && len(baseLine)+40 < len(cleanRaw) {
-				logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, 0)
+			// Short exit-0 output (<= 15 lines) containing warnings/skips/0-tests passes through verbatim
+			// so actionable compiler warnings or skipped tests are never silently swallowed!
+			hasNotableDiag := strings.Contains(diagHint, "warning(s)") || strings.Contains(diagHint, "skipped") || strings.Contains(diagHint, "0 tests ran!")
+			if cleanLines > 0 && cleanLines <= 15 && hasNotableDiag {
+				rendered = cleanRaw
+			} else {
+				baseLine := fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", cmdStr, rawLines, elapsed, diagHint)
+				if cacheDir != "" && rawLines > 3 && len(baseLine)+40 < len(cleanRaw) {
+					logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, 0)
+				}
+				recallHint := ""
+				if logID != "" {
+					recallHint = " | recall: loup wrap recall " + logID
+				}
+				rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
+				rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
 			}
-			recallHint := ""
-			if logID != "" {
-				recallHint = " | recall: loup wrap recall " + logID
-			}
-			rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
-			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
 		}
 		if cacheDir != "" {
 			digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, "", true)
 		}
 		if *record && !*noRecord {
+			durMs := max(1, int(elapsed.Milliseconds()))
 			recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, &digest.Brief{
 				RawLines:       max(rawLines, 1),
 				OutLines:       max(1, strings.Count(rendered, "\n")),
 				FailureClasses: map[model.FailureClass]int{},
-			}, len(cleanRaw), rendered, explicitRecord, false, isSecretCmd)
+			}, len(cleanRaw), rendered, explicitRecord, false, isSecretCmd, cmdTelemetryMeta{
+				DurationMs:   durMs,
+				PhaseMs:      map[string]int{"child": durMs},
+				BudgetTokens: *budget,
+				Truncated:    strings.Contains(rendered, "omitted to stay within token budget"),
+			})
 		}
 		fmt.Print(rendered)
 		return model.ExitOK
@@ -501,7 +514,13 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 	}
 	if !shortLog && logID != "" {
-		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s --tail 80` or `--grep <pattern>`]\n", logID)
+		linesHint := "--tail 80"
+		if len(brief.Failures) > 0 && brief.Failures[0].RawStartLine > 0 {
+			lo := max(1, brief.Failures[0].RawStartLine-5)
+			hi := max(lo, brief.Failures[0].RawEndLine+15)
+			linesHint = fmt.Sprintf("--lines %d:%d", lo, hi)
+		}
+		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", logID, linesHint)
 	}
 	rendered, _ = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
 	if brief.RawLines < rawLines {
@@ -509,7 +528,13 @@ func cmdWrap(ctx context.Context, args []string) int {
 	}
 	brief.OutLines = max(1, strings.Count(rendered, "\n"))
 	if *record && !*noRecord {
-		recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, brief, len(cleanRaw), rendered, explicitRecord, loopBroken, isSecretCmd)
+		durMs := max(1, int(elapsed.Milliseconds()))
+		recordDigestEventFast(ctx, wrapRepo, wrapCfg, wrapHeadSHA, wrapBranch, "wrap", cmdClass, cmdStr, brief, len(cleanRaw), rendered, explicitRecord, loopBroken, isSecretCmd, cmdTelemetryMeta{
+			DurationMs:   durMs,
+			PhaseMs:      map[string]int{"child": durMs},
+			BudgetTokens: *budget,
+			Truncated:    strings.Contains(rendered, "truncated to --budget"),
+		})
 	}
 	fmt.Print(rendered)
 	return exitCode

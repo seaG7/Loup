@@ -39,9 +39,9 @@ func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResul
 
 // InstallWithProfile installs native Loup hooks at `scope` (`local` | `repo` | `global`)
 // and `profile` (`minimal` | `standard` | `full`):
-//   - "minimal": PreToolUse (fast guard) + Stop (diff gate) only
+//   - "minimal": PreToolUse (fast guard) + Stop (diff gate) + PreCompact/SessionStart (compaction continuity, 0ms hot-path)
 //   - "standard": adds PostToolUse + SubagentStop
-//   - "full": adds PreCompact + SessionStart(matcher:"compact")
+//   - "full": all events (same hooks with full depth)
 //
 // In "local" scope, non-Claude agents (`codex`, `cursor`, `opencode`) install locally into untracked files
 // excluded via `<repo.CommonDir>/info/exclude` (worktree-safe!), or report an explicit skip hint if already tracked.
@@ -485,13 +485,15 @@ func mergeCursorHooks(filePath, binCmd, profile string, dryRun bool) error {
 		hooksObj = make(map[string]any)
 	}
 	desired := map[string]map[string]any{
-		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
-		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
+		"preToolUse":   {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
+		"stop":         {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
+		"preCompact":   {"command": binCmd + " hook pre-compact --agent cursor", "timeout": 15},
+		"sessionStart": {"command": binCmd + " hook session-start --agent cursor", "timeout": 15},
 	}
 	if profile == "standard" || profile == "full" {
 		desired["afterFileEdit"] = map[string]any{"command": binCmd + " hook post --agent cursor", "timeout": 15}
 	}
-	for _, eventName := range []string{"beforeShellExecution", "preToolUse", "afterFileEdit", "stop"} {
+	for _, eventName := range []string{"beforeShellExecution", "preToolUse", "afterFileEdit", "stop", "preCompact", "sessionStart"} {
 		existing, _ := hooksObj[eventName].([]any)
 		filtered, _ := filterOutLoupHooks(existing)
 		if entry, ok := desired[eventName]; ok {

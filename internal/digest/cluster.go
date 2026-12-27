@@ -19,21 +19,22 @@ import (
 var (
 	integrityBlockRe = model.NewLazyRegexp(`\b(TEST_DELETED|ASSERTION_WEAKENED|ASSERTION_SWALLOWED|NEW_TEST_ZERO_ASSERTIONS|NEW_TEST_NO_SUT_CALL|RULE_TAMPERING_IN_CODE_COMMIT|BOUNDARY_VIOLATION|TEST_SKIP_ADDED|UNCONDITIONAL_TEST_SKIP|TRIVIAL_EQUALITY_ASSERTION|TEST_ENV_BRANCH_IN_PROD|LOCKFILE_HASH_TAMPERING|PHANTOM_PACKAGE_404|HARDCODED_SECRET|RAW_SECRET_IN_CODE|CO_CHANGE_VIOLATION)\b`)
 	contractBreakRe  = model.NewLazyRegexp(`(?i)(oasdiff:|breaking (api|schema|contract) change|incompatible schema|migration lock|protobuf breaking|openapi breaking|column .* does not exist|schema drift|squawk:)`)
-	lintStyleRe      = model.NewLazyRegexp(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b[A-Z]\d{3}\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:[A-Z]\d+\s|error\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$))`)
+	lintStyleRe      = model.NewLazyRegexp(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b(?-i:[A-Z]{1,4}\d{3,4})\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+(?:error|warning)\s+\S|^(?-i:[A-Z]{1,4}\d{3,4})\s+(?:\[\*\]\s+)?\S|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:(?-i:[A-Z]{1,4}\d{3,4})\b|(?:error|warning)\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$))`)
 
 	// Normalization regexes for failure clustering (strip volatile numbers, hex, timestamps, durations, file:line, file(line,col)).
 	// Require a file extension before :line or (line,col) so `status:404` vs `status:500` and ports `:5432` vs `:6379` are NEVER conflated!
-	normHexRe      = model.NewLazyRegexp(`0x[0-9a-fA-F]+`)
-	normUUIDRe     = model.NewLazyRegexp(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
-	normDurationRe = model.NewLazyRegexp(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
-	normFileLineRe      = model.NewLazyRegexp(`(\.[a-zA-Z0-9]{1,8})(?::\d+(?::\d+)?|\(\d+,\d+\))`)
-	normCompileFilePref = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\@\[\]-]+\.[a-zA-Z0-9]{1,8}(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*(?:-\s*)?:\s*`)
+	normHexRe             = model.NewLazyRegexp(`0x[0-9a-fA-F]+`)
+	normUUIDRe            = model.NewLazyRegexp(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	normDurationRe        = model.NewLazyRegexp(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
+	normFileLineRe        = model.NewLazyRegexp(`(\.[a-zA-Z0-9]{1,8})(?::(?:line\s+)?\d+(?::\d+)?|\(\d+,\d+\))`)
+	normCompileFilePref   = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]{1,8}(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*(?:-\s*)?:\s*`)
 	normMSBuildProj       = model.NewLazyRegexp(`\s+\[[^\]]+\.(?:csproj|vbproj|fsproj|vcxproj|sln)\]$`)
 	normVolatileCounterRe = model.NewLazyRegexp(`(?i)\b(attempt|retry|iteration|iter|pid|tid|goroutine)(?:\s+|\s*[#:=]\s*)\d+\b`)
 	normDigitsRe          = model.NewLazyRegexp(`\b\d{5,}\b`)
 
-	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Python `File "...", line N`, and `tsc`/`msbuild` `file.cs(line,col)`).
-	fileLineRe = model.NewLazyRegexp(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?[a-zA-Z0-9_./\\@\[\]-]+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|hpp|php|rb|swift|dart|ex|exs|scala|zig|sql))(?::(\d+)|\((\d+),\d+\)))`)
+	// Source file:line extraction for 5-line snippets (supports POSIX, relative, Windows `C:\...`, Next.js `(group)` paths,
+	// Python `File "...", line N`, .NET `in path/Foo.cs:line 42`, and `tsc`/`msbuild` `file.cs(line,col)`).
+	fileLineRe = model.NewLazyRegexp(`(?:File "([^"]+\.[a-zA-Z0-9]+)", line (\d+)|((?:[A-Za-z]:[/\\])?(?:[a-zA-Z0-9_./\\@\[\]-]|\([a-zA-Z0-9_.-]+\))+\.(?:go|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|rs|java|kt|cs|cpp|cc|c|h|hpp|php|rb|swift|dart|ex|exs|scala|zig|sql))(?::(?:line\s+)?(\d+)|\((\d+),\d+\)))`)
 )
 
 func classifyText(text string) model.FailureClass {

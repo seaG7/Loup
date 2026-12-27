@@ -513,7 +513,7 @@ var knownConfigKeys = map[string][]string{
 	"":          {"version", "offline", "git", "docs", "verify", "view", "analytics", "hooks", "adapters", "scopes", "domains"},
 	"git":       {"default_branch", "include_paths", "exclude_paths"},
 	"docs":      {"sources", "kb_dirs", "output_mode", "startup_token_budget", "sync_agent_rules", "tier2_docs_mode"},
-	"verify":    {"mode", "profile", "blockers", "baseline_path", "mutate_on_release", "auto_mutate_high_risk", "zero_waivers_on_release", "phantom_package_check", "builtin_taint", "disabled_rules", "sql_dialect", "mutate_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs", "design_system_path"},
+	"verify":    {"mode", "profile", "blockers", "baseline_path", "mutate_on_release", "auto_mutate_high_risk", "zero_waivers_on_release", "phantom_package_check", "builtin_taint", "disabled_rules", "sql_dialect", "test_cmd", "mutate_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs", "design_system_path"},
 	"view":      {"output_dir", "max_nodes", "max_edges"},
 	"analytics": {"enabled", "storage"},
 	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "jit_context", "jit_heuristics", "stop_timeout_ms", "jit_design_capsule"},

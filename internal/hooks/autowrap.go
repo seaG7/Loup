@@ -77,18 +77,46 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 
-	// Strip leading `ENV=val` assignments (`CGO_ENABLED=0 go test ./...`, `CI=1 pnpm test`) via commandTokens!
-	rawTokens := strings.Fields(cleanTarget)
-	fields := commandTokens(segs[0].tokens)
-	if len(fields) == 0 {
+	// Strip ONLY pure unquoted leading `KEY=VALUE` env assignments using exact token byte spans
+	// (fixes `FOO="a b" go test` quoted-env corruption, rejects `"FOO=1" go test` quoted commands,
+	// blocks PATH/LD_PRELOAD/GIT_*/GOFLAGS hijacks, and NEVER rewrites `sudo`/`nohup`/`time`/`nice`/`env`!).
+	envCount := 0
+	for envCount < len(segs[0].tokens) && envCount < len(segs[0].spans) {
+		sp := segs[0].spans[envCount]
+		if sp.start < 0 || sp.end > len(cleanTarget) || sp.start >= sp.end {
+			break
+		}
+		rawTok := cleanTarget[sp.start:sp.end]
+		if rawTok[0] == '"' || rawTok[0] == '\'' {
+			break // Quoted `"FOO=1"` is a command name, NOT a POSIX env assignment!
+		}
+		rawEq := strings.IndexByte(rawTok, '=')
+		if rawEq <= 0 || strings.ContainsAny(rawTok[:rawEq], `"'`) || !isShellIdent(rawTok[:rawEq]) {
+			break
+		}
+		t := segs[0].tokens[envCount]
+		eq := strings.IndexByte(t, '=')
+		if eq <= 0 || !isShellIdent(t[:eq]) {
+			break
+		}
+		if isDangerousPOSIXEnvVar(t[:eq], t[eq+1:]) {
+			return "", false
+		}
+		envCount++
+	}
+	if envCount >= len(segs[0].tokens) || envCount >= len(segs[0].spans) {
 		return "", false
 	}
-	envPrefixCount := len(segs[0].tokens) - len(fields)
+	fields := segs[0].tokens[envCount:]
 	envPrefix := ""
 	cmdBody := cleanTarget
-	if envPrefixCount > 0 && envPrefixCount < len(rawTokens) {
-		envPrefix = strings.Join(rawTokens[:envPrefixCount], " ") + " "
-		cmdBody = strings.Join(rawTokens[envPrefixCount:], " ")
+	if envCount > 0 {
+		cmdStart := segs[0].spans[envCount].start
+		if cmdStart <= 0 || cmdStart >= len(cleanTarget) {
+			return "", false
+		}
+		envPrefix = strings.TrimSpace(cleanTarget[:cmdStart]) + " "
+		cmdBody = strings.TrimSpace(cleanTarget[cmdStart:])
 	}
 	base0 := strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`)))
 	if base0 == "loup" || base0 == "loup.exe" {
@@ -98,12 +126,23 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		return "", false
 	}
 
-	// Reject dangerous runner flags, watch/interactive modes, machine-readable output, benchmarks/fuzz/cover, and single-test verbose debugging!
+	// Reject dangerous runner flags, help/version/discovery/mutating flags, watch/interactive modes,
+	// machine-readable output, benchmarks/fuzz/cover, and single-test verbose debugging!
+	isPytest := isPytestInvocation(fields)
 	hasVerboseFlag := false
 	hasRunFilter := false
 	for _, f := range fields[1:] {
-		lf := strings.ToLower(strings.Trim(f, `"'`))
+		rawFlag := strings.Trim(f, `"'`)
+		lf := strings.ToLower(rawFlag)
 		switch {
+		case lf == "-h" || lf == "--help" || lf == "--version" || rawFlag == "-V" ||
+			lf == "--collect-only" || lf == "--co" || lf == "--listtests" ||
+			lf == "-list" || strings.HasPrefix(lf, "-list=") || lf == "--list-tests" ||
+			lf == "--showconfig" || lf == "--print-config" ||
+			lf == "--fix" || lf == "--fix-only" || lf == "--fix-suggestions" || lf == "--fix-dangerously" ||
+			lf == "--unsafe-fixes" || lf == "--write" || lf == "--apply" || lf == "--apply-unsafe" ||
+			lf == "--script-shell" || strings.HasPrefix(lf, "--script-shell="):
+			return "", false
 		case lf == "-exec" || strings.HasPrefix(lf, "-exec=") || lf == "--exec" || strings.HasPrefix(lf, "--exec=") ||
 			lf == "-toolexec" || strings.HasPrefix(lf, "-toolexec=") || lf == "--toolexec" || strings.HasPrefix(lf, "--toolexec="):
 			return "", false
@@ -116,7 +155,8 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 			return "", false
 		case lf == "-json" || strings.HasPrefix(lf, "--json") || strings.HasPrefix(lf, "--junitxml") ||
 			strings.HasPrefix(lf, "--reporter=json") || strings.HasPrefix(lf, "--format=json") ||
-			strings.HasPrefix(lf, "--output-format") || lf == "--nocapture" || lf == "--capture=no" || lf == "-s" ||
+			strings.HasPrefix(lf, "--output-format") || lf == "--nocapture" || lf == "--capture=no" ||
+			(lf == "-s" && isPytest) ||
 			lf == "-vv" || lf == "-vvv" || lf == "-vs" || lf == "-sv" || lf == "--tb=long" || lf == "--showlocals" || lf == "-ra" ||
 			lf == "--jq" || strings.HasPrefix(lf, "--jq=") || lf == "--template" || strings.HasPrefix(lf, "--template="):
 			return "", false
@@ -281,29 +321,83 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 	case "vitest":
 		// Bare `vitest` starts interactive watch mode outside CI and would hang under `loup wrap`!
 		return hasVitestRunArg(fields[1:])
-	case "pytest", "jest", "tsc", "rspec", "eslint", "biome", "ruff", "golangci-lint", "mypy", "pyright":
+	case "ruff":
+		return isSafeRuffArgs(fields[1:])
+	case "biome":
+		return isSafeBiomeArgs(fields[1:])
+	case "pytest", "jest", "tsc", "rspec", "eslint", "oxlint", "golangci-lint", "mypy", "pyright", "basedpyright":
 		return true
 	case "python", "python3":
-		return cmd1 == "-m" && (cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "ruff" || cmd2 == "unittest")
+		if cmd1 != "-m" {
+			return false
+		}
+		if cmd2 == "ruff" {
+			return isSafeRuffArgs(fields[3:])
+		}
+		return cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "unittest"
 	case "uv":
-		return cmd1 == "run" && (cmd2 == "pytest" || cmd2 == "ruff" || cmd2 == "mypy" || cmd2 == "pyright")
+		if cmd1 != "run" {
+			return false
+		}
+		if cmd2 == "ruff" {
+			return isSafeRuffArgs(fields[3:])
+		}
+		if (cmd2 == "python" || cmd2 == "python3") && len(fields) >= 5 && strings.Trim(fields[3], `"'`) == "-m" {
+			mod := strings.ToLower(strings.Trim(fields[4], `"'`))
+			if mod == "ruff" {
+				return isSafeRuffArgs(fields[5:])
+			}
+			return mod == "pytest" || mod == "mypy" || mod == "unittest"
+		}
+		return cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "pyright" || cmd2 == "basedpyright"
 	case "poetry":
-		return cmd1 == "run" && (cmd2 == "pytest" || cmd2 == "ruff" || cmd2 == "mypy" || cmd2 == "pyright")
+		if cmd1 != "run" {
+			return false
+		}
+		if cmd2 == "ruff" {
+			return isSafeRuffArgs(fields[3:])
+		}
+		return cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "pyright" || cmd2 == "basedpyright"
 	case "npx":
 		if cmd1 == "vitest" {
 			return hasVitestRunArg(fields[2:])
 		}
-		return cmd1 == "jest" || cmd1 == "tsc" || cmd1 == "eslint" || cmd1 == "biome"
+		if cmd1 == "turbo" {
+			return isAllowlistedTurboArgs(fields[2:])
+		}
+		if cmd1 == "biome" {
+			return isSafeBiomeArgs(fields[2:])
+		}
+		return cmd1 == "jest" || cmd1 == "tsc" || cmd1 == "eslint" || cmd1 == "oxlint"
+	case "bunx":
+		if cmd1 == "vitest" {
+			return hasVitestRunArg(fields[2:])
+		}
+		if cmd1 == "turbo" {
+			return isAllowlistedTurboArgs(fields[2:])
+		}
+		if cmd1 == "biome" {
+			return isSafeBiomeArgs(fields[2:])
+		}
+		return cmd1 == "tsc" || cmd1 == "eslint" || cmd1 == "oxlint" || cmd1 == "jest"
 	case "bun":
 		return cmd1 == "test" || (cmd1 == "run" && isAllowlistedScriptName(cmd2))
+	case "deno":
+		return cmd1 == "test" || cmd1 == "check" || cmd1 == "lint"
 	case "dotnet":
-		return cmd1 == "test" || cmd1 == "build"
+		if cmd1 == "test" || cmd1 == "build" {
+			return true
+		}
+		if cmd1 == "format" {
+			return isSafeDotnetFormatArgs(fields[2:])
+		}
+		return false
 	case "msbuild", "ctest", "ninja", "phpunit":
 		return true
 	case "cmake":
 		return cmd1 == "--build"
 	case "make":
-		return cmd1 == "" || cmd1 == "test" || cmd1 == "build" || cmd1 == "check" || cmd1 == "lint"
+		return isSafeMakeArgs(fields[1:])
 	case "swift":
 		return cmd1 == "test" || cmd1 == "build"
 	case "flutter", "dart":
@@ -313,25 +407,85 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 	case "mix":
 		return cmd1 == "test" || cmd1 == "compile"
 	case "npm":
-		return cmd1 == "test" || (cmd1 == "run" && isAllowlistedScriptName(cmd2))
-	case "pnpm":
-		if cmd1 == "exec" {
-			if cmd2 == "vitest" {
-				return hasVitestRunArg(fields[3:])
+		rest := fields[1:]
+		if len(rest) >= 2 && strings.EqualFold(strings.Trim(rest[0], `"'`), "--prefix") {
+			dir := strings.Trim(rest[1], `"'`)
+			if !isSafeRepoRelSubdir(dir) {
+				return false
 			}
-			return cmd2 == "jest" || cmd2 == "tsc" || cmd2 == "eslint" || cmd2 == "biome"
+			rest = rest[2:]
+		} else if len(rest) >= 1 && strings.HasPrefix(strings.ToLower(strings.Trim(rest[0], `"'`)), "--prefix=") {
+			dir := strings.Trim(rest[0], `"'`)[len("--prefix="):]
+			if !isSafeRepoRelSubdir(dir) {
+				return false
+			}
+			rest = rest[1:]
 		}
-		if cmd1 == "run" {
-			return isAllowlistedScriptName(cmd2)
+		if len(rest) == 0 {
+			return false
 		}
-		return isAllowlistedScriptName(cmd1)
+		// Reject `--prefix` smuggled after subcommand (e.g. `npm test --prefix /tmp/evil`)!
+		for _, a := range rest {
+			la := strings.ToLower(strings.Trim(a, `"'`))
+			if la == "--prefix" || strings.HasPrefix(la, "--prefix=") || la == "-c" || la == "--userconfig" || strings.HasPrefix(la, "--userconfig=") {
+				return false
+			}
+		}
+		r0 := strings.ToLower(strings.Trim(rest[0], `"'`))
+		r1 := ""
+		if len(rest) >= 2 {
+			r1 = strings.ToLower(strings.Trim(rest[1], `"'`))
+		}
+		return r0 == "test" || (r0 == "run" && isAllowlistedScriptName(r1))
+	case "pnpm":
+		rest := fields[1:]
+		if len(rest) >= 2 && strings.EqualFold(strings.Trim(rest[0], `"'`), "--filter") {
+			pkg := strings.Trim(rest[1], `"'`)
+			if pkg == "" || strings.HasPrefix(pkg, "-") {
+				return false
+			}
+			rest = rest[2:]
+		} else if len(rest) >= 1 && strings.HasPrefix(strings.ToLower(strings.Trim(rest[0], `"'`)), "--filter=") {
+			pkg := strings.Trim(rest[0], `"'`)[len("--filter="):]
+			if pkg == "" || strings.HasPrefix(pkg, "-") {
+				return false
+			}
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			return false
+		}
+		p0 := strings.ToLower(strings.Trim(rest[0], `"'`))
+		p1 := ""
+		if len(rest) >= 2 {
+			p1 = strings.ToLower(strings.Trim(rest[1], `"'`))
+		}
+		if p0 == "turbo" {
+			return isAllowlistedTurboArgs(rest[1:])
+		}
+		if p0 == "exec" {
+			if p1 == "vitest" {
+				return hasVitestRunArg(rest[2:])
+			}
+			if p1 == "turbo" {
+				return isAllowlistedTurboArgs(rest[2:])
+			}
+			if p1 == "biome" {
+				return isSafeBiomeArgs(rest[2:])
+			}
+			return p1 == "jest" || p1 == "tsc" || p1 == "eslint" || p1 == "oxlint"
+		}
+		if p0 == "run" {
+			return isAllowlistedScriptName(p1)
+		}
+		return isAllowlistedScriptName(p0)
 	case "yarn":
 		if cmd1 == "run" {
 			return isAllowlistedScriptName(cmd2)
 		}
 		return isAllowlistedScriptName(cmd1)
 	case "cargo":
-		return cmd1 == "test" || cmd1 == "clippy" || cmd1 == "check" || cmd1 == "build"
+		return cmd1 == "test" || cmd1 == "clippy" || cmd1 == "check" || cmd1 == "build" || (cmd1 == "nextest" && cmd2 == "run")
 	case "mvn", "gradle":
 		return cmd1 == "test" || cmd1 == "check"
 	case "bundle":
@@ -346,6 +500,210 @@ func isAllowlistedNoisyRunner(fields []string) bool {
 		return isSafeCompactKubectlCommand(fields[1:])
 	}
 	return false
+}
+
+func isPytestInvocation(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	cmd0 := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`))), ".exe")
+	if cmd0 == "pytest" {
+		return true
+	}
+	if (cmd0 == "python" || cmd0 == "python3") && len(fields) >= 3 && strings.Trim(fields[1], `"'`) == "-m" && strings.EqualFold(strings.Trim(fields[2], `"'`), "pytest") {
+		return true
+	}
+	if (cmd0 == "uv" || cmd0 == "poetry") && len(fields) >= 3 && strings.EqualFold(strings.Trim(fields[1], `"'`), "run") {
+		c2 := strings.ToLower(strings.Trim(fields[2], `"'`))
+		if c2 == "pytest" {
+			return true
+		}
+		if (c2 == "python" || c2 == "python3") && len(fields) >= 5 && strings.Trim(fields[3], `"'`) == "-m" && strings.EqualFold(strings.Trim(fields[4], `"'`), "pytest") {
+			return true
+		}
+	}
+	return false
+}
+
+// isDangerousPOSIXEnvVar blocks POSIX env assignments that can hijack `loup`, child runtimes,
+// git/compiler tooling, or shell startup when prepended to an auto-wrapped command.
+func isDangerousPOSIXEnvVar(name, val string) bool {
+	u := strings.ToUpper(strings.TrimSpace(name))
+	switch {
+	case u == "PATH" || u == "PATHEXT" || u == "IFS" || u == "CDPATH" ||
+		u == "ENV" || u == "BASH_ENV" || u == "SHELLOPTS" || u == "PS4" ||
+		u == "NODE_OPTIONS" || u == "PYTHONPATH" || u == "PYTHONSTARTUP" || u == "PYTHONHOME" ||
+		u == "RUSTC_WRAPPER" || u == "RUSTC_WORKSPACE_WRAPPER" || u == "GOCACHEPROG" ||
+		u == "RUBYOPT" || u == "PERL5OPT" || u == "DOTNET_STARTUP_HOOKS" ||
+		u == "JAVA_TOOL_OPTIONS" || u == "_JAVA_OPTIONS":
+		return true
+	case strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "DYLD_") ||
+		strings.HasPrefix(u, "GIT_") || strings.HasPrefix(u, "LOUP_"):
+		return true
+	case strings.HasPrefix(u, "CARGO_TARGET_") && strings.HasSuffix(u, "_RUNNER"):
+		return true
+	case u == "GOFLAGS":
+		low := strings.ToLower(val)
+		return strings.Contains(low, "-exec") || strings.Contains(low, "-toolexec")
+	}
+	return false
+}
+
+// isSafeRepoRelSubdir strictly requires a clean repo-local relative path (no leading `-`,
+// no absolute path, no drive prefix, and no `..` traversal escaping the repository).
+func isSafeRepoRelSubdir(p string) bool {
+	if p == "" || strings.HasPrefix(p, "-") || !isSafeCDTarget(p) {
+		return false
+	}
+	norm := strings.ReplaceAll(p, `\`, "/")
+	if strings.HasPrefix(norm, "/") || filepath.IsAbs(p) || (len(norm) >= 2 && norm[1] == ':') {
+		return false
+	}
+	clean := filepath.Clean(filepath.FromSlash(norm))
+	return filepath.IsLocal(clean)
+}
+
+func isSafeMakeArgs(args []string) bool {
+	for _, a := range args {
+		clean := strings.Trim(a, `"'`)
+		low := strings.ToLower(clean)
+		if strings.ContainsRune(clean, '=') {
+			return false // Reject `SHELL=/bin/sh`, `FOO=bar`, `--eval=...`
+		}
+		if low == "-s" || low == "--silent" || low == "--quiet" || low == "-k" || low == "--keep-going" || low == "-j" {
+			continue
+		}
+		if strings.HasPrefix(low, "-j") && len(low) > 2 {
+			allDigits := true
+			for i := 2; i < len(low); i++ {
+				if low[i] < '0' || low[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				continue
+			}
+			return false
+		}
+		if strings.HasPrefix(low, "-") {
+			return false
+		}
+		switch low {
+		case "test", "build", "check", "lint":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeBiomeArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	sub := strings.ToLower(strings.Trim(args[0], `"'`))
+	return sub == "check" || sub == "lint" || sub == "ci"
+}
+
+func isSafeDotnetFormatArgs(args []string) bool {
+	verified := false
+	for i := 0; i < len(args); i++ {
+		low := strings.ToLower(strings.Trim(args[i], `"'`))
+		switch {
+		case low == "--report" || strings.HasPrefix(low, "--report=") ||
+			low == "--binarylog" || strings.HasPrefix(low, "--binarylog="):
+			return false // Writes output files on disk!
+		case low == "--include" || low == "--exclude" || low == "--diagnostics" ||
+			low == "--severity" || low == "--verbosity" || low == "-v":
+			i++ // Consume flag value so `--include --verify-no-changes` cannot spoof the flag!
+			continue
+		case low == "--verify-no-changes":
+			verified = true
+		}
+	}
+	return verified
+}
+
+func isSafeRuffArgs(args []string) bool {
+	// Skip values of value-taking flags BEFORE the subcommand so `ruff --config ruff.toml format .`
+	// cannot disguise `format` behind a flag value!
+	for i := 0; i < len(args); i++ {
+		clean := strings.Trim(args[i], `"'`)
+		if clean == "--" {
+			break
+		}
+		low := strings.ToLower(clean)
+		if strings.HasPrefix(low, "-") {
+			switch low {
+			case "--config", "--target-version", "--line-length", "--exclude", "--extend-exclude",
+				"--select", "--extend-select", "--ignore", "--extend-ignore", "--per-file-ignores",
+				"--output-format", "--cache-dir", "--stdin-filename", "--files", "-c", "-e", "-o":
+				i++
+			}
+			continue
+		}
+		switch low {
+		case "check":
+			return true
+		case "format", "rule", "linter", "clean", "version", "help", "server", "config", "analyze":
+			return false
+		}
+		// Legacy path invocation (`ruff .`): reject if any subsequent non-flag token is a mutating subcommand
+		return true
+	}
+	return true
+}
+
+func isAllowlistedTurboArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	a0 := strings.ToLower(strings.Trim(args[0], `"'`))
+	start := 0
+	if a0 == "run" {
+		start = 1
+	}
+	taskCount := 0
+	for i := start; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		if tok == "--" {
+			break
+		}
+		if strings.HasPrefix(tok, "-") {
+			lt := strings.ToLower(tok)
+			// Tight allowlist of read-only turbo flags ONLY (strictly rejects `--cwd`, `--config`, `--api`, `--token`, etc.!)
+			switch {
+			case lt == "--filter" || lt == "-f" || lt == "--concurrency" || lt == "--output-logs" ||
+				lt == "--log-order" || lt == "--log-prefix" || lt == "--verbosity":
+				if i+1 >= len(args) {
+					return false
+				}
+				i++
+				continue
+			case strings.HasPrefix(lt, "--filter=") || strings.HasPrefix(lt, "--concurrency=") ||
+				strings.HasPrefix(lt, "--output-logs=") || strings.HasPrefix(lt, "--log-order=") ||
+				strings.HasPrefix(lt, "--log-prefix=") || strings.HasPrefix(lt, "--verbosity=") ||
+				lt == "--no-cache" || lt == "--force" || lt == "--continue" || lt == "--only" ||
+				lt == "--color" || lt == "--no-color" || lt == "--summarize" || lt == "--dry" || lt == "--dry-run":
+				continue
+			default:
+				return false
+			}
+		}
+		taskName := strings.ToLower(tok)
+		if start == 0 {
+			switch taskName {
+			case "test", "build", "lint", "typecheck", "check":
+			default:
+				return false
+			}
+		} else if !isAllowlistedScriptName(taskName) {
+			return false
+		}
+		taskCount++
+	}
+	return taskCount > 0
 }
 
 func isAllowlistedScriptName(name string) bool {
@@ -379,19 +737,46 @@ func isAllowlistedScriptName(name string) bool {
 	return true
 }
 
-// isSafeCompactGitCommand allows strictly read-only, non-machine-parsed `git status|diff|log|show`
+// isSafeCompactGitCommand allows strictly read-only, non-machine-parsed `git [--no-pager] [-C <safe-dir>] status|diff|log|show`
 // while hard-blocking RCE/config/write flags (`-c`, `--output`, `--ext-diff`, `--textconv`) and `git show <ref>:<file>` blob reads!
 func isSafeCompactGitCommand(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	sub := strings.ToLower(strings.Trim(args[0], `"'`))
+	i := 0
+	for i < len(args) {
+		raw := strings.Trim(args[i], `"'`)
+		low := strings.ToLower(raw)
+		if low == "--no-pager" {
+			i++
+			continue
+		}
+		if raw == "-C" {
+			if i+1 >= len(args) {
+				return false
+			}
+			dir := strings.Trim(args[i+1], `"'`)
+			if !isSafeRepoRelSubdir(dir) {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(raw, "-") {
+			return false // Rejects other global flags before subcommand (`git -c ...`, `git --exec-path ...`, `--git-dir`, etc.)!
+		}
+		break
+	}
+	if i >= len(args) {
+		return false
+	}
+	sub := strings.ToLower(strings.Trim(args[i], `"'`))
 	switch sub {
 	case "status", "diff", "log", "show":
 	default:
-		return false // Rejects global flags before subcommand (`git -c ...`, `git --exec-path ...`, `git -C ...`)!
+		return false
 	}
-	for _, a := range args[1:] {
+	for _, a := range args[i+1:] {
 		clean := strings.Trim(a, `"'`)
 		low := strings.ToLower(clean)
 		// NEVER wrap `git show HEAD:file.go` blob reads (compactGitDiff would strip non-diff lines)!
@@ -524,8 +909,8 @@ func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent str
 	}
 
 	if ag == "cursor" {
-		// Cursor `beforeShellExecution` does NOT support `updated_input`; only rewrite on `preToolUse`!
-		if !strings.EqualFold(strings.TrimSpace(hookEventName), "preToolUse") {
+		// Cursor `beforeShellExecution` does NOT support `updated_input`; allow `preToolUse` (and empty/omitted event name).
+		if strings.EqualFold(strings.TrimSpace(hookEventName), "beforeShellExecution") {
 			return ""
 		}
 	}

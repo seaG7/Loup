@@ -28,9 +28,13 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 	for i := 1; i < len(args); i++ {
 		tok := strings.Trim(args[i], `"'`)
 		if strings.HasPrefix(tok, "-") {
-			// Skip value for git -C/-c
-			if base0 == "git" && (tok == "-C" || tok == "-c") && i+1 < len(args) {
-				i++
+			// Skip value for flags that take an argument before subcommand (`git -C/-c`, `pnpm --filter`, `npm --prefix`)
+			if (base0 == "git" && (tok == "-C" || tok == "-c")) ||
+				(base0 == "pnpm" && strings.EqualFold(tok, "--filter")) ||
+				(base0 == "npm" && strings.EqualFold(tok, "--prefix")) {
+				if i+1 < len(args) {
+					i++
+				}
 			}
 			continue
 		}
@@ -54,6 +58,18 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 			(base0 == "bundle" && sub1 == "exec")
 		if isLauncher && sub2 != "" && cleanSubcmdRe.MatchString(sub2) {
 			cmdClass = base0 + " " + sub1 + " " + sub2
+			// Unwrap `uv run python -m pytest` -> `uv run pytest`
+			if base0 == "uv" && (sub2 == "python" || sub2 == "python3") {
+				for i := 1; i+1 < len(args); i++ {
+					if strings.Trim(args[i], `"'`) == "-m" {
+						mod := strings.ToLower(strings.Trim(args[i+1], `"'`))
+						if cleanSubcmdRe.MatchString(mod) {
+							cmdClass = "uv run " + mod
+						}
+						break
+					}
+				}
+			}
 		}
 	}
 	// Handle `python -m pytest` / `python3 -m unittest`
@@ -189,19 +205,26 @@ func CompactStream(args []string, raw []byte, budgetTokens int, filters []WrapFi
 }
 
 func compactGitStatus(lines []string) []string {
-	var branch string
-	var staged, unstaged, untracked []string
+	var headers []string
+	var unmerged, staged, unstaged, untracked []string
 	section := ""
 	for _, ln := range lines {
 		t := strings.TrimSpace(ln)
 		if t == "" || strings.HasPrefix(t, "(use \"git ") || strings.HasPrefix(t, "no changes added") {
 			continue
 		}
-		if strings.HasPrefix(t, "On branch ") || strings.HasPrefix(t, "HEAD detached") || strings.HasPrefix(t, "## ") {
-			branch = t
+		if strings.HasPrefix(t, "On branch ") || strings.HasPrefix(t, "HEAD detached") || strings.HasPrefix(t, "## ") ||
+			strings.HasPrefix(t, "Your branch ") || strings.HasPrefix(t, "You are currently ") ||
+			strings.HasPrefix(t, "interactive rebase in progress") || strings.HasPrefix(t, "rebase in progress") ||
+			strings.HasPrefix(t, "You have unmerged paths") || strings.HasPrefix(t, "All conflicts fixed") ||
+			strings.HasPrefix(t, "Last command") || strings.HasPrefix(t, "Next command") {
+			headers = append(headers, t)
 			continue
 		}
 		switch {
+		case strings.HasPrefix(t, "Unmerged paths:"):
+			section = "unmerged"
+			continue
 		case strings.HasPrefix(t, "Changes to be committed:"):
 			section = "staged"
 			continue
@@ -212,20 +235,27 @@ func compactGitStatus(lines []string) []string {
 			section = "untracked"
 			continue
 		}
-		// Short porcelain lines (` M foo.go`, `?? bar.go`)
+		// Short porcelain lines (` M foo.go`, `?? bar.go`, `UU conflict.go`)
 		if len(ln) >= 3 && ln[2] == ' ' && section == "" {
 			code := ln[:2]
 			p := strings.TrimSpace(ln[3:])
-			if code == "??" {
+			switch code {
+			case "UU", "AA", "DD", "AU", "UA", "DU", "UD":
+				unmerged = append(unmerged, code+" "+p)
+			case "??":
 				untracked = append(untracked, p)
-			} else if code[0] != ' ' {
-				staged = append(staged, strings.TrimSpace(code)+" "+p)
-			} else {
-				unstaged = append(unstaged, strings.TrimSpace(code)+" "+p)
+			default:
+				if code[0] != ' ' {
+					staged = append(staged, strings.TrimSpace(code)+" "+p)
+				} else {
+					unstaged = append(unstaged, strings.TrimSpace(code)+" "+p)
+				}
 			}
 			continue
 		}
 		switch section {
+		case "unmerged":
+			unmerged = append(unmerged, t)
 		case "staged":
 			staged = append(staged, t)
 		case "unstaged":
@@ -235,13 +265,15 @@ func compactGitStatus(lines []string) []string {
 		}
 	}
 	var out []string
-	if branch != "" {
-		out = append(out, branch)
-	}
-	if len(staged)+len(unstaged)+len(untracked) == 0 {
+	out = append(out, headers...)
+	if len(unmerged)+len(staged)+len(unstaged)+len(untracked) == 0 {
 		return lines
 	}
-	out = append(out, fmt.Sprintf("summary: staged=%d unstaged=%d untracked=%d", len(staged), len(unstaged), len(untracked)))
+	if len(unmerged) > 0 {
+		out = append(out, fmt.Sprintf("summary: unmerged=%d staged=%d unstaged=%d untracked=%d", len(unmerged), len(staged), len(unstaged), len(untracked)))
+	} else {
+		out = append(out, fmt.Sprintf("summary: staged=%d unstaged=%d untracked=%d", len(staged), len(unstaged), len(untracked)))
+	}
 	emitGroup := func(hdr string, items []string) {
 		if len(items) == 0 {
 			return
@@ -255,37 +287,134 @@ func compactGitStatus(lines []string) []string {
 			out = append(out, fmt.Sprintf("  ... (+%d more)", len(items)-limit))
 		}
 	}
+	emitGroup("unmerged", unmerged)
 	emitGroup("staged", staged)
 	emitGroup("unstaged", unstaged)
 	emitGroup("untracked", untracked)
 	return out
 }
 
+func collapsedDiffKind(diffHeader string) string {
+	fields := strings.Fields(diffHeader)
+	if len(fields) < 4 {
+		return ""
+	}
+	target := strings.TrimPrefix(strings.Trim(fields[len(fields)-1], `"`), "b/")
+	base := strings.ToLower(filepath.Base(target))
+	switch base {
+	case "go.sum", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+		"cargo.lock", "poetry.lock", "uv.lock", "pipfile.lock", "composer.lock", "gemfile.lock",
+		"packages.lock.json", "packages-lock.json", "package.resolved", "pubspec.lock", "mix.lock", "flake.lock":
+		return "lockfile"
+	}
+	if strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") {
+		return "minified asset"
+	}
+	return ""
+}
+
 func compactGitDiff(lines []string) []string {
 	var out []string
-	contextStreak := 0
+	inCommitHeader := false
+	commitMsgLines := 0
+	collapsedKind := ""
+	lockAdd, lockDel := 0, 0
+	inHunk := false
+	contextAfterChange := 0
+	lastSkippedCtx := ""
+
+	flushLockfile := func() {
+		if collapsedKind != "" {
+			if lockAdd > 0 || lockDel > 0 {
+				out = append(out, fmt.Sprintf("  [%s diff collapsed: +%d/-%d lines]", collapsedKind, lockAdd, lockDel))
+			}
+			collapsedKind = ""
+			lockAdd, lockDel = 0, 0
+		}
+	}
+
 	for _, ln := range lines {
-		switch {
-		case strings.HasPrefix(ln, "diff --git ") || strings.HasPrefix(ln, "commit ") || strings.HasPrefix(ln, "Author:") || strings.HasPrefix(ln, "Date:"):
-			contextStreak = 0
+		if strings.HasPrefix(ln, "commit ") {
+			flushLockfile()
+			inCommitHeader = true
+			commitMsgLines = 0
+			inHunk = false
+			lastSkippedCtx = ""
 			out = append(out, ln)
-		case strings.HasPrefix(ln, "index ") || strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "+++ "):
-			// Skip boilerplate index hashes, keep --- / +++ only for renames/deletes
-			if strings.HasPrefix(ln, "index ") {
+			continue
+		}
+		if strings.HasPrefix(ln, "diff --git ") {
+			flushLockfile()
+			inCommitHeader = false
+			inHunk = false
+			contextAfterChange = 0
+			lastSkippedCtx = ""
+			out = append(out, ln)
+			collapsedKind = collapsedDiffKind(ln)
+			continue
+		}
+		if collapsedKind != "" {
+			if strings.HasPrefix(ln, "Binary files ") || strings.HasPrefix(ln, "new file mode ") ||
+				strings.HasPrefix(ln, "deleted file mode ") || strings.HasPrefix(ln, "rename from ") ||
+				strings.HasPrefix(ln, "rename to ") {
+				out = append(out, ln)
 				continue
 			}
+			if strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++ ") {
+				lockAdd++
+			} else if strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "--- ") {
+				lockDel++
+			}
+			continue
+		}
+		if inCommitHeader {
+			if strings.HasPrefix(ln, "Author:") || strings.HasPrefix(ln, "Date:") || strings.HasPrefix(ln, "Merge:") {
+				out = append(out, ln)
+			} else if strings.TrimSpace(ln) != "" && commitMsgLines < 20 {
+				out = append(out, ln)
+				commitMsgLines++
+			}
+			continue
+		}
+		switch {
+		case strings.HasPrefix(ln, "index "):
+			continue
+		case strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "+++ ") ||
+			strings.HasPrefix(ln, "rename from ") || strings.HasPrefix(ln, "rename to ") ||
+			strings.HasPrefix(ln, "new file mode ") || strings.HasPrefix(ln, "deleted file mode ") ||
+			strings.HasPrefix(ln, "Binary files "):
 			out = append(out, ln)
-		case strings.HasPrefix(ln, "@@ ") || strings.HasPrefix(ln, "+") || strings.HasPrefix(ln, "-"):
-			contextStreak = 0
+		case strings.HasPrefix(ln, "@@ "):
+			inHunk = true
+			contextAfterChange = 0
+			lastSkippedCtx = ""
+			out = append(out, ln)
+		case strings.HasPrefix(ln, "+") || strings.HasPrefix(ln, "-"):
+			if lastSkippedCtx != "" {
+				out = append(out, lastSkippedCtx)
+				lastSkippedCtx = ""
+			}
+			contextAfterChange = 1
 			out = append(out, ln)
 		default:
-			// Keep at most 1 surrounding context line per hunk to slash token waste!
-			contextStreak++
-			if contextStreak <= 1 && strings.TrimSpace(ln) != "" {
+			if !inHunk {
+				if strings.TrimSpace(ln) != "" {
+					out = append(out, ln)
+				}
+				continue
+			}
+			// Keep strictly 1 line immediately after a change (`contextAfterChange == 1`) AND remember
+			// the last skipped context line so the next `+`/`-` change also gets 1 line before it!
+			if contextAfterChange == 1 {
 				out = append(out, ln)
+				contextAfterChange = 0
+				lastSkippedCtx = ""
+			} else {
+				lastSkippedCtx = ln
 			}
 		}
 	}
+	flushLockfile()
 	return out
 }
 

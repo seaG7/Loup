@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/analytics"
@@ -26,6 +27,7 @@ import (
 )
 
 func cmdCtx(ctx context.Context, args []string) int {
+	cmdStart := time.Now()
 	if len(args) > 0 && args[0] == "search" {
 		return cmdSearch(ctx, args[1:])
 	}
@@ -114,7 +116,10 @@ func cmdCtx(ctx context.Context, args []string) int {
 				fmt.Print(out)
 				if cfg.Analytics.Enabled {
 					headSHA, _ := repo.HeadSHA(ctx)
-					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag, cmdTelemetryMeta{
+						DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
+						BudgetTokens: *budget,
+					})
 				}
 				return model.ExitOK
 			}
@@ -263,7 +268,11 @@ func cmdCtx(ctx context.Context, args []string) int {
 		if cfg.Analytics.Enabled {
 			headSHA, _ := repo.HeadSHA(ctx)
 			rawBytes, rawLines := sumRepoFileStats(repo.TopLevel, bareTargets)
-			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_impact", rawBytes, rawLines, out, strings.Count(out, "\n"), 0)
+			recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_impact", rawBytes, rawLines, out, strings.Count(out, "\n"), 0, cmdTelemetryMeta{
+				DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
+				BudgetTokens: *budget,
+				Truncated:    strings.Contains(out, "truncated to --budget"),
+			})
 		}
 		return model.ExitOK
 	}
@@ -393,7 +402,11 @@ func cmdCtx(ctx context.Context, args []string) int {
 		} else if strings.TrimSpace(*taskFlag) != "" {
 			ctxClass = "ctx_task"
 		}
-		recordContextStatsSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", ctxClass, ctxStats, out)
+		recordContextStatsSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", ctxClass, ctxStats, out, cmdTelemetryMeta{
+			DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
+			BudgetTokens: *budget,
+			Truncated:    strings.Contains(out, "truncated to --budget") || strings.Contains(out, "omitted to stay within"),
+		})
 	}
 	return model.ExitOK
 }

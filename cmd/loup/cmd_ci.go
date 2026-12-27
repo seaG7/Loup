@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
@@ -21,6 +22,7 @@ import (
 // risk-tiered `verify.Run`, change-centric `review.Packet`, optional `--docs-out`,
 // native GitHub `::error::` annotations, and `$GITHUB_STEP_SUMMARY` written BEFORE exiting non-zero!).
 func cmdCI(ctx context.Context, args []string) int {
+	cmdStart := time.Now()
 	fs := flag.NewFlagSet("ci", flag.ContinueOnError)
 	baseFlag := fs.String("base", "", "Base git ref (default: auto-resolved)")
 	stageFlag := fs.String("stage", "", "Override stage: local | pr | merge_queue | release")
@@ -277,6 +279,7 @@ func cmdCI(ctx context.Context, args []string) int {
 	hotspotByFile := loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 
 	// 3. Single-pass verification engine (reusing trustedCfg + workingFiles!)
+	verifyStart := time.Now()
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:             diffBase,
 		HeadRef:             headRef,
@@ -302,6 +305,7 @@ func cmdCI(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
 		return model.ExitRuntimeError
 	}
+	verifyDurMs := max(1, int(time.Since(verifyStart).Milliseconds()))
 
 	// 4. Build change-centric review packet via shared buildReviewPacket (100% parity with `loup review`!)
 	pkt := buildReviewPacket(repo.TopLevel, changes, rep, nil, nil, diffBase, cmp.Or(headRef, "HEAD"), g, kbNotes, files, workingFiles, hotspotByFile, true)
@@ -317,7 +321,10 @@ func cmdCI(ctx context.Context, args []string) int {
 
 	// 7. Record local CI telemetry when enabled
 	if !*noRecord && cfg.Analytics.Enabled {
-		recordVerifyTelemetry(repo, cfg, "ci", headSHA, nil, rep, changes, g, 0, countStaleMemories(repo.TopLevel, files), false)
+		recordVerifyTelemetry(repo, cfg, "ci", headSHA, nil, rep, changes, g, 0, countStaleMemories(repo.TopLevel, files), false, cmdTelemetryMeta{
+			DurationMs: max(1, int(time.Since(cmdStart).Milliseconds())),
+			PhaseMs:    map[string]int{"verify": verifyDurMs},
+		})
 	}
 
 	if err := renderCIReport(rep, *format); err != nil {

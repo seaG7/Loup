@@ -204,7 +204,7 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	if cacheDir != "" {
 		for _, f := range []string{
 			"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
-			"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json",
+			"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json", "stats-window.json",
 			"dashboard.html", "map.html",
 			"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
 			"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",

@@ -3,6 +3,7 @@ package analytics
 import (
 	"bufio"
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,10 +18,11 @@ import (
 
 const (
 	// HookTraceFileName stores ultra-lightweight 1-line TSV hook invocation traces
-	// (`<unix_ts>\t<phase>\t<agent>\t<outcome>\t<dur_us>\n`) with zero JSON encoding or lock contention.
-	HookTraceFileName  = "hook-trace.tsv"
-	maxHookTraceBytes  = 512 * 1024
-	keepHookTraceLines = 4000
+	// (`<unix_ts>\t<phase>\t<agent>\t<outcome>\t<dur_us>[\t<reason>]\n`) with zero JSON encoding or lock contention.
+	HookTraceFileName   = "hook-trace.tsv"
+	StatsWindowFileName = "stats-window.json"
+	maxHookTraceBytes   = 512 * 1024
+	keepHookTraceLines  = 4000
 )
 
 var (
@@ -106,6 +108,63 @@ func RunEventDedupKey(ev model.CommitRunEvent) string {
 	)
 }
 
+// FilterEventsSince returns events with Timestamp >= since (returns all events when since.IsZero()).
+func FilterEventsSince(events []model.CommitRunEvent, since time.Time) []model.CommitRunEvent {
+	if since.IsZero() || len(events) == 0 {
+		return events
+	}
+	out := make([]model.CommitRunEvent, 0, len(events))
+	for _, ev := range events {
+		if !ev.Timestamp.IsZero() && !ev.Timestamp.Before(since) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// StatsWindow persists the active soft-reset timestamp for `loup stats --reset-window`
+// without deleting any historical events from runs.jsonl or hook-trace.tsv.
+type StatsWindow struct {
+	SchemaVersion int       `json:"schema_version"`
+	ResetAt       time.Time `json:"reset_at"`
+	Reason        string    `json:"reason,omitempty"`
+}
+
+// SaveStatsWindow atomically writes `<cacheDir>/stats-window.json`.
+func SaveStatsWindow(cacheDir string, resetAt time.Time, reason string) error {
+	if cacheDir == "" {
+		return nil
+	}
+	if resetAt.IsZero() {
+		resetAt = time.Now().UTC()
+	}
+	payload, err := json.MarshalIndent(StatsWindow{
+		SchemaVersion: 1,
+		ResetAt:       resetAt.UTC(),
+		Reason:        strings.TrimSpace(reason),
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return model.AtomicWriteFile(filepath.Join(cacheDir, StatsWindowFileName), append(payload, '\n'), 0o644)
+}
+
+// LoadStatsWindow loads `<cacheDir>/stats-window.json` if present and valid.
+func LoadStatsWindow(cacheDir string) (StatsWindow, bool) {
+	if cacheDir == "" {
+		return StatsWindow{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, StatsWindowFileName))
+	if err != nil || len(raw) == 0 {
+		return StatsWindow{}, false
+	}
+	var w StatsWindow
+	if json.Unmarshal(raw, &w) != nil || w.ResetAt.IsZero() {
+		return StatsWindow{}, false
+	}
+	return w, true
+}
+
 // FilterEventsByDays returns events with Timestamp >= now - days*24h (returns all events when days <= 0).
 func FilterEventsByDays(events []model.CommitRunEvent, days int, now time.Time) []model.CommitRunEvent {
 	if days <= 0 || len(events) == 0 {
@@ -114,14 +173,7 @@ func FilterEventsByDays(events []model.CommitRunEvent, days int, now time.Time) 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	cutoff := now.AddDate(0, 0, -days)
-	out := make([]model.CommitRunEvent, 0, len(events))
-	for _, ev := range events {
-		if !ev.Timestamp.IsZero() && !ev.Timestamp.Before(cutoff) {
-			out = append(out, ev)
-		}
-	}
-	return out
+	return FilterEventsSince(events, now.AddDate(0, 0, -days))
 }
 
 // HookPhaseStats summarizes exact invocation counts & microsecond-accurate latency percentiles for one hook phase.
@@ -144,21 +196,23 @@ type HookPhaseStats struct {
 
 // HookTraceSummary aggregates all hook invocations from hook-trace.tsv (including silent no-op hooks!).
 type HookTraceSummary struct {
-	TotalCalls   int              `json:"total_calls"`
-	NoOpCalls    int              `json:"noop_calls,omitzero"`
-	AutoWraps    int              `json:"autowraps,omitzero"`
-	Restores     int              `json:"restores,omitzero"`
-	Timeouts     int              `json:"timeouts,omitzero"`
-	ByPhase      []HookPhaseStats `json:"by_phase,omitzero"`
-	ByAgent      map[string]int   `json:"by_agent,omitzero"`
-	OverallP50   int              `json:"overall_p50_ms"`
-	OverallP95   int              `json:"overall_p95_ms"`
-	PreCalls     int              `json:"pre_calls,omitzero"`
-	PreP95Ms     int              `json:"pre_p95_ms,omitzero"`
-	StopCalls    int              `json:"stop_calls,omitzero"`
-	StopTimeouts int              `json:"stop_timeouts,omitzero"`
-	StopP95Ms    int              `json:"stop_p95_ms,omitzero"`
-	TotalWallUs  int64            `json:"total_wall_us,omitzero"`
+	TotalCalls     int              `json:"total_calls"`
+	NoOpCalls      int              `json:"noop_calls,omitzero"`
+	AutoWraps      int              `json:"autowraps,omitzero"`
+	Restores       int              `json:"restores,omitzero"`
+	Timeouts       int              `json:"timeouts,omitzero"`
+	ByPhase        []HookPhaseStats `json:"by_phase,omitzero"`
+	ByAgent        map[string]int   `json:"by_agent,omitzero"`
+	TimeoutReasons map[string]int   `json:"timeout_reasons,omitzero"`
+	SlowReasons    map[string]int   `json:"slow_reasons,omitzero"`
+	OverallP50     int              `json:"overall_p50_ms"`
+	OverallP95     int              `json:"overall_p95_ms"`
+	PreCalls       int              `json:"pre_calls,omitzero"`
+	PreP95Ms       int              `json:"pre_p95_ms,omitzero"`
+	StopCalls      int              `json:"stop_calls,omitzero"`
+	StopTimeouts   int              `json:"stop_timeouts,omitzero"`
+	StopP95Ms      int              `json:"stop_p95_ms,omitzero"`
+	TotalWallUs    int64            `json:"total_wall_us,omitzero"`
 }
 
 // AppendHookTrace appends a ~35-byte TSV line via atomic O_APPEND (<0.15ms, zero JSON, zero lock, zero rotation on hot path!).
@@ -284,6 +338,29 @@ func finalizeHookTraceSummary(sum HookTraceSummary, allDurs []int, byPhase map[s
 	return sum
 }
 
+func recordTraceReason(sum *HookTraceSummary, phase, outcome, reason string, durUs int) {
+	r := strings.TrimSpace(reason)
+	if r == "" || r == "-" {
+		return
+	}
+	if outcome == "timeout" {
+		if sum.TimeoutReasons == nil {
+			sum.TimeoutReasons = make(map[string]int)
+		}
+		sum.TimeoutReasons[r]++
+		return
+	}
+	slow := (phase == "pre" && durUs >= 20000) ||
+		(phase == "stop" && durUs >= 150000) ||
+		(phase != "pre" && phase != "stop" && durUs >= 50000)
+	if slow {
+		if sum.SlowReasons == nil {
+			sum.SlowReasons = make(map[string]int)
+		}
+		sum.SlowReasons[phase+":"+r]++
+	}
+}
+
 // LoadHookTraceRolling loads recent hook invocations bounded by BOTH maxAgeDays (e.g. 14d) and
 // at most maxRecentPerPhase (e.g. 200) trailing calls per phase so ROI Verdict reflects live
 // post-fix hook health instead of staying permanently poisoned by old historical timeouts.
@@ -302,6 +379,7 @@ func LoadHookTraceRolling(cacheDir string, maxAgeDays, maxRecentPerPhase int) Ho
 		phase   string
 		agent   string
 		outcome string
+		reason  string
 		durUs   int
 	}
 	cutoffUnix := int64(0)
@@ -323,7 +401,11 @@ func LoadHookTraceRolling(cacheDir string, maxAgeDays, maxRecentPerPhase int) Ho
 		if cutoffUnix > 0 && ts < cutoffUnix {
 			continue
 		}
-		r := traceRow{phase: parts[1], agent: parts[2], outcome: parts[3], durUs: durUs}
+		reason := ""
+		if len(parts) >= 6 {
+			reason = parts[5]
+		}
+		r := traceRow{phase: parts[1], agent: parts[2], outcome: parts[3], reason: reason, durUs: durUs}
 		byPhaseRows[r.phase] = append(byPhaseRows[r.phase], r)
 	}
 
@@ -369,6 +451,7 @@ func LoadHookTraceRolling(cacheDir string, maxAgeDays, maxRecentPerPhase int) Ho
 				pa.st.Timeout++
 				sum.Timeouts++
 			}
+			recordTraceReason(&sum, ph, r.outcome, r.reason, r.durUs)
 		}
 	}
 	return finalizeHookTraceSummary(sum, allDurs, byPhase, byAgent)
@@ -390,11 +473,7 @@ func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 	}
 	defer f.Close()
 
-	type phaseAcc struct {
-		st   HookPhaseStats
-		durs []int
-	}
-	byPhase := make(map[string]*phaseAcc)
+	byPhase := make(map[string]*hookPhaseAcc)
 	byAgent := make(map[string]int)
 	var allDurs []int
 	var sum HookTraceSummary
@@ -420,10 +499,14 @@ func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 		phase := parts[1]
 		agent := parts[2]
 		outcome := parts[3]
+		reason := ""
+		if len(parts) >= 6 {
+			reason = parts[5]
+		}
 
 		pa := byPhase[phase]
 		if pa == nil {
-			pa = &phaseAcc{st: HookPhaseStats{Phase: phase}}
+			pa = &hookPhaseAcc{st: HookPhaseStats{Phase: phase}}
 			byPhase[phase] = pa
 		}
 		pa.st.Calls++
@@ -456,52 +539,10 @@ func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 			pa.st.Timeout++
 			sum.Timeouts++
 		}
+		recordTraceReason(&sum, phase, outcome, reason, durUs)
 	}
 
-	if len(allDurs) > 0 {
-		slices.Sort(allDurs)
-		sum.OverallP50 = allDurs[(len(allDurs)-1)*50/100] / 1000
-		sum.OverallP95 = allDurs[(len(allDurs)-1)*95/100] / 1000
-	}
-	if len(byAgent) > 0 {
-		sum.ByAgent = byAgent
-	}
-	phaseOrder := map[string]int{"pre": 1, "post": 2, "stop": 3, "pre-compact": 4, "session-start": 5, "subagent-stop": 6}
-	rows := make([]HookPhaseStats, 0, len(byPhase))
-	for _, pa := range byPhase {
-		slices.Sort(pa.durs)
-		p50Us := pa.durs[(len(pa.durs)-1)*50/100]
-		p95Us := pa.durs[(len(pa.durs)-1)*95/100]
-		pa.st.P50Us = p50Us
-		pa.st.P95Us = p95Us
-		pa.st.P50Ms = p50Us / 1000
-		pa.st.P95Ms = p95Us / 1000
-		if pa.st.Phase == "pre" {
-			sum.PreCalls = pa.st.Calls
-			sum.PreP95Ms = pa.st.P95Ms
-		}
-		if pa.st.Phase == "stop" {
-			sum.StopCalls = pa.st.Calls
-			sum.StopTimeouts = pa.st.Timeout
-			sum.StopP95Ms = pa.st.P95Ms
-		}
-		rows = append(rows, pa.st)
-	}
-	slices.SortFunc(rows, func(a, b HookPhaseStats) int {
-		oa, ob := phaseOrder[a.Phase], phaseOrder[b.Phase]
-		if oa == 0 {
-			oa = 99
-		}
-		if ob == 0 {
-			ob = 99
-		}
-		if c := cmp.Compare(oa, ob); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Phase, b.Phase)
-	})
-	sum.ByPhase = rows
-	return sum
+	return finalizeHookTraceSummary(sum, allDurs, byPhase, byAgent)
 }
 
 func trimHookTraceFile(cacheDir, tracePath string, keepLines int) {
