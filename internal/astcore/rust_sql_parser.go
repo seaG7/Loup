@@ -278,7 +278,8 @@ func isRustTestAttr(attrs string) bool {
 func isRustUncondIgnore(attrs string) bool {
 	compact := strings.ReplaceAll(attrs, " ", "")
 	return strings.Contains(compact, "#[ignore]") ||
-		strings.Contains(compact, "cfg_attr(all(),ignore)")
+		strings.Contains(compact, "cfg_attr(all(),ignore)") ||
+		strings.Contains(compact, "#[cfg(any())]")
 }
 
 func isRustReasonedIgnore(attrs string) bool {

@@ -12,7 +12,33 @@ func tsSubtreeHasAssert(root *gts.Node, lang *gts.Language, src []byte) bool {
 }
 
 func tsBlockThrowsOrFails(cb *gts.Node, lang *gts.Language, src []byte) bool {
-	return countTSASTAssertions(cb, lang, src) > 0
+	if cb == nil {
+		return false
+	}
+	throwsOrFails := false
+	gts.Walk(cb, func(n *gts.Node, _ int) gts.WalkAction {
+		if n == nil {
+			return gts.WalkContinue
+		}
+		k := n.Type(lang)
+		if k == "comment" || k == "string" || k == "function_declaration" || k == "function_expression" || k == "arrow_function" {
+			return gts.WalkSkipChildren
+		}
+		if k == "throw_statement" {
+			throwsOrFails = true
+			return gts.WalkStop
+		}
+		if k == "call_expression" {
+			if fn := n.ChildByFieldName("function", lang); fn != nil {
+				if _, isA, _ := classifyTSCallAST(fn.Text(src)); isA {
+					throwsOrFails = true
+					return gts.WalkStop
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return throwsOrFails
 }
 
 func tsMockIsFullSUTMock(testPath string, callNode *gts.Node, lang *gts.Language, src []byte) bool {

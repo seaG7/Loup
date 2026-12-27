@@ -77,13 +77,16 @@ func checkSilentFallbacksWithContext(path, baseStr, headStr string, added map[in
 		})
 	}
 
+	ext := strings.ToLower(filepath.Ext(path))
+	isRust := ext == ".rs"
+	isHashLang := isHashCommentExt(ext)
 	for lineNum, rawLine := range added {
 		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
 			continue
 		}
 		// Strip trailing comments AND mask string literals so `"if err != nil {}"` NEVER false-positives!
-		code := maskStringLiterals(stripSimpleTrailingComment(rawLine))
+		code := maskStringLiteralsForLang(stripSimpleTrailingComment(rawLine), isRust, isHashLang)
 
 		if !astHandled {
 			switch {
@@ -375,14 +378,39 @@ func lcsRowRev(a, b []string) []int32 {
 	return prev
 }
 
+func isHashCommentExt(ext string) bool {
+	switch ext {
+	case ".py", ".rb", ".sh", ".bash", ".zsh", ".pl", ".r", ".yaml", ".yml", ".toml":
+		return true
+	}
+	return false
+}
+
 // maskStringLiterals replaces quoted string contents with empty quotes so regex detectors
 // NEVER false-positive on code snippets inside error/doc strings (e.g. `msg := "catch (e) {}"`).
 func maskStringLiterals(line string) string {
+	return maskStringLiteralsForLang(line, false, false)
+}
+
+// maskStringLiteralsForLang preserves comments verbatim (so trailing `// @ts-ignore` / `# noqa`
+// are never masked and apostrophes inside comments never open fake strings) and only treats
+// `'ident` as a Rust lifetime on `.rs` files (so single-quoted JS/TS/Python strings mask cleanly!).
+func maskStringLiteralsForLang(line string, isRust, isHashLang bool) string {
 	var b strings.Builder
 	b.Grow(len(line))
 	inQuote := byte(0)
+	inBlockCmt := false
 	for i := 0; i < len(line); i++ {
 		c := line[i]
+		if inBlockCmt {
+			b.WriteByte(c)
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				b.WriteByte('/')
+				inBlockCmt = false
+				i++
+			}
+			continue
+		}
 		if inQuote != 0 {
 			if c == '\\' && i+1 < len(line) && inQuote != '`' {
 				i++
@@ -394,7 +422,21 @@ func maskStringLiterals(line string) string {
 			}
 			continue
 		}
-		if c == '"' || c == '`' || (c == '\'' && !isRustLifetimeAt(line, i)) {
+		if isHashLang && c == '#' {
+			b.WriteString(line[i:])
+			break
+		}
+		if !isHashLang && c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			b.WriteString(line[i:])
+			break
+		}
+		if !isHashLang && c == '/' && i+1 < len(line) && line[i+1] == '*' {
+			inBlockCmt = true
+			b.WriteString("/*")
+			i++
+			continue
+		}
+		if c == '"' || c == '`' || (c == '\'' && (!isRust || !isRustLifetimeAt(line, i))) {
 			inQuote = c
 			b.WriteByte(c)
 			continue

@@ -499,11 +499,14 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if genF := CheckGeneratedHandEdit(ch.Path, baseBytes, headBytes, changedPaths); genF != nil {
 				rep.Findings = append(rep.Findings, *genF)
 			}
-			// Wave 4/14/19/24: diff-scoped silent error fallback (sink-weighted + Base-vs-Head gutted detection)
+			// Wave 4/14/19/24/26: diff-scoped silent error fallback (sink-weighted + Base-vs-Head gutted detection)
 			baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 			rep.Findings = append(rep.Findings, checkSilentFallbacksWithContext(ch.Path, baseNorm, headNorm, added, removed, sharedCST)...)
-			// Wave 24: Python async event-loop hazards (blocking I/O & swallowed CancelledError)
+			// Wave 24/26: high-signal deterministic AST precision checks (Go, Python, TS/JS, C#/Unity)
+			rep.Findings = append(rep.Findings, checkGoASTPrecisionChecks(ch.Path, headNorm, added)...)
 			rep.Findings = append(rep.Findings, checkPyAsyncHazards(ch.Path, headNorm, added, sharedCST)...)
+			rep.Findings = append(rep.Findings, checkPyASTPrecisionChecks(ch.Path, headNorm, added, sharedCST)...)
+			rep.Findings = append(rep.Findings, checkTSAndUnityPrecisionChecks(ch.Path, headNorm, added, sharedCST)...)
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)

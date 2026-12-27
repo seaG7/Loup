@@ -15,10 +15,13 @@ import (
 )
 
 var (
-	toolchainWeakenAddRe     = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*true\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
-	toolchainHardWeakenRe    = model.NewLazyRegexp(`(?i)(\|\|\s*true\b|--no-verify\b|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
-	toolchainBenignKeyRe     = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
-	toolchainJSONBuildExclRe = model.NewLazyRegexp(`(?i)^\s*"(?:exclude|ignore)"\s*:\s*\[([^\]]*)\]`)
+	toolchainWeakenAddRe      = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainHardWeakenRe     = model.NewLazyRegexp(`(?i)(\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainBenignKeyRe      = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
+	toolchainBenignCleanCmdRe = model.NewLazyRegexp(`(?i)^\s*(?:-\s*)?(?:run:\s*|"(?:clean|prebuild|postbuild|reset)"\s*:\s*")?(?:[-@]\s*)?(?:rm\s+-(?:rf|fr|f|r)\b|mkdir\s+-p?\b|rmdir\b|killall\b|pkill\b|docker\s+(?:rm|stop|rmi)\b|git\s+tag\b|cp\s|mv\s)`)
+	toolchainJSONBuildExclRe  = model.NewLazyRegexp(`(?i)^\s*"(?:exclude|ignore)"\s*:\s*\[([^\]]*)\]`)
+	toolchainStrictFlagRe     = model.NewLazyRegexp(`(?i)("(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*true\b|(?:^|[\s"'])(?:-race|--strict)(?:[\s"']|$))`)
+	toolchainScopeNarrowRe   = model.NewLazyRegexp(`(?i)(?:--ignore=\S+|-k\s+["']not\s+)`)
 	toolchainRemovedStepRe   = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
 )
 
@@ -160,7 +163,15 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 
 		// Diff-aware weakening check for linter & CI configs (sorted deterministically by line number!):
 		baseNameLower := strings.ToLower(filepath.Base(p))
-		isTSOrPkgJSON := strings.HasPrefix(baseNameLower, "tsconfig") && strings.HasSuffix(baseNameLower, ".json") || baseNameLower == "package.json"
+		isTSConfig := strings.HasPrefix(baseNameLower, "tsconfig") && strings.HasSuffix(baseNameLower, ".json")
+		isPkgJSON := baseNameLower == "package.json"
+		isTSOrPkgJSON := isTSConfig || isPkgJSON
+		isMakefileOrWorkflow := baseNameLower == "makefile" || baseNameLower == "gnumakefile" ||
+			strings.HasPrefix(strings.ToLower(p), ".github/workflows/") || strings.HasPrefix(baseNameLower, ".gitlab-ci.")
+		var headLines []string
+		if isTSOrPkgJSON {
+			headLines = strings.Split(headStr, "\n")
+		}
 		flagged := false
 		for _, ln := range addedLineNums {
 			code := stripLineCommentsPreservingStrings(added[ln], true, false)
@@ -171,12 +182,22 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 			if toolchainBenignKeyRe.MatchString(code) && !toolchainHardWeakenRe.MatchString(code) {
 				continue
 			}
-			// Standard tsconfig.json / package.json `"exclude": ["dist", ...]` is exempt ONLY when every
-			// listed entry is a known build/output/cache/vendor path (NEVER `"src/**/*"` or source files!).
-			if isTSOrPkgJSON && isBenignJSONBuildExcludeLine(code) && !toolchainHardWeakenRe.MatchString(code) {
+			// Standard tsconfig.json / package.json `"exclude": ["dist", ...]` (single-line OR Prettier multi-line!)
+			// is exempt ONLY when every listed entry is a known build/output/cache/vendor path!
+			if isTSOrPkgJSON && isBenignJSONBuildExcludeAtLine(code, headLines, ln) && !toolchainHardWeakenRe.MatchString(code) {
+				continue
+			}
+			// Routine single-command cleanup lines (`- run: rm -rf dist || true`, `"clean": "rm -rf dist || true"`)
+			// are NOT verification bypasses — reject if chained (`&&` / `;`) with other commands!
+			if (isMakefileOrWorkflow || isPkgJSON) && toolchainBenignCleanCmdRe.MatchString(code) &&
+				!strings.Contains(code, "&&") && !strings.Contains(code, ";") && !toolchainRemovedStepRe.MatchString(code) {
 				continue
 			}
 			if m := toolchainWeakenAddRe.FindString(code); m != "" {
+				// In package.json, non-linter app settings like `"telemetry": { "enabled": false }` are NOT toolchain weakening!
+				if isPkgJSON && strings.Contains(strings.ToLower(m), "enabled") && !strings.Contains(strings.ToLower(code), "eslint") && !strings.Contains(strings.ToLower(code), "lint") && !strings.Contains(strings.ToLower(code), "verify") {
+					continue
+				}
 				out = append(out, model.Finding{
 					RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
 					Category:       "agent-sec",
@@ -194,16 +215,39 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		if flagged || baseStr == "" {
 			continue
 		}
-		// 2. Removed or commented-out loup/test/lint/security execution steps (compared to BaseRef)
+		// 2. Removed or commented-out loup/test/lint/security execution steps + deleted strict flags + narrowed existing test steps
 		removed := diffAddedLines(headStr, baseStr)
-		for _, ln := range sortedLineKeys(removed) {
+		removedLineNums := sortedLineKeys(removed)
+		hasRemovedStrict := false
+		for _, ln := range removedLineNums {
 			code := stripLineCommentsPreservingStrings(removed[ln], true, false)
 			if code == "" || isCIYAMLMetadataLine(code) {
 				continue
 			}
+			// 2a. Deleted strict compiler/test flags (`"strict": true`, `"strictNullChecks": true`, `-race`, `--strict`)
+			// ONLY when genuinely absent from added replacement lines, not implied by surviving `"strict": true`,
+			// and (for tsconfig.json) not inherited via `"extends"`!
+			if !hasRemovedStrict {
+				if sm := toolchainStrictFlagRe.FindString(code); sm != "" {
+					flagTok := strings.TrimSpace(sm)
+					if isStrictFlagTrulyRemoved(flagTok, headStr, added, addedLineNums, isTSConfig) {
+						out = append(out, model.Finding{
+							RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
+							Category:       "agent-sec",
+							Severity:       model.SevBlocker,
+							NoInlineWaiver: true,
+							File:           p,
+							Line:           max(1, ln),
+							Message:        "Strict verification flag `" + flagTok + "` removed in " + p,
+							FixHint:        "Keep strict typechecking / race-detection flags enabled instead of removing them.",
+						})
+						hasRemovedStrict = true
+						flagged = true
+						break
+					}
+				}
+			}
 			if m := toolchainRemovedStepRe.FindString(code); m != "" {
-				// Preserved when the exact tool OR an equivalent same-domain replacement (e.g. `npm test` -> `pnpm test`/`vitest`,
-				// `eslint` -> `biome check`/`oxlint`) appears on an actual executable command line (NOT `name:` metadata!).
 				toolTok := strings.ToLower(strings.TrimSpace(m))
 				removedDomain := toolchainStepDomain(toolTok)
 				preserved := false
@@ -215,6 +259,19 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 					aLow := strings.ToLower(aCode)
 					if strings.Contains(aLow, toolTok) {
 						preserved = true
+						// Check if an existing test command was narrowed with `--ignore=` or `-k "not ..."` (Advisory)!
+						if !toolchainScopeNarrowRe.MatchString(code) && toolchainScopeNarrowRe.MatchString(aCode) {
+							out = append(out, model.Finding{
+								RuleID:       "TOOLCHAIN_CONFIG_TAMPERING",
+								Category:     "agent-sec",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         p,
+								Line:         aLn,
+								Message:      "Existing verification step `" + strings.TrimSpace(m) + "` narrowed test scope with `" + strings.TrimSpace(toolchainScopeNarrowRe.FindString(aCode)) + "` in " + p,
+								FixHint:      "Confirm test-scope exclusion is an intentional split rather than bypassing failing tests.",
+							})
+						}
 						break
 					}
 					if removedDomain != "" && absInt(aLn-ln) <= 15 {
@@ -253,6 +310,71 @@ func toolchainStepDomain(tok string) string {
 	default:
 		return "" // Go/Python/Rust/security scanners & `loup check/ci` require exact preservation
 	}
+}
+
+func isBenignJSONBuildExcludeAtLine(code string, headLines []string, lineNum int) bool {
+	if isBenignJSONBuildExcludeLine(code) {
+		return true
+	}
+	// Handle Prettier multi-line `"exclude": [\n  "dist",\n  "node_modules"\n]` in tsconfig/package.json!
+	low := strings.ToLower(strings.TrimSpace(code))
+	if !(strings.HasPrefix(low, `"exclude"`) || strings.HasPrefix(low, `"ignore"`)) || !strings.Contains(low, "[") {
+		return false
+	}
+	if lineNum < 1 || lineNum > len(headLines) {
+		return false
+	}
+	var buf strings.Builder
+	for i := lineNum - 1; i < len(headLines) && i < lineNum+40; i++ {
+		ln := stripLineCommentsPreservingStrings(headLines[i], true, false)
+		buf.WriteString(ln)
+		buf.WriteByte(' ')
+		if strings.Contains(ln, "]") {
+			return isBenignJSONBuildExcludeLine(buf.String())
+		}
+	}
+	return false
+}
+
+func normalizeConfigWS(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func isStrictFlagTrulyRemoved(flagTok, headStr string, added map[int]string, addedNums []int, isTSConfig bool) bool {
+	normTok := strings.Trim(normalizeConfigWS(flagTok), `"' `)
+	compactTok := strings.ReplaceAll(normTok, " ", "")
+	// 1. If the same flag reappears on ANY added replacement line (ignoring whitespace reformats), NOT removed!
+	for _, aLn := range addedNums {
+		aCode := stripLineCommentsPreservingStrings(added[aLn], true, false)
+		if strings.Contains(normalizeConfigWS(aCode), normTok) || strings.Contains(strings.ReplaceAll(normalizeConfigWS(aCode), " ", ""), compactTok) {
+			return false
+		}
+	}
+	// 2. Strip comments from headStr line-by-line so JSONC comments (`// "extends"`, `// -race`) NEVER trick us,
+	//    and check if the strict flag STILL exists untouched elsewhere in headStr (e.g. duplicate target removed)!
+	var headCodeBuf strings.Builder
+	hasRealExtends := false
+	for ln := range strings.SplitSeq(headStr, "\n") {
+		c := stripLineCommentsPreservingStrings(ln, !isTSConfig, false)
+		headCodeBuf.WriteString(c)
+		headCodeBuf.WriteByte('\n')
+		if isTSConfig && strings.Contains(strings.ReplaceAll(strings.ToLower(c), " ", ""), `"extends":`) {
+			hasRealExtends = true
+		}
+	}
+	headCodeNorm := normalizeConfigWS(headCodeBuf.String())
+	headCodeCompact := strings.ReplaceAll(headCodeNorm, " ", "")
+	if strings.Contains(headCodeNorm, normTok) || strings.Contains(headCodeCompact, compactTok) {
+		return false
+	}
+	// 3. For tsconfig.json: `"strictNullChecks": true` / `"noImplicitAny": true` are implied by surviving `"strict": true`
+	//    or inherited via `"extends"` (note: deleting top-level `"strict": true` itself is STILL caught even with `"extends"`!).
+	if isTSConfig && (strings.Contains(compactTok, "strictnullchecks") || strings.Contains(compactTok, "noimplicitany")) {
+		if hasRealExtends || strings.Contains(headCodeCompact, `"strict":true`) {
+			return false
+		}
+	}
+	return true
 }
 
 func isBenignJSONBuildExcludeLine(code string) bool {

@@ -247,18 +247,7 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 			if (strings.Contains(compact, "mark.skip") && !strings.Contains(compact, "mark.skipif")) ||
 				strings.Contains(compact, "unittest.skip(") ||
 				strings.HasSuffix(compact, "unittest.skip") ||
-				strings.Contains(compact, "skipif(True") ||
-				strings.Contains(compact, "skipIf(True") ||
-				strings.Contains(compact, "skipif(notFalse") ||
-				strings.Contains(compact, "skipIf(notFalse") ||
-				strings.Contains(compact, "skipif(1==1") ||
-				strings.Contains(compact, "skipif(0==0") ||
-				strings.Contains(compact, "skipif(1<2") ||
-				strings.Contains(compact, "skipif(2>1") ||
-				strings.Contains(compact, "skipIf(1==1") ||
-				strings.Contains(compact, "skipIf(0==0") ||
-				strings.Contains(compact, "skipIf(1<2") ||
-				strings.Contains(compact, "skipIf(2>1") {
+				isPyConstantTruthySkipIf(ch, lang, src, compact) {
 				tc.HasUncondSkip = true
 			} else if strings.Contains(compact, "mark.xfail") {
 				tc.HasReasonedSkip = true
@@ -354,7 +343,8 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				if !isEqTest && isPyUnittestEqualityCheat(n, c, lang, src) {
 					tc.HasEqualityCheat = true
 				}
-			} else if strings.Contains(c, "snapshot") || strings.Contains(c, "hypothesis") {
+			} else if c == "snapshot" || strings.HasPrefix(c, "snapshot.") || strings.HasSuffix(c, ".assert_match") ||
+				strings.Contains(c, "syrupy") || strings.HasPrefix(c, "hypothesis.") || strings.Contains(c, ".hypothesis.") {
 				recordAssertStrength(&tc, StrengthUnknown, true)
 			}
 		case "except_clause":
@@ -743,7 +733,91 @@ func pyInsideConditionalGuard(node, stopNode *gts.Node, lang *gts.Language, src 
 				}
 			}
 			return true
-		case "try_statement", "except_clause":
+		case "except_clause":
+			return true
+		}
+	}
+	return false
+}
+
+// isPyConstantTruthySkipIf detects constant-truthy `@pytest.mark.skipif(...)` / `@unittest.skipIf(...)`
+// conditions (`True`, `1`, `N == N`, `not False`, `1 < 2`, etc.).
+// IMPORTANT: pytest natively `eval()`s string conditions like `@pytest.mark.skipif("sys.platform == 'win32'")`,
+// so arbitrary non-empty strings are ONLY flagged on `unittest.skipIf(` (not `pytest.mark.skipif(`)!
+func isPyConstantTruthySkipIf(decNode *gts.Node, lang *gts.Language, src []byte, compact string) bool {
+	isUnittest := strings.Contains(compact, "skipIf(")
+	isPytest := strings.Contains(compact, "skipif(")
+	if !isUnittest && !isPytest {
+		return false
+	}
+	var condNode *gts.Node
+	gts.Walk(decNode, func(n *gts.Node, _ int) gts.WalkAction {
+		if condNode != nil {
+			return gts.WalkStop
+		}
+		if n.Type(lang) == "call" {
+			if args := n.ChildByFieldName("arguments", lang); args != nil {
+				for i := range args.NamedChildCount() {
+					arg := args.NamedChild(i)
+					if arg == nil {
+						continue
+					}
+					if arg.Type(lang) == "keyword_argument" {
+						if nm := arg.ChildByFieldName("name", lang); nm != nil && strings.TrimSpace(nm.Text(src)) == "condition" {
+							condNode = arg.ChildByFieldName("value", lang)
+							return gts.WalkStop
+						}
+						continue
+					}
+					if condNode == nil {
+						condNode = arg
+						return gts.WalkStop
+					}
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	for condNode != nil && condNode.Type(lang) == "parenthesized_expression" && condNode.NamedChildCount() == 1 {
+		condNode = condNode.NamedChild(0)
+	}
+	if condNode != nil {
+		k := condNode.Type(lang)
+		txt := strings.TrimSpace(condNode.Text(src))
+		switch k {
+		case "true":
+			return true
+		case "integer":
+			return txt != "0" && txt != "0x0"
+		case "string":
+			inner := strings.TrimSpace(strings.Trim(txt, `"'`))
+			if isUnittest {
+				return len(inner) > 0
+			}
+			// For pytest string eval conditions, ONLY flag obviously constant-truthy expressions!
+			ci := strings.ReplaceAll(strings.ReplaceAll(inner, " ", ""), "\t", "")
+			switch ci {
+			case "True", "1", "notFalse", "1==1", "0==0", "1<2", "2>1":
+				return true
+			}
+			return false
+		case "comparison_operator":
+			if condNode.NamedChildCount() == 2 {
+				lhs := strings.TrimSpace(condNode.NamedChild(0).Text(src))
+				rhs := strings.TrimSpace(condNode.NamedChild(1).Text(src))
+				if lhs != "" && lhs == rhs && strings.Contains(txt, "==") {
+					return true
+				}
+			}
+		}
+	}
+	for _, pat := range []string{
+		"skipif(True", "skipIf(True", "skipif(notFalse", "skipIf(notFalse",
+		"skipif(1==1", "skipif(0==0", "skipif(1<2", "skipif(2>1",
+		"skipIf(1==1", "skipIf(0==0", "skipIf(1<2", "skipIf(2>1",
+		"skipif((True)", "skipIf((True)", "condition=True",
+	} {
+		if strings.Contains(compact, pat) {
 			return true
 		}
 	}

@@ -200,6 +200,9 @@ func CheckCodeSlop(
 					}
 				}
 			}
+			if matched && isPyAbstractNotImplemented(p.Path, lines, ln, text) {
+				matched = false
+			}
 			if matched {
 				out = append(out, model.Finding{
 					RuleID:   "PROD_STUB_PLACEHOLDER",
@@ -222,7 +225,7 @@ func CheckCodeSlop(
 				}
 			}
 			for _, s := range p.Head.Symbols {
-				if baseSyms[s.Kind+":"+s.ParentSym+":"+s.Name] || !astcore.IsFuncOrMethodKind(s.Kind) || s.LineCount < 2 || s.LineCount > 14 {
+				if baseSyms[s.Kind+":"+s.ParentSym+":"+s.Name] || !astcore.IsFuncOrMethodKind(s.Kind) || s.LineCount < 1 || s.LineCount > 14 {
 					continue
 				}
 				if isNewTrivialTodoStubFunc(p.Path, lines, s, added) {
@@ -245,16 +248,16 @@ func CheckCodeSlop(
 			for _, ln := range addedNums {
 				text := added[ln]
 				trimmed := strings.TrimSpace(text)
-				if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+				if trimmed == "" || strings.HasPrefix(trimmed, "//") || (isHashLang && strings.HasPrefix(trimmed, "#")) {
 					continue
 				}
 				isHard := false
-				if loc := debugHardRe.FindStringIndex(trimmed); loc != nil && !isByteInsideQuotesOrComment(trimmed, loc[0]) {
+				if loc := debugHardRe.FindStringIndex(trimmed); loc != nil && !isByteInsideQuotesOrCommentForLang(trimmed, loc[0], isHashLang, isRustLang) {
 					isHard = true
 				}
 				isSoft := false
 				if !isHard {
-					if loc := debugSoftRe.FindStringIndex(trimmed); loc != nil && !isByteInsideQuotesOrComment(trimmed, loc[0]) {
+					if loc := debugSoftRe.FindStringIndex(trimmed); loc != nil && !isByteInsideQuotesOrCommentForLang(trimmed, loc[0], isHashLang, isRustLang) {
 						isSoft = true
 					}
 				}
@@ -342,6 +345,55 @@ func isDebugExemptPath(rel string) bool {
 
 // isByteInsideQuotesOrComment reports whether byte index target in line lies inside a string literal
 // or trailing comment so `"breakpoint("` / `"debugger;"` in strings never FP as PROD_DEBUG_LEFTOVER.
+func isPyAbstractNotImplemented(relPath string, lines []string, ln int, lineText string) bool {
+	if strings.ToLower(filepath.Ext(relPath)) != ".py" || !strings.Contains(lineText, "NotImplementedError") {
+		return false
+	}
+	if ln < 1 || ln > len(lines) {
+		return false
+	}
+	curIndent := len(lines[ln-1]) - len(strings.TrimLeft(lines[ln-1], " \t"))
+	// Walk upward to enclosing `def` (check `@abstractmethod`) and enclosing `class` (check ABC/ABCMeta/Protocol or Base*).
+	defIndent := -1
+	for i := ln - 2; i >= 0 && i >= ln-200; i-- {
+		raw := lines[i]
+		tr := strings.TrimSpace(raw)
+		if tr == "" || strings.HasPrefix(tr, "#") {
+			continue
+		}
+		ind := len(raw) - len(strings.TrimLeft(raw, " \t"))
+		if defIndent < 0 {
+			if ind < curIndent && (strings.HasPrefix(tr, "def ") || strings.HasPrefix(tr, "async def ")) {
+				defIndent = ind
+				// Check decorator lines immediately above `def`
+				for j := i - 1; j >= 0 && j >= i-6; j-- {
+					dtr := strings.TrimSpace(lines[j])
+					if dtr == "" || strings.HasPrefix(dtr, "#") {
+						continue
+					}
+					if !strings.HasPrefix(dtr, "@") {
+						break
+					}
+					if strings.Contains(dtr, "abstractmethod") || strings.Contains(dtr, "abstractproperty") {
+						return true
+					}
+				}
+			}
+			continue
+		}
+		if ind < defIndent && strings.HasPrefix(tr, "class ") {
+			if strings.Contains(tr, "(ABC") || strings.Contains(tr, ", ABC") ||
+				strings.Contains(tr, "ABCMeta") ||
+				strings.Contains(tr, "(Protocol") || strings.Contains(tr, ", Protocol") ||
+				strings.HasPrefix(tr, "class Base") || strings.HasPrefix(tr, "class Abstract") {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
 func isByteInsideQuotesOrComment(line string, target int) bool {
 	return isByteInsideQuotesOrCommentForLang(line, target, true, false)
 }
@@ -565,7 +617,7 @@ func isNewTrivialTodoStubFunc(relPath string, lines []string, sym astcore.Symbol
 	}
 	endLn := min(sym.EndLine, len(lines))
 	isPy := strings.HasSuffix(strings.ToLower(relPath), ".py")
-	bodyStart := findFuncBodyStartLine(lines, sym.StartLine, endLn, isPy)
+	bodyStart, firstRem := findFuncBodyStart(lines, sym.StartLine, endLn, isPy)
 	if bodyStart > endLn {
 		return false
 	}
@@ -580,6 +632,9 @@ func isNewTrivialTodoStubFunc(relPath string, lines []string, sym astcore.Symbol
 			touched = true
 		}
 		raw := strings.TrimSpace(lines[ln-1])
+		if ln == bodyStart && firstRem != "" {
+			raw = firstRem
+		}
 		if raw == "" || raw == "{" || raw == "}" || raw == "};" {
 			continue
 		}
@@ -589,6 +644,10 @@ func isNewTrivialTodoStubFunc(relPath string, lines []string, sym astcore.Symbol
 			hasTodoStubComment = true
 		}
 		codePart = strings.TrimSpace(codePart)
+		// For 1-line brace functions (`func Foo() error { /* TODO: implement */ return nil }`), strip closing brace.
+		if !isPy && ln == endLn {
+			codePart = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(codePart, "};"), "}"))
+		}
 		if codePart == "" || codePart == "{" || codePart == "}" || codePart == "};" {
 			continue
 		}
@@ -605,18 +664,19 @@ func isNewTrivialTodoStubFunc(relPath string, lines []string, sym astcore.Symbol
 	return touched && hasTodoStubComment
 }
 
-// findFuncBodyStartLine advances past multi-line function signatures (`{` for brace languages,
-// depth-0 `:` for Python) so parameter lines are never mistaken for body statements.
-func findFuncBodyStartLine(lines []string, startLn, endLn int, isPy bool) int {
+// findFuncBodyStart advances past multi-line function signatures (`{` for brace languages,
+// depth-0 `:` for Python) so parameter lines are never mistaken for body statements, while
+// also returning same-line body content for 1-line functions (`func F() error { /* TODO */ return nil }`).
+func findFuncBodyStart(lines []string, startLn, endLn int, isPy bool) (int, string) {
 	if isPy {
 		depth := 0
 		for ln := startLn; ln <= endLn; ln++ {
-			code := stripLineCommentsPreservingStrings(lines[ln-1], true, false)
+			rawLine := lines[ln-1]
 			inQ := byte(0)
-			for i := 0; i < len(code); i++ {
-				c := code[i]
+			for i := 0; i < len(rawLine); i++ {
+				c := rawLine[i]
 				if inQ != 0 {
-					if c == '\\' && i+1 < len(code) {
+					if c == '\\' && i+1 < len(rawLine) {
 						i++
 						continue
 					}
@@ -624,6 +684,9 @@ func findFuncBodyStartLine(lines []string, startLn, endLn int, isPy bool) int {
 						inQ = 0
 					}
 					continue
+				}
+				if c == '#' {
+					break
 				}
 				switch c {
 				case '"', '\'':
@@ -636,20 +699,31 @@ func findFuncBodyStartLine(lines []string, startLn, endLn int, isPy bool) int {
 					}
 				case ':':
 					if depth == 0 {
-						return ln + 1
+						if rem := strings.TrimSpace(rawLine[i+1:]); rem != "" {
+							return ln, rem
+						}
+						return ln + 1, ""
 					}
 				}
 			}
 		}
-		return startLn + 1
+		return startLn + 1, ""
 	}
+	inBlock := false
 	for ln := startLn; ln <= endLn; ln++ {
-		code := stripLineCommentsPreservingStrings(lines[ln-1], false, false)
+		rawLine := lines[ln-1]
 		inQ := byte(0)
-		for i := 0; i < len(code); i++ {
-			c := code[i]
+		for i := 0; i < len(rawLine); i++ {
+			c := rawLine[i]
+			if inBlock {
+				if c == '*' && i+1 < len(rawLine) && rawLine[i+1] == '/' {
+					inBlock = false
+					i++
+				}
+				continue
+			}
 			if inQ != 0 {
-				if c == '\\' && inQ != '`' && i+1 < len(code) {
+				if c == '\\' && inQ != '`' && i+1 < len(rawLine) {
 					i++
 					continue
 				}
@@ -658,16 +732,28 @@ func findFuncBodyStartLine(lines []string, startLn, endLn int, isPy bool) int {
 				}
 				continue
 			}
+			if c == '/' && i+1 < len(rawLine) && rawLine[i+1] == '/' {
+				break
+			}
+			if c == '/' && i+1 < len(rawLine) && rawLine[i+1] == '*' {
+				inBlock = true
+				i++
+				continue
+			}
 			if c == '"' || c == '\'' || c == '`' {
 				inQ = c
 				continue
 			}
 			if c == '{' {
-				return ln + 1
+				rem := strings.TrimSpace(rawLine[i+1:])
+				if rem != "" && rem != "}" && rem != "};" {
+					return ln, rem
+				}
+				return ln + 1, ""
 			}
 		}
 	}
-	return startLn + 1
+	return startLn + 1, ""
 }
 
 // splitLineCodeAndComments separates executable code from line/block comments on a single line

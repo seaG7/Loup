@@ -784,7 +784,8 @@ func tsStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
 
 func classifyTSCallAST(callee string) (AssertStrength, bool, bool) {
 	switch {
-	case strings.HasSuffix(callee, ".toMatchSnapshot") || strings.HasSuffix(callee, ".toMatchInlineSnapshot"):
+	case strings.HasSuffix(callee, ".toMatchSnapshot") || strings.HasSuffix(callee, ".toMatchInlineSnapshot") ||
+		callee == "fc.assert" || strings.HasSuffix(callee, ".fc.assert"):
 		return StrengthUnknown, true, true
 	case strings.HasSuffix(callee, ".toEqual") || strings.HasSuffix(callee, ".toStrictEqual") || strings.HasSuffix(callee, ".toBe") ||
 		callee == "assert.strictEqual" || callee == "assert.deepStrictEqual" || callee == "assert.equal" || callee == "assert.deepEqual":

@@ -473,10 +473,11 @@ func classifyGoAssertCall(callee, tName string) (AssertStrength, bool, bool) {
 		}
 	}
 	switch {
-	case callee == "Expect" || strings.HasPrefix(callee, "gomega.Expect") || strings.HasPrefix(callee, "mock.Expect") ||
-		strings.Contains(callee, ".Expect") || strings.Contains(callee, "AssertExpectations") ||
+	case callee == "Expect" || callee == "g.Expect" || strings.HasPrefix(callee, "gomega.Expect") ||
+		strings.HasPrefix(callee, "mock.Expect") || strings.HasSuffix(callee, ".AssertExpectations") ||
 		strings.Contains(callee, "goldie.") || strings.Contains(callee, "autogold.") ||
-		strings.Contains(callee, "snaps.") || strings.Contains(callee, "rapid.Check"):
+		strings.Contains(callee, "cupaloy.") || strings.Contains(callee, "snaps.") ||
+		strings.Contains(callee, "rapid.Check") || strings.Contains(callee, "quick.Check"):
 		return StrengthUnknown, true, true
 	}
 	return StrengthL0, false, false

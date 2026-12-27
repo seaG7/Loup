@@ -113,11 +113,14 @@ func hasCSharpCombinedIgnoreAttr(header string) bool {
 
 func buildUniversalTestCase(node *gts.Node, name, header string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
 	lh := strings.ToLower(header)
+	// Restrict `Skip=` / `skip:` detection strictly to attribute/annotation segments (`[...]` / `@...`)
+	// or call-style test DSLs (`test(..., skip: ...)`), NEVER method parameter lists (`func testPaging(skip: Int)`).
+	attrSkip := hasUniversalAttrSkip(header)
 	uncondSkip := strings.Contains(header, "@Disabled") || strings.Contains(header, "@Ignore") ||
 		strings.Contains(header, "[Ignore") || hasCSharpCombinedIgnoreAttr(header) ||
-		strings.Contains(header, "Skip =") || strings.Contains(header, "Skip=") ||
+		attrSkip ||
 		strings.HasPrefix(name, "DISABLED_") || strings.Contains(name, "DISABLED_") ||
-		strings.HasPrefix(lh, "xit") || strings.Contains(header, "skip:")
+		strings.HasPrefix(lh, "xit")
 
 	hasOnly := strings.Contains(header, ".only") || strings.HasPrefix(lh, "fit(") || strings.Contains(header, "focus: true")
 
@@ -304,10 +307,79 @@ func universalCatchRethrowsOrFails(catchNode *gts.Node, lang *gts.Language, src 
 	return found
 }
 
+func hasUniversalAttrSkip(header string) bool {
+	// 1. Bracketed C# attributes: `[Fact(Skip = "...")]`, `[Theory(Skip="...")]`
+	s := header
+	for {
+		open := strings.IndexByte(s, '[')
+		if open < 0 {
+			break
+		}
+		closeIdx := strings.IndexByte(s[open+1:], ']')
+		if closeIdx < 0 {
+			break
+		}
+		inside := s[open+1 : open+1+closeIdx]
+		if strings.Contains(inside, "Skip =") || strings.Contains(inside, "Skip=") {
+			return true
+		}
+		s = s[open+1+closeIdx+1:]
+	}
+	// 2. Call-style test DSLs (`test("...", skip: ...)` / `it("...", skip: ...)`) — NEVER `func testFoo(skip: Int)`!
+	trimmed := strings.TrimSpace(header)
+	low := strings.ToLower(trimmed)
+	if (strings.HasPrefix(low, "test(") || strings.HasPrefix(low, "it(") || strings.HasPrefix(low, "it ")) &&
+		strings.Contains(low, "skip:") {
+		return true
+	}
+	return false
+}
+
 func isUniversalAssertCallee(lc string) bool {
-	return strings.Contains(lc, "assert") || strings.Contains(lc, "expect") ||
-		strings.Contains(lc, "should") || strings.HasSuffix(lc, ".fail") ||
-		lc == "fail" || strings.HasPrefix(lc, "check_") || strings.HasPrefix(lc, "require_")
+	if lc == "" {
+		return false
+	}
+	switch lc {
+	case "assert", "expect", "fail", "verify", "check":
+		return true
+	}
+	if strings.HasPrefix(lc, "assert.") || strings.HasPrefix(lc, "assertions.") ||
+		strings.HasPrefix(lc, "collectionassert.") || strings.HasPrefix(lc, "stringassert.") ||
+		strings.HasPrefix(lc, "fileassert.") || strings.HasPrefix(lc, "directoryassert.") ||
+		strings.HasPrefix(lc, "xctassert") || strings.HasPrefix(lc, "assert_") ||
+		strings.HasPrefix(lc, "expect_") || strings.HasPrefix(lc, "expect.") ||
+		strings.HasPrefix(lc, "check_") || strings.HasPrefix(lc, "require_") ||
+		strings.HasPrefix(lc, "mockito.verify") ||
+		strings.HasSuffix(lc, ".fail") {
+		return true
+	}
+	// Dot-qualified assertion methods (`NUnit.Framework.Assert.AreEqual`, `UnityEngine.Assertions.Assert.IsTrue`,
+	// `Xunit.Assert.Equal`, `ClassicAssert.AreEqual`, `actual.Should().Be(...)`, `this.assertEquals(...)`)
+	leaf := lc
+	hasDot := false
+	if dot := strings.LastIndexByte(lc, '.'); dot >= 0 && dot+1 < len(lc) {
+		recv := lc[:dot]
+		recvLeaf := recv
+		if rdot := strings.LastIndexByte(recv, '.'); rdot >= 0 && rdot+1 < len(recv) {
+			recvLeaf = recv[rdot+1:]
+		}
+		if recvLeaf == "assert" || recvLeaf == "assertions" || recvLeaf == "classicassert" ||
+			strings.HasSuffix(recvLeaf, "assert") {
+			return true
+		}
+		leaf = lc[dot+1:]
+		hasDot = true
+	}
+	if strings.HasPrefix(leaf, "assert") {
+		return true
+	}
+	if hasDot && (leaf == "should" || strings.HasPrefix(leaf, "shouldbe") || strings.HasPrefix(leaf, "shouldequal") ||
+		strings.HasPrefix(leaf, "shouldnot") || strings.HasPrefix(leaf, "shouldhave") ||
+		strings.HasPrefix(leaf, "shouldcontain") || strings.HasPrefix(leaf, "shouldthrow") ||
+		strings.HasPrefix(leaf, "shouldmatch") || strings.HasPrefix(leaf, "expect")) {
+		return true
+	}
+	return false
 }
 
 func classifyUniversalAssertStrength(lc string) AssertStrength {

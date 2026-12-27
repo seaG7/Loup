@@ -209,14 +209,16 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 			}
 		}
 
-		// 3. Unjustified suppression spike on production files (skips tests, loup:allow, @ts-expect-error)
+		// 3. Unjustified suppression spike on production files (skips tests, loup:allow, @ts-expect-error, and string literals!)
 		if checkSuppressions && !astcore.IsTestFile(relPath) && !astcore.IsTestHelperFile(relPath) && !isDocOrConfigPath(relPath) {
-			if rawSuppressionRe.MatchString(line) && !strings.Contains(line, "loup:allow") && !strings.Contains(line, "@ts-expect-error") {
+			ext := strings.ToLower(filepath.Ext(relPath))
+			maskedLine := maskStringLiteralsForLang(line, ext == ".rs", isHashCommentExt(ext))
+			if rawSuppressionRe.MatchString(maskedLine) && !strings.Contains(maskedLine, "loup:allow") && !strings.Contains(maskedLine, "@ts-expect-error") {
 				prevLine := ""
 				if i > 0 {
 					prevLine = lines[i-1]
 				}
-				if !hasSuppressionJustification(line, prevLine) {
+				if !hasSuppressionJustification(maskedLine, prevLine) {
 					unjustifiedSuppressions++
 					if firstSuppLine == 0 {
 						firstSuppLine = ln

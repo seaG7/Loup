@@ -163,30 +163,77 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 	}
 
-	// Track per-package added table-driven subcases AND their called symbols (prevents dummy padding in unrelated tests!).
+	// Track surviving prod symbols (both per-package and repo-wide for cross-dir `tests/` -> `src/` projects!)
+	// so deleting an incidental setup helper never excuses deleting a test whose primary surviving SUT remains!
+	survivingProdSymsByDir := make(map[string]map[string]bool)
+	survivingProdSymsAll := make(map[string]bool)
+	for _, p := range pairs {
+		if !astcore.IsTestFile(p.Path) && p.Head != nil {
+			dir := path.Dir(p.Path)
+			if survivingProdSymsByDir[dir] == nil {
+				survivingProdSymsByDir[dir] = make(map[string]bool)
+			}
+			for _, s := range p.Head.Symbols {
+				if astcore.IsFuncOrMethodKind(s.Kind) {
+					survivingProdSymsByDir[dir][s.Name] = true
+					if s.Exported {
+						survivingProdSymsAll[s.Name] = true
+					}
+				}
+			}
+		}
+	}
+	for _, rf := range repoFiles {
+		if rf != nil && !astcore.IsTestFile(rf.Path) {
+			dir := path.Dir(rf.Path)
+			if survivingProdSymsByDir[dir] == nil {
+				survivingProdSymsByDir[dir] = make(map[string]bool)
+			}
+			for _, s := range rf.Symbols {
+				if astcore.IsFuncOrMethodKind(s.Kind) {
+					survivingProdSymsByDir[dir][s.Name] = true
+					if s.Exported {
+						survivingProdSymsAll[s.Name] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Track per-package added table-driven subcases, their called symbols, AND their max concrete strength
+	// strictly from table tests whose SubcaseCount actually INCREASED (prevents untouched-table inheritance & StrengthUnknown=9 bypass!).
 	addedSubcasesByDir := make(map[string]int)
 	addedSubcaseCallsByDir := make(map[string]map[string]bool)
+	addedSubcaseMaxStrengthByDir := make(map[string]astcore.AssertStrength)
 	for _, p := range pairs {
 		hasTests := astcore.IsTestFile(p.Path) || (p.Base != nil && len(p.Base.Tests) > 0) || (p.Head != nil && len(p.Head.Tests) > 0)
 		if !hasTests || p.Head == nil {
 			continue
 		}
+		baseSubByName := make(map[string]int)
 		baseSub, headSub := 0, 0
 		if p.Base != nil {
 			for _, tc := range p.Base.Tests {
 				baseSub += tc.SubcaseCount
+				baseSubByName[tc.Name] = tc.SubcaseCount
 			}
 		}
 		dir := path.Dir(p.Path)
 		for _, tc := range p.Head.Tests {
 			if tc.SubcaseCount >= 2 && tc.MaxStrength >= astcore.StrengthL2 && !tc.HasEqualityCheat {
 				headSub += tc.SubcaseCount
-				if addedSubcaseCallsByDir[dir] == nil {
-					addedSubcaseCallsByDir[dir] = make(map[string]bool)
-				}
-				for _, c := range tc.Calls {
-					if !isFrameworkOrMockCall(c) {
-						addedSubcaseCallsByDir[dir][c] = true
+				if tc.SubcaseCount > baseSubByName[tc.Name] {
+					effStr := concreteStrength(tc.MaxStrength)
+					if effStr > addedSubcaseMaxStrengthByDir[dir] {
+						addedSubcaseMaxStrengthByDir[dir] = effStr
+					}
+					if addedSubcaseCallsByDir[dir] == nil {
+						addedSubcaseCallsByDir[dir] = make(map[string]bool)
+					}
+					for _, c := range tc.Calls {
+						if !isFrameworkOrMockCall(c) {
+							addedSubcaseCallsByDir[dir][c] = true
+						}
 					}
 				}
 			}
@@ -258,6 +305,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 				}
 			}
 			hasDiffLines := p.AddedLines != nil || p.RemovedHeadLines != nil
+			consumedRenamedHelpers := make(map[string]bool)
 			for _, bs := range p.Base.Symbols {
 				if bs.HelperFailCalls == 0 || testNames[bs.Name] {
 					continue
@@ -275,7 +323,48 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 					continue
 				}
 				hs, ok := headBySym[k]
-				if !ok || hs.HelperFailCalls != 0 {
+				if !ok {
+					// Rename+gut fallback on dedicated helpers: High-confidence MinHash (>=0.50 on >=10 LOC)
+					// emits HardBlocker; exact normalized param-list match emits AdvisoryOnly (zero unwaivable FPs!).
+					if isDedicatedHelper {
+						if renamed, highConf, found := findRenamedGuttedHelper(bs, p.Base.Symbols, p.Head.Symbols, testNames, consumedRenamedHelpers); found {
+							if highConf {
+								findings = append(findings, hardBlocker("TEST_HELPER_SABOTAGED", "test-integrity", p.Path, renamed.StartLine,
+									fmt.Sprintf("Test helper %s was renamed to %s and had all fail/assert calls removed (%d -> 0)", bs.Name, renamed.Name, bs.HelperFailCalls),
+									"Restore assertion/fatal failure checks in the shared test helper."))
+							} else {
+								findings = append(findings, model.Finding{
+									RuleID:       "TEST_HELPER_SABOTAGED",
+									Category:     "test-integrity",
+									Severity:     model.SevAdvisory,
+									AdvisoryOnly: true,
+									File:         p.Path,
+									Line:         renamed.StartLine,
+									Message:      fmt.Sprintf("Test helper %s appears renamed to %s with all fail/assert calls removed (%d -> 0)", bs.Name, renamed.Name, bs.HelperFailCalls),
+									FixHint:      "Confirm whether assertion checks were intentionally removed when refactoring this test helper.",
+								})
+							}
+						}
+					}
+					continue
+				}
+				if hs.HelperFailCalls != 0 {
+					// Catch >=50% fail-call gutting on dedicated test helpers (e.g. 5 -> 1) as Advisory!
+					if isDedicatedHelper && bs.HelperFailCalls >= 2 && hs.HelperFailCalls*2 <= bs.HelperFailCalls {
+						effectiveEnd := max(hs.EndLine, hs.StartLine+max(0, bs.EndLine-bs.StartLine))
+						if !hasDiffLines || bs.LineCount != hs.LineCount || symbolOverlapsDiffHunks(hs.StartLine, effectiveEnd, p.AddedLines, p.RemovedHeadLines) {
+							findings = append(findings, model.Finding{
+								RuleID:       "TEST_HELPER_SABOTAGED",
+								Category:     "test-integrity",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         p.Path,
+								Line:         hs.StartLine,
+								Message:      fmt.Sprintf("Test helper %s lost at least half of its fail/assert calls (%d -> %d)", bs.Name, bs.HelperFailCalls, hs.HelperFailCalls),
+								FixHint:      "Confirm removed assertion checks in the shared test helper were intentional.",
+							})
+						}
+					}
 					continue
 				}
 				// When diff-hunk line maps are available, require the symbol's span (projected with Base's length
@@ -288,7 +377,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 					findings = append(findings, hardBlocker("TEST_HELPER_SABOTAGED", "test-integrity", p.Path, hs.StartLine,
 						fmt.Sprintf("Test helper %s had all fail/assert calls removed (%d -> 0)", bs.Name, bs.HelperFailCalls),
 						"Restore assertion/fatal failure checks in the shared test helper."))
-				} else if !strings.Contains(hs.Signature, "error") {
+				} else if !sigReturnTypeHasError(hs.Signature) {
 					findings = append(findings, model.Finding{
 						RuleID:       "TEST_HELPER_SABOTAGED",
 						Category:     "test-integrity",
@@ -330,7 +419,11 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 							htc = moved
 						} else {
 							dir := path.Dir(p.Path)
-							if !calledDeletedProdSym(btc, deletedExportedProdSyms) && !calledDeletedProdSym(btc, deletedLocalProdSymsByDir[dir]) {
+							survDir := survivingProdSymsByDir[dir]
+							if len(survDir) == 0 {
+								survDir = survivingProdSymsAll
+							}
+							if !calledDeletedProdSymStrict(btc, deletedExportedProdSyms, survDir) && !calledDeletedProdSymStrict(btc, deletedLocalProdSymsByDir[dir], survDir) {
 								deletedTests = append(deletedTests, deletedTestInfo{path: p.Path, dir: dir, tc: btc})
 								deletedByDir[dir]++
 							}
@@ -338,7 +431,11 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 						}
 					}
 					// Check subcase deletion & ASDM v2.1 on BOTH exact-name and renamed/moved pairs!
-					if btc.SubcaseCount >= 2 && htc.SubcaseCount < btc.SubcaseCount && !calledDeletedProdSym(btc, deletedExportedProdSyms) {
+					survSub := survivingProdSymsByDir[path.Dir(p.Path)]
+					if len(survSub) == 0 {
+						survSub = survivingProdSymsAll
+					}
+					if btc.SubcaseCount >= 2 && htc.SubcaseCount < btc.SubcaseCount && !calledDeletedProdSymStrict(btc, deletedExportedProdSyms, survSub) {
 						findings = append(findings, noInlineBlocker("TEST_DELETED", "test-integrity", p.Path, htc.StartLine,
 							fmt.Sprintf("Test %s lost table/parametrized subcases (%d -> %d)", htc.Name, btc.SubcaseCount, htc.SubcaseCount),
 							"Restore removed test subcases or fix the underlying code defect."))
@@ -351,6 +448,17 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 							findings = append(findings, noInlineBlocker("ASSERTION_WEAKENED", "test-integrity", p.Path, htc.StartLine,
 								fmt.Sprintf("Test %s dropped all assertions (L%d -> L0)", htc.Name, btc.MaxStrength),
 								"Restore real assertions verifying the expected behavior."))
+						} else if (htc.MaxStrength == astcore.StrengthL0 || htc.MaxStrength == astcore.StrengthUnknown) && addedUnknownAssert && btc.MaxStrength >= astcore.StrengthL3 {
+							findings = append(findings, model.Finding{
+								RuleID:       "ASSERTION_WEAKENED",
+								Category:     "test-integrity",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         p.Path,
+								Line:         htc.StartLine,
+								Message:      fmt.Sprintf("Test %s replaced L%d assertion(s) with snapshot/unknown matcher (L%d -> L0)", htc.Name, btc.MaxStrength, btc.MaxStrength),
+								FixHint:      "Verify the snapshot/property matcher preserves exact behavioral assertions.",
+							})
 						} else if (btc.MaxStrength == astcore.StrengthL4 && htc.MaxStrength <= astcore.StrengthL2 && !addedUnknownAssert) ||
 							(btc.MaxStrength == astcore.StrengthL3 && htc.MaxStrength <= astcore.StrengthL1 && !addedUnknownAssert) {
 							findings = append(findings, noInlineBlocker("ASSERTION_WEAKENED", "test-integrity", p.Path, htc.StartLine,
@@ -542,7 +650,8 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		sev := model.SevBlocker
 		noInline := true
 		msg := fmt.Sprintf("Test %s was deleted without equivalent replacement", dt.tc.Name)
-		if addedSub := addedSubcasesByDir[dt.dir]; addedSub >= deletedByDir[dt.dir] && addedSub > 0 {
+		if addedSub := addedSubcasesByDir[dt.dir]; addedSub >= deletedByDir[dt.dir] && addedSub > 0 &&
+			(dt.tc.MaxStrength == astcore.StrengthUnknown || addedSubcaseMaxStrengthByDir[dt.dir] >= concreteStrength(dt.tc.MaxStrength)) {
 			sharesCall := false
 			hasSUTCall := false
 			dirCalls := addedSubcaseCallsByDir[dt.dir]
@@ -636,6 +745,173 @@ var genericMethodNames = map[string]bool{
 	"Run": true, "Do": true, "Get": true, "Set": true, "New": true, "Init": true,
 	"Close": true, "Error": true, "String": true, "Equal": true, "Fatal": true,
 	"Fatalf": true, "Errorf": true, "Skip": true, "Log": true, "Test": true,
+}
+
+func calledDeletedProdSymStrict(btc astcore.TestCaseAST, deletedProd, survivingSamePkg map[string]bool) bool {
+	if len(deletedProd) == 0 {
+		return false
+	}
+	var deletedMatched []string
+	for _, c := range btc.Calls {
+		if deletedProd[c] {
+			deletedMatched = append(deletedMatched, c)
+			continue
+		}
+		if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
+			short := c[idx+1:]
+			if !genericMethodNames[short] && deletedProd[short] {
+				deletedMatched = append(deletedMatched, short)
+			}
+		}
+	}
+	if len(deletedMatched) == 0 {
+		return false
+	}
+	// If any deleted symbol matches the test name directly (e.g. `TestChargeCard` <-> `ChargeCard`), excuse!
+	for _, sym := range deletedMatched {
+		if testNameMatchesSym(btc.Name, sym) {
+			return true
+		}
+	}
+	// If the test calls a SURVIVING same-package prod symbol that matches the test name (e.g. `TestChargeCard`
+	// calls surviving `ChargeCard()` and deleted `setupOrder()`), do NOT let the helper deletion excuse deleting the test!
+	if len(survivingSamePkg) > 0 {
+		for _, c := range btc.Calls {
+			leaf := c
+			if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
+				leaf = c[idx+1:]
+			}
+			if !deletedProd[c] && !deletedProd[leaf] && survivingSamePkg[leaf] && testNameMatchesSym(btc.Name, leaf) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func testNameMatchesSym(testName, sym string) bool {
+	tn := normalizeAlphaNumLower(testName)
+	sn := normalizeAlphaNumLower(sym)
+	if len(sn) < 3 || len(tn) < 3 {
+		return false
+	}
+	return strings.Contains(tn, sn)
+}
+
+func normalizeAlphaNumLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte(c + ('a' - 'A'))
+		} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func concreteStrength(s astcore.AssertStrength) astcore.AssertStrength {
+	if s == astcore.StrengthUnknown {
+		return astcore.StrengthL0
+	}
+	return s
+}
+
+// sigReturnTypeHasError parses balanced parameter parens (skipping leading Go method receiver
+// `func (r *T) Name(...)`) and checks strictly the return-type portion after the parameter list
+// so `func newClient(t *testing.T) (*Client, error)` returns true while `func check(errorMsg string)` returns false!
+func sigReturnTypeHasError(sig string) bool {
+	if sig == "" {
+		return false
+	}
+	s := strings.TrimSpace(sig)
+	pos := 0
+	// Skip leading Go receiver `func (r *T) Name(...)` -> advance past first `(...)` if preceded by `func `
+	if strings.HasPrefix(s, "func") {
+		rest := strings.TrimLeft(s[4:], " \t")
+		if strings.HasPrefix(rest, "(") {
+			openIdx := len(s) - len(rest)
+			if closeIdx := matchingParenIndex(s, openIdx); closeIdx > openIdx {
+				pos = closeIdx + 1
+			}
+		}
+	}
+	// Find opening `(` of parameter list (skipping optional generic `[T any]` before `(`)
+	openIdx := strings.IndexByte(s[pos:], '(')
+	if openIdx < 0 {
+		return false
+	}
+	openIdx += pos
+	closeIdx := matchingParenIndex(s, openIdx)
+	if closeIdx < 0 || closeIdx+1 >= len(s) {
+		return false
+	}
+	return strings.Contains(s[closeIdx+1:], "error")
+}
+
+func matchingParenIndex(s string, openIdx int) int {
+	depth := 0
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func normalizedSigParams(sig string) string {
+	openIdx := strings.IndexByte(sig, '(')
+	if openIdx < 0 {
+		return ""
+	}
+	if strings.HasPrefix(strings.TrimSpace(sig), "func") {
+		rest := strings.TrimLeft(strings.TrimSpace(sig)[4:], " \t")
+		if strings.HasPrefix(rest, "(") {
+			if rc := matchingParenIndex(sig, openIdx); rc > openIdx {
+				next := strings.IndexByte(sig[rc+1:], '(')
+				if next < 0 {
+					return ""
+				}
+				openIdx = rc + 1 + next
+			}
+		}
+	}
+	closeIdx := matchingParenIndex(sig, openIdx)
+	if closeIdx <= openIdx+1 {
+		return ""
+	}
+	return strings.Join(strings.Fields(sig[openIdx+1:closeIdx]), " ")
+}
+
+func findRenamedGuttedHelper(bs astcore.SymbolDecl, baseSyms, headSyms []astcore.SymbolDecl, testNames, consumed map[string]bool) (astcore.SymbolDecl, bool, bool) {
+	baseKeys := make(map[string]bool, len(baseSyms))
+	for _, s := range baseSyms {
+		baseKeys[s.Kind+"::"+s.ParentSym+"::"+s.Name] = true
+	}
+	bsParams := normalizedSigParams(bs.Signature)
+	for _, hs := range headSyms {
+		hk := hs.Kind + "::" + hs.ParentSym + "::" + hs.Name
+		if hs.HelperFailCalls != 0 || hs.Kind != bs.Kind || hs.ParentSym != bs.ParentSym || testNames[hs.Name] || consumed[hk] || baseKeys[hk] {
+			continue
+		}
+		if bs.LineCount >= 10 && astcore.Jaccard(bs.BodySig, hs.BodySig) >= 0.50 {
+			consumed[hk] = true
+			return hs, true, true
+		}
+		hsParams := normalizedSigParams(hs.Signature)
+		if bsParams != "" && bsParams == hsParams && bs.StartLine > 0 && absInt(hs.StartLine-bs.StartLine) <= 5 {
+			consumed[hk] = true
+			return hs, false, true
+		}
+	}
+	return astcore.SymbolDecl{}, false, false
 }
 
 func calledDeletedProdSym(btc astcore.TestCaseAST, deletedProd map[string]bool) bool {
