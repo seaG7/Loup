@@ -1,6 +1,6 @@
 # Loup Benchmarks & Field Validation
 
-Loup publishes reproducible, environment-tagged empirical measurements across real repositories rather than synthetic claims. Current slim release builds ship `5` Core-3 AST grammars (`go`, `python`, `typescript`, `tsx`, `javascript` from `scripts/build-tags.txt`, `22.61 MB` on `windows/amd64`, Go `1.26.4`, ceiling `<= 25.0 MB`). The historical multi-repo field table below records the `2026-12-25` Cycle 2 baseline (`26.71 MB`, 15 grammars) without per-repository threshold tuning.
+Loup publishes reproducible, environment-tagged empirical measurements across real repositories rather than synthetic claims. Current slim release builds ship `5` Core-3 AST grammars (`go`, `python`, `typescript`, `tsx`, `javascript` from `scripts/build-tags.txt`: `22.10 MB` on `linux/amd64` and `22.61 MB` on `windows/amd64`, Go `1.26.4`, ceiling `<= 25.0 MB`). The historical multi-repo field table below records the `2026-12-25` Cycle 2 baseline (`26.71 MB`, 15 grammars) without per-repository threshold tuning.
 
 ---
 
@@ -88,7 +88,7 @@ Measured on `2026-12-25` (`windows/amd64`, `go1.26.4`, slim binary `26.71 MB` / 
 
 | Metric | Target Budget | Verification Path |
 | :--- | :--- | :--- |
-| Slim static binary (`scripts/build-tags.txt`, 5 Core-3 AST grammars) | `<= 25.0 MB` (current: `22.61 MB`) | `.github/workflows/ci.yml`, `release.yml`, `scripts/install-local.ps1`, `scripts/build-local.sh` |
+| Slim static binary (`scripts/build-tags.txt`, 5 Core-3 AST grammars) | `<= 25.0 MB` (current: `22.10 MB` Linux / `22.61 MB` Windows) | `.github/workflows/ci.yml`, `release.yml`, `scripts/install-local.ps1`, `scripts/build-local.sh` |
 | Startup agent skill context (`SKILL.md` / `loup.mdc`) | `<= 120 tok` (`startup_token_budget = 150`) | `loup doctor --context` (`Grade A`) + `wave6b_skill_budget_test.go` |
 | `PreToolUse` in-process p95 latency (`Read`) | `<= 5.0 ms` (`0 ms` silent on `Read`) | `eval/battle_test.go` + `hook-trace.tsv` |
 | `Stop` diff-only timeout rate | `< 1.0%` | `eval/battle_test.go` + `loup stats --gain` |

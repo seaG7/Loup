@@ -16,4 +16,4 @@ tags: ["verify", "review", "calibration", "anti-noise"]
 - **Human Review Triage (`human_review_tier`):**
   - Strictly informational metadata on `review.Packet` (`routine | quick-scan | recommended`) — **must never alter CI exit codes or block merges**.
   - Routine commits and backwards-compatible additive changes (e.g. adding struct fields or new helpers) must stay `routine` (or `quick-scan` only on genuinely large/wide diffs), never `recommended`.
-  - Test any new rule or triage heuristic against a real working diff of `D:\Reps\Loup` (`loup check --explain --no-record` and `loup review`) before committing.
+  - Test any new rule or triage heuristic against a real working diff of the repository (`loup check --explain --no-record` and `loup review`) before committing.

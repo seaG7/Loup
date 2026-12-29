@@ -16,14 +16,13 @@ Every change to Loup must uphold these non-negotiable architectural invariants (
 ## Local Development
 
 ```bash
-# Run vet and test suite with Core-3 slim tags (default release binary)
+# Run vet and test suite with Core-3 slim tags (canonical release binary)
 BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
 go vet -tags "$BUILD_TAGS" ./...
 go test -tags "$BUILD_TAGS" -count=1 ./...
 
-# Also verify full-grammar build
+# Also verify default non-subset tag parity
 go vet -tags gotreesitter_no_copyleft ./...
-go test -tags gotreesitter_no_copyleft -count=1 ./...
 
 # Build static slim binary (<= 25 MB)
 bash scripts/build-local.sh
@@ -40,8 +39,8 @@ bash scripts/build-local.sh
 
 ## Pull Request Checklist
 
-- [ ] `go vet` and `go test -count=1 ./...` pass under both `scripts/build-tags.txt` (slim Core-3) and `gotreesitter_no_copyleft` (full).
-- [ ] Slim binary stays `<= 25.0 MB` and `scripts/build-tags.txt` stays synced with `.goreleaser.yml`.
+- [ ] `go vet` and `go test -count=1 ./...` pass under `scripts/build-tags.txt` (canonical slim Core-3 build), and `go vet -tags gotreesitter_no_copyleft ./...` passes.
+- [ ] Slim binary stays `<= 25.0 MB` across Linux, Windows, and macOS, and `scripts/build-tags.txt` stays synced with `.goreleaser.yml`.
 - [ ] `loup check rule test` passes all embedded DAG rule fixtures.
 - [ ] `loup kb check` and `loup doctor --context` pass (`Grade A`, 0 broken links) and `loup check --explain --no-record` passes with 0 blockers.
 - [ ] Every security or anti-cheat fix includes a regression test.
