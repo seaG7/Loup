@@ -394,7 +394,7 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 	}
 
 	if truncated {
-		b.WriteString("... (narrow with `loup view <scope>` or open `loup map`)\n")
+		b.WriteString("... (narrow with `loup map --scope <scope>` or open `loup map --open`)\n")
 	}
 	return b.String()
 }

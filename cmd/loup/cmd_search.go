@@ -23,8 +23,7 @@ import (
 func formatUnifiedSearchOutput(
 	repoRoot, query string,
 	limit int,
-	includeTests bool,
-	searchIdx *docindex.CodeSearchIndex,
+	memRecs []model.MemoryRecord,
 	docSearchIdx *docindex.DocSearchIndex,
 	filesByPath map[string]*astcore.FileFacts,
 	notes []model.KBNote,
@@ -33,44 +32,24 @@ func formatUnifiedSearchOutput(
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP SEARCH: %s ===\n", query)
 
-	if searchIdx != nil {
-		codeHits := searchIdx.SearchWithOptions(query, docindex.SearchOptions{
-			TopK:         limit,
-			IncludeTests: includeTests,
-		})
-		if len(codeHits) > 0 {
-			b.WriteString("[Code Files]\n")
-			for _, h := range codeHits {
-				loc := 0
-				if ff := filesByPath[h.Path]; ff != nil {
-					loc = ff.LineCount
-				}
-				line, snippet := docindex.FindBestSnippetLine(repoRoot, h.Path, query)
-				if line > 0 && snippet != "" {
-					fmt.Fprintf(&b, "- %s:%d (%d LOC, score=%.4f) | %s\n", h.Path, line, loc, h.Score, snippet)
-				} else {
-					fmt.Fprintf(&b, "- %s (%d LOC, score=%.4f) -> run `loup ctx %s`\n", h.Path, loc, h.Score, h.Path)
-				}
+	memHits := docindex.SearchMemories(query, memRecs, min(5, max(1, limit)))
+	if len(memHits) > 0 {
+		b.WriteString("[Project Memory]\n")
+		rawLookup := diskRawLookup(repoRoot)
+		for _, m := range memHits {
+			staleTag := ""
+			if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, rawLookup); stale {
+				staleTag = " [STALE: " + cmp.Or(reason, "anchored symbol changed") + "]"
 			}
-		}
-		memHits := searchIdx.SearchMemories(query, 5)
-		if len(memHits) > 0 {
-			b.WriteString("[Project Memory]\n")
-			rawLookup := diskRawLookup(repoRoot)
-			for _, m := range memHits {
-				staleTag := ""
-				if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, rawLookup); stale {
-					staleTag = " [STALE: " + cmp.Or(reason, "anchored symbol changed") + "]"
-				}
-				fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)
-			}
+			fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)
 		}
 	}
 	var docHits []docindex.BM25Hit
+	docLimit := min(max(limit, 1), 15)
 	if docSearchIdx != nil {
-		docHits = docSearchIdx.Search(query, 6)
+		docHits = docSearchIdx.Search(query, docLimit)
 	} else if len(notes) > 0 || len(sections) > 0 {
-		docHits = docindex.SearchBM25(query, notes, sections, 6)
+		docHits = docindex.SearchBM25(query, notes, sections, docLimit)
 	}
 	if len(docHits) > 0 {
 		b.WriteString("[KB & Docs]\n")
@@ -82,52 +61,54 @@ func formatUnifiedSearchOutput(
 			}
 		}
 	}
+	if len(memHits) == 0 && len(docHits) == 0 {
+		b.WriteString("(no matching KB notes, docs, or project memory; use --ast \"<pattern>\" for structural code search or native ripgrep/grep for text search)\n")
+	}
 	return b.String()
 }
 
-// cmdSearch exposes `loup search "<query>" [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>]`.
+// cmdSearch exposes `loup ctx search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>"`.
 func cmdSearch(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs := flag.NewFlagSet("ctx search", flag.ContinueOnError)
 	limit := fs.Int("limit", 10, "Maximum number of results")
-	includeTests := fs.Bool("include-tests", false, "Rank test files equally with production files (default: 0.35x weight)")
+	includeTests := fs.Bool("include-tests", false, "Include test files in structural --ast search")
 	astPattern := fs.String("ast", "", "Run structural CST pattern search (e.g. 'fmt.Errorf($MSG)') across repo files")
-	langFlag := fs.String("lang", "", "Optional language filter for --ast (e.g. go, ts, py, rs)")
+	langFlag := fs.String("lang", "", "Optional language filter for --ast (e.g. go, ts, py)")
 	args = reorderFlags(args, map[string]bool{"limit": true, "ast": true, "lang": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" && strings.TrimSpace(*astPattern) == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup search [--limit N] [--include-tests] [--ast \"<pattern>\"] [--lang <lang>] \"<query>\"")
+		fmt.Fprintln(os.Stderr, "usage: loup ctx search [--limit N] [--include-tests] [--ast \"<pattern>\"] [--lang <lang>] \"<query>\"")
 		return model.ExitRuntimeError
 	}
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup search: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup ctx search: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	lim := min(max(*limit, 1), 25)
 	if strings.TrimSpace(*astPattern) != "" {
 		out, astErr := runStructuralASTSearchFast(ctx, repo, cfg, *astPattern, *langFlag, lim, *includeTests)
 		if astErr != nil {
-			fmt.Fprintf(os.Stderr, "loup search --ast: %v\n", astErr)
+			fmt.Fprintf(os.Stderr, "loup ctx search --ast: %v\n", astErr)
 			return model.ExitRuntimeError
 		}
 		fmt.Print(out)
 		return model.ExitOK
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, _, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true})
+	files, _, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-	searchIdx := loadRepoSearchIndex(repo, files, memRecs)
 	byPath := make(map[string]*astcore.FileFacts, len(files))
 	for _, f := range files {
 		if f != nil {
 			byPath[f.Path] = f
 		}
 	}
-	fmt.Print(formatUnifiedSearchOutput(repo.TopLevel, query, lim, *includeTests, searchIdx, nil, byPath, notes, sections))
+	fmt.Print(formatUnifiedSearchOutput(repo.TopLevel, query, lim, memRecs, nil, byPath, notes, sections))
 	return model.ExitOK
 }
 

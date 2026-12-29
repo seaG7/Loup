@@ -19,11 +19,11 @@ import (
 
 var qualifiedSymBacktickRe = model.NewLazyRegexp("`[A-Za-z_][A-Za-z0-9_]*\\.[A-Z][A-Za-z0-9_]{3,}(?:\\(\\))?`")
 
-// cmdDocsAudit implements `loup docs audit [--strict] [--migrate [--apply] [--drop-redundant] [--force]] [--format text|json]`.
+// cmdDocsAudit implements `loup doctor --context [--strict] [--migrate [--apply] [--drop-redundant] [--force]] [--format text|json]`.
 // Strictly guarantees 0 bytes written in non-migrate audit mode (never creates or updates `.git/loup/`!),
 // and skips AST indexing completely when no root prompt files reference qualified `pkg.Symbol` identifiers.
 func cmdDocsAudit(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("docs audit", flag.ContinueOnError)
+	fs := flag.NewFlagSet("doctor --context", flag.ContinueOnError)
 	format := fs.String("format", "text", "Output format: text | json")
 	strict := fs.Bool("strict", false, "Exit 1 if any context bloat, redundancy, or staleness issue is found")
 	migrate := fs.Bool("migrate", false, "Preview migrating oversized AGENTS.md/CLAUDE.md domain sections into docs/kb/<domain>.md")
@@ -34,12 +34,12 @@ func cmdDocsAudit(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if err := validateFormat(*format, "text", "json"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup doctor --context: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	root, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup docs audit: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup doctor --context: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	var repo *gitrepo.Repo
@@ -55,7 +55,7 @@ func cmdDocsAudit(ctx context.Context, args []string) int {
 			Force:         *force,
 		})
 		if mErr != nil {
-			fmt.Fprintf(os.Stderr, "loup docs audit --migrate: %v\n", mErr)
+			fmt.Fprintf(os.Stderr, "loup doctor --context --migrate: %v\n", mErr)
 			return model.ExitRuntimeError
 		}
 		if *format == "json" {

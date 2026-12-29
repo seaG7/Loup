@@ -228,7 +228,7 @@ func cmdInit(ctx context.Context, args []string) int {
 			fmt.Printf("  ! skipped %s (%s): %s -> run `%s`\n", sk.Agent, sk.Path, sk.Reason, sk.SuggestedCmd)
 		}
 		printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles, *dryRun)
-		fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
+		fmt.Println("Try:   loup ctx --diff            (diff blast radius, rules & contracts)")
 		if arch.HasCLITestRunner {
 			fmt.Println("       loup test                  (graph-targeted compressed test run)")
 		}
@@ -374,7 +374,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	fmt.Printf("\nReady: profile=%s | archetype=%s | %d files, %d exports | hooks=%s\n",
 		profile, arch.Kind, len(files), totalExports, hooksLabel)
 	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles, *dryRun)
-	fmt.Println("Try:   loup ctx --task \"<goal>\"   (pre-flight rules, invariants & contracts)")
+	fmt.Println("Try:   loup ctx --diff            (diff blast radius, rules & contracts)")
 	if arch.HasCLITestRunner {
 		fmt.Println("       loup test                  (graph-targeted compressed test run)")
 	}
@@ -568,7 +568,7 @@ func detectInstalledLinters(repoRoot string, workingFiles []string) []string {
 func adapterHintSnippet(bin string) string {
 	switch bin {
 	case "gitleaks":
-		return "    [[adapters]]\n    name = \"gitleaks\"\n    format = \"gitleaks\"\n    command = [\"gitleaks\", \"detect\", \"--no-git\", \"--report-format\", \"json\", \"--report-path\", \"-\"]\n    domain = \"secret\"\n    supersedes = [\"HARDCODED_SECRET\"]"
+		return "    [[adapters]]\n    name = \"gitleaks\"\n    format = \"gitleaks\"\n    command = [\"gitleaks\", \"detect\", \"--no-git\", \"--report-format\", \"json\", \"--report-path\", \"-\"]\n    domain = \"secret\"\n    supersedes = [\"RAW_SECRET_IN_CODE\", \"GENERIC_HARDCODED_SECRET\", \"SECRET_ENV_FALLBACK_DEFAULT\"]"
 	case "golangci-lint":
 		return "    [[adapters]]\n    name = \"golangci-lint\"\n    format = \"sarif\"\n    command = [\"golangci-lint\", \"run\", \"--output.sarif.path=stdout\"]\n    domain = \"lint\""
 	case "ruff":

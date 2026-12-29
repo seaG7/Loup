@@ -3,7 +3,6 @@ package docs
 import (
 	"cmp"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -688,94 +687,6 @@ func truncateMarkdownFenceSafe(s string, maxBytes int) string {
 	}
 	out.WriteString("\n...")
 	return out.String()
-}
-
-// writeCoreAbstractionsSection appends a ~120-token Core Abstractions micro-section to REPO_MAP.md
-// listing the top 8 highest-PageRank exported types/entrypoints so cold-start sessions orient in 1 turn.
-func writeCoreAbstractionsSection(b *strings.Builder, g *graph.Graph, cleanFiles []*astcore.FileFacts, budgetTokens int) {
-	if g == nil || len(cleanFiles) == 0 || b.Len()/4 >= budgetTokens-140 {
-		return
-	}
-	cent := g.FileCentrality()
-	type coreSym struct {
-		file  string
-		name  string
-		kind  string
-		doc   string
-		score float64
-	}
-	var cands []coreSym
-	for _, f := range cleanFiles {
-		fc := cent[f.Path]
-		if fc <= 0 {
-			continue
-		}
-		for _, s := range f.Symbols {
-			if !s.Exported || s.ParentSym != "" {
-				continue
-			}
-			if s.Kind != "type" && s.Kind != "struct" && s.Kind != "class" && s.Kind != "interface" && s.Kind != "trait" && s.Kind != "enum" && s.Kind != "func" {
-				continue
-			}
-			boost := 1.0
-			if s.Kind == "type" || s.Kind == "struct" || s.Kind == "class" || s.Kind == "interface" || s.Kind == "trait" {
-				boost = 1.30
-			}
-			callers := len(g.CallersOfSymbol(f.Path, s.Name))
-			symScore := fc * boost * (1.0 + math.Log2(1.0+float64(callers)))
-			cands = append(cands, coreSym{
-				file:  f.Path,
-				name:  s.Name,
-				kind:  shortSymKind(s.Kind),
-				doc:   s.DocSummary,
-				score: symScore,
-			})
-		}
-	}
-	if len(cands) == 0 {
-		return
-	}
-	slices.SortFunc(cands, func(a, b coreSym) int {
-		if c := cmp.Compare(b.score, a.score); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.file, b.file); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.name, b.name)
-	})
-
-	b.WriteString("\n## Core Abstractions\n")
-	secStart := b.Len()
-	seenFile := make(map[string]int)
-	shown := 0
-	for _, c := range cands {
-		if shown >= 8 || (b.Len()-secStart)/4 >= 130 || b.Len()/4 >= budgetTokens-90 {
-			break
-		}
-		if seenFile[c.file] >= 2 {
-			continue
-		}
-		seenFile[c.file]++
-		if c.doc != "" {
-			fmt.Fprintf(b, "- `%s`: `%s` [%s] — %s\n", c.file, c.name, c.kind, truncateWordSafeDoc(c.doc, 68))
-		} else {
-			fmt.Fprintf(b, "- `%s`: `%s` [%s]\n", c.file, c.name, c.kind)
-		}
-		shown++
-	}
-}
-
-func truncateWordSafeDoc(s string, maxRunes int) string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) <= maxRunes {
-		return string(r)
-	}
-	cut := maxRunes - 1
-	for cut > maxRunes/2 && r[cut] != ' ' {
-		cut--
-	}
-	return strings.TrimRight(string(r[:cut]), " ,;:-") + "…"
 }
 
 // formatPrimaryLeidenCluster returns a compact 1-line `[Subsystem Cluster]` summary for the

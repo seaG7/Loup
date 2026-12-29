@@ -28,12 +28,10 @@ type ContextOptions struct {
 	DocsPreloaded bool               // True when caller already ran indexDocs (avoids re-scanning disk on 0-doc repos)
 	ActiveRules   []model.RuleSpec          // Shift-Left: `.loup/rules/*.toml` matching target scopes
 	MemoryNotes   []MemoryEntry             // Legacy `.loup/memory.md` entries (backwards-compat)
-	MemoryRecords  []model.MemoryRecord      // Canonical `.loup/memory.jsonl` + `.loup/memory.md` records
-	SearchIndex    *docindex.CodeSearchIndex // Optional persistent BM25F + Trigram index (`search.cbor.zst`)
-	DocSearchIndex *docindex.DocSearchIndex  // Optional pre-tokenized KB/Doc BM25 index (avoids per-call re-tokenization in MCP)
-	Hotspots       []string                  // Shift-Left: cached 14d rework / hidden co-change partners
-	TaskQuery     string                  // Shift-Left: `--task "<intent>"` natural-language pre-flight query
-	BranchHandoff []string                // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
+	MemoryRecords []model.MemoryRecord      // Canonical `.loup/memory.jsonl` + `.loup/memory.md` records
+	DocSearchIndex *docindex.DocSearchIndex // Optional pre-tokenized KB/Doc BM25 index
+	Hotspots       []string                 // Shift-Left: cached 14d rework / hidden co-change partners
+	BranchHandoff  []string                 // 1-shot session handoff bullets (branch, recent commits, exported sig deltas, untouched callers)
 	DiffMode      bool                    // True for `loup ctx --diff`: skips full-repo Leiden/PPR and uses hunk-scoped rendering
 	ChangedLines  map[string]map[int]bool // Optional per-file 1-based changed Head line numbers for hunk-scoped `--diff` skeletons
 	RawLookup     func(path string) []byte // Optional lazy confined raw file loader for memory AnchorBodyHashes parity
@@ -72,15 +70,12 @@ func ContextSliceMulti(repoRoot string, g *graph.Graph, files []*astcore.FileFac
 
 // ContextSliceMultiWithStats returns the rendered context slice along with exact selected-file stats.
 func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcore.FileFacts, workingFiles []string, opts ContextOptions) (string, ContextStats) {
-	targets := make([]string, 0, len(opts.Targets)+1)
+	targets := make([]string, 0, len(opts.Targets))
 	for _, t := range opts.Targets {
 		nt := normalizeCtxTarget(t)
 		if nt != "" {
 			targets = append(targets, nt)
 		}
-	}
-	if q := strings.TrimSpace(opts.TaskQuery); q != "" && len(targets) == 0 {
-		targets = append(targets, q)
 	}
 	budgetTokens := max(200, cmp.Or(opts.BudgetTokens, 2000))
 	budgetChars := budgetTokens * 4
@@ -203,31 +198,17 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		}
 	}
 
-	// Fielded BM25F + ASCII Trigram code & memory search (with RRF!) so concept / `--task` / error-string
-	// queries work cleanly even in repos with 0 Markdown/KB docs!
-	bm25List := make([]string, 0, 8)
-	queryText := cmp.Or(strings.TrimSpace(opts.TaskQuery), strings.Join(targets, " "))
+	// Match scoped institutional memories when no code files matched directly by target/KB anchor.
+	queryText := strings.Join(targets, " ")
 	byFileMap := make(map[string]*astcore.FileFacts, len(files))
 	for _, f := range files {
 		if f != nil {
 			byFileMap[f.Path] = f
 		}
 	}
-	if (len(matchedFiles) == 0 || opts.TaskQuery != "") && queryText != "" {
-		searchIdx := opts.SearchIndex
-		if searchIdx == nil {
-			allMems := mergeMemoryRecords(opts.MemoryRecords, opts.MemoryNotes)
-			searchIdx = docindex.BuildCodeSearchIndex(repoRoot, files, allMems, false)
-		}
-		for _, hit := range searchIdx.Search(queryText, 8) {
-			bm25List = append(bm25List, hit.Path)
-			if cf, ok := byFileMap[hit.Path]; ok && !matchedSeen[cf.Path] {
-				matchedSeen[cf.Path] = true
-				matchedFiles = append(matchedFiles, cf)
-			}
-		}
-		// Pull in code files anchored by scoped BM25-matched institutional memories (skip global `*` wildcards so unrelated files don't pollute PPR seeds)!
-		for _, mhit := range searchIdx.SearchMemories(queryText, 3) {
+	if len(matchedFiles) == 0 && queryText != "" {
+		allMems := mergeMemoryRecords(opts.MemoryRecords, opts.MemoryNotes)
+		for _, mhit := range docindex.SearchMemories(queryText, allMems, 3) {
 			if docindex.MemoryScopeSpecificity(mhit.Scope) == 0 {
 				continue
 			}
@@ -243,36 +224,16 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		}
 	}
 
-	// Query-Personalized PageRank (Aider-weighted symbol-ref PPR) + Reciprocal Rank Fusion (RRF, k=60)!
+	// Query-Personalized PageRank (Aider-weighted symbol-ref PPR)!
 	// In `--diff` mode with exact diff targets, skip full-repo 15-iteration PPR (saves seconds on large repos!).
 	var ppr map[string]float64
 	if g != nil && !(opts.DiffMode && len(exactSet) > 0) {
 		seeds := make([]string, 0, len(matchedFiles)+len(opts.Seeds))
-		if opts.TaskQuery != "" && len(bm25List) > 0 {
-			seeds = append(seeds, bm25List...)
-		} else {
-			for _, f := range matchedFiles {
-				seeds = append(seeds, f.Path)
-			}
+		for _, f := range matchedFiles {
+			seeds = append(seeds, f.Path)
 		}
 		seeds = append(seeds, opts.Seeds...)
 		ppr = g.PersonalizedCentrality(seeds)
-	}
-	pprRanked := make([]string, 0, len(matchedFiles))
-	for _, f := range matchedFiles {
-		pprRanked = append(pprRanked, f.Path)
-	}
-	slices.SortFunc(pprRanked, func(a, b string) int {
-		if c := cmp.Compare(ppr[b], ppr[a]); c != 0 {
-			return c
-		}
-		return cmp.Compare(a, b)
-	})
-	var rrfScores map[string]float64
-	if opts.TaskQuery != "" && len(bm25List) > 0 {
-		rrfScores = docindex.ReciprocalRankFusion(60.0, bm25List, bm25List, pprRanked)
-	} else {
-		rrfScores = docindex.ReciprocalRankFusion(60.0, bm25List, pprRanked)
 	}
 
 	slices.SortFunc(matchedFiles, func(a, b *astcore.FileFacts) int {
@@ -284,7 +245,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 			}
 			return 1
 		}
-		if c := cmp.Compare(rrfScores[b.Path], rrfScores[a.Path]); c != 0 {
+		if c := cmp.Compare(ppr[b.Path], ppr[a.Path]); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Path, b.Path)
@@ -322,9 +283,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	constraintsCap := min(b.Len()+max(budgetChars*25/100, 260), preFileCeiling)
 	renderConstraintsSections(&b, constraintsCap, repoRoot, g, files, focusFiles, focusPaths, opts)
 
-	// 2. Top 1-2 inline active KB notes (<=15% on --task, <=22% on file targets) BEFORE file contracts.
-	// On --task queries, only inline KB notes that have positive BM25 query overlap OR exact non-wildcard
-	// file/symbol/route/table anchor match (demote broad directory-glob notes like `apps/api/**` to 1-line pointers!).
+	// 2. Top 1-2 inline active KB notes (<=22% budget on file targets, <=15% on tight briefs) BEFORE file contracts.
 	matchedNotes := selectRelevantKBNotes(g, notes, targets, focusFiles, focusPaths, bm25Hits)
 	bm25NoteHit := make(map[string]bool, len(bm25Hits))
 	for _, h := range bm25Hits {
@@ -336,7 +295,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 	var remainingNotes []model.KBNote
 	if len(matchedNotes) > 0 {
 		kbInlineCap := budgetChars * 22 / 100
-		if opts.TaskQuery != "" {
+		if budgetTokens <= 1000 {
 			kbInlineCap = budgetChars * 15 / 100
 		}
 		if len(matchedFiles) == 0 {
@@ -350,7 +309,7 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 				continue
 			}
 			allowInline := true
-			if opts.TaskQuery != "" && !bm25NoteHit[n.File] && !noteHasExactNonWildcardAnchor(n, focusFiles, focusPaths) {
+			if budgetTokens <= 1000 && !bm25NoteHit[n.File] && !noteHasExactNonWildcardAnchor(n, focusFiles, focusPaths) {
 				allowInline = false
 			}
 			remTotal := min(kbInlineCap-inlineUsed, preFileCeiling-b.Len()-60)
@@ -403,8 +362,8 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 		if len(focusPaths) > 0 {
 			// Skip full-repo Leiden community detection in `--diff` mode (diff already has exact file scope!).
 			if g != nil && !opts.DiffMode && b.Len() < blastLimit-60 {
-				tightTask := opts.TaskQuery != "" && budgetTokens <= 1000
-				if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0], tightTask); clusLine != "" {
+				tightBrief := budgetTokens <= 1000
+				if clusLine := formatPrimaryLeidenCluster(g, focusPaths[0], tightBrief); clusLine != "" {
 					b.WriteString(clusLine)
 				}
 			}
@@ -455,8 +414,8 @@ func ContextSliceMultiWithStats(repoRoot string, g *graph.Graph, files []*astcor
 			}
 		}
 		renderHotspotsSection(&b, blastLimit, opts.Hotspots)
-		// Omit [Reusable Domain Helpers] in `--diff` mode unless `--task` is explicitly set (keeps diff briefs laser-focused).
-		if !opts.DiffMode || strings.TrimSpace(opts.TaskQuery) != "" {
+		// Omit [Reusable Domain Helpers] in `--diff` mode (keeps diff briefs laser-focused).
+		if !opts.DiffMode {
 			renderReusableHelpers(&b, helpersLimit, g, files, focusFiles, focusPaths, queryText)
 		}
 	}

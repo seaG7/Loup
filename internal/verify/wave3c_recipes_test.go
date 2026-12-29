@@ -9,8 +9,8 @@ import (
 
 func TestWave3C_BlockerRecipesCoverAllActiveBlockers(t *testing.T) {
 	ids := ActiveBlockerRuleIDs()
-	if len(ids) < 50 {
-		t.Fatalf("expected >= 50 active blocker recipes registered, got %d", len(ids))
+	if len(ids) < 40 {
+		t.Fatalf("expected >= 40 active blocker recipes registered, got %d", len(ids))
 	}
 	for _, id := range ids {
 		r, ok := LookupBlockerRecipe(id)
@@ -27,9 +27,6 @@ func TestWave3C_BlockerRecipesCoverAllActiveBlockers(t *testing.T) {
 		"ADAPTER_EXECUTION_FAILED",
 		"AST_GREP_MISSING",
 		"RULE_FIXTURE_FAILED",
-		"UI_MICRO_PILL_BADGE",
-		"UI_EMOJI_AS_ICON",
-		"UI_GRADIENT_TEXT_HEADING",
 		"CUSTOM:dag-layer-isolation",
 		"ASTGREP:no-raw-sql",
 		"WORKTREE:overlap",

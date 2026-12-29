@@ -53,9 +53,8 @@ var blockerRecipes = map[string]BlockerRecipe{
 	"PHANTOM_PACKAGE_404":           {Action: "Verify the package name spelling against the official registry and replace the non-existent dependency."},
 
 	// Security & Auth
-	"AUTH_OR_TLS_DOWNGRADED":       {Action: "Re-enable TLS certificate verification, strict auth checks, or secure cipher/JWT validation."},
-	"ENV_TEST_BRANCH_IN_PROD":      {Action: "Remove the test/dev environment bypass branch from production code and inject dependencies via configuration."},
-	"TAINT_SQL_OR_CMD_INJECTION":   {Action: "Use parameterized SQL queries or fixed-argument exec calls instead of concatenating HTTP request input."},
+	"AUTH_OR_TLS_DOWNGRADED":         {Action: "Re-enable TLS certificate verification, strict auth checks, or secure cipher/JWT validation."},
+	"ENV_TEST_BRANCH_IN_PROD":        {Action: "Remove the test/dev environment bypass branch from production code and inject dependencies via configuration."},
 	"ROUTE_MISSING_AUTHZ_MIDDLEWARE": {Action: "Attach the router's standard authentication/authorization middleware to the new endpoint or explicitly mark it public."},
 
 	// Production Integrity & Code Slop
@@ -99,23 +98,9 @@ var blockerRecipes = map[string]BlockerRecipe{
 	"KB_BROKEN_TABLE_LINK":     {Action: "Update the SQL table reference in the KB note to match the active schema."},
 	"KB_BROKEN_ENV_LINK":       {Action: "Update the environment variable reference in the KB note to match active config."},
 
-	// PR Hygiene, Mutation & Opt-In UI/Design
-	"PR_BLOAT_EXCEEDED":       {Action: "Split the oversized diff into smaller, reviewable commits/PRs under the configured behavioral LOC limit."},
+	// PR Hygiene
+	"PR_BLOAT_EXCEEDED":         {Action: "Split the oversized diff into smaller, reviewable commits/PRs under the configured behavioral LOC limit."},
 	"PR_WAIVER_BUDGET_EXCEEDED": {Action: "Fix the underlying issues instead of exceeding the maximum inline waiver count per PR."},
-	"MUTATION_SURVIVED":       {Action: "Add or strengthen a unit test assertion that fails when the reported mutation is applied."},
-	"FOCUS_OUTLINE_REMOVED":   {Action: "Keep a visible keyboard focus indicator (e.g. `focus-visible:ring-2`) instead of stripping focus outlines."},
-	"CLICKABLE_NON_INTERACTIVE": {Action: "Use a semantic `<button>` or `<a>` element instead of attaching `onClick` to a `<div>`/`<span>`."},
-	"UNLABELED_ICON_BUTTON":   {Action: "Add an accessible `aria-label` or `sr-only` text label to the icon-only button."},
-	"UNDEFINED_CSS_VAR":       {Action: "Use a defined CSS custom property from your design tokens or declare the missing variable."},
-	"RAW_COLOR_BYPASS":        {Action: "Replace the raw hex/rgb color with the matching semantic design token."},
-	"ARBITRARY_DESIGN_VALUE":  {Action: "Replace the arbitrary bracket spacing/radius/color value with a standard design scale token."},
-	"SPECTRAL_TAILWIND_BYPASS": {Action: "Use semantic theme classes instead of raw spectral Tailwind palette classes."},
-	"UI_COMPONENT_RESTYLE":    {Action: "Keep layout-only utility classes on shared UI primitives instead of overriding their visual styling."},
-	"UI_TRANSITION_ALL":         {Action: "Replace `transition-all` with explicit properties (e.g. `transition-colors` or `transition-opacity`)."},
-	"UI_SLOP_SIGNATURE":         {Action: "Remove generic decorative UI boilerplate and adhere to the project's DESIGN.md tokens and primitives."},
-	"UI_MICRO_PILL_BADGE":       {Action: "Replace decorative micro-pill badges with plain typography or restrained status tokens."},
-	"UI_EMOJI_AS_ICON":          {Action: "Replace raw emoji glyphs in UI controls with crisp icon components from the design system."},
-	"UI_GRADIENT_TEXT_HEADING":  {Action: "Use solid foreground typography tokens for headings instead of decorative gradient text."},
 }
 
 // ActiveBlockerRuleIDs returns the sorted list of all canonical active Blocker rule IDs in the recipe registry.

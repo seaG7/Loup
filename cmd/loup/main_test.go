@@ -84,14 +84,14 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if code := run(ctx, []string{"doctor", "--context"}); code != model.ExitOK {
 		t.Fatalf("doctor --context exit=%d, want 0", code)
 	}
-	if code := run(ctx, []string{"docs", "audit"}); code != model.ExitOK {
-		t.Fatalf("docs audit alias exit=%d, want 0", code)
+	if code := run(ctx, []string{"docs", "audit"}); code != model.ExitRuntimeError {
+		t.Fatalf("removed legacy docs alias exit=%d, want %d", code, model.ExitRuntimeError)
 	}
 
 	// Verify LOUP_OFFLINE=1 blocks --from-gh fail-closed!
 	t.Setenv("LOUP_OFFLINE", "1")
-	if code := run(ctx, []string{"digest", "--from-gh", "owner/repo:123"}); code != model.ExitRuntimeError {
-		t.Errorf("LOUP_OFFLINE=1 digest --from-gh exit=%d, want %d", code, model.ExitRuntimeError)
+	if code := run(ctx, []string{"wrap", "--from-gh", "owner/repo:123"}); code != model.ExitRuntimeError {
+		t.Errorf("LOUP_OFFLINE=1 wrap --from-gh exit=%d, want %d", code, model.ExitRuntimeError)
 	}
 	t.Setenv("LOUP_OFFLINE", "")
 
@@ -117,22 +117,22 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 	gitCommit("chore: setup loup")
 
-	// 3. view, ctx, check (clean + --record + positional range), review (positional commit), stats --record, tune --proposals, rule test
+	// 3. map, ctx, check (clean + --record + positional range), review (positional commit), stats --record, check baseline, check rule test
 	for _, cmdArgs := range [][]string{
-		{"view", "--format", "ascii"},
-		{"view", "--format", "mermaid"},
+		{"map", "--format", "ascii"},
+		{"map", "--format", "mermaid"},
 		{"ctx", "internal/core/calc.go"},
 		{"ctx", "--budget", "800", "internal/core"},
 		{"wrap", "--budget", "800", "--", "go", "version"},
 		{"check", "--record", "--format", "json"},
 		{"check", "--format", "json", "HEAD~1..HEAD"},
 		{"ci", "--format", "json", "HEAD~1..HEAD"},
-		{"baseline", "capture", "--repo-kb"},
-		{"baseline", "tighten"},
+		{"check", "baseline", "capture", "--repo-kb"},
+		{"check", "baseline", "tighten"},
 		{"review", "--format", "json", "HEAD"},
 		{"stats", "--record", "--format", "markdown"},
 		{"stats", "--gain", "--format", "json"},
-		{"rule", "test"},
+		{"check", "rule", "test"},
 	} {
 		if code := run(ctx, cmdArgs); code != model.ExitOK {
 			t.Errorf("loup %v exited %d, want 0", cmdArgs, code)
@@ -162,15 +162,15 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Errorf("expected failing loup wrap to preserve non-zero exit code, got 0")
 	}
 
-	// 7. Wave 5: loup changed --tests (text, json, github-outputs) + check --no-record
-	if code := run(ctx, []string{"changed", "--tests", "--format", "text"}); code != model.ExitOK {
-		t.Errorf("changed --tests text exited %d, want 0", code)
+	// 7. Wave 5: loup test changed --tests (text, json, github-outputs) + check --no-record
+	if code := run(ctx, []string{"test", "changed", "--tests", "--format", "text"}); code != model.ExitOK {
+		t.Errorf("test changed --tests text exited %d, want 0", code)
 	}
-	if code := run(ctx, []string{"changed", "--tests", "--format", "json"}); code != model.ExitOK {
-		t.Errorf("changed --tests json exited %d, want 0", code)
+	if code := run(ctx, []string{"test", "changed", "--tests", "--format", "json"}); code != model.ExitOK {
+		t.Errorf("test changed --tests json exited %d, want 0", code)
 	}
-	if code := run(ctx, []string{"changed", "--tests", "--format", "github-outputs"}); code != model.ExitOK {
-		t.Errorf("changed --tests github-outputs exited %d, want 0", code)
+	if code := run(ctx, []string{"test", "changed", "--tests", "--format", "github-outputs"}); code != model.ExitOK {
+		t.Errorf("test changed --tests github-outputs exited %d, want 0", code)
 	}
 	if code := run(ctx, []string{"check", "--no-record", "--format", "json", "HEAD~1..HEAD"}); code != model.ExitOK {
 		t.Errorf("check --no-record exited %d, want 0", code)
@@ -193,12 +193,12 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Errorf("ctx concept query exited %d, want 0", code)
 	}
 
-	// 9. Wave 7: loup view --flow, loup view --diff, and loup map!
-	if code := run(ctx, []string{"view", "--flow", "internal/app/main.go"}); code != model.ExitOK {
-		t.Errorf("view --flow exited %d, want 0", code)
+	// 9. Wave 7: loup map --flow, loup map --diff, and loup map HTML studio!
+	if code := run(ctx, []string{"map", "--flow", "internal/app/main.go"}); code != model.ExitOK {
+		t.Errorf("map --flow exited %d, want 0", code)
 	}
-	if code := run(ctx, []string{"view", "--diff", "--format", "mermaid"}); code != model.ExitOK {
-		t.Errorf("view --diff mermaid exited %d, want 0", code)
+	if code := run(ctx, []string{"map", "--diff", "working", "--format", "mermaid"}); code != model.ExitOK {
+		t.Errorf("map --diff mermaid exited %d, want 0", code)
 	}
 	mapOut := filepath.Join(dir, ".git", "loup", "map.html")
 	if code := run(ctx, []string{"map", "--out", mapOut}); code != model.ExitOK {

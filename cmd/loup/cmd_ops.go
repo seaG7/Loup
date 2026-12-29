@@ -49,7 +49,7 @@ func cmdStats(ctx context.Context, args []string) int {
 
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	days := fs.Int("days", 104, "Git history lookback window in days")
-	gainOnly := fs.Bool("gain", false, "Show per-command-class token savings from loup wrap/digest")
+	gainOnly := fs.Bool("gain", false, "Show per-command-class token savings from loup wrap/test/ctx")
 	healthOnly := fs.Bool("health", false, "Show operational harness health (hook budgets, cache hit rates, rule signal, CLI latencies)")
 	adaptOnly := fs.Bool("adapt", false, "Evaluate telemetry & backtest safe self-tuning recommendations (read-only by default)")
 	applyFlag := fs.Bool("apply", false, "With --adapt, apply ONLY safe local config / clean-tree backtested advisory rules")
@@ -417,14 +417,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 	if configDriftIt != nil {
 		items = append(items, *configDriftIt)
 	}
-	activeRules, ruleWarnings, _ := rules.LoadDirWithWarnings(repo.TopLevel)
-	for _, rw := range ruleWarnings {
-		items = append(items, setup.DoctorItem{
-			Status:  "RISK",
-			Check:   "deprecated_rule",
-			Message: rw,
-		})
-	}
+	activeRules, _ := rules.LoadDir(repo.TopLevel)
 	auditRep := docs.AuditContextFiles(repo.TopLevel, g, activeRules)
 	if auditRep.Passed {
 		items = append(items, setup.DoctorItem{

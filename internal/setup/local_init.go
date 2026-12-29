@@ -48,9 +48,6 @@ func InitLocalWithOptions(cacheDir, hookProfile string, autoWrapDefault, dryRun 
 	}
 	localToml := `# Loup local-only UX overrides (zero tracked repository footprint).
 # Security/policy gates ALWAYS remain governed by committed HEAD loup.toml.
-[docs]
-output_mode = "ephemeral"
-
 [hooks]
 profile = "` + hookProfile + `"
 auto_wrap = ` + autoWrapStr + `

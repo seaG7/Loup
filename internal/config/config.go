@@ -53,39 +53,29 @@ type GitConfig struct {
 type DocsConfig struct {
 	Sources            []string `toml:"sources"`
 	KBDirs             []string `toml:"kb_dirs"`
-	OutputMode         string   `toml:"output_mode,omitempty"` // "" (auto/migrate) | ephemeral | committed | ci-artifact
 	StartupTokenBudget int      `toml:"startup_token_budget"`
-	SyncAgentRules     string   `toml:"sync_agent_rules,omitempty"` // legacy v1 field (accepted silently)
-	Tier2DocsMode      string   `toml:"tier2_docs_mode,omitempty"`  // legacy v1 field (accepted silently)
 }
 
 type VerifyConfig struct {
 	Mode                 string   `toml:"mode,omitempty"`                    // auto | fast | balanced | strict
 	Profile              string   `toml:"profile,omitempty"`                 // auto | prototype | product | platform
-	Blockers             string   `toml:"blockers"`                          // legacy alias: default | strict
 	BaselinePath         string   `toml:"baseline_path,omitempty"`           // default: .loup/baseline.json
-	MutateOnRelease      bool     `toml:"mutate_on_release,omitempty"`       // opt-in diff-scoped --mutate on Stage 3 tags
-	AutoMutateHighRisk   bool     `toml:"auto_mutate_high_risk,omitempty"`   // opt-in budgeted (<=5 mutants, 20s) mutation on High-Risk diffs
 	ZeroWaiversOnRelease bool     `toml:"zero_waivers_on_release,omitempty"` // opt-in reject inline waivers on Stage 3 tags
 	PhantomPackageCheck  bool     `toml:"phantom_package_check"`
-	BuiltinTaint         bool     `toml:"builtin_taint,omitempty"`           // opt-in (default false, 60d Kill Switch): intraprocedural taint; auto-suppressed when Semgrep/gosec/CodeQL adapter active
 	DisabledRules        []string `toml:"disabled_rules"`
 	SQLDialect           string   `toml:"sql_dialect,omitempty"`           // "" | "postgres" | "mysql" | "sqlite"
 	TestCmd              string   `toml:"test_cmd,omitempty"`              // Optional custom test command for `loup test` (e.g. "pnpm turbo test")
-	MutateCmd            string   `toml:"mutate_cmd,omitempty"`            // Optional custom test runner command for --mutate
 	ProtectLinterConfigs *bool    `toml:"protect_linter_configs,omitempty"` // default true: diff-aware anti-tampering on linter/CI configs
 	ProtectedConfigs     []string `toml:"protected_configs,omitempty"`      // optional additional repo-relative linter/CI config globs to protect
 	MaxBehavioralLOC     int      `toml:"max_behavioral_loc,omitempty"`     // 0 => default 600 (Advisory); >0 => explicit threshold (Blocker on StagePR+); <0 => disabled
 	MaxDomainsPerPR      int      `toml:"max_domains_per_pr,omitempty"`     // 0 => default 4 (Advisory); >0 => custom threshold; <0 => disabled
 	MaxWaiversPerPR      *int     `toml:"max_waivers_per_pr,omitempty"`     // nil => default 5; 0 => disabled; <0 => invalid
-	Packs                []string `toml:"packs,omitempty"`                  // Opt-in anti-slop packs: ui-slop | code-slop-strict
-	DesignSystemPath     string   `toml:"design_system_path,omitempty"`     // Optional repo-relative DESIGN.md path (Seam S1 / Spec 12)
+	Packs                []string `toml:"packs,omitempty"`                  // Opt-in anti-slop packs: code-slop-strict
 }
 
 type ViewConfig struct {
-	OutputDir string `toml:"output_dir"`
-	MaxNodes  int    `toml:"max_nodes"`
-	MaxEdges  int    `toml:"max_edges"`
+	MaxNodes int `toml:"max_nodes"`
+	MaxEdges int `toml:"max_edges"`
 }
 
 type AnalyticsConfig struct {
@@ -94,13 +84,12 @@ type AnalyticsConfig struct {
 }
 
 type HooksConfig struct {
-	Profile          string `toml:"profile,omitempty"`            // minimal | standard | full (default minimal for loup init)
-	AutoWrap         bool   `toml:"auto_wrap"`                    // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
-	AutoWrapAllow    bool   `toml:"auto_wrap_allow,omitempty"`    // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
-	JITContext       bool   `toml:"jit_context"`                  // Explicit-only PreToolUse additionalContext injection when KB notes/rules/invariants match
-	JITHeuristics    bool   `toml:"jit_heuristics,omitempty"`     // Opt-in (default false): emit [hub]/[health]/[co-change] heuristic hints in PreToolUse
-	StopTimeoutMs    int    `toml:"stop_timeout_ms,omitempty"`    // Fail-open budget for diff-only Stop hook (0 => 250ms, adaptive 450ms for >15 files, max 5000ms)
-	JITDesignCapsule *bool  `toml:"jit_design_capsule,omitempty"` // Opt-in (default false): inject Design System Capsule on UI edits when pre-warmed cache matches
+	Profile       string `toml:"profile,omitempty"`         // minimal | standard | full (default minimal for loup init)
+	AutoWrap      bool   `toml:"auto_wrap"`                 // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
+	AutoWrapAllow bool   `toml:"auto_wrap_allow,omitempty"` // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
+	JITContext    bool   `toml:"jit_context"`               // Explicit-only PreToolUse additionalContext injection when KB notes/rules/invariants match
+	JITHeuristics bool   `toml:"jit_heuristics,omitempty"`  // Opt-in (default false): emit [hub]/[health]/[co-change] heuristic hints in PreToolUse
+	StopTimeoutMs int    `toml:"stop_timeout_ms,omitempty"` // Fail-open budget for diff-only Stop hook (0 => 250ms, adaptive 450ms for >15 files, max 5000ms)
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.
@@ -126,22 +115,17 @@ func Default() Config {
 		Docs: DocsConfig{
 			Sources:            []string{"AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"},
 			KBDirs:             []string{"docs/kb", "docs/adr"},
-			OutputMode:         "",
 			StartupTokenBudget: 150,
-			SyncAgentRules:     "none",
-			Tier2DocsMode:      "check-only",
 		},
 		Verify: VerifyConfig{
 			Mode:                "auto",
 			Profile:             "auto",
-			Blockers:            "default",
 			BaselinePath:        ".loup/baseline.json",
 			PhantomPackageCheck: false,
 		},
 		View: ViewConfig{
-			OutputDir: "docs/loup",
-			MaxNodes:  15,
-			MaxEdges:  28,
+			MaxNodes: 15,
+			MaxEdges: 28,
 		},
 		Analytics: AnalyticsConfig{
 			Enabled: true,
@@ -206,13 +190,9 @@ func normalizeDefaults(cfg *Config) {
 		cfg.Docs.KBDirs = def.Docs.KBDirs
 	}
 	cfg.Docs.StartupTokenBudget = cmp.Or(cfg.Docs.StartupTokenBudget, def.Docs.StartupTokenBudget)
-	cfg.Docs.SyncAgentRules = cmp.Or(cfg.Docs.SyncAgentRules, def.Docs.SyncAgentRules)
-	cfg.Docs.Tier2DocsMode = cmp.Or(cfg.Docs.Tier2DocsMode, def.Docs.Tier2DocsMode)
 	cfg.Verify.Mode = cmp.Or(cfg.Verify.Mode, def.Verify.Mode)
 	cfg.Verify.Profile = cmp.Or(cfg.Verify.Profile, def.Verify.Profile)
-	cfg.Verify.Blockers = cmp.Or(cfg.Verify.Blockers, def.Verify.Blockers)
 	cfg.Verify.BaselinePath = cmp.Or(cfg.Verify.BaselinePath, def.Verify.BaselinePath)
-	cfg.View.OutputDir = cmp.Or(cfg.View.OutputDir, def.View.OutputDir)
 	cfg.View.MaxNodes = cmp.Or(cfg.View.MaxNodes, def.View.MaxNodes)
 	cfg.View.MaxEdges = cmp.Or(cfg.View.MaxEdges, def.View.MaxEdges)
 	cfg.Analytics.Storage = cmp.Or(cfg.Analytics.Storage, def.Analytics.Storage)
@@ -232,25 +212,10 @@ func (c Config) Validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
 	}
-	switch c.Docs.SyncAgentRules {
-	case "none", "claude", "cursor", "copilot", "all":
-	default:
-		return fmt.Errorf("invalid docs.sync_agent_rules %q", c.Docs.SyncAgentRules)
-	}
-	switch c.Docs.Tier2DocsMode {
-	case "check-only", "pr":
-	default:
-		return fmt.Errorf("invalid docs.tier2_docs_mode %q", c.Docs.Tier2DocsMode)
-	}
 	switch c.Analytics.Storage {
 	case "local", "artifact":
 	default:
 		return fmt.Errorf("invalid analytics.storage %q (expected local | artifact)", c.Analytics.Storage)
-	}
-	switch c.Docs.OutputMode {
-	case "", "ephemeral", "committed", "ci-artifact":
-	default:
-		return fmt.Errorf("invalid docs.output_mode %q (expected ephemeral | committed | ci-artifact)", c.Docs.OutputMode)
 	}
 	switch c.Verify.Mode {
 	case "", "auto", "fast", "balanced", "strict":
@@ -261,11 +226,6 @@ func (c Config) Validate() error {
 	case "", "auto", "prototype", "product", "platform":
 	default:
 		return fmt.Errorf("invalid verify.profile %q (expected auto | prototype | product | platform)", c.Verify.Profile)
-	}
-	switch c.Verify.Blockers {
-	case "default", "strict":
-	default:
-		return fmt.Errorf("invalid verify.blockers %q (expected default | strict)", c.Verify.Blockers)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Verify.SQLDialect)) {
 	case "", "postgres", "mysql", "sqlite":
@@ -285,14 +245,10 @@ func (c Config) Validate() error {
 	}
 	for _, pk := range c.Verify.Packs {
 		switch strings.ToLower(strings.TrimSpace(pk)) {
-		case "ui-slop", "code-slop-strict", "copy-slop":
-			// Note: "copy-slop" was retired in Wave 2; accepted as a no-op for backward compatibility with existing loup.toml files.
+		case "code-slop-strict":
 		default:
-			return fmt.Errorf("invalid verify.packs entry %q (expected ui-slop | code-slop-strict)", pk)
+			return fmt.Errorf("invalid verify.packs entry %q (expected code-slop-strict)", pk)
 		}
-	}
-	if err := validateRepoRelDir("verify.design_system_path", c.Verify.DesignSystemPath); err != nil {
-		return err
 	}
 	seenAdapters := make(map[string]bool, len(c.Adapters))
 	for i, ad := range c.Adapters {
@@ -343,9 +299,6 @@ func (c Config) Validate() error {
 	if c.View.MaxEdges < 3 || c.View.MaxEdges > 150 {
 		return fmt.Errorf("view.max_edges must be in [3, 150], got %d", c.View.MaxEdges)
 	}
-	if err := validateRepoRelDir("view.output_dir", c.View.OutputDir); err != nil {
-		return err
-	}
 	for _, kd := range c.Docs.KBDirs {
 		if err := validateRepoRelDir("docs.kb_dirs", kd); err != nil {
 			return err
@@ -386,9 +339,6 @@ func (c Config) IsOffline() bool {
 // localOverridesSchema is the strict UX-only schema permitted in `<git-dir>/loup/local.toml`.
 // Security-critical sections (`[verify]`, `hooks.auto_wrap_allow`, `[[adapters]]`, `[git]`) are intentionally excluded.
 type localOverridesSchema struct {
-	Docs struct {
-		OutputMode string `toml:"output_mode"`
-	} `toml:"docs"`
 	View struct {
 		MaxNodes int `toml:"max_nodes"`
 		MaxEdges int `toml:"max_edges"`
@@ -397,12 +347,11 @@ type localOverridesSchema struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"analytics"`
 	Hooks struct {
-		Profile          string `toml:"profile"`
-		AutoWrap         *bool  `toml:"auto_wrap"`
-		JITContext       *bool  `toml:"jit_context"`
-		JITHeuristics    *bool  `toml:"jit_heuristics"`
-		StopTimeoutMs    int    `toml:"stop_timeout_ms"`
-		JITDesignCapsule *bool  `toml:"jit_design_capsule"`
+		Profile       string `toml:"profile"`
+		AutoWrap      *bool  `toml:"auto_wrap"`
+		JITContext    *bool  `toml:"jit_context"`
+		JITHeuristics *bool  `toml:"jit_heuristics"`
+		StopTimeoutMs int    `toml:"stop_timeout_ms"`
 	} `toml:"hooks"`
 	Domains map[string]DomainMeta `toml:"domains"`
 }
@@ -418,9 +367,6 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	var local localOverridesSchema
 	if toml.Unmarshal(raw, &local) != nil {
 		return
-	}
-	if local.Docs.OutputMode == "ephemeral" || local.Docs.OutputMode == "committed" {
-		cfg.Docs.OutputMode = local.Docs.OutputMode
 	}
 	if local.View.MaxNodes > 0 {
 		cfg.View.MaxNodes = min(50, max(3, local.View.MaxNodes))
@@ -453,10 +399,6 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 		if clamped > cfg.Hooks.StopTimeoutMs {
 			cfg.Hooks.StopTimeoutMs = clamped
 		}
-	}
-	if local.Hooks.JITDesignCapsule != nil {
-		v := *local.Hooks.JITDesignCapsule
-		cfg.Hooks.JITDesignCapsule = &v
 	}
 	if len(local.Domains) > 0 {
 		if cfg.Domains == nil {
@@ -512,11 +454,11 @@ func ValidateLocalOverrides(cacheDir string) error {
 var knownConfigKeys = map[string][]string{
 	"":          {"version", "offline", "git", "docs", "verify", "view", "analytics", "hooks", "adapters", "scopes", "domains"},
 	"git":       {"default_branch", "include_paths", "exclude_paths"},
-	"docs":      {"sources", "kb_dirs", "output_mode", "startup_token_budget", "sync_agent_rules", "tier2_docs_mode"},
-	"verify":    {"mode", "profile", "blockers", "baseline_path", "mutate_on_release", "auto_mutate_high_risk", "zero_waivers_on_release", "phantom_package_check", "builtin_taint", "disabled_rules", "sql_dialect", "test_cmd", "mutate_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs", "design_system_path"},
-	"view":      {"output_dir", "max_nodes", "max_edges"},
+	"docs":      {"sources", "kb_dirs", "startup_token_budget"},
+	"verify":    {"mode", "profile", "baseline_path", "zero_waivers_on_release", "phantom_package_check", "disabled_rules", "sql_dialect", "test_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs"},
+	"view":      {"max_nodes", "max_edges"},
 	"analytics": {"enabled", "storage"},
-	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "jit_context", "jit_heuristics", "stop_timeout_ms", "jit_design_capsule"},
+	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "jit_context", "jit_heuristics", "stop_timeout_ms"},
 	"adapters":  {"name", "format", "command", "files_arg", "scope", "supersedes", "domain", "timeout_sec", "optional", "promote_warnings"},
 }
 

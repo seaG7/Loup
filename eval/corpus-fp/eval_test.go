@@ -371,21 +371,13 @@ func TestCorpusFP_CompactInvertedSearchAndSCIPOverlay(t *testing.T) {
 		{ID: "m1", Kind: "convention", Scope: "pkg/**", Text: "Quantum flux capacitor naming style"},
 		{ID: "m2", Kind: "invariant", Scope: "pkg/big.go", Text: "Quantum flux capacitor must stay deterministic"},
 	}
-	idx := docindex.BuildCodeSearchIndex(dir, []*astcore.FileFacts{fBig, fTest}, mems, true)
-	hits := idx.Search("flux_sentinel_99", 5)
-	if len(hits) == 0 || hits[0].Path != "pkg/big.go" {
-		t.Fatalf("expected >128 KiB file pkg/big.go ranked #1, got: %+v", hits)
-	}
-	// Default test weighting (0.35x) ensures prod beats test on shared symbol name!
-	qHits := idx.Search("QuantumFluxCapacitor", 5)
-	if len(qHits) < 2 || qHits[0].Path != "pkg/big.go" {
-		t.Fatalf("expected prod pkg/big.go ahead of pkg/big_test.go by default, got: %+v", qHits)
-	}
 	// BM25 SearchMemories boosts `invariant` + tighter scope over `convention`!
-	mHits := idx.SearchMemories("quantum flux capacitor", 2)
+	mHits := docindex.SearchMemories("quantum flux capacitor", mems, 2)
 	if len(mHits) != 2 || mHits[0].ID != "m2" {
 		t.Fatalf("expected invariant m2 ranked above convention m1, got: %+v", mHits)
 	}
+	_ = fBig
+	_ = fTest
 
 	// SCIP packed-varint proto3 overlay: wire type 2 packed Occurrence.range adds ConfCompiler edge!
 	fDef, _ := parser.ParseFile("iface/store.go", []byte("package iface\ntype Store interface { Save() }\n"))

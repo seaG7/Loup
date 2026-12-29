@@ -148,7 +148,7 @@ func cmdCI(ctx context.Context, args []string) int {
 				File:        ".loup/rules",
 				Line:        1,
 				Message:     e.Error(),
-				FixHint:     "Fix the failing rule or its embedded [[rules.tests]] fixture and re-run `loup rule test`.",
+				FixHint:     "Fix the failing rule or its embedded [[rules.tests]] fixture and re-run `loup check rule test`.",
 			})
 		}
 	}
@@ -161,7 +161,7 @@ func cmdCI(ctx context.Context, args []string) int {
 			File:        ".loup/sg-rules",
 			Line:        1,
 			Message:     sgErr.Error(),
-			FixHint:     "Fix the failing ast-grep rule fixture and re-run `loup rule test`.",
+			FixHint:     "Fix the failing ast-grep rule fixture and re-run `loup check rule test`.",
 		})
 	}
 	if len(fixtureFindings) > 0 {
@@ -311,7 +311,7 @@ func cmdCI(ctx context.Context, args []string) int {
 // cmdBaseline manages `.loup/baseline.json` brownfield adoption snapshots (`capture` and `tighten`).
 func cmdBaseline(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup baseline <capture [--base <ref>] [--repo] [--repo-kb] [--allow-dirty] | tighten>")
+		fmt.Fprintln(os.Stderr, "usage: loup check baseline <capture [--base <ref>] [--repo] [--repo-kb] [--allow-dirty] | tighten>")
 		return model.ExitRuntimeError
 	}
 	switch args[0] {
@@ -329,13 +329,13 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		}
 		repo, cfg, err := openRepoAndConfig(ctx)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup check baseline capture: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		if !*allowDirty {
 			// Check full working tree (including untracked files!) so dirty work isn't accidentally baselined.
 			if wtChanges, dErr := repo.DiffWorkingTree(ctx, "HEAD"); dErr == nil && len(wtChanges) > 0 {
-				fmt.Fprintf(os.Stderr, "loup baseline capture: refusing to capture baseline on dirty working tree (%d uncommitted file(s)); commit/stash first or pass --allow-dirty\n", len(wtChanges))
+				fmt.Fprintf(os.Stderr, "loup check baseline capture: refusing to capture baseline on dirty working tree (%d uncommitted file(s)); commit/stash first or pass --allow-dirty\n", len(wtChanges))
 				return model.ExitRuntimeError
 			}
 		}
@@ -371,7 +371,7 @@ func cmdBaseline(ctx context.Context, args []string) int {
 			}
 			extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
 			if ingErr != nil {
-				fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", ingErr)
+				fmt.Fprintf(os.Stderr, "loup check baseline capture: %v\n", ingErr)
 				return model.ExitRuntimeError
 			}
 			findings = append(findings, extFindings...)
@@ -380,7 +380,7 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		} else {
 			extFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
 			if ingErr != nil {
-				fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", ingErr)
+				fmt.Fprintf(os.Stderr, "loup check baseline capture: %v\n", ingErr)
 				return model.ExitRuntimeError
 			}
 			changes, diffBase, headRef, headSHA, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, true)
@@ -406,7 +406,7 @@ func cmdBaseline(ctx context.Context, args []string) int {
 					IngestScope:      "repo",
 				})
 				if rErr != nil {
-					fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", rErr)
+					fmt.Fprintf(os.Stderr, "loup check baseline capture: %v\n", rErr)
 					return model.ExitRuntimeError
 				}
 				findings = append(findings, rep.Findings...)
@@ -448,23 +448,23 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		}
 		outPath, wErr := verify.WriteBaseline(repo.TopLevel, basePath, bl)
 		if wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup baseline capture: %v\n", wErr)
+			fmt.Fprintf(os.Stderr, "loup check baseline capture: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup baseline capture: recorded %d new fingerprint(s) (%d unique total) in %s\n",
+		fmt.Printf("loup check baseline capture: recorded %d new fingerprint(s) (%d unique total) in %s\n",
 			added, len(bl.Fingerprints), filepath.ToSlash(outPath))
 		return model.ExitOK
 
 	case "tighten":
 		repo, cfg, err := openRepoAndConfig(ctx)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup baseline tighten: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup check baseline tighten: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		basePath := cfg.Verify.BaselinePath
 		bl, err := verify.LoadBaselineFromDisk(repo.TopLevel, basePath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup baseline tighten: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup check baseline tighten: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		parser := astcore.NewParserWithRepo(repo.TopLevel)
@@ -560,15 +560,15 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		bl.Fingerprints = kept
 		outPath, wErr := verify.WriteBaseline(repo.TopLevel, basePath, bl)
 		if wErr != nil {
-			fmt.Fprintf(os.Stderr, "loup baseline tighten: %v\n", wErr)
+			fmt.Fprintf(os.Stderr, "loup check baseline tighten: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup baseline tighten: retired %d stale fingerprint(s) (%d -> %d; %d diff-only preserved) in %s\n",
+		fmt.Printf("loup check baseline tighten: retired %d stale fingerprint(s) (%d -> %d; %d diff-only preserved) in %s\n",
 			before-len(kept), before, len(kept), diffPreserved, filepath.ToSlash(outPath))
 		return model.ExitOK
 
 	default:
-		fmt.Fprintln(os.Stderr, "usage: loup baseline <capture [--base <ref>] [--repo-kb] [--allow-dirty] | tighten>")
+		fmt.Fprintln(os.Stderr, "usage: loup check baseline <capture [--base <ref>] [--repo-kb] [--allow-dirty] | tighten>")
 		return model.ExitRuntimeError
 	}
 }

@@ -8,15 +8,14 @@ import (
 )
 
 func TestWave2C_BuiltinTaintDefaultOffOptInOnAndSASTSuppression(t *testing.T) {
-	// Legacy loup.toml `builtin_taint` key stays backward-compatible (accepted silently after Kill-Switch removal)
-	// and tampering with loup.toml during a code commit is still blocked!
+	// Tampering with loup.toml policy fields during a code commit is strictly blocked!
 	cfg := config.Default()
-	cfg.Verify.BuiltinTaint = true
+	cfg.Verify.ZeroWaiversOnRelease = true
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("legacy builtin_taint must remain valid in config: %v", err)
+		t.Fatalf("zero_waivers_on_release must remain valid in config: %v", err)
 	}
-	baseTOML := []byte("[verify]\nbuiltin_taint = true\n")
-	headTOML := []byte("[verify]\nbuiltin_taint = false\n")
+	baseTOML := []byte("[verify]\nzero_waivers_on_release = true\n")
+	headTOML := []byte("[verify]\nzero_waivers_on_release = false\n")
 	tamp := CheckRuleTamperingWithTOML([]string{"loup.toml", "api/api.go"}, baseTOML, headTOML)
 	if len(tamp) == 0 || tamp[0].RuleID != "RULE_TAMPERING_IN_CODE_COMMIT" {
 		t.Fatalf("expected RULE_TAMPERING_IN_CODE_COMMIT when toggling loup.toml with code edit, got %+v", tamp)

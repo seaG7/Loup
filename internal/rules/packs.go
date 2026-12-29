@@ -17,18 +17,10 @@ type PackMeta struct {
 	Rules       []model.RuleSpec `json:"rules,omitzero"`
 }
 
-var builtinPackRuleIDs = map[string]bool{
-	"UI_SLOP_SIGNATURE":        true,
-	"UI_MICRO_PILL_BADGE":      true,
-	"UI_EMOJI_AS_ICON":         true,
-	"UI_TRANSITION_ALL":        true,
-	"UI_GRADIENT_TEXT_HEADING": true,
-}
-
-// canonicalRuleID emits built-in pack IDs (and ejected overrides of pack IDs) WITHOUT `CUSTOM:`,
+// canonicalRuleID emits built-in pack IDs WITHOUT `CUSTOM:`,
 // while user-authored custom rules retain the `"CUSTOM:" + r.ID` prefix.
 func canonicalRuleID(r model.RuleSpec) string {
-	if strings.HasPrefix(r.Origin, "pack:") || builtinPackRuleIDs[strings.ToUpper(strings.TrimSpace(r.ID))] {
+	if strings.HasPrefix(r.Origin, "pack:") {
 		return strings.ToUpper(strings.TrimSpace(r.ID))
 	}
 	return "CUSTOM:" + r.ID

@@ -97,9 +97,6 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	if shouldPatchClaudeMD {
 		plan.Files = append(plan.Files, "CLAUDE.md (2-line context pointer)")
 	}
-	if !opts.SkipGitattributes {
-		plan.Files = append(plan.Files, ".gitattributes (linguist-generated)")
-	}
 
 	if opts.DryRun {
 		return plan, nil
@@ -131,14 +128,6 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 			return nil, err
 		} else if patched {
 			appendUnique(&manifest.PatchedFiles, "CLAUDE.md")
-		}
-	}
-
-	if !opts.SkipGitattributes {
-		if patched, err := ensureGitattributes(repoRoot); err != nil {
-			return nil, err
-		} else if patched {
-			appendUnique(&manifest.PatchedFiles, ".gitattributes")
 		}
 	}
 
@@ -427,30 +416,6 @@ func ensurePointerInFile(repoRoot, fileName string) (bool, error) {
 	return true, os.WriteFile(p, []byte(s+"\n"+block), 0o644)
 }
 
-func ensureGitattributes(repoRoot string) (bool, error) {
-	p := filepath.Join(repoRoot, ".gitattributes")
-	raw, err := os.ReadFile(p)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	s := string(raw)
-	changed := false
-	for _, line := range []string{gitAttrLoupLine, gitAttrContextLine} {
-		if strings.Contains(s, line) {
-			continue
-		}
-		if len(s) > 0 && !strings.HasSuffix(s, "\n") {
-			s += "\n"
-		}
-		s += line + "\n"
-		changed = true
-	}
-	if !changed {
-		return false, nil
-	}
-	return true, os.WriteFile(p, []byte(s), 0o644)
-}
-
 func stripMarkedBlock(path, startMark, endMark string) (bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -600,7 +565,6 @@ startup_token_budget = %d
 [verify]
 mode = "auto"    # auto | fast | balanced | strict
 profile = "auto" # auto | prototype | product | platform
-blockers = "default"
 phantom_package_check = false
 # sql_dialect = "postgres" # optional: postgres | mysql | sqlite
 # test_cmd = "" # optional: custom test command for loup test (e.g. "pnpm turbo test")
@@ -612,7 +576,6 @@ auto_wrap = false
 jit_context = true
 
 [view]
-output_dir = "docs/loup"
 max_nodes = 15
 max_edges = 28
 
@@ -626,7 +589,7 @@ storage = "local"
 # format = "gitleaks"
 # command = ["gitleaks", "detect", "--no-git", "--report-format", "json", "--report-path", "-"]
 # domain = "secret"
-# supersedes = ["HARDCODED_SECRET"]
+# supersedes = ["RAW_SECRET_IN_CODE", "GENERIC_HARDCODED_SECRET", "SECRET_ENV_FALLBACK_DEFAULT"]
 # optional = true
 `, budget, hookProf)
 }

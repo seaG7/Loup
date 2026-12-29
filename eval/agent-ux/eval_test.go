@@ -9,7 +9,6 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/digest"
-	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/docs"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
@@ -39,7 +38,6 @@ func TestEval_CtxTaskPrecisionAndKBCap(t *testing.T) {
 	fAuth, _ := p.ParseFile("internal/auth/token.go", []byte("package auth\nfunc VerifyToken(tok string) bool { return tok != \"\" }\n"))
 	files := []*astcore.FileFacts{fBill, fAuth}
 	g := graph.Build(dir, files)
-	sIdx := docindex.BuildCodeSearchIndex(dir, files, nil, false)
 	notes := []model.KBNote{
 		{ID: "global-catchall", Title: "Global Noise", File: "docs/kb/global.md", Status: "active", AppliesPaths: []string{"**/*", "*", "**"}, Summary: "Generic catchall"},
 		{ID: "billing-inv", Title: "Billing Invariants", File: "docs/kb/billing.md", Status: "active", AppliesPaths: []string{"internal/billing/invoice.go"}, Summary: "All invoice amounts must be integer cents."},
@@ -50,10 +48,9 @@ func TestEval_CtxTaskPrecisionAndKBCap(t *testing.T) {
 
 	out, _ := docs.ContextSliceMultiWithStats(dir, g, files, []string{"internal/billing/invoice.go", "internal/auth/token.go"}, docs.ContextOptions{
 		BudgetTokens:  800,
-		TaskQuery:     "fix invoice charging cents bug",
+		Targets:       []string{"fix invoice charging cents bug"},
 		Notes:         notes,
 		DocsPreloaded: true,
-		SearchIndex:   sIdx,
 	})
 	if !strings.Contains(out, "internal/billing/invoice.go") {
 		t.Fatalf("expected --task brief to surface internal/billing/invoice.go, got:\n%s", out)

@@ -45,7 +45,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if err := validateFormat(*format, "text", "json"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 		return model.ExitRuntimeError
 	}
 
@@ -65,37 +65,37 @@ func cmdDigest(ctx context.Context, args []string) int {
 	case *fromGH != "":
 		ownerRepo, runID, ok := strings.Cut(*fromGH, ":")
 		if !ok {
-			fmt.Fprintln(os.Stderr, "loup digest: --from-gh requires owner/repo:run_id")
+			fmt.Fprintln(os.Stderr, "loup wrap --from-gh: requires owner/repo:run_id")
 			return model.ExitRuntimeError
 		}
 		offlineCfg := config.Default()
 		config.NormalizeAndApplyEnv(&offlineCfg)
 		if offlineCfg.IsOffline() {
-			fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by LOUP_OFFLINE=1")
+			fmt.Fprintln(os.Stderr, "loup wrap --from-gh: blocked by LOUP_OFFLINE=1")
 			return model.ExitRuntimeError
 		}
 		if repo != nil {
 			repoCfg, cErr := config.Load(repo.TopLevel)
 			if cErr != nil {
-				fmt.Fprintf(os.Stderr, "loup digest --from-gh: refusing network call with unreadable %s: %v\n", config.DefaultFileName, cErr)
+				fmt.Fprintf(os.Stderr, "loup wrap --from-gh: refusing network call with unreadable %s: %v\n", config.DefaultFileName, cErr)
 				return model.ExitRuntimeError
 			}
 			if repoCfg.IsOffline() {
-				fmt.Fprintln(os.Stderr, "loup digest --from-gh: blocked by offline = true in loup.toml")
+				fmt.Fprintln(os.Stderr, "loup wrap --from-gh: blocked by offline = true in loup.toml")
 				return model.ExitRuntimeError
 			}
 		} else if cwd != "" {
 			if _, statErr := os.Stat(filepath.Join(cwd, config.DefaultFileName)); statErr == nil {
 				repoCfg, cErr := config.Load(cwd)
 				if cErr != nil || repoCfg.IsOffline() {
-					fmt.Fprintf(os.Stderr, "loup digest --from-gh: blocked by %s\n", config.DefaultFileName)
+					fmt.Fprintf(os.Stderr, "loup wrap --from-gh: blocked by %s\n", config.DefaultFileName)
 					return model.ExitRuntimeError
 				}
 			}
 		}
 		raw, err := digest.FetchFailedGitHubRunLogs(ctx, ownerRepo, runID, cmp.Or(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")), false)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest --from-gh: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --from-gh: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		rawBytes += len(raw)
@@ -103,19 +103,19 @@ func cmdDigest(ctx context.Context, args []string) int {
 	case *junitPath != "":
 		raw, err := os.ReadFile(*junitPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		rawBytes += len(raw)
 		brief, err = digest.ParseJUnitXML(raw)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
 	case *goJSONPath != "":
 		raw, err := os.ReadFile(*goJSONPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		rawBytes += len(raw)
@@ -125,7 +125,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 		if *sarifPath == "" && *squawkPath == "" && *oasPath == "" && *astGrepPath == "" && *trufflePath == "" && *biomePath == "" {
 			raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024*1024))
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+				fmt.Fprintf(os.Stderr, "loup wrap --stdin: %v\n", err)
 				return model.ExitRuntimeError
 			}
 			rawBytes += len(raw)
@@ -155,13 +155,13 @@ func cmdDigest(ctx context.Context, args []string) int {
 		}
 		raw, err := os.ReadFile(pair.p)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		rawBytes += len(raw)
 		fs, err := pair.fn(raw, repoRoot)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		brief.ToolFindings = append(brief.ToolFindings, fs...)
@@ -189,7 +189,7 @@ func cmdDigest(ctx context.Context, args []string) int {
 	if *format == "json" {
 		jsonBytes, err := json.MarshalIndent(brief, "", "  ")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup digest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
 			return model.ExitRuntimeError
 		}
 		if *record && !*noRecord {

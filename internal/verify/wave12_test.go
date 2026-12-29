@@ -16,7 +16,7 @@ import (
 
 func TestWave12ThreeTierOverrideAndUnusedAllow(t *testing.T) {
 	cfg := config.Default()
-	cfg.Verify.Blockers = "strict"
+	cfg.Verify.Mode = "strict"
 	cfg.Verify.DisabledRules = []string{"RAW_SECRET_IN_CODE", "TEST_SKIP_ADDED", "SILENT_ERROR_FALLBACK"}
 
 	pairs := []FilePair{
@@ -290,9 +290,9 @@ func TestWave12RedTeamRegressionsP0P1(t *testing.T) {
 		t.Fatalf("P0-5: partial jwt.verify -> jwt.decode downgrade must be Tier-B Blocker, got %+v", jwtFindings)
 	}
 
-	// P0-6: `--mode fast` MUST NOT be clobbered back to strict when loup.toml has verify.blockers = "strict"!
+	// P0-6: `--mode fast` MUST NOT be clobbered back to strict when loup.toml has verify.mode = "strict"!
 	strictCfg := config.Default()
-	strictCfg.Verify.Blockers = "strict"
+	strictCfg.Verify.Mode = "strict"
 	adv := []model.Finding{{RuleID: "SILENT_ERROR_FALLBACK", Severity: model.SevAdvisory, File: "a.go", Line: 5, Message: "silent"}}
 	fastOut := FinalizeFindings(adv, nil, Options{Config: strictCfg, Mode: "fast", Stage: string(StagePR)})
 	if len(fastOut) != 1 || fastOut[0].Severity != model.SevAdvisory {

@@ -3,6 +3,8 @@ package verify
 import (
 	"context"
 	"testing"
+
+	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestSpec14B_FullStackRouteNextJSAndBaseVar(t *testing.T) {
@@ -25,15 +27,17 @@ func TestSpec14B_FullStackRouteNextJSAndBaseVar(t *testing.T) {
 }
 
 func TestSpec14B_MultilineFocusOutlineAndTransitionAll(t *testing.T) {
-	// 1. Multi-line button with focus-visible on next line MUST NOT emit FOCUS_OUTLINE_REMOVED autofix!
-	jsx := "<button\n  className=\"outline-none\n    focus-visible:ring-2\"\n>Go</button>\n"
-	if ed := buildFocusOutlineEdit("app/btn.tsx", jsx, 2); ed != nil {
-		t.Fatalf("expected nil edit when focus-visible is on adjacent line, got %+v", ed)
+	// Built-in autofixers generate deterministic edits for TEST_SKIP_ADDED and never touch RAW_SECRET_IN_CODE.
+	src := []byte("import pytest\n@pytest.mark.skip\ndef test_a(): pass\n")
+	findings := []model.Finding{
+		{RuleID: "TEST_SKIP_ADDED", File: "tests/test_a.py", Line: 2, Severity: model.SevBlocker},
+		{RuleID: "RAW_SECRET_IN_CODE", File: "tests/test_a.py", Line: 1, Severity: model.SevBlocker},
 	}
-
-	// 2. Multi-line element with scale-105 on adjacent line MUST NOT emit UI_TRANSITION_ALL autofix!
-	jsx2 := "<button\n  className=\"transition-all\n    hover:scale-105\"\n>Go</button>\n"
-	if ed := buildTransitionAllEdit("app/btn.tsx", jsx2, 2); ed != nil {
-		t.Fatalf("expected nil edit when scale-105 is on adjacent line, got %+v", ed)
+	AttachBuiltInFixes(findings, map[string][]byte{"tests/test_a.py": src})
+	if findings[0].Fix == nil {
+		t.Fatalf("expected deterministic TextEdit for TEST_SKIP_ADDED")
+	}
+	if findings[1].Fix != nil {
+		t.Fatalf("expected nil TextEdit for RAW_SECRET_IN_CODE, got %+v", findings[1].Fix)
 	}
 }

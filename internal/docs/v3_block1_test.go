@@ -41,8 +41,7 @@ func (b *BillingEngine) Charge(id string) error { return nil }
 
 	out := ContextSliceMulti("", g, []*astcore.FileFacts{ff}, nil, ContextOptions{
 		BudgetTokens:  1600,
-		Targets:       []string{"internal/billing/engine.go"},
-		TaskQuery:     "idempotency sql unique index",
+		Targets:       []string{"internal/billing/engine.go", "idempotency sql unique index"},
 		Notes:         []model.KBNote{kbNote},
 		DocsPreloaded: true,
 		MemoryRecords: []model.MemoryRecord{

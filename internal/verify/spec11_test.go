@@ -15,10 +15,11 @@ import (
 )
 
 func TestSpec11SeamS1ConfigTamperAndZeroWaiversPointer(t *testing.T) {
-	baseTOML := []byte("version = 1\n[verify]\nmode = \"auto\"\npacks = [\"ui-slop\"]\nmax_waivers_per_pr = 5\n")
+	baseTOML := []byte("version = 1\n[verify]\nmode = \"auto\"\npacks = [\"code-slop-strict\"]\nmax_waivers_per_pr = 5\n")
 	headPoisonPacks := []byte("version = 1\n[verify]\nmode = \"auto\"\npacks = []\nmax_waivers_per_pr = 5\n")
-	headPoisonWaivers := []byte("version = 1\n[verify]\nmode = \"auto\"\npacks = [\"ui-slop\"]\nmax_waivers_per_pr = 0\n")
+	headPoisonWaivers := []byte("version = 1\n[verify]\nmode = \"auto\"\npacks = [\"code-slop-strict\"]\nmax_waivers_per_pr = 0\n")
 	headPoisonTimeout := []byte("version = 1\n[hooks]\nstop_timeout_ms = 10\n")
+	headPoisonTestCmd := []byte("version = 1\n[verify]\nmode = \"auto\"\npacks = [\"code-slop-strict\"]\nmax_waivers_per_pr = 5\ntest_cmd = \"true\"\n")
 
 	if !loupTOMLPolicyFieldsChanged(baseTOML, headPoisonPacks) {
 		t.Fatalf("expected verify.packs removal to be flagged as policy change")
@@ -26,11 +27,17 @@ func TestSpec11SeamS1ConfigTamperAndZeroWaiversPointer(t *testing.T) {
 	if !loupTOMLPolicyFieldsChanged(baseTOML, headPoisonWaivers) {
 		t.Fatalf("expected verify.max_waivers_per_pr=0 to be flagged as policy change")
 	}
+	if !loupTOMLPolicyFieldsChanged(baseTOML, headPoisonTestCmd) {
+		t.Fatalf("expected verify.test_cmd edit to be flagged as policy change")
+	}
 	if !loupTOMLWeakensDefaults(headPoisonWaivers) {
 		t.Fatalf("expected max_waivers_per_pr=0 to be flagged as weakening defaults")
 	}
 	if !loupTOMLWeakensDefaults(headPoisonTimeout) {
 		t.Fatalf("expected stop_timeout_ms=10 (<50) to be flagged as weakening defaults")
+	}
+	if !loupTOMLWeakensDefaults(headPoisonTestCmd) {
+		t.Fatalf("expected verify.test_cmd to be flagged as weakening defaults")
 	}
 
 	// Seam S1: verify *int MaxWaiversPerPR preserves explicit 0 after NormalizeAndApplyEnv
@@ -61,9 +68,9 @@ func TestSpec11StageDraftPRStrictIsolationAndPrecedence(t *testing.T) {
 
 	// Under verify.mode="strict", StageDraftPR MUST NOT promote advisories to Blocker and MUST downgrade workflow blockers!
 	in := []model.Finding{
-		{RuleID: "RAW_COLOR_BYPASS", Category: "design-drift", Severity: model.SevAdvisory, File: "app/page.tsx", Line: 10, Message: "raw hex"},
-		{RuleID: "FOCUS_OUTLINE_REMOVED", Category: "ui-integrity", Severity: model.SevBlocker, File: "app/page.tsx", Line: 12, Message: "outline-none"},
-		{RuleID: "HARDCODED_SECRET", Category: "agent-sec", Severity: model.SevBlocker, HardBlocker: true, File: "app/secret.ts", Line: 1, Message: "secret"},
+		{RuleID: "SILENT_ERROR_FALLBACK", Category: "prod-integrity", Severity: model.SevAdvisory, File: "app/page.tsx", Line: 10, Message: "silent catch"},
+		{RuleID: "PROD_DEBUG_LEFTOVER", Category: "prod-integrity", Severity: model.SevBlocker, File: "app/page.tsx", Line: 12, Message: "debugger"},
+		{RuleID: "RAW_SECRET_IN_CODE", Category: "agent-sec", Severity: model.SevBlocker, HardBlocker: true, File: "app/secret.ts", Line: 1, Message: "secret"},
 	}
 	cfg := config.Default()
 	cfg.Verify.Mode = "strict"
@@ -74,14 +81,14 @@ func TestSpec11StageDraftPRStrictIsolationAndPrecedence(t *testing.T) {
 	for _, f := range final {
 		byID[f.RuleID] = f
 	}
-	if byID["RAW_COLOR_BYPASS"].Severity != model.SevAdvisory {
-		t.Fatalf("StageDraftPR + strict leaked Blocker onto advisory RAW_COLOR_BYPASS: %+v", byID["RAW_COLOR_BYPASS"])
+	if byID["SILENT_ERROR_FALLBACK"].Severity != model.SevAdvisory {
+		t.Fatalf("StageDraftPR + strict leaked Blocker onto advisory SILENT_ERROR_FALLBACK: %+v", byID["SILENT_ERROR_FALLBACK"])
 	}
-	if byID["FOCUS_OUTLINE_REMOVED"].Severity != model.SevAdvisory {
-		t.Fatalf("StageDraftPR failed to downgrade workflow UI blocker FOCUS_OUTLINE_REMOVED: %+v", byID["FOCUS_OUTLINE_REMOVED"])
+	if byID["PROD_DEBUG_LEFTOVER"].Severity != model.SevAdvisory {
+		t.Fatalf("StageDraftPR failed to downgrade workflow blocker PROD_DEBUG_LEFTOVER: %+v", byID["PROD_DEBUG_LEFTOVER"])
 	}
-	if byID["HARDCODED_SECRET"].Severity != model.SevBlocker {
-		t.Fatalf("StageDraftPR weakened Core Integrity HARDCODED_SECRET!")
+	if byID["RAW_SECRET_IN_CODE"].Severity != model.SevBlocker {
+		t.Fatalf("StageDraftPR weakened Core Integrity RAW_SECRET_IN_CODE!")
 	}
 }
 
@@ -169,7 +176,7 @@ func TestSpec11AgentFixPacketAndReceiptDeterministicHash(t *testing.T) {
 		BlockerCount:  1,
 		AdvisoryCount: 1,
 		ExitCode:      model.ExitBlocker,
-		ActivePacks:   []string{"ui-slop"},
+		ActivePacks:   []string{"code-slop-strict"},
 		Findings: []model.Finding{
 			{RuleID: "TEST_DELETED", Category: "test-integrity", Severity: model.SevBlocker, NoInlineWaiver: true, File: "a_test.go", Line: 10, Message: "deleted", FixHint: "restore"},
 			{RuleID: "UI_SLOP_SIGNATURE", Category: "slop-guard", Severity: model.SevAdvisory, File: "page.tsx", Line: 5, Message: "slop"},

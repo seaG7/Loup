@@ -16,8 +16,8 @@ func TestLoadMissingReturnsSafeDefaults(t *testing.T) {
 	if cfg.Git.DefaultBranch != "auto" {
 		t.Errorf("DefaultBranch = %q, want auto", cfg.Git.DefaultBranch)
 	}
-	if cfg.Docs.SyncAgentRules != "none" {
-		t.Errorf("SyncAgentRules = %q, want none", cfg.Docs.SyncAgentRules)
+	if cfg.Verify.Mode != "auto" {
+		t.Errorf("Verify.Mode = %q, want auto", cfg.Verify.Mode)
 	}
 	if cfg.Verify.PhantomPackageCheck {
 		t.Errorf("PhantomPackageCheck should default to false")
@@ -55,18 +55,18 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 	dir := t.TempDir()
 	raw := `
 version = 1
-[docs]
-sync_agent_rules = "invalid-vendor"
+[verify]
+mode = "invalid-mode"
 `
 	if err := os.WriteFile(filepath.Join(dir, DefaultFileName), []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(dir); err == nil {
-		t.Fatalf("expected validation error for invalid sync_agent_rules")
+		t.Fatalf("expected validation error for invalid verify.mode")
 	}
 }
 
-func TestValidateRejectsPathTraversalInKBDirsAndViewOutput(t *testing.T) {
+func TestValidateRejectsPathTraversalInKBDirsAndBaseline(t *testing.T) {
 	for _, bad := range []string{"../outside", "docs/../../etc", "/etc/kb", `C:\Windows\Temp`} {
 		cfg := Default()
 		cfg.Docs.KBDirs = []string{bad}
@@ -74,9 +74,9 @@ func TestValidateRejectsPathTraversalInKBDirsAndViewOutput(t *testing.T) {
 			t.Errorf("expected Validate() to reject unsafe kb_dirs %q", bad)
 		}
 		cfg2 := Default()
-		cfg2.View.OutputDir = bad
+		cfg2.Verify.BaselinePath = bad
 		if err := cfg2.Validate(); err == nil {
-			t.Errorf("expected Validate() to reject unsafe view.output_dir %q", bad)
+			t.Errorf("expected Validate() to reject unsafe verify.baseline_path %q", bad)
 		}
 	}
 }
@@ -124,10 +124,10 @@ stop_timeout_ms = 4000
 func TestSpec13C_StrictUnknownFieldsEmptySlicesAndLocalValidation(t *testing.T) {
 	// 1. Typo in verify key emits "did you mean" hint
 	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, DefaultFileName), []byte("version = 1\n[verify]\nbloockers = \"strict\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, DefaultFileName), []byte("version = 1\n[verify]\nprofyle = \"product\"\n"), 0o644)
 	_, err := Load(dir)
-	if err == nil || !strings.Contains(err.Error(), "did you mean") || !strings.Contains(err.Error(), "verify.blockers") {
-		t.Fatalf("expected did-you-mean error for bloockers, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "did you mean") || !strings.Contains(err.Error(), "verify.profile") {
+		t.Fatalf("expected did-you-mean error for profyle, got: %v", err)
 	}
 
 	// 2. Explicit empty slices (`sources = []`, `kb_dirs = []`) are preserved (NOT overwritten by defaults!)

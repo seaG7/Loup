@@ -67,7 +67,7 @@ func cmdView(ctx context.Context, args []string) int {
 	}
 	posArgs = append(posArgs, fs.Args()...)
 	if err := validateFormat(*format, "auto", "ascii", "mermaid"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup view: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup map: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	fmtMode := *format
@@ -77,7 +77,7 @@ func cmdView(ctx context.Context, args []string) int {
 
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup view: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup map: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
@@ -86,11 +86,11 @@ func cmdView(ctx context.Context, args []string) int {
 	emitView := func(content string) int {
 		if strings.TrimSpace(*outFlag) != "" {
 			if err := os.MkdirAll(filepath.Dir(*outFlag), 0o755); err != nil {
-				fmt.Fprintf(os.Stderr, "loup view --out: %v\n", err)
+				fmt.Fprintf(os.Stderr, "loup map --out: %v\n", err)
 				return model.ExitRuntimeError
 			}
 			if err := os.WriteFile(*outFlag, []byte(content), 0o644); err != nil {
-				fmt.Fprintf(os.Stderr, "loup view --out: %v\n", err)
+				fmt.Fprintf(os.Stderr, "loup map --out: %v\n", err)
 				return model.ExitRuntimeError
 			}
 			fmt.Printf("loup map: wrote %s diagram -> %s\n", fmtMode, *outFlag)
@@ -108,7 +108,7 @@ func cmdView(ctx context.Context, args []string) int {
 	}
 	if *pathFlag {
 		if len(posArgs) < 2 {
-			fmt.Fprintln(os.Stderr, "loup view --path requires two arguments: <from> <to>")
+			fmt.Fprintln(os.Stderr, "loup map --path requires two arguments: <from> <to>")
 			return model.ExitRuntimeError
 		}
 		return emitView(view.RenderShortestPath(g, posArgs[0], posArgs[1], fmtMode))

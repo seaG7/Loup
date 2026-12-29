@@ -199,19 +199,19 @@ func TestSpec15_DocsAuditZeroWriteAndMigrateRoundTrip(t *testing.T) {
 		"AGENTS.md":          bloatedAgents,
 	})
 
-	// 1. Strict 0-write guarantee on Day-0 `loup docs audit` (`.git/loup` MUST NOT be created!)
-	code, _, errOut := captureRunSpec15(t, dir, []string{"docs", "audit"})
+	// 1. Strict 0-write guarantee on Day-0 `loup doctor --context` (`.git/loup` MUST NOT be created!)
+	code, _, errOut := captureRunSpec15(t, dir, []string{"doctor", "--context"})
 	if code != model.ExitOK {
-		t.Fatalf("docs audit failed (%d): %s", code, errOut)
+		t.Fatalf("doctor --context failed (%d): %s", code, errOut)
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, ".git", "loup")); !os.IsNotExist(statErr) {
-		t.Fatalf("loup docs audit violated 0-write guarantee: created .git/loup!")
+		t.Fatalf("loup doctor --context violated 0-write guarantee: created .git/loup!")
 	}
 
 	// 2. `--migrate --apply` writes canonical `applies_to:\n  paths:` parseable by `docindex.ParseKBNote`!
-	code, _, errOut = captureRunSpec15(t, dir, []string{"docs", "audit", "--migrate", "--apply"})
+	code, _, errOut = captureRunSpec15(t, dir, []string{"doctor", "--context", "--migrate", "--apply"})
 	if code != model.ExitOK {
-		t.Fatalf("docs audit --migrate --apply failed (%d): %s", code, errOut)
+		t.Fatalf("doctor --context --migrate --apply failed (%d): %s", code, errOut)
 	}
 	kbEntries, err := os.ReadDir(filepath.Join(dir, "docs", "kb"))
 	if err != nil || len(kbEntries) == 0 {

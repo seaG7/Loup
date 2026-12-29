@@ -209,8 +209,8 @@ func TestWave6A_UnifiedKBAndAll8HiddenAliasesNoNonTTYSideNoise(t *testing.T) {
 		t.Errorf("map --format mermaid --diff working failed: %d out=%s err=%s", code, out, errOut)
 	}
 
-	// 3. All 8 hidden aliases work cleanly with ZERO stderr deprecation noise in non-TTY pipes!
-	aliasCases := [][]string{
+	// 3. All 8 removed legacy aliases fail closed with ExitRuntimeError while canonical commands succeed!
+	removedAliases := [][]string{
 		{"baseline", "capture", "--allow-dirty"},
 		{"rule", "test"},
 		{"search", "Issue"},
@@ -220,24 +220,36 @@ func TestWave6A_UnifiedKBAndAll8HiddenAliasesNoNonTTYSideNoise(t *testing.T) {
 		{"remember", "--list"},
 		{"docs", "audit", "--format", "json"},
 	}
-	for _, ac := range aliasCases {
-		// Provide empty stdin for `digest --stdin`
+	for _, ac := range removedAliases {
+		code, _, errOut := captureRunOutput(t, ac...)
+		if code != model.ExitRuntimeError || !strings.Contains(errOut, "unknown command") {
+			t.Errorf("removed legacy alias %v should fail closed with unknown command, got exit=%d stderr=%q", ac, code, errOut)
+		}
+	}
+	canonicalCases := [][]string{
+		{"check", "baseline", "capture", "--allow-dirty"},
+		{"check", "rule", "test"},
+		{"ctx", "search", "Issue"},
+		{"test", "changed", "--format", "json"},
+		{"wrap", "--stdin"},
+		{"map", "--format", "ascii"},
+		{"kb", "list"},
+		{"doctor", "--context", "--format", "json"},
+	}
+	for _, cc := range canonicalCases {
 		oldIn := os.Stdin
-		if ac[0] == "digest" {
+		if cc[0] == "wrap" {
 			rIn, wIn, _ := os.Pipe()
 			_ = wIn.Close()
 			os.Stdin = rIn
 		}
-		code, _, errOut := captureRunOutput(t, ac...)
-		if ac[0] == "digest" {
+		code, _, errOut := captureRunOutput(t, cc...)
+		if cc[0] == "wrap" {
 			_ = os.Stdin.Close()
 			os.Stdin = oldIn
 		}
 		if code != model.ExitOK {
-			t.Errorf("hidden alias %v failed with exit %d (stderr=%q)", ac, code, errOut)
-		}
-		if strings.Contains(errOut, "deprecated alias") {
-			t.Errorf("hidden alias %v leaked deprecation warning on non-TTY pipe: %q", ac, errOut)
+			t.Errorf("canonical command %v failed with exit %d (stderr=%q)", cc, code, errOut)
 		}
 	}
 }

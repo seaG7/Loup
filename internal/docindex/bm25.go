@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -25,7 +27,7 @@ type bm25Doc struct {
 }
 
 // DocSearchIndex caches pre-tokenized KBNotes and DocSections so repeated queries
-// (e.g. inside `loup mcp` or multi-pass `loup ctx`) never re-tokenize every Markdown note from scratch.
+// (e.g. multi-pass `loup ctx`) never re-tokenize every Markdown note from scratch.
 type DocSearchIndex struct {
 	docs  []bm25Doc
 	df    map[string]int
@@ -175,6 +177,194 @@ func tokenizeBM25(s string) []string {
 	return tokenizeSplitStem(s, func(tok string) bool {
 		return bm25StopWords[tok]
 	})
+}
+
+// TokenizeStemmed splits camelCase/snake_case/paths, filters code stopwords, and applies lightweight English stemming.
+func TokenizeStemmed(s string) []string {
+	return tokenizeSplitStem(s, isSearchStopWord)
+}
+
+func tokenizeSplitStem(s string, isStop func(string) bool) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 2 {
+			tok := stemToken(strings.ToLower(cur.String()))
+			if len(tok) >= 2 && (isStop == nil || !isStop(tok)) {
+				out = append(out, tok)
+			}
+		}
+		cur.Reset()
+	}
+	runes := []rune(s)
+	for i, r := range runes {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if i > 0 && unicode.IsUpper(r) {
+				if unicode.IsLower(runes[i-1]) || (unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) {
+					flush()
+				}
+			}
+			cur.WriteRune(unicode.ToLower(r))
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func stemToken(w string) string {
+	n := len(w)
+	if n <= 4 {
+		return w
+	}
+	switch {
+	case strings.HasSuffix(w, "ies") && n > 5:
+		return w[:n-3] + "y"
+	case strings.HasSuffix(w, "ation") && n > 6:
+		return w[:n-5] + "at"
+	case strings.HasSuffix(w, "ates") && n > 6:
+		return w[:n-2]
+	case strings.HasSuffix(w, "ate") && n > 5:
+		return w[:n-1]
+	case strings.HasSuffix(w, "tion") && n > 6:
+		return w[:n-3]
+	case strings.HasSuffix(w, "ing") && n > 5:
+		base := w[:n-3]
+		if len(base) >= 2 && base[len(base)-1] == base[len(base)-2] {
+			return base[:len(base)-1]
+		}
+		return base
+	case strings.HasSuffix(w, "ed") && n > 4:
+		base := w[:n-2]
+		if len(base) >= 2 && base[len(base)-1] == base[len(base)-2] {
+			return base[:len(base)-1]
+		}
+		return base
+	case (strings.HasSuffix(w, "sses") || strings.HasSuffix(w, "shes") || strings.HasSuffix(w, "xes") || strings.HasSuffix(w, "zes") ||
+		strings.HasSuffix(w, "tches") || strings.HasSuffix(w, "nches") || strings.HasSuffix(w, "rches")) && n > 5:
+		return w[:n-2]
+	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && !strings.HasSuffix(w, "us") && !strings.HasSuffix(w, "is") && n > 4:
+		return w[:n-1]
+	}
+	return w
+}
+
+func isSearchStopWord(w string) bool {
+	switch w {
+	case "the", "and", "for", "with", "from", "into", "that", "this", "add", "fix", "use", "new",
+		"return", "func", "const", "var", "struct", "interface", "package", "err",
+		"nil", "true", "false", "int", "bool", "byte", "len", "make", "append", "range", "case",
+		"go", "ts", "tsx", "js", "py", "rs", "md", "src", "internal", "pkg", "cmd", "lib", "app":
+		return true
+	}
+	return false
+}
+
+// SearchMemories ranks institutional MemoryRecords against a free-text query using in-memory BM25
+// with kind and scope-specificity boosts (no persistent code-body index needed).
+func SearchMemories(query string, memories []model.MemoryRecord, topK int) []model.MemoryRecord {
+	if len(memories) == 0 || strings.TrimSpace(query) == "" {
+		return nil
+	}
+	if topK <= 0 {
+		topK = 5
+	}
+	qTerms := TokenizeStemmed(query)
+	if len(qTerms) == 0 {
+		return nil
+	}
+	type memDoc struct {
+		rec model.MemoryRecord
+		tf  map[string]float64
+		dl  float64
+	}
+	docs := make([]memDoc, 0, len(memories))
+	df := make(map[string]int, len(memories)*8)
+	totalDL := 0.0
+	for _, m := range memories {
+		tf := make(map[string]float64, 16)
+		add := func(s string, w float64) {
+			for _, tok := range TokenizeStemmed(s) {
+				tf[tok] += w
+			}
+		}
+		add(m.Scope, 2.5)
+		for _, tag := range m.Tags {
+			add(tag, 2.0)
+		}
+		for _, anc := range m.Anchors {
+			add(anc, 2.0)
+		}
+		add(m.Text, 1.5)
+		dl := 0.0
+		for tok, w := range tf {
+			dl += w
+			df[tok]++
+		}
+		totalDL += dl
+		docs = append(docs, memDoc{rec: m, tf: tf, dl: dl})
+	}
+	avgDL := max(1.0, totalDL/float64(max(1, len(docs))))
+	nDocs := float64(len(docs))
+	const k1, bParam = 1.2, 0.75
+
+	type scoredMem struct {
+		rec   model.MemoryRecord
+		score float64
+	}
+	var hits []scoredMem
+	for _, d := range docs {
+		bm25 := 0.0
+		seenQ := make(map[string]bool, len(qTerms))
+		for _, qt := range qTerms {
+			if seenQ[qt] {
+				continue
+			}
+			seenQ[qt] = true
+			freq := d.tf[qt]
+			if freq <= 0 {
+				continue
+			}
+			docFreq := float64(df[qt])
+			idf := math.Log(1.0 + (nDocs-docFreq+0.5)/(docFreq+0.5))
+			bm25 += idf * (freq * (k1 + 1.0)) / (freq + k1*(1.0-bParam+bParam*(d.dl/avgDL)))
+		}
+		if bm25 <= 0 {
+			continue
+		}
+		sc := bm25 * memoryKindBoost(d.rec.Kind)
+		if spec := MemoryScopeSpecificity(d.rec.Scope); spec > 0 {
+			sc *= 1.0 + min(0.15, float64(spec)*0.05)
+		}
+		hits = append(hits, scoredMem{rec: d.rec, score: sc})
+	}
+	slices.SortFunc(hits, func(a, b scoredMem) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.rec.ID, b.rec.ID)
+	})
+	out := make([]model.MemoryRecord, 0, min(topK, len(hits)))
+	for i := 0; i < len(hits) && i < topK; i++ {
+		out = append(out, hits[i].rec)
+	}
+	return out
+}
+
+func memoryKindBoost(kind string) float64 {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "invariant":
+		return 1.25
+	case "pitfall":
+		return 1.15
+	case "term":
+		return 1.12
+	case "decision":
+		return 1.05
+	default:
+		return 1.0
+	}
 }
 
 var bm25StopWords = map[string]bool{

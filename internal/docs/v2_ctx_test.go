@@ -72,14 +72,17 @@ func WriteAtomicCache(key string, val []byte) error {
 		}
 	}
 
-	// Test 2: Zero-KB pure-Go BM25 code-file search via `--task` intent!
-	taskOut := ContextSliceMulti(dir, g, []*astcore.FileFacts{ff}, []string{"internal/cache/store.go"}, ContextOptions{
+	// Test 2: Scoped institutional memory query resolves target file without needing KB notes!
+	memOut := ContextSliceMulti(dir, g, []*astcore.FileFacts{ff}, []string{"internal/cache/store.go"}, ContextOptions{
 		BudgetTokens:  400,
-		TaskQuery:     "atomic cache write",
+		Targets:       []string{"atomic cache write"},
 		DocsPreloaded: true,
+		MemoryRecords: []model.MemoryRecord{
+			{ID: "m-cache", Kind: "invariant", Scope: "internal/cache/store.go", Text: "Use atomic cache write rename"},
+		},
 	})
-	if !strings.Contains(taskOut, "internal/cache/store.go") || !strings.Contains(taskOut, "WriteAtomicCache") {
-		t.Fatalf("expected BM25 --task query to locate internal/cache/store.go without any KB files, got:\n%s", taskOut)
+	if !strings.Contains(memOut, "internal/cache/store.go") || !strings.Contains(memOut, "WriteAtomicCache") {
+		t.Fatalf("expected memory-anchored concept query to locate internal/cache/store.go, got:\n%s", memOut)
 	}
 
 	// Test 3: LoadMemoryNotes reads `.loup/memory.md`

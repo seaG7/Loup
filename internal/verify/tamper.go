@@ -687,18 +687,17 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 	if err := toml.Unmarshal(baseRaw, &bCfg); err != nil {
 		return true
 	}
-	if err := toml.Unmarshal(headRaw, &hCfg); err != nil {
+	decHead := toml.NewDecoder(strings.NewReader(string(headRaw)))
+	decHead.DisallowUnknownFields()
+	if err := decHead.Decode(&hCfg); err != nil {
 		return true
 	}
-	bCap := bCfg.Hooks.JITDesignCapsule != nil && *bCfg.Hooks.JITDesignCapsule
-	hCap := hCfg.Hooks.JITDesignCapsule != nil && *hCfg.Hooks.JITDesignCapsule
 	if bCfg.Offline != hCfg.Offline ||
 		bCfg.Hooks.AutoWrapAllow != hCfg.Hooks.AutoWrapAllow ||
 		bCfg.Hooks.AutoWrap != hCfg.Hooks.AutoWrap ||
 		bCfg.Hooks.JITContext != hCfg.Hooks.JITContext ||
 		bCfg.Hooks.JITHeuristics != hCfg.Hooks.JITHeuristics ||
 		bCfg.Hooks.StopTimeoutMs != hCfg.Hooks.StopTimeoutMs ||
-		bCap != hCap ||
 		bCfg.Hooks.Profile != hCfg.Hooks.Profile ||
 		!slices.Equal(bCfg.Docs.KBDirs, hCfg.Docs.KBDirs) ||
 		!slices.Equal(bCfg.Docs.Sources, hCfg.Docs.Sources) {
@@ -721,19 +720,14 @@ func loupTOMLPolicyFieldsChanged(baseRaw, headRaw []byte) bool {
 	}
 	if bCfg.Verify.Mode != hCfg.Verify.Mode ||
 		bCfg.Verify.Profile != hCfg.Verify.Profile ||
-		bCfg.Verify.Blockers != hCfg.Verify.Blockers ||
 		bCfg.Verify.BaselinePath != hCfg.Verify.BaselinePath ||
-		bCfg.Verify.MutateOnRelease != hCfg.Verify.MutateOnRelease ||
-		bCfg.Verify.AutoMutateHighRisk != hCfg.Verify.AutoMutateHighRisk ||
 		bCfg.Verify.ZeroWaiversOnRelease != hCfg.Verify.ZeroWaiversOnRelease ||
 		bCfg.Verify.PhantomPackageCheck != hCfg.Verify.PhantomPackageCheck ||
-		bCfg.Verify.BuiltinTaint != hCfg.Verify.BuiltinTaint ||
 		bCfg.Verify.SQLDialect != hCfg.Verify.SQLDialect ||
-		bCfg.Verify.MutateCmd != hCfg.Verify.MutateCmd ||
+		bCfg.Verify.TestCmd != hCfg.Verify.TestCmd ||
 		bCfg.Verify.MaxBehavioralLOC != hCfg.Verify.MaxBehavioralLOC ||
 		bCfg.Verify.MaxDomainsPerPR != hCfg.Verify.MaxDomainsPerPR ||
 		bWaivers != hWaivers ||
-		bCfg.Verify.DesignSystemPath != hCfg.Verify.DesignSystemPath ||
 		!slices.Equal(bCfg.Verify.Packs, hCfg.Verify.Packs) ||
 		bProt != hProt ||
 		!slices.Equal(bCfg.Verify.ProtectedConfigs, hCfg.Verify.ProtectedConfigs) ||
@@ -790,7 +784,9 @@ func isLoupInitSetupFile(l string, isNewSetup bool) bool {
 
 func loupTOMLWeakensDefaults(raw []byte) bool {
 	var parsed config.Config
-	if err := toml.Unmarshal(raw, &parsed); err != nil {
+	dec := toml.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&parsed); err != nil {
 		return true
 	}
 	bp := strings.TrimSpace(filepath.ToSlash(parsed.Verify.BaselinePath))
@@ -802,7 +798,7 @@ func loupTOMLWeakensDefaults(raw []byte) bool {
 		parsed.Verify.MaxBehavioralLOC < 0 ||
 		parsed.Verify.MaxDomainsPerPR < 0 ||
 		(parsed.Hooks.StopTimeoutMs > 0 && parsed.Hooks.StopTimeoutMs < 50) ||
-		strings.TrimSpace(parsed.Verify.MutateCmd) != "" ||
+		strings.TrimSpace(parsed.Verify.TestCmd) != "" ||
 		(bp != "" && bp != ".loup/baseline.json") ||
 		strings.EqualFold(strings.TrimSpace(parsed.Verify.Mode), "fast") ||
 		strings.EqualFold(strings.TrimSpace(parsed.Verify.Profile), "prototype") ||

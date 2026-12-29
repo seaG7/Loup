@@ -133,7 +133,7 @@ func TestWave32_NEW5_OSSSmokeValidationGate(t *testing.T) {
 		{
 			name:     "policy_tampering_in_code_commit",
 			rel:      "loup.toml",
-			badCode:  "[verify]\nblockers = \"minimal\"\n",
+			badCode:  "[verify]\nmode = \"fast\"\n",
 			wantRule: "RULE_TAMPERING_IN_CODE_COMMIT",
 		},
 	}

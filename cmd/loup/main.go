@@ -83,35 +83,6 @@ func run(ctx context.Context, args []string) int {
 		return cmdKB(ctx, args[1:])
 	case "hook":
 		return cmdHook(ctx, args[1:])
-	// 8 Hidden Compatibility Aliases (1 minor cycle; TTY-only deprecation hint on stderr)
-	case "baseline":
-		warnDeprecatedAlias("baseline", "loup check baseline")
-		return cmdBaseline(ctx, args[1:])
-	case "rule":
-		warnDeprecatedAlias("rule", "loup check rule")
-		return cmdRule(ctx, args[1:])
-	case "search":
-		warnDeprecatedAlias("search", "loup ctx search")
-		return cmdSearch(ctx, args[1:])
-	case "changed":
-		warnDeprecatedAlias("changed", "loup test changed")
-		return cmdChanged(ctx, args[1:])
-	case "digest":
-		warnDeprecatedAlias("digest", "loup wrap")
-		return cmdDigest(ctx, args[1:])
-	case "view":
-		warnDeprecatedAlias("view", "loup map")
-		return cmdView(ctx, args[1:])
-	case "remember":
-		warnDeprecatedAlias("remember", "loup kb add")
-		return cmdRemember(ctx, args[1:])
-	case "docs":
-		if len(args) > 1 && args[1] == "audit" {
-			warnDeprecatedAlias("docs audit", "loup doctor --context")
-			return cmdDocsAudit(ctx, args[2:])
-		}
-		fmt.Fprintln(os.Stderr, "loup docs: derived 5-file Markdown docs were removed (zero-bloat North Star). Use `loup doctor --context`, `loup ctx`, or `loup map`.")
-		return model.ExitRuntimeError
 	default:
 		fmt.Fprintf(os.Stderr, "loup: unknown command %q\n\n", args[0])
 		printUsage()
@@ -119,21 +90,15 @@ func run(ctx context.Context, args []string) int {
 	}
 }
 
-func warnDeprecatedAlias(oldCmd, replacement string) {
-	if fi, err := os.Stderr.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
-		fmt.Fprintf(os.Stderr, "loup: %q is a deprecated alias; use `%s` instead.\n", oldCmd, replacement)
-	}
-}
-
 func printUsage() {
 	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
-Core Commands:
+Core Commands (12):
   loup init      [--team] [--auto-wrap] [--full-hooks] [--dry-run] [--uninstall]
   loup doctor    [--context] [--format text|json]
   loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--fix] [--worktrees] [--format text|agent|json|sarif]
   loup ci        [range] [--stage ...] [--ingest <fmt>:<path>] [--adapters] [--sarif-out <p>] [--review-out <p>]
-  loup ctx       [search "<query>" | --impact | --diff | --refs | --trace | --task "<intent>"] [target...]
+  loup ctx       [search [--ast "<pat>"] "<query>" | --impact | --diff | --refs | --trace | --impls | --from-error <p>] [target...]
   loup test      [--base <ref>] [--dry-run] [--list] [--budget N]
   loup wrap      [recall <id> | --digest [<fmt>:]<path|-> | --stdin | --from-gh] -- <cmd> [args...]
   loup map       [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--refresh-metrics] [--open]
@@ -154,7 +119,7 @@ All Commands (12):
   loup doctor    [--context [--strict] [--migrate [--apply]]] [--format text|json]
   loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--history N] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ci        [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
-  loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --task "<intent>" | --diff | --refs|--trace|--impact|--impls | --from-error <path|->] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
+  loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --diff | --refs|--trace|--impact|--impls | --from-error <path|->] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
   loup test      [--base <ref>] [--dry-run] [--list] [--keep-going] [--allow-wrappers] [--budget N] [--no-record] | changed [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix]
   loup wrap      [recall <id> [--tail N|--lines A:B|--grep <pat>|--budget N] | --budget N | --digest [<fmt>:]<path|-> | --from-gh <owner/repo:id> | --stdin|-] -- <cmd> [args...]
   loup map       [--out <path>] [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--reaches <t>] [--deps-of <s>] [--path <from> <to>] [--flow <q>] [--max-domains N] [--refresh-metrics] [--no-abs-paths] [--ide vscode|cursor|zed|idea] [--open]

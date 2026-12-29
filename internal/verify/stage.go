@@ -253,13 +253,10 @@ func isDraftPREnv() bool {
 	return false
 }
 
-// effectiveVerifyMode resolves `verify.mode` while honoring legacy `verify.blockers = "strict"`.
+// effectiveVerifyMode resolves `verify.mode` (`auto` | `fast` | `balanced` | `strict`).
 func effectiveVerifyMode(cfg config.Config, override string) string {
 	m := strings.ToLower(strings.TrimSpace(cmp.Or(override, cfg.Verify.Mode)))
-	if m == "" || m == "auto" {
-		if strings.EqualFold(cfg.Verify.Blockers, "strict") {
-			return "strict"
-		}
+	if m == "" {
 		return "auto"
 	}
 	return m
@@ -299,7 +296,7 @@ func isWorkflowHygieneBlocker(ruleID string) bool {
 		"ENV_TEST_BRANCH_IN_PROD", "PHANTOM_PACKAGE_404",
 		"PR_BLOAT_EXCEEDED",
 		"PROD_STUB_PLACEHOLDER", "PROD_DEBUG_LEFTOVER",
-		"FOCUS_OUTLINE_REMOVED", "PLACEHOLDER_PERSONA_IN_PROD", "UNDEFINED_CSS_VAR", "RAW_COLOR_BYPASS":
+		"PLACEHOLDER_PERSONA_IN_PROD":
 		return true
 	}
 	return false

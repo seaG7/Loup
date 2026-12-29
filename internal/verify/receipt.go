@@ -20,7 +20,7 @@ import (
 
 // ComputePolicyTreeSHA256 computes a deterministic SHA-256 digest over all BaseRef-trusted
 // Loup policy files: loup.toml, .loup/rules/*.toml, .loup/sg-rules/*.{yml,yaml},
-// .loup/languages/*.{toml,scm}, baseline file, and DESIGN.md (when present at BaseRef).
+// .loup/languages/*.{toml,scm}, and baseline file.
 func ComputePolicyTreeSHA256(ctx context.Context, repo *gitrepo.Repo, baseRef string, cfg config.Config) string {
 	if repo == nil || baseRef == "" {
 		h := sha256.Sum256([]byte("loup:empty-policy-tree\n"))
@@ -36,11 +36,6 @@ func ComputePolicyTreeSHA256(ctx context.Context, repo *gitrepo.Repo, baseRef st
 	}
 	addCand(config.DefaultFileName)
 	addCand(cmp.Or(cfg.Verify.BaselinePath, ".loup/baseline.json"))
-	addCand("DESIGN.md")
-	addCand("docs/DESIGN.md")
-	if cfg.Verify.DesignSystemPath != "" {
-		addCand(cfg.Verify.DesignSystemPath)
-	}
 
 	for _, dirSpec := range []struct {
 		dir  string

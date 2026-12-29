@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -37,26 +36,10 @@ func TestV3Block1MemoryJSONLAndBM25FTrigramSearch(t *testing.T) {
 		t.Fatalf("expected exact-file scope sorted ahead of global `*`, got: %+v", sorted)
 	}
 
-	// 2. BM25F + Trigram search over body error strings & memories (persisted in search.cbor.zst!)
-	_ = os.MkdirAll(filepath.Join(dir, "internal", "cache"), 0o755)
-	code := "package cache\nfunc Persist() error { return errors.New(\"antivirus_lock_retry_exhausted\") }\n"
-	_ = os.WriteFile(filepath.Join(dir, "internal", "cache", "store.go"), []byte(code), 0o644)
-	p := astcore.NewParser()
-	ff, _ := p.ParseFile("internal/cache/store.go", []byte(code))
-
-	cacheDir := filepath.Join(dir, ".git", "loup")
-	idx := LoadOrBuildCodeSearchIndex(cacheDir, dir, "digest-v1", []*astcore.FileFacts{ff}, sorted)
-	hits := idx.Search("antivirus_lock_retry", 5)
-	if len(hits) == 0 || hits[0].Path != "internal/cache/store.go" {
-		t.Fatalf("expected trigram/body search to find internal/cache/store.go by error string, got: %+v", hits)
-	}
-	mHits := idx.SearchMemories("windows antivirus rename", 3)
+	// 2. In-memory BM25 SearchMemories over typed institutional memories
+	mHits := SearchMemories("windows antivirus rename", sorted, 3)
 	if len(mHits) == 0 || mHits[0].ID != r2.ID {
 		t.Fatalf("expected SearchMemories to find %s, got: %+v", r2.ID, mHits)
-	}
-	// Verify disk persistence round-trip
-	if _, err := os.Stat(filepath.Join(cacheDir, SearchCacheFileName)); err != nil {
-		t.Fatalf("expected search.cbor.zst written to cacheDir: %v", err)
 	}
 
 	// Red-Team Regressions: GlassWorm variation selector + ZWJ rejection & missing-trailing-newline JSONL safety!

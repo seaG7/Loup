@@ -28,7 +28,7 @@ func RenderFlow(g *graph.Graph, query, format string) string {
 	q := strings.TrimSpace(query)
 	flow := g.TraceExecutionFlow(q)
 	if len(flow.EntryRoutes) == 0 && len(flow.HandlerFiles) == 0 {
-		return fmt.Sprintf("loup view --flow: no route, file, symbol, or domain matched %q\n", q)
+		return fmt.Sprintf("loup map --flow: no route, file, symbol, or domain matched %q\n", q)
 	}
 
 	var nodes []string

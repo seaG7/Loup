@@ -403,10 +403,6 @@ func slopGrammarForExt(ext string) *gts.Language {
 		return grammars.JavascriptLanguage()
 	case ".py":
 		return grammars.PythonLanguage()
-	case ".rs", ".java", ".cs", ".kt", ".kts", ".php", ".rb", ".swift":
-		if entry := grammars.DetectLanguage("file" + ext); entry != nil && entry.Language != nil {
-			return entry.Language()
-		}
 	}
 	return nil
 }

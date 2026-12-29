@@ -83,9 +83,9 @@ func TestCheckKBIntegrityLinksSymbolsWikilinksAndAdvisoryOnlySigChange(t *testin
 		t.Fatalf("expected AdvisoryOnly KB_SIGNATURE_CHANGED, got %+v", sigF)
 	}
 
-	// Under verify.blockers = "strict", KB_SIGNATURE_CHANGED MUST STAY Advisory (NEVER promoted to Blocker)!
+	// Under verify.mode = "strict", KB_SIGNATURE_CHANGED MUST STAY Advisory (NEVER promoted to Blocker)!
 	strictCfg := config.Default()
-	strictCfg.Verify.Blockers = "strict"
+	strictCfg.Verify.Mode = "strict"
 	final := FinalizeFindings(findings, pairs, Options{Config: strictCfg})
 	for _, f := range final {
 		if f.RuleID == "KB_SIGNATURE_CHANGED" && f.Severity != model.SevAdvisory {

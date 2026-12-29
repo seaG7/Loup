@@ -176,7 +176,7 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 		t.Fatalf("HandlePost false-positived on binary file: %+v", decBin)
 	}
 	strictCfg := cfg
-	strictCfg.Verify.Blockers = "strict"
+	strictCfg.Verify.Mode = "strict"
 	_ = os.WriteFile(filepath.Join(dir, "calc.go"), []byte("package hk\nfunc Add(a, b int) int {\n\t// loup:allow SILENT_ERROR_FALLBACK best-effort\n\tif err != nil {}\n\treturn a + b\n}\n"), 0o644)
 	if decAllow := HandlePost(ctx, repo, strictCfg, parser, Event{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(dir, "calc.go")}}); decAllow.Blocked {
 		t.Fatalf("HandlePost under strict mode ignored inline // loup:allow directive: %+v", decAllow)

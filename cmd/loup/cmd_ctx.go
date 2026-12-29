@@ -35,7 +35,6 @@ func cmdCtx(ctx context.Context, args []string) int {
 	budget := fs.Int("budget", 2000, "Max output token budget (~4 chars/token)")
 	diffMode := fs.Bool("diff", false, "Build surgical context for current diff (honors --base / branch merge-base)")
 	baseFlag := fs.String("base", "", "Base git ref for --diff (default: auto merge-base)")
-	taskFlag := fs.String("task", "", "Pre-flight brief for a natural-language task intent (default <=800 tok)")
 	noInlineKB := fs.Bool("no-inline-kb", false, "Show KB note pointers only instead of inlining top 1-2 active KB notes")
 	explainFlag := fs.Bool("explain", false, "Print token budget allocation and ranking rationale")
 	refsFlag := fs.Bool("refs", false, "List symbol-resolved incoming callers/references for <file>#<Symbol> or <Symbol> (supports --depth 1..4)")
@@ -46,17 +45,13 @@ func cmdCtx(ctx context.Context, args []string) int {
 	depthFlag := fs.Int("depth", 4, "Max call-chain depth (default 1 for --refs up to 4; default 4 for --trace up to 6)")
 	offsetFlag := fs.Int("offset", 0, "Start line offset for surgical <file>#<Symbol> body pagination")
 	maxLinesFlag := fs.Int("max-lines", 250, "Max lines per symbol body for <file>#<Symbol> (cap 250)")
-	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "task": true, "depth": true, "offset": true, "max-lines": true, "from-error": true})
+	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "depth": true, "offset": true, "max-lines": true, "from-error": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
 	posArgs := fs.Args()
-	budgetExplicit := false
 	depthExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "budget" {
-			budgetExplicit = true
-		}
 		if f.Name == "depth" {
 			depthExplicit = true
 		}
@@ -64,11 +59,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 	if *refsFlag && !depthExplicit {
 		*depthFlag = 1
 	}
-	if *taskFlag != "" && !budgetExplicit {
-		*budget = 800
-	}
-	if len(posArgs) == 0 && !*diffMode && strings.TrimSpace(*taskFlag) == "" && strings.TrimSpace(*fromErrorFlag) == "" {
-		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--task \"<intent>\"] [--refs|--trace|--impls|--impact] [--from-error <path|->] [target1 target2 | file#Symbol ...]")
+	if len(posArgs) == 0 && !*diffMode && strings.TrimSpace(*fromErrorFlag) == "" {
+		fmt.Fprintln(os.Stderr, "usage: loup ctx [--budget N] [--diff] [--refs|--trace|--impls|--impact] [--from-error <path|->] [target1 target2 | file#Symbol ...]")
 		return model.ExitRuntimeError
 	}
 	repo, cfg, err := openRepoAndConfig(ctx)
@@ -95,7 +87,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		return astcore.NewParserWithRepo(repo.TopLevel)
 	}
-	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag && strings.TrimSpace(*taskFlag) == "" {
+	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			allHaveFile := true
 			relPaths := make([]string, 0, len(symTargets))
@@ -198,7 +190,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	var preFiles []*astcore.FileFacts
 	var prePaths []string
 	var preCache *graph.FactsCache
-	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag && strings.TrimSpace(*taskFlag) == "" {
+	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			filesOnly, _, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
 			out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, filesOnly, symTargets, *offsetFlag, *maxLinesFlag, true, false)
@@ -319,7 +311,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		return model.ExitOK
 	}
-	if !*diffMode && strings.TrimSpace(*taskFlag) == "" {
+	if !*diffMode {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, files, symTargets, *offsetFlag, *maxLinesFlag, true, false)
 			if sErr != nil {
@@ -357,28 +349,6 @@ func cmdCtx(ctx context.Context, args []string) int {
 
 	activeRules, _ := rules.LoadDir(repo.TopLevel)
 	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-	// Lazily load CodeSearchIndex only when --task is set OR any target is a free-text concept (not an exact known file/dir)!
-	needSearchIdx := *taskFlag != "" || len(posArgs) == 0
-	if !needSearchIdx && !*diffMode {
-		for _, t := range posArgs {
-			cleanT := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(t)), "./"), "/")
-			matchedExact := false
-			for _, f := range files {
-				if f != nil && (f.Path == cleanT || strings.HasPrefix(f.Path, cleanT+"/") || g.FileDomain(f.Path) == cleanT) {
-					matchedExact = true
-					break
-				}
-			}
-			if !matchedExact {
-				needSearchIdx = true
-				break
-			}
-		}
-	}
-	var searchIdx *docindex.CodeSearchIndex
-	if needSearchIdx {
-		searchIdx = loadRepoSearchIndex(repo, files, memRecs)
-	}
 	headSHA, _ := repo.HeadSHA(ctx)
 	cachedHotspots := analytics.LoadCachedHotspots(repo.CacheDir(), headSHA, g, posArgs)
 	out, ctxStats := docs.ContextSliceMultiWithStats(repo.TopLevel, g, files, workingFiles, docs.ContextOptions{
@@ -398,9 +368,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		ActiveRules:   activeRules,
 		MemoryRecords: memRecs,
 		RawLookup:     diskRawLookup(repo.TopLevel),
-		SearchIndex:   searchIdx,
 		Hotspots:      cachedHotspots,
-		TaskQuery:     *taskFlag,
 	})
 	fmt.Print(out)
 	if len(posArgs) > 0 {
@@ -410,8 +378,6 @@ func cmdCtx(ctx context.Context, args []string) int {
 		ctxClass := "ctx"
 		if *diffMode {
 			ctxClass = "ctx_diff"
-		} else if strings.TrimSpace(*taskFlag) != "" {
-			ctxClass = "ctx_task"
 		}
 		recordContextStatsSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", ctxClass, ctxStats, out, cmdTelemetryMeta{
 			DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),

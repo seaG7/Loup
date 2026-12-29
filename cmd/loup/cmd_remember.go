@@ -2,13 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -17,8 +14,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// cmdRemember provides merge-safe typed institutional decision & domain-glossary capture
-// (`loup remember "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention]`),
+// cmdRemember implements `loup kb add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention]`,
 // plus `--list [--for <scope>]` and `--prune` lifecycle hygiene.
 // Persists into `.loup/memory.jsonl` (merge-conflict free across parallel branches) while transparently reading legacy `.loup/memory.md`.
 func cmdRemember(ctx context.Context, args []string) int {
@@ -500,43 +496,4 @@ func memoryScopeMatchesAnyRepoFile(scope string, workingFiles []string) bool {
 		}
 	}
 	return false
-}
-
-// buildSearchDigestKey computes a staleness-proof SHA-256 over FileFacts content keys, memory files, and schema version
-// so `search.cbor.zst` invalidates immediately on any dirty edit, untracked file, or `loup remember`!
-func buildSearchDigestKey(repoRoot string, files []*astcore.FileFacts) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "v%d\x00", model.SearchCacheSchemaVersion)
-	keys := make([]string, 0, len(files))
-	for _, f := range files {
-		if f == nil {
-			continue
-		}
-		if f.BlobOID != "" {
-			keys = append(keys, f.Path+":"+f.BlobOID)
-		} else if info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(f.Path))); err == nil {
-			keys = append(keys, fmt.Sprintf("%s:%d:%d", f.Path, info.Size(), info.ModTime().UnixNano()))
-		} else {
-			keys = append(keys, fmt.Sprintf("%s:loc%d", f.Path, f.LineCount))
-		}
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		_, _ = h.Write([]byte(k + "\n"))
-	}
-	for _, memRel := range []string{docindex.MemoryJSONLRelPath, docindex.MemoryMDRelPath} {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(memRel))); err == nil {
-			_, _ = h.Write([]byte(memRel + "\x00"))
-			_, _ = h.Write(raw)
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
-func loadRepoSearchIndex(repo *gitrepo.Repo, files []*astcore.FileFacts, mems []model.MemoryRecord) *docindex.CodeSearchIndex {
-	if repo == nil {
-		return docindex.BuildCodeSearchIndex("", files, mems, false)
-	}
-	digest := buildSearchDigestKey(repo.TopLevel, files)
-	return docindex.LoadOrBuildCodeSearchIndex(repo.CacheDir(), repo.TopLevel, digest, files, mems)
 }

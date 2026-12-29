@@ -67,9 +67,6 @@ func resolveCSTGrammar(relPath string) (string, *gts.Language, func([]byte, *gts
 	case ".py", ".pyi":
 		return "python", grammars.PythonLanguage(), nil
 	default:
-		if entry := grammars.DetectLanguage(filepath.Base(relPath)); entry != nil && isSupportedUniversalEntry(entry) {
-			return entry.Name, entry.Language(), entry.TokenSourceFactory
-		}
 		return "", nil, nil
 	}
 }

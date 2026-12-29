@@ -27,13 +27,13 @@ func cmdChanged(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if err := validateFormat(*format, "text", "json", "github-outputs", "github-matrix"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup test changed: %v\n", err)
 		return model.ExitRuntimeError
 	}
 
 	repo, cfg, err := openRepoAndConfig(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup changed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "loup test changed: %v\n", err)
 		return model.ExitRuntimeError
 	}
 	var changes []gitrepo.FileChange
@@ -73,7 +73,7 @@ func cmdChanged(ctx context.Context, args []string) int {
 				Commands      []string `json:"commands"`
 			}{ChangedFiles: changedPaths, AffectedTests: testFiles, Commands: testCmds}
 			if err := writeJSON(out); err != nil {
-				fmt.Fprintf(os.Stderr, "loup changed --tests: %v\n", err)
+				fmt.Fprintf(os.Stderr, "loup test changed --tests: %v\n", err)
 				return model.ExitRuntimeError
 			}
 		case "github-matrix":
@@ -130,7 +130,7 @@ func cmdChanged(ctx context.Context, args []string) int {
 				}
 			}
 			if err := writeJSON(out); err != nil {
-				fmt.Fprintf(os.Stderr, "loup changed --tests --format github-matrix: %v\n", err)
+				fmt.Fprintf(os.Stderr, "loup test changed --tests --format github-matrix: %v\n", err)
 				return model.ExitRuntimeError
 			}
 		case "github-outputs":
@@ -164,7 +164,7 @@ func cmdChanged(ctx context.Context, args []string) int {
 				workflows, sqlFiles, openapi, codeChanged, safeTests, safeCmds)
 		default:
 			if len(testFiles) == 0 {
-				fmt.Println("loup changed --tests: 0 affected test files")
+				fmt.Println("loup test changed --tests: 0 affected test files")
 				return model.ExitOK
 			}
 			fmt.Printf("=== LOUP AFFECTED TESTS (%d file(s)) ===\n", len(testFiles))

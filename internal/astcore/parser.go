@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/odvcencio/gotreesitter/grammars"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -15,7 +14,6 @@ import (
 //   - Core-3 native AST/graph/anti-cheat: Go (go/parser), TypeScript/JavaScript/TSX (+ zero-grammar .vue/.svelte), Python
 //   - Pure-Go SQL migration table extractor (zero tree-sitter SQL grammar)
 //   - Declarative `.loup/languages/*.toml` & `.loup/languages/*.scm` user extensions
-//   - Optional universal gotreesitter fallback when built with extra grammars
 //
 // SECURITY: Core built-in extensions ALWAYS take precedence over custom `.loup/languages/*.toml`
 // so a custom TOML file can NEVER shadow or blind built-in security/anti-cheat parsers!
@@ -157,9 +155,6 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 	if cl, ok := p.customByExt[ext]; ok {
 		return Language(strings.ToLower(cl.spec.Name)), true
 	}
-	if entry := grammars.DetectLanguage(filepath.Base(path)); isSupportedUniversalEntry(entry) {
-		return Language(strings.ToLower(entry.Name)), true
-	}
 	return "", false
 }
 
@@ -239,19 +234,7 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 		}
 		return ff, err
 	}
-	entry := grammars.DetectLanguage(filepath.Base(path))
-	if !isSupportedUniversalEntry(entry) {
-		return nil, nil
-	}
-	scm := p.scmByLang[strings.ToLower(entry.Name)]
-	ff, err = parseUniversalTreeSitterFile(path, entry, src, scm)
-	if ff != nil && !light {
-		enrichSymbolMetrics(ff, src)
-		enrichRefsAndMeta(ff, src)
-		extractCodeInvariants(src, ff)
-		extractFrameworkRoutes(ff, src)
-	}
-	return ff, err
+	return nil, nil
 }
 
 // asciiLowerString returns an ASCII-only lowercased copy of s with guaranteed len(out) == len(s)

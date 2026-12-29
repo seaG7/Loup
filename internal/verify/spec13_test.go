@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 func TestSpec13A_FocusedTestAutofixWordBoundaryAndMultiInvisibleRunes(t *testing.T) {
@@ -144,19 +145,20 @@ func TestSpec13D_FullStackRouteContractDrift(t *testing.T) {
 }
 
 func TestSpec13D_SafeAutofixesTransitionOutlineAndRawColor(t *testing.T) {
-	// 1. UI_TRANSITION_ALL safe on color button, skipped when transform/scale present
-	if ed := buildTransitionAllEdit("btn.tsx", `<button className="transition-all hover:bg-primary" />`, 1); ed == nil || ed.Replacement != "transition-colors" {
-		t.Fatalf("expected transition-colors autofix, got %+v", ed)
+	// Built-in safe autofixers emit edits for chatbot residue comments and skip high-risk secret rules cleanly.
+	findings := []model.Finding{
+		{RuleID: "CHATBOT_RESIDUE", File: "app/handler.ts", Line: 2, Severity: model.SevBlocker},
+		{RuleID: "RAW_SECRET_IN_CODE", File: "app/secret.ts", Line: 1, Severity: model.SevBlocker},
 	}
-	if ed := buildTransitionAllEdit("btn.tsx", `<button className="transition-all hover:scale-105" />`, 1); ed != nil {
-		t.Fatalf("must NOT autofix transition-all when scale- is present, got %+v", ed)
+	raw := map[string][]byte{
+		"app/handler.ts": []byte("export function run() {\n// Certainly! Here is the updated handler.\n  return 1;\n}\n"),
+		"app/secret.ts":  []byte("const key = '" + "sk_live_" + "1234567890abcdef1234567890';\n"),
 	}
-
-	// 2. FOCUS_OUTLINE_REMOVED safe inside JSX quoted class string, NEVER in .css
-	if ed := buildFocusOutlineEdit("btn.tsx", `<button className="px-4 outline-none" />`, 1); ed == nil || !strings.Contains(ed.Replacement, "focus-visible:ring-2") {
-		t.Fatalf("expected focus-visible autofix on JSX, got %+v", ed)
+	AttachBuiltInFixes(findings, raw)
+	if findings[0].Fix == nil || findings[0].Fix.Replacement != "" {
+		t.Fatalf("expected CHATBOT_RESIDUE autofix removal, got %+v", findings[0].Fix)
 	}
-	if ed := buildFocusOutlineEdit("styles.css", `.btn { outline-none; }`, 1); ed != nil {
-		t.Fatalf("must NEVER autofix FOCUS_OUTLINE_REMOVED in .css, got %+v", ed)
+	if findings[1].Fix != nil {
+		t.Fatalf("must NEVER autofix RAW_SECRET_IN_CODE, got %+v", findings[1].Fix)
 	}
 }

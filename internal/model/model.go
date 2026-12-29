@@ -14,9 +14,6 @@ const (
 // Older caches are silently rebuilt rather than failing.
 const CacheSchemaVersion = 14
 
-// SearchCacheSchemaVersion bumps whenever the on-disk BM25F+Trigram search index format changes.
-const SearchCacheSchemaVersion = 4
-
 // DocsCacheSchemaVersion bumps whenever the on-disk CBOR docs/KB cache format changes.
 const DocsCacheSchemaVersion = 1
 
@@ -217,19 +214,6 @@ const (
 	RuleASTPattern      RuleKind = "ast_pattern"
 )
 
-// RuleSignal defines one weighted signal family inside a composite `ui_slop` rule.
-type RuleSignal struct {
-	Family                 string   `toml:"family" json:"family"`
-	Weight                 float64  `toml:"weight" json:"weight"`
-	Cap                    float64  `toml:"cap,omitempty" json:"cap,omitzero"`
-	MatchClassAny          []string `toml:"match_class_any,omitempty" json:"match_class_any,omitzero"`
-	MatchElementClassesAll []string `toml:"match_element_classes_all,omitempty" json:"match_element_classes_all,omitzero"`
-	MatchElementAny        []string `toml:"match_element_any,omitempty" json:"match_element_any,omitzero"`
-	MatchPhrases           []string `toml:"match_phrases,omitempty" json:"match_phrases,omitzero"`
-	MatchRegex             string   `toml:"match_regex,omitempty" json:"match_regex,omitzero"`
-	Mode                   string   `toml:"mode,omitempty" json:"mode,omitzero"` // ambient_orb_glass | wave2_accent_cliche | motion_slop | gradient_chrome | eyebrow_micro_pill
-}
-
 // RuleSpec is a declarative project rule loaded from .loup/rules/*.toml.
 type RuleSpec struct {
 	ID               string            `toml:"id" json:"id"`
@@ -264,10 +248,6 @@ type RuleSpec struct {
 	Message          string            `toml:"message" json:"message"`
 	FixHint          string            `toml:"fix_hint,omitempty" json:"fix_hint,omitzero"`
 	Origin           string            `toml:"origin,omitempty" json:"origin,omitzero"`
-	SlopMode         string            `toml:"mode,omitempty" json:"mode,omitzero"` // prose_times_sign | heading_emoji_spam | micro_pill_badge | ui_emoji_icon | transition_all | gradient_text_heading | cluster
-	Signals          []RuleSignal      `toml:"signals,omitempty" json:"signals,omitzero"`
-	MinScore         float64           `toml:"min_score,omitempty" json:"min_score,omitzero"`
-	MinFamilies      int               `toml:"min_families,omitempty" json:"min_families,omitzero"`
 	AdvisoryOnly     bool              `toml:"advisory_only,omitempty" json:"advisory_only,omitzero"`
 	ExemptPaths      []string          `toml:"exempt_paths,omitempty" json:"exempt_paths,omitzero"`
 	Tests            []RuleTestFixture `toml:"tests,omitempty" json:"tests,omitzero"`

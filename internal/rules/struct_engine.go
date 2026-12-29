@@ -43,7 +43,7 @@ func (cp *CompiledPattern) Close() {
 	}
 }
 
-// ResolveStructLang maps a rule `lang` string (or file path extension) to (astcore.Language, *gts.Language).
+// ResolveStructLang maps a Core-3 rule `lang` string (go, ts, tsx, js, py) to (astcore.Language, *gts.Language).
 func ResolveStructLang(langName string) (astcore.Language, *gts.Language) {
 	switch strings.ToLower(strings.TrimSpace(langName)) {
 	case "go", "golang":
@@ -56,32 +56,9 @@ func ResolveStructLang(langName string) (astcore.Language, *gts.Language) {
 		return astcore.LangJavaScript, grammars.JavascriptLanguage()
 	case "py", "python":
 		return astcore.LangPython, grammars.PythonLanguage()
-	case "rs", "rust":
-		return astcore.LangRust, detectCompiledGrammar("file.rs")
-	case "java":
-		return astcore.Language("java"), detectCompiledGrammar("file.java")
-	case "cs", "csharp", "c_sharp":
-		return astcore.Language("csharp"), detectCompiledGrammar("file.cs")
-	case "kt", "kotlin":
-		return astcore.Language("kotlin"), detectCompiledGrammar("file.kt")
-	case "php":
-		return astcore.Language("php"), detectCompiledGrammar("file.php")
-	case "rb", "ruby":
-		return astcore.Language("ruby"), detectCompiledGrammar("file.rb")
-	case "swift":
-		return astcore.Language("swift"), detectCompiledGrammar("file.swift")
 	default:
 		return "", nil
 	}
-}
-
-// detectCompiledGrammar looks up an optional Tier-3 grammar via the active registry so
-// slim builds (`grammar_subset`) never panic on excluded grammars while full builds retain them.
-func detectCompiledGrammar(fakeFile string) *gts.Language {
-	if entry := grammars.DetectLanguage(fakeFile); entry != nil && entry.Language != nil {
-		return entry.Language()
-	}
-	return nil
 }
 
 func resolveStructLangForFile(relPath, ruleLang string) (astcore.Language, *gts.Language) {
@@ -110,20 +87,6 @@ func resolveStructLangForFile(relPath, ruleLang string) (astcore.Language, *gts.
 		return astcore.LangJavaScript, grammars.JavascriptLanguage()
 	case ".py":
 		return astcore.LangPython, grammars.PythonLanguage()
-	case ".rs":
-		return astcore.LangRust, detectCompiledGrammar("file.rs")
-	case ".java":
-		return astcore.Language("java"), detectCompiledGrammar("file.java")
-	case ".cs":
-		return astcore.Language("csharp"), detectCompiledGrammar("file.cs")
-	case ".kt", ".kts":
-		return astcore.Language("kotlin"), detectCompiledGrammar("file.kt")
-	case ".php":
-		return astcore.Language("php"), detectCompiledGrammar("file.php")
-	case ".rb":
-		return astcore.Language("ruby"), detectCompiledGrammar("file.rb")
-	case ".swift":
-		return astcore.Language("swift"), detectCompiledGrammar("file.swift")
 	}
 	return "", nil
 }
@@ -139,20 +102,6 @@ func fileMatchesRuleLang(relPath, ruleLang string) bool {
 		return ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs"
 	case "py", "python":
 		return ext == ".py"
-	case "rs", "rust":
-		return ext == ".rs"
-	case "java":
-		return ext == ".java"
-	case "cs", "csharp", "c_sharp":
-		return ext == ".cs"
-	case "kt", "kotlin":
-		return ext == ".kt" || ext == ".kts"
-	case "php":
-		return ext == ".php"
-	case "rb", "ruby":
-		return ext == ".rb"
-	case "swift":
-		return ext == ".swift"
 	}
 	return false
 }
@@ -166,10 +115,7 @@ func CompileStructuralPattern(langName, pattern string) (*CompiledPattern, error
 	}
 	astLang, tsLang := ResolveStructLang(langName)
 	if tsLang == nil {
-		if astLang != "" {
-			return nil, fmt.Errorf("language %q is not embedded in slim build (rebuild with -tags gotreesitter_no_copyleft)", langName)
-		}
-		return nil, fmt.Errorf("unsupported structural rule language %q", langName)
+		return nil, fmt.Errorf("unsupported structural rule language %q (supported: go, ts, tsx, js, py)", langName)
 	}
 
 	metaBySent := make(map[string]metaVarSpec)
