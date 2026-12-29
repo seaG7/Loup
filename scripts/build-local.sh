@@ -18,7 +18,7 @@ mkdir -p "$(dirname -- "${OUT_PATH}")"
     -gcflags="go/...=-l" \
     -gcflags="github.com/yuin/...=-l" \
     -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
-    -ldflags="-s -w -buildid= -X main.version=dev" -o "${OUT_PATH}" ./cmd/loup
+    -ldflags="-s -w -buildid=" -o "${OUT_PATH}" ./cmd/loup
 )
 
 SIZE_BYTES=$(wc -c < "${OUT_PATH}" | tr -d ' ')

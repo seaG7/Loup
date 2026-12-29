@@ -33,8 +33,8 @@ Any false positive, noisy advisory, cry-wolf review triage, slow hook, or wasted
 ## 60-Day Kill Switch Schedule (`T0` -> `T0 + 60d`)
 - **Window start (`T0`):** `2026-12-25` (pre-cycle telemetry archived under `.git/loup/archive-pre-wave7/`; fresh local `runs.jsonl` and `hook-trace.tsv` measurement started).
 - **Mandatory review date (`T0 + 60d`):** `2027-02-23`.
-- **Already pruned by Kill Switch (Cycles 6–7):** `loup mcp`, `internal/design` + `ui_slop`, `taint_go`/`taint_cst`, `internal/tune`, built-in `mutate`, 5-file derived doc generator, and non-Core-3 native language parsers/resolvers.
+- **Already pruned by Kill Switch:** `loup mcp`, `internal/design` + `ui_slop`, `taint_go`/`taint_cst`, `internal/tune`, built-in `mutate`, 5-file derived doc generator, non-Core-3 native language parsers/resolvers, universal 202-language fallback (`universal_parser.go` + `grammars.DetectLanguage`), 8 deprecated CLI aliases (`baseline`, `rule`, `search`, `changed`, `digest`, `view`, `remember`, `docs`), `ctx --task` & `search.cbor.zst`, dead `loup.toml`/`RuleSpec` fields, `auto_wrap` on read-only `git`/`gh`/`docker`/`kubectl`, and non-Tier-1 `opencode` hook plugin.
 - Remaining subsystems under live telemetry review (`runs.jsonl`, `hook-trace.tsv`, and field repos):
   1. **Go structural interface matcher** (`internal/graph/go_interfaces.go`): keep only if `FP <= 10%` on real Go `CallersOfSymbol` / `SymbolBlastRadius` queries.
-  2. **Compatibility shims:** remove the 8 hidden CLI aliases (`baseline`, `rule`, `search`, `changed`, `digest`, `view`, `remember`, `docs`) and legacy Tier-2 `strip*` uninstall shims once the compatibility window closes.
-  3. **Hook surfaces (`auto_wrap` on read-only git, `SessionStart`, `PostToolUse`, `SubagentStop`):** prune any hook phase whose live telemetry shows net-negative wall time or recall inflation.
+  2. **Legacy uninstall shims:** remove legacy Tier-2 `strip*` uninstall shims once older local hook installs are no longer in the field.
+  3. **Opt-in hook surfaces (`SessionStart`, `PostToolUse`, `SubagentStop`):** prune any opt-in hook phase whose live telemetry shows net-negative wall time or context overhead.

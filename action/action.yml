@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "true"
   changed-tests:
-    description: "Run `loup changed --tests --ci --format github-outputs` and expose affected_tests/test_commands/code/sql/openapi outputs"
+    description: "Run `loup test changed --tests --ci --format github-outputs` and expose affected_tests/test_commands/code/sql/openapi outputs"
     required: false
     default: "false"
   generate-map:
@@ -174,7 +174,16 @@ runs:
             fi
             (
               cd "$SRC_DIR"
-              CGO_ENABLED=0 go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=source-${LOUP_SRC_HASH}" -o "${BIN_DIR}/${BIN}" ./cmd/loup
+              CGO_ENABLED=0 go build -tags "$BUILD_TAGS" -trimpath \
+                -gcflags="github.com/seaG7/Loup/cmd/...=-l" \
+                -gcflags="net/...=-l" \
+                -gcflags="crypto/...=-l" \
+                -gcflags="vendor/...=-l" \
+                -gcflags="encoding/...=-l" \
+                -gcflags="go/...=-l" \
+                -gcflags="github.com/yuin/...=-l" \
+                -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
+                -ldflags="-s -w -buildid= -X main.version=source-${LOUP_SRC_HASH}" -o "${BIN_DIR}/${BIN}" ./cmd/loup
             )
             chmod +x "${BIN_DIR}/${BIN}"
           fi
@@ -229,7 +238,7 @@ runs:
         if [ "$FIRST_ARG" = "ci" ]; then
           exit 0
         fi
-        loup changed --tests --ci --format github-outputs >> "$GITHUB_OUTPUT"
+        loup test changed --tests --ci --format github-outputs >> "$GITHUB_OUTPUT"
 
     - name: Generate offline architecture map (legacy non-ci fallback)
       id: loup-map

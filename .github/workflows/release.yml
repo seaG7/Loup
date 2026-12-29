@@ -23,10 +23,42 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Vet & Test (mandatory pre-release gate)
+      - name: Verify slim build tags sync with .goreleaser.yml
         run: |
+          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+          for tag in $(echo "$BUILD_TAGS" | tr ',' ' '); do
+            grep -Eq "^[[:space:]]*-[[:space:]]+${tag}[[:space:]]*$" .goreleaser.yml || { echo "Tag '$tag' missing from .goreleaser.yml"; exit 1; }
+          done
+
+      - name: Vet & Test (slim Core-3 release tags + default)
+        run: |
+          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+          go vet -tags "$BUILD_TAGS" ./...
+          go test -tags "$BUILD_TAGS" -count=1 ./...
           go vet -tags gotreesitter_no_copyleft ./...
-          go test -tags gotreesitter_no_copyleft -count=1 ./...
+
+      - name: Verify slim release binary <= 25.0 MB
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+          go build -tags "$BUILD_TAGS" -trimpath \
+            -gcflags="github.com/seaG7/Loup/cmd/...=-l" \
+            -gcflags="net/...=-l" \
+            -gcflags="crypto/...=-l" \
+            -gcflags="vendor/...=-l" \
+            -gcflags="encoding/...=-l" \
+            -gcflags="go/...=-l" \
+            -gcflags="github.com/yuin/...=-l" \
+            -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
+            -ldflags="-s -w -buildid= -X main.version=${GITHUB_REF_NAME#v}" -o loup ./cmd/loup
+          SIZE_BYTES=$(stat -c%s loup)
+          MAX_BYTES=26214400
+          echo "Release slim binary size: $SIZE_BYTES bytes (limit: $MAX_BYTES bytes / 25.0 MB)"
+          if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "ERROR: Release slim binary exceeds 25.0 MB budget!"
+            exit 1
+          fi
 
   goreleaser:
     needs: test

@@ -1,7 +1,9 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "seaG7/Loup"
-$InstallDir = if ($env:LOUP_INSTALL_DIR) { $env:LOUP_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
+$LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath("LocalApplicationData") }
+$DefaultInstallDir = if ($LocalAppData) { Join-Path $LocalAppData "loup\bin" } else { Join-Path $HOME ".local\bin" }
+$InstallDir = if ($env:LOUP_INSTALL_DIR) { $env:LOUP_INSTALL_DIR } else { $DefaultInstallDir }
 $Version = if ($env:LOUP_VERSION) { $env:LOUP_VERSION } else { "latest" }
 
 $Arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {

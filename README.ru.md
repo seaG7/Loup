@@ -98,15 +98,15 @@ loup init --uninstall
 ### 3. Ежедневный цикл (12 канонических команд)
 
 ```bash
-# 1. Проверить зону влияния перед изменением публичного API, войти в контекст ветки или найти символ
+# 1. Проверить зону влияния перед изменением публичного API, войти в контекст ветки или выполнить структурный AST-поиск
 loup ctx --impact internal/auth/token.go#VerifyToken
 loup ctx --diff
-loup ctx search "VerifyToken"
+loup ctx search --ast "VerifyToken(\$TOK)"
 
 # 2. Запустить только тесты, затронутые текущим диффом (1 строка PASS или краткая сводка падений)
 loup test
 
-# 3. Обернуть любой шумный тест, билд или read-only команду git/gh/docker/kubectl (0 раздуваний на коротких логах)
+# 3. Обернуть любой шумный тест или билд (0 раздуваний на коротких логах)
 loup wrap -- go test ./...
 
 # 4. Выполнить детерминированную проверку локально или за один проход в CI
@@ -205,8 +205,6 @@ flowchart TD
 | `loup kb <add \| new \| list \| check \| handoff \| prune \| forget \| reverify>` | Единая база проектных знаний: merge-safe `.loup/memory.jsonl` (`add`/`handoff`/`prune`/`forget`/`reverify`) и `docs/kb/*.md` (`new`/`list`/`check`) с проверкой дрейфа AST-якорей. |
 | `loup hook <install\|uninstall\|git-install\|pre\|post\|stop\|subagent-stop> [--agent claude\|codex\|cursor\|antigravity\|all] [--profile minimal\|standard\|full]` | Установка и запуск нативных хуков Tier-1 агентов и локального git `pre-commit`. |
 
-*(Алиасы совместимости `baseline`, `rule`, `search`, `changed`, `digest`, `view`, `remember` и `docs` сохранены на 1 минорный цикл с TTY-подсказкой в `stderr`, без влияния на JSON/CI-пайпы.)*
-
 ### Стабильные коды возврата
 
 | Код | Значение |
@@ -260,7 +258,7 @@ jobs:
 - **Доверие строго к `BaseRef` для политик и врапперов:** `loup.toml`, `.loup/rules/*.toml`, `.loup/sg-rules/*.yml` и `.loup/languages/*.{toml,scm}` загружаются из `BaseRef` / `HEAD`, поэтому коммит не может ослабить собственную проверку; `loup test` сверяет локальные врапперы (`./gradlew`, `./mvnw`) с `BaseRef` перед запуском.
 - **Необходные `HardBlocker`-правила:** удаление тестов, ослабление проверок, безусловный пропуск тестов, `RULE_TAMPERING_IN_CODE_COMMIT`, `RULES_FILE_BACKDOOR` и `LOCKFILE_HASH_TAMPERING` игнорируют inline-исключения `// loup:allow`, `disabled_rules` и `exclude_paths`.
 - **Fail-Closed офлайн-режим и очистка телеметрии:** `LOUP_OFFLINE=1` или `offline = true` жестко отключают опциональные сетевые вызовы (`--from-gh`, `phantom_package_check`). Локальная телеметрия (`runs.jsonl`, `hook-trace.tsv` и `loup stats --export`) автоматически очищает домашние пути, Bearer-токены, пароли в URI, секретные флаги CLI и префиксы API-ключей.
-- **Изоляция чтения на уровне ОС:** чтение фрагментов кода, `--fix` и запись в `.loup/` используют `os.OpenRoot` (защита от выхода за границы репозитория через симлинки), а проверка параллельных веток (`loup check --worktrees`) выполняется строго в режиме read-only.
+- **Изоляция чтения на уровне ОС и точность `--staged`:** чтение фрагментов кода, `--fix` и запись в `.loup/` используют `os.OpenRoot` (защита от выхода за границы репозитория через симлинки), `loup check --staged` читает точные `:0:<path>` Git index blobs вместо рабочей копии на диске, а проверка параллельных веток (`loup check --worktrees`) выполняется строго в режиме read-only.
 
 Подробности см. в [SECURITY.md](SECURITY.md), [BENCHMARKS.md](BENCHMARKS.md) и [CONTRIBUTING.md](CONTRIBUTING.md).
 

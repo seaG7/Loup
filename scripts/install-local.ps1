@@ -6,7 +6,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$InstallDir = if ($env:LOUP_INSTALL_DIR) { $env:LOUP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "loup\bin" }
+$LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath("LocalApplicationData") }
+$DefaultInstallDir = if ($LocalAppData) { Join-Path $LocalAppData "loup\bin" } else { Join-Path $HOME ".local\bin" }
+$InstallDir = if ($env:LOUP_INSTALL_DIR) { $env:LOUP_INSTALL_DIR } else { $DefaultInstallDir }
 $OutExe = if ($OutPath) { $OutPath } else { Join-Path $InstallDir "loup.exe" }
 $TagsFile = Join-Path $PSScriptRoot "build-tags.txt"
 $BuildTags = (Get-Content -Path $TagsFile -Raw).Trim()

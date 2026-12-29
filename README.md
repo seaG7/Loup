@@ -98,15 +98,15 @@ loup init --uninstall
 ### 3. Daily Workflow (12 Canonical Commands)
 
 ```bash
-# 1. Inspect caller blast radius before refactoring an exported API, or resume a branch cleanly
+# 1. Inspect caller blast radius before refactoring an exported API, resume a branch, or run structural AST search
 loup ctx --impact internal/auth/token.go#VerifyToken
 loup ctx --diff
-loup ctx search "VerifyToken"
+loup ctx search --ast "VerifyToken(\$TOK)"
 
 # 2. Run only graph-targeted tests for your diff (1-line PASS or clustered Repair Brief)
 loup test
 
-# 3. Wrap any noisy build, test, or read-only git/gh/docker/kubectl command (zero-inflation on short logs)
+# 3. Wrap any noisy build or test command (zero-inflation on short logs)
 loup wrap -- go test ./...
 
 # 4. Run deterministic commit integrity checks locally or in single-pass CI
@@ -204,8 +204,6 @@ flowchart TD
 | `loup stats [--gain \| --health \| --adapt [--apply] \| --reset-window \| --all-time] [--days N] [--format text\|json\|markdown] [--open] [--export <path>] \| merge <files...>` | Honest 3-pillar Net-Token Balance Sheet, operational health (`PhaseMs`, `AgentCounts`, hook budgets), `ROI Verdict`, `AUTO_DEMOTE` advisory hygiene, 14-day survival, and hidden co-changes. |
 | `loup kb <add \| new \| list \| check \| handoff \| prune \| forget \| reverify>` | Unified scoped knowledge base: merge-safe `.loup/memory.jsonl` (`add`/`handoff`/`prune`/`forget`/`reverify`) and `docs/kb/*.md` (`new`/`list`/`check`) with AST anchor drift verification. |
 | `loup hook <install\|uninstall\|git-install\|pre\|post\|stop\|subagent-stop> [--agent claude\|codex\|cursor\|antigravity\|all] [--profile minimal\|standard\|full]` | Installs and executes Tier-1 native agent hooks and local git `pre-commit` gates. |
-
-*(Compatibility aliases `baseline`, `rule`, `search`, `changed`, `digest`, `view`, `remember`, and `docs` remain wired for 1 minor cycle with TTY-only deprecation hints on `stderr`, zero impact on JSON/CI pipes.)*
 
 ### Stable Exit Codes
 

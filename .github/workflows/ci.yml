@@ -32,7 +32,7 @@ jobs:
           BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
           echo "BUILD_TAGS=$BUILD_TAGS"
           for tag in $(echo "$BUILD_TAGS" | tr ',' ' '); do
-            grep -Fq -- "- $tag" .goreleaser.yml || { echo "Tag '$tag' missing from .goreleaser.yml"; exit 1; }
+            grep -Eq "^[[:space:]]*-[[:space:]]+${tag}[[:space:]]*$" .goreleaser.yml || { echo "Tag '$tag' missing from .goreleaser.yml"; exit 1; }
           done
 
       - name: Vet (full & slim)
@@ -62,6 +62,7 @@ jobs:
             -gcflags="encoding/...=-l" \
             -gcflags="go/...=-l" \
             -gcflags="github.com/yuin/...=-l" \
+            -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
             -ldflags="-s -w -buildid= -X main.version=ci" -o loup ./cmd/loup
           ls -lh loup
           SIZE_BYTES=$(stat -c%s loup)
@@ -109,9 +110,11 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Vet & Test (${{ matrix.os }})
+        shell: bash
         run: |
-          go vet -tags gotreesitter_no_copyleft ./...
-          go test -tags gotreesitter_no_copyleft -count=1 -p 4 ./...
+          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+          go vet -tags "$BUILD_TAGS" ./...
+          go test -tags "$BUILD_TAGS" -count=1 -p 4 ./...
       - name: Build & smoke-test static binary (${{ matrix.os }})
         shell: bash
         env:
@@ -123,7 +126,23 @@ jobs:
             BIN="loup-bin.exe"
           fi
           BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
-          go build -tags "$BUILD_TAGS" -trimpath -ldflags="-s -w -buildid= -X main.version=ci" -o "$BIN" ./cmd/loup
+          go build -tags "$BUILD_TAGS" -trimpath \
+            -gcflags="github.com/seaG7/Loup/cmd/...=-l" \
+            -gcflags="net/...=-l" \
+            -gcflags="crypto/...=-l" \
+            -gcflags="vendor/...=-l" \
+            -gcflags="encoding/...=-l" \
+            -gcflags="go/...=-l" \
+            -gcflags="github.com/yuin/...=-l" \
+            -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
+            -ldflags="-s -w -buildid= -X main.version=ci" -o "$BIN" ./cmd/loup
+          SIZE_BYTES=$(wc -c < "$BIN" | tr -d ' ')
+          MAX_BYTES=26214400
+          echo "Cross-platform slim binary size ($RUNNER_OS): $SIZE_BYTES bytes (limit: $MAX_BYTES bytes / 25.0 MB)"
+          if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "ERROR: Slim binary on $RUNNER_OS exceeds 25.0 MB budget!"
+            exit 1
+          fi
           "./$BIN" version
           "./$BIN" doctor
           "./$BIN" doctor --context
