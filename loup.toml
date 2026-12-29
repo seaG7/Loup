@@ -37,10 +37,10 @@ summary = "Layer 1 TOML configuration schema, adaptive defaults, and repository 
 summary = "Layer 1 Git repository wrapper, fast working-tree diff, commit history, and shallow/0-commit handling"
 
 [domains."internal/astcore"]
-summary = "Layer 2 pure-Go AST engine (12 slim tree-sitter grammars, native Go/config parsers, declarative .loup/languages packs)"
+summary = "Layer 2 pure-Go AST engine (Core-3: Go, TS/JS/TSX + .vue/.svelte, Python; pure-Go SQL tables; declarative .loup/languages packs)"
 
 [domains."internal/graph"]
-summary = "Layer 3 export-only CSR dependency graph, polyglot resolver, Leiden clustering, flow tracing, and CBOR cache"
+summary = "Layer 3 export-only CSR dependency graph, Core-3 + SCIP resolver, Leiden clustering, flow tracing, and CBOR cache"
 
 [domains."internal/layout"]
 summary = "Layer 3 pure-Go layered graph layout, SCC condensation, and edge-crossing minimization"

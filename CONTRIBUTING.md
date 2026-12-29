@@ -4,37 +4,44 @@ Thank you for your interest in contributing to **Loup**!
 
 ## Core Engineering Laws
 
-Every change to Loup must uphold these non-negotiable architectural invariants:
+Every change to Loup must uphold these non-negotiable architectural invariants (see [`docs/PRODUCT-NORTH-STAR.md`](docs/PRODUCT-NORTH-STAR.md)):
 
-1. **Zero-Daemon, Pure-Go (`CGO_ENABLED=0`), $0 LLM:** Loup runs as a single static binary with 0 MB idle RAM and zero mandatory LLM API calls.
-2. **8-Layer Acyclic Package DAG:** Self-enforced by [`.loup/rules/loup-dag.toml`](.loup/rules/loup-dag.toml). Layer 5 packages (`verify`, `docs`, `view`, `review`, `digest`, `worktree`) stay mutually independent and never import Layers 6–7 (`analytics`, `tune`, `setup`, `hooks`, `cmd`).
-3. **File Health (< 800 LOC):** Keep every `.go` source file under 800 LOC (verified by `loup doctor`).
-4. **Offline by Default (`LOUP_OFFLINE=1`):** No unexpected network egress. Opt-in network features (`--from-gh`, `phantom_package_check = true`) must fail closed when `LOUP_OFFLINE=1` or `offline = true`.
+1. **Zero-Daemon, Pure-Go (`CGO_ENABLED=0`), $0 LLM:** Loup runs as a single static binary (`<= 25 MB` slim Core-3 build) with 0 MB idle RAM and zero mandatory LLM API calls.
+2. **8-Layer Acyclic Package DAG:** Self-enforced by [`.loup/rules/loup-dag.toml`](.loup/rules/loup-dag.toml). Layer 5 packages (`verify`, `docs`, `view`, `mapgen`, `review`, `digest`, `worktree`) stay mutually independent and never import Layers 6–7 (`analytics`, `setup`, `hooks`, `cmd`).
+3. **File Size Hygiene:** Soft guideline `<= 800 LOC` without artificial fragmentation (`loup doctor` flags files `> 1000 LOC`).
+4. **Offline by Default (`LOUP_OFFLINE=1`):** No unexpected network egress. Opt-in network features (`loup wrap --from-gh`, `phantom_package_check = true`) must fail closed when `LOUP_OFFLINE=1` or `offline = true`.
 5. **BaseRef Trust Model:** Verification policies (`loup.toml`, `.loup/rules/`, `.loup/sg-rules/`, `.loup/languages/`) are always loaded from `BaseRef` / `HEAD`, never untrusted working-tree edits.
+6. **Core-3 Focus + Universal Control Plane:** Native AST, call graph, and test anti-cheat stay focused on Go, TypeScript/JavaScript (incl. TSX + `.vue`/`.svelte`), and Python (plus pure-Go SQL migration parsing). Non-Core-3 languages use the Universal Control Plane, `index.scip`, declarative `.loup/languages/*`, and external adapters (`[[adapters]]` / `--ingest`).
 
 ## Local Development
 
 ```bash
-# Run vet and full test suite (all 202 permissive grammars)
+# Run vet and test suite with Core-3 slim tags (default release binary)
+BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
+go vet -tags "$BUILD_TAGS" ./...
+go test -tags "$BUILD_TAGS" -count=1 ./...
+
+# Also verify full-grammar build
 go vet -tags gotreesitter_no_copyleft ./...
 go test -tags gotreesitter_no_copyleft -count=1 ./...
 
-# Build static binary
-CGO_ENABLED=0 go build -tags gotreesitter_no_copyleft -trimpath -ldflags="-s -w -buildid=" -o loup ./cmd/loup
+# Build static slim binary (<= 25 MB)
+bash scripts/build-local.sh
+# or on Windows:
+# powershell -ExecutionPolicy Bypass -File scripts/install-local.ps1
 
 # Verify Loup with its own self-checks
 ./loup doctor
-./loup rule test
+./loup check rule test
 ./loup kb check
-./loup docs audit
+./loup doctor --context
 ./loup check --explain --no-record
 ```
 
 ## Pull Request Checklist
 
-- [ ] `go vet -tags gotreesitter_no_copyleft ./...` passes with 0 warnings.
-- [ ] `go test -tags gotreesitter_no_copyleft -count=1 ./...` passes (all unit, E2E, and `eval/` suites).
-- [ ] `loup doctor` reports `[PASS] oversized_files`.
-- [ ] `loup rule test` passes all embedded DAG rule fixtures.
-- [ ] `loup kb check` and `loup docs audit` pass (`Grade A`, 0 broken links) and `loup check --explain --no-record` passes with 0 blockers.
+- [ ] `go vet` and `go test -count=1 ./...` pass under both `scripts/build-tags.txt` (slim Core-3) and `gotreesitter_no_copyleft` (full).
+- [ ] Slim binary stays `<= 25.0 MB` and `scripts/build-tags.txt` stays synced with `.goreleaser.yml`.
+- [ ] `loup check rule test` passes all embedded DAG rule fixtures.
+- [ ] `loup kb check` and `loup doctor --context` pass (`Grade A`, 0 broken links) and `loup check --explain --no-record` passes with 0 blockers.
 - [ ] Every security or anti-cheat fix includes a regression test.
