@@ -12,11 +12,9 @@ startup_token_budget = 150
 [verify]
 mode = "auto"
 profile = "auto"
-blockers = "default"
 phantom_package_check = false
 
 [view]
-output_dir = "docs/loup"
 max_nodes = 15
 max_edges = 28
 
