@@ -448,9 +448,9 @@ func buildTestSCIPIndex(symbol, defFile, refFile string) []byte {
 //    TS/Python signature normalization, SCIP symFileIn + CallersOfSymbol, Go compiler/fatal digest,
 //    MapGen inspector valid TOML, and Config.Validate adapters/profile/sql_dialect.
 func TestAuditP0Regressions(t *testing.T) {
-	// A1. Structural AST search: identifier-family equivalence (`field_identifier` == `identifier`), lang alias, & Evidence
-	if !rules.FileMatchesLang("app/handler.py", "py") || !rules.FileMatchesLang("src/lib.rs", "rs") {
-		t.Fatalf("FileMatchesLang failed on short aliases py/rs")
+	// A1. Structural AST search: identifier-family equivalence (`field_identifier` == `identifier`), Core-3 lang aliases, & Evidence
+	if !rules.FileMatchesLang("app/handler.py", "py") || !rules.FileMatchesLang("web/app.tsx", "ts") || rules.FileMatchesLang("src/lib.rs", "rs") {
+		t.Fatalf("FileMatchesLang failed Core-3 alias check (py/ts true, rs false)")
 	}
 	astFindings := rules.EvaluateStructuralRules([]model.RuleSpec{{
 		ID:        "FIND_SHOW",
