@@ -111,7 +111,6 @@ func TestEvalWave4_PolyglotGraphPrecisionRecall(t *testing.T) {
 		evalGoStack(t),
 		evalTSStack(t),
 		evalPythonStack(t),
-		evalCSharpUnityStack(t),
 	}
 
 	var sb strings.Builder
@@ -697,8 +696,8 @@ func TestEvalWave4_MixedMonorepoTopology(t *testing.T) {
 	slices.Sort(rels)
 	_, g := buildRepoGraph(t, root, rels)
 
-	if dom := g.FileDomain("client/Assets/Scripts/Net/NetClient.cs"); dom != "Client.Net" {
-		t.Fatalf("expected asmdef domain Client.Net for Unity client unit, got %q", dom)
+	if dom := g.FileDomain("client/Assets/Scripts/Net/NetClient.cs"); dom != "client/Assets/Net" {
+		t.Fatalf("expected path-based domain client/Assets/Net for Unity client unit, got %q", dom)
 	}
 	if dom := g.FileDomain("server/match/match.go"); dom != "server/match" {
 		t.Fatalf("expected per-unit domain server/match for Go server unit, got %q", dom)

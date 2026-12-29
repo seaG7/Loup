@@ -16,13 +16,6 @@ builds:
       - grammar_subset_typescript
       - grammar_subset_tsx
       - grammar_subset_javascript
-      - grammar_subset_c_sharp
-      - grammar_subset_rust
-      - grammar_subset_java
-      - grammar_subset_kotlin
-      - grammar_subset_c
-      - grammar_subset_cpp
-      - grammar_subset_sql
     flags:
       - -trimpath
       - -gcflags=github.com/seaG7/Loup/cmd/...=-l

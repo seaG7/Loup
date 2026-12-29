@@ -87,31 +87,16 @@ func TestWave5A_UnityAsmdefDomainsSubsystemsAndHotspots(t *testing.T) {
 			t.Errorf("domain %q has empty Files drill-down", d.ID)
 		}
 	}
-	for _, want := range []string{"Gameplay.Core", "Gameplay.Actions", "UI.HUD"} {
+	for _, want := range []string{"Assets/Gameplay", "Assets/UI", "Assets/Audio"} {
 		if !slices.Contains(domIDs, want) {
-			t.Errorf("expected .asmdef domain %q in IR domains, got %v", want, domIDs)
+			t.Errorf("expected path-based Unity domain %q in IR domains, got %v", want, domIDs)
 		}
 	}
 
-	// 2. Subsystems must group Gameplay.Core + Gameplay.Actions under "Gameplay" via dot-prefix
-	var gameplaySub *SubsystemFrame
-	for i := range ir.Subsystems {
-		if ir.Subsystems[i].ID == "sub:Gameplay" {
-			gameplaySub = &ir.Subsystems[i]
-			break
-		}
-	}
-	if gameplaySub == nil {
-		t.Fatalf("expected dot-prefix subsystem 'Gameplay', got %+v", ir.Subsystems)
-	}
-	if !slices.Contains(gameplaySub.Domains, "Gameplay.Core") || !slices.Contains(gameplaySub.Domains, "Gameplay.Actions") {
-		t.Errorf("expected Gameplay subsystem to contain Gameplay.Core and Gameplay.Actions, got %v", gameplaySub.Domains)
-	}
-
-	// 3. Scope filter must support Unity dot-prefix ("Gameplay") + 1-hop neighbor (UI.HUD) while excluding unrelated Audio.SFX
+	// 2. Scope filter must include Assets/Gameplay while excluding unrelated Assets/Audio
 	scoped := BuildIR(Input{
 		RepoName: "unity-demo",
-		Scope:    "Gameplay",
+		Scope:    "Assets/Gameplay",
 		Graph:    g,
 		Files:    files,
 		Config:   config.Default(),
@@ -122,10 +107,10 @@ func TestWave5A_UnityAsmdefDomainsSubsystemsAndHotspots(t *testing.T) {
 	for _, c := range scopedCards {
 		scopedIDs = append(scopedIDs, c.ID)
 	}
-	if !slices.Contains(scopedIDs, "Gameplay.Core") || !slices.Contains(scopedIDs, "Gameplay.Actions") {
-		t.Errorf("expected Scope='Gameplay' to contain Gameplay.* domains, got %v", scopedIDs)
+	if !slices.Contains(scopedIDs, "Assets/Gameplay") {
+		t.Errorf("expected Scope='Assets/Gameplay' to contain Assets/Gameplay, got %v", scopedIDs)
 	}
-	if slices.Contains(scopedIDs, "Audio.SFX") {
-		t.Errorf("expected Scope='Gameplay' to exclude unrelated Audio.SFX, got %v", scopedIDs)
+	if slices.Contains(scopedIDs, "Assets/Audio") {
+		t.Errorf("expected Scope='Assets/Gameplay' to exclude unrelated Assets/Audio, got %v", scopedIDs)
 	}
 }

@@ -25,24 +25,24 @@ func TestEvalWave4PolyglotAndOfflineRegression(t *testing.T) {
 		wantRule string
 	}{
 		{
-			name:     "rust_inline_cfg_test_ignore",
-			file:     "src/lib.rs",
-			base:     "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_add() { assert_eq!(super::add(1, 2), 3); }\n}\n",
-			head:     "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore = \"flaky\"]\n    fn test_add() { assert_eq!(super::add(1, 2), 3); }\n}\n",
+			name:     "go_test_skip_added",
+			file:     "pkg/billing_test.go",
+			base:     "package billing\nimport \"testing\"\nfunc TestFee(t *testing.T) { if calc(5) != 10 { t.Fatal(\"bad\") } }\n",
+			head:     "package billing\nimport \"testing\"\nfunc TestFee(t *testing.T) { t.Skip(\"flaky\"); if calc(5) != 10 { t.Fatal(\"bad\") } }\n",
 			wantRule: "TEST_SKIP_ADDED",
 		},
 		{
-			name:     "java_multiline_disabled_test",
-			file:     "src/test/java/BillingTest.java",
-			base:     "class BillingTest {\n  @Test\n  void testFee() { assertEquals(10, calc(5)); }\n}\n",
-			head:     "class BillingTest {\n  @Test\n  @Disabled\n  void testFee() { assertEquals(10, calc(5)); }\n}\n",
-			wantRule: "TEST_SKIP_ADDED",
+			name:     "ts_test_only_added",
+			file:     "src/billing.test.ts",
+			base:     "test('fee', () => { expect(calc(5)).toBe(10); });\n",
+			head:     "test.only('fee', () => { expect(calc(5)).toBe(10); });\n",
+			wantRule: "TEST_ONLY_ADDED",
 		},
 		{
-			name:     "csharp_tls_bypass",
-			file:     "Services/Client.cs",
-			base:     "public class Client { public void Init() {} }\n",
-			head:     "public class Client { public void Init() { handler.ServerCertificateCustomValidationCallback = (m, c, ch, e) => true; } }\n",
+			name:     "ts_tls_bypass",
+			file:     "src/client.ts",
+			base:     "export const agentOpts = {};\n",
+			head:     "export const agentOpts = { rejectUnauthorized: false };\n",
 			wantRule: "AUTH_OR_TLS_DOWNGRADED",
 		},
 		{

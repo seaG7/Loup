@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/seaG7/Loup/actions/workflows/ci.yml/badge.svg)](https://github.com/seaG7/Loup/actions/workflows/ci.yml)
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Slim Grammars](https://img.shields.io/badge/Slim%20Binary-15%20AST%20Grammars-6366f1)](#language-support-tiers)
+[![Core-3 + SCIP](https://img.shields.io/badge/Core--3%20Native-Go%20%7C%20TS%2FJS%20%7C%20Python%20%2B%20SCIP-6366f1)](#language-support-tiers)
 [![Zero LLM](https://img.shields.io/badge/LLM%20Cost-%240%20Deterministic-10b981)](#why-loup-is-built-differently)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
@@ -32,7 +32,7 @@ Loup is engineered strictly around what measurably helps — and deliberately av
 | **Bloated `AGENTS.md` / auto-generated docs** degrade model reasoning and burn startup tokens. | **Zero auto-generated AI prose.** `loup init` writes `0` derived docs and `0` startup prompt files by default (`startup_token_budget = 150`, compact `<= 120 tok` skill). Architecture maps stay strictly on-demand; scoped project knowledge loads just-in-time only for edited files. |
 | **Tools competing with native `Read`/`grep`** force extra round-trips and slow agents down. | **Single-Responsibility skill (`<= 120 tok`).** Agents keep native file read/grep for routine lookups and call Loup only for deterministic graph facts models cannot compute reliably: caller blast radius (`--impact`), branch diff context (`--diff`), noisy log compression, and scoped memory. |
 | **Hooks firing on every read** add 20–50 process spawns per session. | **Zero read-hook overhead.** Default `minimal` hooks cover mutating shell/edit actions and diff-only `Stop` checks (`0 ms` on `Read`/`read_file`, in-process `PreToolUse p95 <= 25 ms`, diff-only `Stop p95 <= 150 ms` on `< 10k` files, `< 2 ms` repeat clean `Stop`, fail-open timeout). |
-| **One-size-fits-all tooling** breaks Unity/Unreal/monorepo workflows with irrelevant rules. | **Silent archetype adaptation.** Loup detects Unity (`.asmdef`/`.asmref`/`.uxml`/`.uss`), Godot, Unreal, mixed monorepos, web frontends, backend services, and CLI/bots — excluding engine caches/assets and adapting test runners without manual config. |
+| **One-size-fits-all tooling** breaks Unity/Unreal/monorepo workflows with irrelevant rules. | **Silent archetype adaptation.** Loup detects monorepos, web frontends, backend services, CLI/bots, and game engines (Unity, Godot, Unreal) — excluding engine caches/assets (`Library/`, `Temp/`, `.meta`, `.prefab`) and adapting test runners without manual config or framework hacks. |
 | **Soft checks get bypassed; noisy bots get muted.** | **Tamper-proof BaseRef gates + calm review triage.** Policies load strictly from `BaseRef`/`HEAD`, `HardBlocker`s reject inline waivers, PR inline comments emit **strictly `SevBlocker`** (`<= 10`, `0` advisory spam), and `loup review` assigns strictly informational `Triage` (`routine`, `quick-scan`, `recommended`) that never blocks CI. |
 | **Unmeasured harnesses silently regress velocity.** | **Honest 3-pillar local ROI.** `loup stats --gain` tracks Compression Efficiency (minus `wrap recall`), JIT Context Cost, Guardrail Value, hook latency/timeouts, `AUTO_DEMOTE` on noisy advisories, and a blunt `ROI Verdict` (`NET POSITIVE`, `DEGRADED`, `INFLATION WARNING`, `LATENCY WARNING`, `OVERHEAD WARNING`). |
 
@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.sh 
 irm https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.ps1 | iex
 ```
 
-Or build the slim 12-grammar binary from source (Go 1.26+):
+Or build the slim Core-3 binary (`<= 25 MB`) from source (Go 1.26+):
 
 ```bash
 # macOS / Linux
@@ -130,7 +130,7 @@ loup stats --gain
 | Capability | Why It Exists | Key Commands & Guarantees |
 | :--- | :--- | :--- |
 | **Deterministic Commit & CI Control Plane** | Catches defects standard linters miss: test deletion/weakening (`TEST_DELETED`, `ASSERTION_WEAKENED`, `SUT_MOCKED`), policy/config & lockfile tampering, broken callers, destructive SQL, secret leaks, and generated file edits. | `loup check` (`--fix`, `--worktrees`, `--ingest`, `--adapters`, `baseline`, `rule`), `loup ci`. Policies load strictly from `BaseRef`; `HardBlocker`s reject inline waivers; 1-step recipes & 3-strike `[ESCALATE TO USER]` circuit breaker; emits SARIF + `AgentFixPacket` v2 + Receipt in one pass. |
-| **On-Demand Graph Context & Structural Search** | Replaces full-file reads and prompt bloat with bounded, pull-based graph facts: exact caller impact (with recent commit intent & Unity `.meta` GUID refs), enclosing symbol lookup (`file:line`), batch AST symbol reads (`file#Symbol`), multi-hop callers (`--refs --depth N`), interface implementors (`--impls`), stacktrace context (`--from-error`), and trigram/BM25F/`--ast` search. | `loup ctx` (`--impact`, `--diff`, `--task`, `--refs`, `--trace`, `--impls`, `--from-error`, `search`). **$0 LLM**, strictly CLI-first with `0` MCP schema tax. |
+| **On-Demand Graph Context & Structural Search** | Replaces full-file reads and prompt bloat with bounded, pull-based graph facts: exact caller impact (with recent commit intent), enclosing symbol lookup (`file:line`), batch AST symbol reads (`file#Symbol`), multi-hop callers (`--refs --depth N`), interface implementors (`--impls`), stacktrace context (`--from-error`), and trigram/BM25F/`--ast` search. | `loup ctx` (`--impact`, `--diff`, `--task`, `--refs`, `--trace`, `--impls`, `--from-error`, `search`). **$0 LLM**, strictly CLI-first with `0` MCP schema tax. |
 | **Unified Scoped Knowledge Base** | Keeps architectural rules, subtle invariants, session handoffs, and domain terms synced to live AST symbols instead of rotting in a wiki or bloating root prompt files. | `.loup/rules/*.toml`, `// loup:invariant:`, `loup kb` (`add`, `new`, `list`, `check`, `handoff`, `prune`, `forget`, `reverify`), `loup doctor --context`. Automatic `[STALE]` AST anchor verification across both `docs/kb/*.md` and `.loup/memory.jsonl`. |
 | **Diff-Scoped Test Runner & Zero-Inflation Log Compressor** | Eliminates running unrelated test suites and stops thousand-line logs from drowning context windows while never inflating short outputs (`<= 30` lines). | `loup test` (`changed`, `--keep-going`, `verify.test_cmd`, monorepo package scoping with BaseRef wrapper trust), `loup wrap` (`recall`, `discover`, `--sarif`, `--junit`, `--stdin`, `--from-gh`). 1-line PASS, clustered Repair Brief + Strike-3 Pivot Brief, exact exit code preserved. |
 | **Minimal-Overhead Tier-1 Agent Hooks** | Enforces guardrails and delivers scoped invariants at mutation time across **4 Tier-1 native harnesses** (Claude Code, Codex CLI, Cursor, Google Antigravity) plus open `.agents/skills/loup/SKILL.md` for all other agents and `git pre-commit`. | `loup hook` (`install`, `uninstall`, `git-install`, `pre`, `post`, `stop`, `subagent-stop`). `0 ms` on `Read`/`read_file`, in-process `PreToolUse p95 <= 25 ms`, diff-only `Stop p95 <= 150 ms`, opt-in `PostToolUse` O(1) nudge (`>= 3` deps). |
@@ -141,16 +141,14 @@ loup stats --gain
 
 ## Language Support Tiers
 
-Loup ships a single pure-Go slim binary (`CGO_ENABLED=0`, 12 curated grammars in [`scripts/build-tags.txt`](scripts/build-tags.txt)) with honest, tiered depth:
+Loup ships a single pure-Go slim binary (`CGO_ENABLED=0`, `<= 25 MB`, 5 Core-3 grammars in [`scripts/build-tags.txt`](scripts/build-tags.txt)) built around an honest **2-layer model**:
 
-1. **Tier 1 — Deep Graph Resolution (Evaluated in CI for Callers / BlastRadius / PairedTests P/R/F1):**
-   - **Go**, **TypeScript / TSX / JavaScript**, **Python**, and **C# / Unity** (including Unity `.asmdef`/`.asmref`/`.meta` GUID refs, TS `this.<field>` / NestJS `@Module` / barrels / CJS / tsconfig references, Python `self.<attr>` / `__all__` / PEP 420 / `TYPE_CHECKING` / FastAPI `Depends`, Go generics & bounded interface matching, and capped nominal OOP interface dispatch).
-2. **Tier 2 — Structural AST & Integrity Checks (6 built-in grammars):**
-   - **Rust**, **Java**, **Kotlin**, **C**, **C++**, **SQL** (symbols, imports, C/C++ header-impl pairing, Cargo `[lib] path`, tests, security & anti-cheat checks; no full compiler type inference claimed).
-3. **Configs & Markup (0 tree-sitter grammars):**
-   - `JSON`, `YAML`, `TOML`, `XML/UXML`, `CSS/USS`, `HTML` parsed with stdlib/lightweight scanners.
-4. **Tier 3 — Zero-Weight Extensibility:**
-   - Declarative `.loup/languages/<lang>.{toml,scm}` overlays (loaded from `BaseRef`, zero recompilation), optional compiler-exact `index.scip` / `.loup/scip/*.scip` import, optional full grammar build (`-tags gotreesitter_no_copyleft`), and external CI scanner ingestion (`--ingest` / `[[adapters]]`).
+1. **Universal Control Plane (Any Git Repository, Zero Framework Hacks):**
+   - `loup wrap` (zero-inflation test/build log compression), `loup hook` (minimal Tier-1 hooks), `loup kb` (scoped memory & knowledge base), `loup doctor --context`, `loup stats --gain`, `loup review`, `loup check --worktrees`, secret scanning, policy/toolchain/lockfile anti-tampering, `@generated` guard, pure-Go SQL migration safety, external linter/SAST orchestration (`[[adapters]]` / `--ingest`), and silent engine/cache exclusions (`WorkspaceTopology` for Unity/Godot/Unreal/monorepos).
+   - **Compiler-exact graph for any other language (`C#`, `Rust`, `Java`, `Kotlin`, `C++`, etc.):** drop in an `index.scip` / `.loup/scip/*.scip` file (from `scip-dotnet`, `rust-analyzer`, `scip-java`, `scip-clang`, etc.) or add a declarative `.loup/languages/<lang>.{toml,scm}` overlay (loaded from `BaseRef`, zero recompilation).
+2. **Core-3 Native Deep AST, Call Graph & Test Anti-Cheat (Built-in, Zero External Indexer Needed):**
+   - **Go**, **TypeScript / TSX / JavaScript** (including monorepo workspaces, tsconfig references, barrels, CJS, NestJS DI, and zero-grammar `.vue`/`.svelte` `<script>` extraction), and **Python** (including `pyproject.toml`/`uv`/`poetry` roots, `self.<attr>`, `__all__`, PEP 420, `TYPE_CHECKING`, and FastAPI `Depends`), plus pure-Go `CREATE/ALTER TABLE` extraction for `.sql` migrations.
+   - Native language-specific style/bug linting is intentionally delegated to best-in-class native tools (`golangci-lint`, `ruff`, `mypy`, `eslint`, `biome`) via `[[adapters]]` / `--ingest`.
 
 ---
 
@@ -176,7 +174,7 @@ flowchart TD
     L4["internal/rules (TOML & ast-grep) + internal/docindex (KB, Memory & BM25)"]
     L3A["internal/graph (Export-Only CSR, PageRank, Flows, SCIP, CBOR+Zstd Cache)"]
     L3B["internal/layout (Pure-Go Sugiyama Layout — 0 internal deps)"]
-    L2["internal/astcore (12-Grammar Slim Pure-Go AST + .loup/languages)"]
+    L2["internal/astcore (Core-3 Pure-Go AST + .loup/languages)"]
     L1["internal/gitrepo + internal/config"]
     L0["internal/model (Shared Types & Exit Codes)"]
 

@@ -77,61 +77,6 @@ func Save(tx Tx, cache Cache) {
 	}
 }
 
-func TestWave24_PythonAsyncHazards(t *testing.T) {
-	pySrc := `import asyncio, time, requests
-
-def sync_ok():
-    time.sleep(1)
-
-async def handle_webhook(executor):
-    time.sleep(2)
-    requests.post("https://example.com")
-    await asyncio.to_thread(time.sleep, 1)
-    executor.submit(lambda: requests.get("https://example.com"))
-    try:
-        await asyncio.sleep(0.1)
-    except BaseException:
-        log_err()
-    try:
-        await asyncio.sleep(0.1)
-    except asyncio.CancelledError:
-        raise
-    except BaseException:
-        log_err()
-    try:
-        await asyncio.sleep(0.1)
-    except MyBaseException:
-        log_err()
-    try:
-        await asyncio.sleep(0.1)
-    except (asyncio.CancelledError, BaseException):
-        log_err()
-`
-	added := map[int]string{}
-	for i, ln := range strings.Split(pySrc, "\n") {
-		added[i+1] = ln
-	}
-	fs := checkPyAsyncHazards("src/bot.py", pySrc, added, nil)
-	blocking, cancelled := 0, 0
-	for _, f := range fs {
-		switch f.RuleID {
-		case "ASYNC_BLOCKING_IO":
-			blocking++
-			if f.Line == 4 || f.Line == 9 || f.Line == 10 {
-				t.Fatalf("unexpected ASYNC_BLOCKING_IO on sync fn (L4), to_thread (L9), or lambda (L10): %+v", f)
-			}
-		case "ASYNC_CANCELLED_SWALLOWED":
-			cancelled++
-			if f.Line != 13 && f.Line != 27 {
-				t.Fatalf("expected ASYNC_CANCELLED_SWALLOWED only on L13 and L27 (not L19 or MyBaseException L23), got %+v", f)
-			}
-		}
-	}
-	if blocking != 2 || cancelled != 2 {
-		t.Fatalf("expected 2 ASYNC_BLOCKING_IO + 2 ASYNC_CANCELLED_SWALLOWED, got blocking=%d cancelled=%d (%+v)", blocking, cancelled, fs)
-	}
-}
-
 func TestWave24_SignatureDriftVsTestMock(t *testing.T) {
 	p := astcore.NewParser()
 	baseProd := "def fetch_news(url, timeout):\n    return url\n"

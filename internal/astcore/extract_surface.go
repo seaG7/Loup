@@ -22,13 +22,10 @@ var (
 	pyDecStartRe   = model.NewLazyRegexp(`(?m)^[ \t]*@\w+(?:\.\w+)*\.(get|post|put|patch|delete|options|head|route|api_route)\s*\(`)
 	pyDjangoPathRe = model.NewLazyRegexp(`\b(?:re_path|path)\s*\(\s*[rRbB]?["']([^"']*)["']`)
 
-	// Rust Actix/Rocket attribute macros & Axum `.route("/path", get(...).post(...))`
-	rustAttrRouteRe = model.NewLazyRegexp(`#\[\s*(?:actix_web::)?(get|post|put|patch|delete|head|options)\s*\(\s*"([^"]+)"`)
-	rustAxumStartRe = model.NewLazyRegexp(`\.route\s*\(`)
-	rustAxumVerbRe  = model.NewLazyRegexp(`\b(get|post|put|patch|delete|head|options|any)\s*\(`)
-
-	// SQL ALTER TABLE ADD [COLUMN] <col> <type[(p, s)]>
-	sqlAddColRe = model.NewLazyRegexp(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z_][a-zA-Z0-9_]*)["` + "`" + `\]]?\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)`)
+	// SQL CREATE/ALTER TABLE patterns (pure Go, zero SQL grammar needed)
+	sqlCreateTableRe = model.NewLazyRegexp(`(?i)\bCREATE\s+(?:(?:TEMP(?:ORARY)?|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
+	sqlAlterTableRe  = model.NewLazyRegexp(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
+	sqlAddColRe      = model.NewLazyRegexp(`(?i)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z_][a-zA-Z0-9_]*)["` + "`" + `\]]?\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)`)
 )
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
@@ -335,54 +332,6 @@ func unquotePyString(s string) (string, bool) {
 		return s[1 : len(s)-1], true
 	}
 	return "", false
-}
-
-// extractRustRoutes extracts Actix/Rocket attribute routes and Axum `.route("/path", get(...).post(...))` routes.
-func extractRustRoutes(src []byte, facts *FileFacts) {
-	text := string(src)
-	seen := make(map[string]bool)
-	for _, r := range facts.Routes {
-		seen[r.Method+" "+r.Path] = true
-	}
-	addRoute := func(method, routePath string, offset int) {
-		if routePath == "" {
-			return
-		}
-		key := method + " " + routePath
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		line := strings.Count(text[:offset], "\n") + 1
-		facts.Routes = append(facts.Routes, RouteDecl{Method: method, Path: routePath, Line: line})
-	}
-
-	for _, m := range rustAttrRouteRe.FindAllStringSubmatchIndex(text, -1) {
-		addRoute(strings.ToUpper(text[m[2]:m[3]]), text[m[4]:m[5]], m[0])
-	}
-	for _, m := range rustAxumStartRe.FindAllStringIndex(text, -1) {
-		openOff := m[1] - 1
-		inner, ok := extractBalancedParens(text[openOff:])
-		if !ok {
-			continue
-		}
-		args := splitTopLevelArgs(inner)
-		if len(args) < 2 {
-			continue
-		}
-		routePath := strings.Trim(strings.TrimSpace(args[0]), `"`)
-		if !strings.HasPrefix(routePath, "/") {
-			continue
-		}
-		verbs := rustAxumVerbRe.FindAllStringSubmatch(args[1], -1)
-		if len(verbs) == 0 {
-			addRoute("ANY", routePath, m[0])
-			continue
-		}
-		for _, v := range verbs {
-			addRoute(strings.ToUpper(v[1]), routePath, m[0])
-		}
-	}
 }
 
 // extractSQLTablesAndColumns parses CREATE TABLE (...) column definitions and ALTER TABLE ADD COLUMN statements.

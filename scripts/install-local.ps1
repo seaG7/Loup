@@ -1,6 +1,6 @@
 param(
     [string]$OutPath = "",
-    [double]$MaxSizeMB = 27.0
+    [double]$MaxSizeMB = 25.0
 )
 
 $ErrorActionPreference = "Stop"

@@ -71,79 +71,6 @@ func TestWave27_FindPairedTestsTiered_HubAndHelperExclusion(t *testing.T) {
 	}
 }
 
-func TestWave27_RustTraitImplAndModPath(t *testing.T) {
-	tmp := t.TempDir()
-	_ = os.WriteFile(filepath.Join(tmp, "Cargo.toml"), []byte("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"), 0o644)
-
-	p := astcore.NewParser()
-	srcFiles := map[string]string{
-		"src/lib.rs": `pub struct RootConfig;
-#[path = "custom/util_impl.rs"]
-mod util;
-pub mod traits;
-pub mod stripe;
-pub mod service;
-`,
-		"src/custom/util_impl.rs": `use super::RootConfig;
-pub fn use_root(_c: RootConfig) {}
-`,
-		"src/traits.rs": `pub trait PaymentGateway {
-    fn charge_card(&self, cents: u64) -> bool;
-}
-`,
-		"src/stripe.rs": `use crate::traits::PaymentGateway;
-pub struct StripeGateway;
-impl PaymentGateway for StripeGateway {
-    fn charge_card(&self, _cents: u64) -> bool { true }
-}
-`,
-		"src/service.rs": `use crate::traits::PaymentGateway;
-pub fn checkout(gw: &dyn PaymentGateway) -> bool {
-    gw.charge_card(500)
-}
-`,
-	}
-	var facts []*astcore.FileFacts
-	for rel, src := range srcFiles {
-		ff, err := p.ParseFile(rel, []byte(src))
-		if err != nil {
-			t.Fatalf("parse %s: %v", rel, err)
-		}
-		facts = append(facts, ff)
-	}
-	g := Build(tmp, facts)
-
-	// 1. #[path = "custom/util_impl.rs"] mod util; must link src/lib.rs -> src/custom/util_impl.rs!
-	deps := g.DirectDependencies("src/lib.rs")
-	if !slices.Contains(deps, "src/custom/util_impl.rs") {
-		t.Fatalf("expected #[path] mod to resolve src/custom/util_impl.rs, got %v", deps)
-	}
-
-	// 2. `impl PaymentGateway for StripeGateway` must populate ImplementorsOf!
-	impls := g.ImplementorsOf("src/traits.rs", "PaymentGateway")
-	foundStripe := false
-	for _, im := range impls {
-		if im.File == "src/stripe.rs" && im.Name == "StripeGateway" {
-			foundStripe = true
-		}
-	}
-	if !foundStripe {
-		t.Fatalf("expected StripeGateway in ImplementorsOf(PaymentGateway), got %+v", impls)
-	}
-
-	// 3. Callers of PaymentGateway::charge_card must propagate to StripeGateway.charge_card!
-	callers := g.CallersOfSymbol("src/stripe.rs", "StripeGateway.charge_card")
-	foundService := false
-	for _, c := range callers {
-		if c.CallerFile == "src/service.rs" {
-			foundService = true
-		}
-	}
-	if !foundService {
-		t.Fatalf("expected src/service.rs propagated as caller of StripeGateway.charge_card, got %+v", callers)
-	}
-}
-
 func TestWave27_TSHeritageAndPackageExportsSourcePriority(t *testing.T) {
 	// 1. pickPackageJSONTarget must prefer "source" -> "import" over "types"!
 	got := pickPackageJSONTarget(map[string]any{
@@ -262,7 +189,7 @@ func (w *WrongArityRunner) ExecuteJob(n int) error { return nil }
 	}
 }
 
-func TestWave27_CrossLangPartitionCSharpAndSCIPUpgrades(t *testing.T) {
+func TestWave27_CrossLangPartitionAndSCIPUpgrades(t *testing.T) {
 	p := astcore.NewParser()
 	// 1. Cross-language globalByLangName partition: TS call must NEVER heuristically match Go symbol!
 	goFF, _ := p.ParseFile("internal/pay/unique_go.go", []byte("package pay\nfunc UniqueCrossLangSymbol() {}\n"))
@@ -272,37 +199,7 @@ func TestWave27_CrossLangPartitionCSharpAndSCIPUpgrades(t *testing.T) {
 		t.Fatalf("expected 0 cross-lang heuristic callers from TS to Go, got %+v", callers)
 	}
 
-	// 2. C# generic invocation (`svc.Resolve<Order>()`) & `static readonly` field indexing
-	csDef, _ := p.ParseFile("src/OrderService.cs", []byte(`namespace Demo {
-  public class OrderService {
-    public static readonly string DefaultCurrency = "USD";
-    public T Resolve<T>() { return default; }
-  }
-}
-`))
-	foundRO := false
-	for _, s := range csDef.Symbols {
-		if s.Name == "DefaultCurrency" {
-			foundRO = true
-		}
-	}
-	if !foundRO {
-		t.Fatalf("expected C# `static readonly` field DefaultCurrency indexed, got %+v", csDef.Symbols)
-	}
-	csUse, _ := p.ParseFile("src/Runner.cs", []byte(`namespace Demo {
-  public class Runner {
-    private OrderService _svc;
-    public void Go() { _svc.Resolve<int>(); }
-  }
-}
-`))
-	gCS := Build("", []*astcore.FileFacts{csDef, csUse})
-	csCallers := gCS.CallersOfSymbol("src/OrderService.cs", "OrderService.Resolve")
-	if len(csCallers) == 0 {
-		t.Fatalf("expected C# generic invocation _svc.Resolve<int>() to link to OrderService.Resolve")
-	}
-
-	// 3. SCIP multi-caller same-file preservation + project_root prefix + post-SCIP interface propagation + stale file-only!
+	// 2. SCIP multi-caller same-file preservation + project_root prefix + post-SCIP interface propagation + stale file-only!
 	tmp := t.TempDir()
 	fIface := filepath.Join(tmp, "apps", "web", "src", "iface.ts")
 	fImpl := filepath.Join(tmp, "apps", "web", "src", "impl.ts")

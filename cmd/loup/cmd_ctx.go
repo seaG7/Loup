@@ -971,9 +971,6 @@ func renderImpactReport(
 			fmt.Fprintf(&b, "  - %s\n", c)
 		}
 	}
-	if unityRefs := scanUnityMetaGUIDRefsForTargets(repoRoot, rels); unityRefs != "" {
-		b.WriteString(unityRefs)
-	}
 	return b.String(), nil
 }
 

@@ -90,29 +90,7 @@ def orders():
 		t.Errorf("expected Python env keys, got %v", pf.EnvKeys)
 	}
 
-	// 3. Rust Actix + Axum routes + env keys
-	rsSrc := []byte(`use actix_web::{get, post};
-
-#[get("/v1/health")]
-pub async fn health() {}
-
-pub fn router() {
-    let key = std::env::var("RUST_DB_URL").unwrap();
-    app.route("/v1/items", get(list_items).post(create_item));
-}
-`)
-	rf, err := p.ParseFile("src/api.rs", rsSrc)
-	if err != nil {
-		t.Fatalf("parse rust: %v", err)
-	}
-	if len(rf.Routes) != 3 {
-		t.Errorf("expected 3 Rust routes, got %+v", rf.Routes)
-	}
-	if !slices.Contains(rf.EnvKeys, "RUST_DB_URL") {
-		t.Errorf("expected RUST_DB_URL in Rust EnvKeys, got %v", rf.EnvKeys)
-	}
-
-	// 4. SQL table columns (CREATE TABLE + ALTER TABLE ADD COLUMN, skipping table constraints)
+	// 3. SQL table columns (CREATE TABLE + ALTER TABLE ADD COLUMN, skipping table constraints)
 	sqlSrc := []byte(`-- CREATE TABLE commented_out (id INT);
 CREATE TABLE users (
     id UUID PRIMARY KEY,
@@ -152,27 +130,6 @@ ALTER TABLE ledger ADD COLUMN fee NUMERIC(8, 4);
 	}
 	if len(srf.Tables[0].Columns) != 3 || !slices.Contains(srf.Tables[0].Columns, "amount NUMERIC(10, 2)") || !slices.Contains(srf.Tables[0].Columns, "fee NUMERIC(8, 4)") {
 		t.Errorf("unexpected SQL RT columns (constraint leaked or NUMERIC split?): %v", srf.Tables[0].Columns)
-	}
-
-	//    - Rust: inline #[cfg(test)] mod tests must NOT leak mock routes or test env vars into prod FileFacts!
-	rsRT := []byte(`#[get("/v1/prod")]
-pub fn prod() { let _ = std::env::var("PROD_KEY"); }
-
-#[cfg(test)]
-mod tests {
-    #[get("/v1/mock-only")]
-    fn mock_route() { let _ = std::env::var("TEST_ONLY_SECRET"); }
-}
-`)
-	rrf, err := p.ParseFile("src/service.rs", rsRT)
-	if err != nil {
-		t.Fatalf("parse rust rt: %v", err)
-	}
-	if len(rrf.Routes) != 1 || rrf.Routes[0].Path != "/v1/prod" {
-		t.Errorf("expected #[cfg(test)] route masked out, got %+v", rrf.Routes)
-	}
-	if slices.Contains(rrf.EnvKeys, "TEST_ONLY_SECRET") || !slices.Contains(rrf.EnvKeys, "PROD_KEY") {
-		t.Errorf("expected TEST_ONLY_SECRET masked out and PROD_KEY kept, got %v", rrf.EnvKeys)
 	}
 
 	//    - Go generics preserved in TypeSpec signature & TS destructured process.env keys!

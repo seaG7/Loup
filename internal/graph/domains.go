@@ -13,29 +13,51 @@ import (
 	"github.com/seaG7/Loup/internal/config"
 )
 
-// FileExplicitAssembly returns the compiler assembly name for relPath when an explicit
-// assembly boundary exists (Unity `.asmdef`/`.asmref`, or Unity's implicit `Assembly-CSharp`
-// assembly for `.cs` files inside a Unity unit without an `.asmdef`).
-// Returns ("", false) for path-only domains in non-Unity C# or other languages.
-func (g *Graph) FileExplicitAssembly(relPath string) (string, bool) {
-	if g == nil {
-		return "", false
-	}
-	dr := g.ensureDomRes()
-	if dr == nil {
-		return "", false
-	}
-	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
-	if dom, explicit := dr.resolve(norm); explicit && dom != "" {
-		return dom, true
-	}
-	if u, ok := dr.topo.UnitForPath(norm); ok && u.Kind == config.ArchetypeUnity {
-		return "Assembly-CSharp", true
-	}
-	return "", false
+type domainResolver struct {
+	topo config.WorkspaceTopology
 }
 
-// FileDomain returns the graph's resolved (asmdef / PrimaryRoot / adaptively split) domain for relPath,
+func newDomainResolver(repoRoot string) *domainResolver {
+	if strings.TrimSpace(repoRoot) == "" {
+		return &domainResolver{}
+	}
+	return &domainResolver{topo: config.DiscoverWorkspace(repoRoot)}
+}
+
+// resolve returns (domain, isExplicitManifestDomain) for a POSIX repo-relative file path.
+func (dr *domainResolver) resolve(relPath string) (string, bool) {
+	norm := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"), "./")
+	if dr != nil {
+		if len(dr.topo.Units) == 1 && dr.topo.PrimaryRoot != "" {
+			if after, cut := strings.CutPrefix(norm, dr.topo.PrimaryRoot+"/"); cut && after != "" {
+				return InferDomain(after), false
+			}
+		}
+		if len(dr.topo.Units) >= 2 {
+			if u, ok := dr.topo.UnitForPath(norm); ok && u.Root != "" {
+				firstSeg := u.Root
+				if idx := strings.IndexByte(firstSeg, '/'); idx > 0 {
+					firstSeg = firstSeg[:idx]
+				}
+				switch firstSeg {
+				case "apps", "packages", "services", "libs", "crates":
+				default:
+					if after, cut := strings.CutPrefix(norm, u.Root+"/"); cut && after != "" {
+						sub := InferDomain(after)
+						if sub == "" || sub == "root" {
+							return u.Root, false
+						}
+						return u.Root + "/" + sub, false
+					}
+					return u.Root, false
+				}
+			}
+		}
+	}
+	return InferDomain(norm), false
+}
+
+// FileDomain returns the graph's resolved (PrimaryRoot / adaptively split) domain for relPath,
 // falling back to the graph's domainResolver or InferDomain when the file is not present in the graph.
 func (g *Graph) FileDomain(relPath string) string {
 	norm := strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")

@@ -44,11 +44,6 @@ func NewHistoricalOverlayBuilder(repoRoot string, base *Graph, parser astcore.Pa
 		stubs = append(stubs, &astcore.FileFacts{Path: fp, Lang: lang})
 	}
 	res := newDepResolver(repoRoot, stubs, base.byFile)
-	if base.domRes != nil {
-		res.domRes = base.domRes
-	} else if repoRoot != "" {
-		res.domRes = newDomainResolver(repoRoot)
-	}
 	return &HistoricalOverlayBuilder{
 		base:     base,
 		resolver: res,

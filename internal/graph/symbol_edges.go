@@ -277,37 +277,6 @@ func buildSymbolEdges(
 		return symDefTarget{}, false
 	}
 
-	// 2b. Build C# namespace & global-using & partial-type lookup tables (filtered by Unity .asmdef reachability!)
-	byCSharpNS := make(map[string][]string)        // lowercase namespace -> []file
-	csGlobalUsingsByAsm := make(map[string][]string) // asmName -> []global-using target namespaces
-	csPartialFiles := make(map[string][]string)    // asmName + "\x00" + ns + "\x00" + typeName -> []file
-	for _, f := range sorted {
-		if f == nil || f.Lang != "c_sharp" || astcore.IsTestFile(f.Path) {
-			continue
-		}
-		ns := strings.ToLower(strings.TrimSpace(f.Package))
-		if ns == "" && g.domRes != nil {
-			ns = strings.ToLower(strings.TrimSpace(g.domRes.rootNamespaceForFile(f.Path)))
-		}
-		if ns != "" {
-			byCSharpNS[ns] = append(byCSharpNS[ns], f.Path)
-		}
-		asm := g.domRes.assemblyForFile(f.Path)
-		for _, imp := range f.Imports {
-			if imp.Alias == "global" && imp.Target != "" {
-				csGlobalUsingsByAsm[asm] = append(csGlobalUsingsByAsm[asm], imp.Target)
-			}
-		}
-		for _, s := range f.Symbols {
-			if (s.Kind == "class" || s.Kind == "struct" || s.Kind == "interface") && strings.Contains(s.Signature, "partial ") {
-				pk := asm + "\x00" + ns + "\x00" + s.Name
-				if !slices.Contains(csPartialFiles[pk], f.Path) {
-					csPartialFiles[pk] = append(csPartialFiles[pk], f.Path)
-				}
-			}
-		}
-	}
-
 	// 3. Resolve every AST SymbolRef across all files
 	filePairCounts := make(map[[2]uint32]map[string]float64) // (fromFileID, toFileID) -> symName -> weighted count
 	testInSeen := make(map[uint32]map[uint32]bool)
@@ -393,51 +362,9 @@ func buildSymbolEdges(
 			delete(externalPkgQuals, localName)
 		}
 
-		// For C# files: also include global usings from same assembly + same/parent namespace files (filtered by .asmdef reachability!)
-		if f.Lang == "c_sharp" {
-			asm := g.domRes.assemblyForFile(f.Path)
-			for _, gTarget := range csGlobalUsingsByAsm[asm] {
-				if tIDs, _ := resolver.resolve(f.Path, f.Lang, gTarget); len(tIDs) > 0 {
-					for _, tid := range tIDs {
-						tf := g.Nodes[tid].File
-						if importedFileRank[tf] == 0 && g.domRes.asmReachable(f.Path, tf) {
-							importedFiles = append(importedFiles, tf)
-							importedFileRank[tf] = len(importedFiles)
-						}
-					}
-				}
-			}
-			// Same-namespace & parent-namespace implicit visibility (`Game.Gameplay.Actions` sees `Game.Gameplay` without `using`!)
-			csPkg := strings.ToLower(strings.TrimSpace(f.Package))
-			if csPkg == "" && g.domRes != nil {
-				csPkg = strings.ToLower(strings.TrimSpace(g.domRes.rootNamespaceForFile(f.Path)))
-			}
-			for ns := csPkg; ns != ""; {
-				for _, tf := range byCSharpNS[ns] {
-					if tf != f.Path && importedFileRank[tf] == 0 && g.domRes.asmReachable(f.Path, tf) {
-						importedFiles = append(importedFiles, tf)
-						importedFileRank[tf] = len(importedFiles)
-					}
-				}
-				if dot := strings.LastIndexByte(ns, '.'); dot > 0 {
-					ns = ns[:dot]
-				} else {
-					break
-				}
-			}
-		}
-
 		sameDirPath := ""
 		if isSameDirNamespaceLang(f.Lang) {
 			sameDirPath = path.Dir(f.Path)
-		}
-		isNSImp := isNamespaceImportLang(f.Lang)
-		csAsm := ""
-		if f.Lang == "c_sharp" {
-			csAsm = g.domRes.assemblyForFile(f.Path)
-		}
-		csAllow := func(tgtFile string) bool {
-			return f.Lang != "c_sharp" || g.domRes.asmReachable(f.Path, tgtFile)
 		}
 		importedHasBarrel := false
 		for _, tf := range importedFiles {
@@ -451,28 +378,6 @@ func buildSymbolEdges(
 		resolveLocalOrImportedSym := func(localName string) (symDefTarget, bool) {
 			if localName == "" {
 				return symDefTarget{}, false
-			}
-			isExternalScopedPrefix := false
-			// Handle Rust scoped trait/type names (`traits::Payment`) via module bindings first!
-			if modQual, leaf, hasScope := strings.Cut(localName, "::"); hasScope && modQual != "" && leaf != "" {
-				switch modQual {
-				case "std", "core", "alloc", "fmt", "ops", "io", "cmp", "convert", "iter",
-					"marker", "hash", "error", "future", "sync", "serde", "tokio":
-					isExternalScopedPrefix = true
-				}
-				if binds, ok := bindsByLocal[modQual]; ok {
-					for _, rb := range binds {
-						for _, tf := range rb.files {
-							if tgt, ok := resolveThroughBarrel(tf, leaf, 0, make(map[string]bool)); ok {
-								return tgt, true
-							}
-						}
-					}
-				}
-				if isExternalScopedPrefix {
-					return symDefTarget{}, false
-				}
-				localName = leaf
 			}
 			if binds, ok := bindsByLocal[localName]; ok {
 				for _, rb := range binds {
@@ -499,13 +404,11 @@ func buildSymbolEdges(
 					return tgt, true
 				}
 			}
-			// Check directly imported files (e.g. Rust `use crate::traits::*;` or same-crate glob)
 			for _, tf := range importedFiles {
 				if tgt, ok := resolveThroughBarrel(tf, localName, 0, make(map[string]bool)); ok {
 					return tgt, true
 				}
 			}
-			// Unambiguous single-definition same-lang fallback (e.g. Rust `impl Trait for Struct` in separate mod)
 			if defs := globalByLangName[langSymKey{family: langFamily(f.Lang), name: localName}]; len(defs) == 1 {
 				return defs[0], true
 			}
@@ -662,100 +565,7 @@ func buildSymbolEdges(
 				}
 			}
 
-			// Priority 2a: C# partial class/struct cross-file sibling method call (`SyncHealth(hp)` / `this.SyncHealth(hp)`)
-			if !found && f.Lang == "c_sharp" && (ref.Qualifier == "" || ref.Qualifier == "this") && ref.EnclosingSymIdx >= 0 && int(ref.EnclosingSymIdx) < len(f.Symbols) {
-				encParent := f.Symbols[ref.EnclosingSymIdx].ParentSym
-				if encParent != "" {
-					pk := csAsm + "\x00" + strings.ToLower(strings.TrimSpace(f.Package)) + "\x00" + encParent
-					for _, pf := range csPartialFiles[pk] {
-						if pf == f.Path {
-							continue
-						}
-						if m := byFileSym[pf]; m != nil {
-							if tgt, ok := m[encParent+"."+ref.Name]; ok {
-								target = tgt
-								conf = model.ConfExact
-								found = true
-								break
-							}
-						}
-					}
-				}
-			}
-
-			// Priority 2b: Namespace-imported files (C# `using SampleGame.Core;`, parent namespaces, Java/Kotlin `import pkg.*`)
-			if !found && isNSImp && len(importedFiles) > 0 {
-				var cands []symDefTarget
-				if ref.Qualifier != "" {
-					qualFull := ref.Qualifier + "." + ref.Name
-					if useInvertedImportLookup {
-						matchedFile := ""
-						for _, cand := range allSymsByName[qualFull] {
-							if cand.file != f.Path && importedFileRank[cand.file] > 0 && csAllow(cand.file) {
-								matchedFile = cand.file
-								cands = append(cands, cand)
-								if len(cands) > 1 {
-									break
-								}
-							}
-						}
-						if len(cands) <= 1 {
-							for _, cand := range allSymsByName[ref.Qualifier] {
-								if cand.file != f.Path && cand.file != matchedFile && importedFileRank[cand.file] > 0 && csAllow(cand.file) {
-									cands = append(cands, cand)
-									if len(cands) > 1 {
-										break
-									}
-								}
-							}
-						}
-					} else {
-						for _, tf := range importedFiles {
-							if tf == f.Path || !csAllow(tf) {
-								continue
-							}
-							if m := byFileSym[tf]; m != nil {
-								if tgt, ok := m[qualFull]; ok {
-									cands = append(cands, tgt)
-								} else if tgt, ok := m[ref.Qualifier]; ok {
-									cands = append(cands, tgt)
-								}
-							}
-						}
-					}
-				} else if ref.Name != "" && !isGenericSymName(ref.Name) {
-					if useInvertedImportLookup {
-						for _, cand := range allSymsByName[ref.Name] {
-							if cand.file != f.Path && importedFileRank[cand.file] > 0 && csAllow(cand.file) && (cand.name == ref.Name || f.Lang != "c_sharp") {
-								cands = append(cands, cand)
-								if len(cands) > 1 {
-									break
-								}
-							}
-						}
-					} else {
-						for _, tf := range importedFiles {
-							if tf == f.Path || !csAllow(tf) {
-								continue
-							}
-							if m := byFileSym[tf]; m != nil {
-								// For unqualified refs in namespace languages, match top-level symbols only (`!strings.Contains(tgt.name, ".")`)
-								// so sibling instance methods (`Play`, `Tick`, `Refresh`) never false-match!
-								if tgt, ok := m[ref.Name]; ok && (tgt.name == ref.Name || f.Lang != "c_sharp") {
-									cands = append(cands, tgt)
-								}
-							}
-						}
-					}
-				}
-				if !found && len(cands) == 1 {
-					target = cands[0]
-					conf = model.ConfManifest
-					found = true
-				}
-			}
-
-			// Priority 3: Same-package/same-directory unqualified call/type ref (Go, C#, Java, Kotlin, Swift)
+			// Priority 3: Same-package/same-directory unqualified call/type ref (Go)
 			if !found && isSameDirNamespaceLang(f.Lang) {
 				nsDir := string(f.Lang) + "\x00" + sameDirPath
 				if ref.Qualifier == "" {
@@ -763,7 +573,7 @@ func buildSymbolEdges(
 						if cands := pkgMap[ref.Name]; len(cands) > 0 {
 							var otherFiles []symDefTarget
 							for _, c := range cands {
-								if c.file != f.Path && csAllow(c.file) {
+								if c.file != f.Path {
 									otherFiles = append(otherFiles, c)
 								}
 							}
@@ -794,10 +604,9 @@ func buildSymbolEdges(
 						}
 					}
 				} else if ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
-					// First try exact same-package `Type.Method` (from varTypes), then unique method leaf!
 					if pkgMap := byGoPkgSym[nsDir]; pkgMap != nil {
 						for _, c := range pkgMap[ref.Qualifier+"."+ref.Name] {
-							if c.file != f.Path && csAllow(c.file) {
+							if c.file != f.Path {
 								target = c
 								conf = model.ConfAST
 								found = true
@@ -809,7 +618,7 @@ func buildSymbolEdges(
 						if mMap := byGoPkgMethodLeaf[nsDir]; mMap != nil {
 							var cands []symDefTarget
 							for _, c := range mMap[ref.Name] {
-								if c.file != f.Path && csAllow(c.file) {
+								if c.file != f.Path {
 									cands = append(cands, c)
 								}
 							}
@@ -846,18 +655,13 @@ func buildSymbolEdges(
 				}
 			}
 
-			// Priority 4: Unambiguous single-definition same-language-family symbol fallback (heuristic, respecting C# .asmdef reachability!)
-			// Partitioned strictly by langFamily (plus explicit `uxml -> c_sharp` binding bridge) so polyglot repos never cross-pollinate!
+			// Priority 4: Unambiguous single-definition same-language-family symbol fallback (heuristic)
 			if !found && len(ref.Name) >= 5 && !isGenericStdlibMethodName(ref.Name) && (ref.Qualifier == "" || !externalPkgQuals[ref.Qualifier]) {
-				srcFam := langFamily(f.Lang)
-				lookupFam := srcFam
-				if srcFam == "uxml" {
-					lookupFam = "c_sharp"
-				}
+				lookupFam := langFamily(f.Lang)
 				if defs := globalByLangName[langSymKey{family: lookupFam, name: ref.Name}]; len(defs) > 0 {
 					var reach []symDefTarget
 					for _, d := range defs {
-						if d.file != f.Path && csAllow(d.file) {
+						if d.file != f.Path {
 							reach = append(reach, d)
 							if len(reach) > 1 {
 								break

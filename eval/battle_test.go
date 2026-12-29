@@ -1014,8 +1014,8 @@ func TestBattleHarness(t *testing.T) {
 	t.Logf("\n%s", md)
 
 	// Hard Wave 7 Exit Gate self-guards on non-negotiable invariants
-	if rep.Environment.BinarySizeMB > 27.0 {
-		t.Errorf("slim binary %.2f MB exceeds 27.0 MB North Star ceiling", rep.Environment.BinarySizeMB)
+	if rep.Environment.BinarySizeMB > 25.0 {
+		t.Errorf("slim binary %.2f MB exceeds 25.0 MB North Star ceiling", rep.Environment.BinarySizeMB)
 	}
 	if !rep.IndexMap.MapOK || rep.IndexMap.MapExternalJS {
 		t.Errorf("loup map failed or loaded external CDN: ok=%v external=%v err=%s", rep.IndexMap.MapOK, rep.IndexMap.MapExternalJS, rep.IndexMap.MapErr)

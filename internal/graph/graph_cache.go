@@ -299,12 +299,10 @@ func isGraphManifestRelPath(rel string) bool {
 		return depth <= 6
 	case base == "pnpm-workspace.yaml" || base == "package.json":
 		return depth <= 6
-	case base == "pyproject.toml" || base == "Cargo.toml":
+	case base == "pyproject.toml":
 		return depth <= 4
 	case base == "jsconfig.json" || (strings.HasPrefix(low, "tsconfig") && strings.HasSuffix(low, ".json")):
 		return depth <= 6
-	case strings.HasSuffix(low, ".asmdef") || strings.HasSuffix(low, ".asmref") || strings.HasSuffix(low, ".asmdef.meta"):
-		return true
 	}
 	return false
 }
@@ -360,68 +358,15 @@ func collectGraphManifestPaths(repoRoot string, topo config.WorkspaceTopology) [
 			if depth <= 6 {
 				addRel(rel)
 			}
-		case base == "pyproject.toml" || base == "Cargo.toml":
+		case base == "pyproject.toml":
 			if depth <= 4 {
 				addRel(rel)
 			}
 		case base == "jsconfig.json" || (strings.HasPrefix(low, "tsconfig") && strings.HasSuffix(low, ".json")):
 			addRel(rel)
-		case strings.HasSuffix(low, ".asmdef") || strings.HasSuffix(low, ".asmref") || strings.HasSuffix(low, ".asmdef.meta"):
-			addRel(rel)
 		}
 		return nil
 	})
-
-	// Unity units: walk `<unityRoot>/Assets` and `<unityRoot>/Packages` down to maxDepth=8 below Assets
-	// matching discoverUnityAsmdefs exact depth while skipping engine/asset noise!
-	for _, u := range topo.Units {
-		if u.Kind != config.ArchetypeUnity {
-			continue
-		}
-		unitRoot := repoRoot
-		if u.Root != "" {
-			unitRoot = filepath.Join(repoRoot, filepath.FromSlash(u.Root))
-		}
-		for _, sub := range []string{"Assets", "Packages"} {
-			scanRoot := filepath.Join(unitRoot, sub)
-			if st, sErr := os.Stat(scanRoot); sErr != nil || !st.IsDir() {
-				continue
-			}
-			uDirs := 0
-			_ = filepath.WalkDir(scanRoot, func(p string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return nil
-				}
-				subRel, sErr := filepath.Rel(scanRoot, p)
-				if sErr != nil {
-					return nil
-				}
-				subRel = filepath.ToSlash(subRel)
-				if subRel == "." {
-					return nil
-				}
-				subDepth := strings.Count(subRel, "/")
-				if d.IsDir() {
-					name := d.Name()
-					if skipDirs[name] || config.IsEngineCacheDirName(name) || strings.HasPrefix(name, ".") || subDepth >= 8 {
-						return filepath.SkipDir
-					}
-					uDirs++
-					if uDirs > maxManifestWalkDirs {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				low := strings.ToLower(d.Name())
-				if strings.HasSuffix(low, ".asmdef") || strings.HasSuffix(low, ".asmref") || strings.HasSuffix(low, ".asmdef.meta") {
-					if rel, rErr := filepath.Rel(repoRoot, p); rErr == nil {
-						addRel(rel)
-					}
-				}
-				return nil
-			})
-		}
-	}
 
 	slices.Sort(found)
 	return found

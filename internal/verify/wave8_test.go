@@ -220,17 +220,7 @@ func TestWave10PolyglotPrecisionAndVerifierClosure(t *testing.T) {
 		}
 	}
 
-	// 3. Rust nested `use crate::{a::{b, c}, d};` + `::` call sites!
-	rsSrc := []byte("use crate::{a::{b, c}, d};\npub(crate) fn run() {\n    auth::verify(1, 2);\n}\n")
-	rf, _ := p.ParseFile("src/main.rs", rsSrc)
-	if len(rf.Imports) != 3 {
-		t.Fatalf("expected 3 expanded Rust imports from nested brace group, got %+v", rf.Imports)
-	}
-	if len(rf.Symbols) == 0 || !rf.Symbols[0].Exported || len(rf.Symbols[0].CallSites) == 0 || rf.Symbols[0].CallSites[0].Qualifier != "auth" {
-		t.Fatalf("Rust pub(crate) or `::` call-site extraction failed: %+v", rf.Symbols)
-	}
-
-	// 4. Multi-line backtick SQL/prompt string & `.match()`/`.catch()` MUST NOT inflate complexity/nesting!
+	// 3. Multi-line backtick SQL/prompt string & `.match()`/`.catch()` MUST NOT inflate complexity/nesting!
 	goRawStr := []byte("package a\nfunc Render() string {\n\ts := `\nif a { if b { if c { if d { if e {} } } } }\n`\n\t_ = re.match(s)\n\tif s == \"\" { return \"\" }\n\treturn s\n}\n")
 	gf, _ := p.ParseFile("a.go", goRawStr)
 	if len(gf.Symbols) == 0 || gf.Symbols[0].MaxNesting > 1 {

@@ -49,7 +49,7 @@ jobs:
       - name: Test (full with race detector)
         run: go test -race -tags gotreesitter_no_copyleft -count=1 ./...
 
-      - name: Build static slim binary & enforce <= 27 MB size gate
+      - name: Build static slim binary & enforce <= 25 MB size gate
         env:
           CGO_ENABLED: "0"
         run: |
@@ -65,10 +65,10 @@ jobs:
             -ldflags="-s -w -buildid= -X main.version=ci" -o loup ./cmd/loup
           ls -lh loup
           SIZE_BYTES=$(stat -c%s loup)
-          MAX_BYTES=28311552
-          echo "Slim binary size: $SIZE_BYTES bytes (limit: $MAX_BYTES bytes / 27.0 MB)"
+          MAX_BYTES=26214400
+          echo "Slim binary size: $SIZE_BYTES bytes (limit: $MAX_BYTES bytes / 25.0 MB)"
           if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
-            echo "ERROR: Slim binary exceeds 27.0 MB budget!"
+            echo "ERROR: Slim binary exceeds 25.0 MB budget!"
             exit 1
           fi
 

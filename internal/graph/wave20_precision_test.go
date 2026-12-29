@@ -98,7 +98,7 @@ class CheckoutFlow:
 	}
 }
 
-func TestWave20TSConfigExactAndCppHeaderImplAndScopedTestPairing(t *testing.T) {
+func TestWave20TSConfigExactAndScopedTestPairing(t *testing.T) {
 	tmp := t.TempDir()
 	// 1. tsconfig exact path (`"@cfg": ["./src/config.ts"]` MUST NOT match `"@cfg/other"`)
 	if err := os.WriteFile(filepath.Join(tmp, "tsconfig.json"), []byte(`{
@@ -118,18 +118,7 @@ func TestWave20TSConfigExactAndCppHeaderImplAndScopedTestPairing(t *testing.T) {
 		t.Fatalf("expected exact tsconfig @cfg path to resolve to src/config.ts, got %+v", deps)
 	}
 
-	// 2. C++ `#include "math.h"` pairs with sibling `math.cpp`
-	fH, _ := p.ParseFile("native/math.h", []byte(`int add_values(int a, int b);`))
-	fCpp, _ := p.ParseFile("native/math.cpp", []byte(`#include "math.h"
-int add_values(int a, int b) { return a + b; }`))
-	fMain, _ := p.ParseFile("native/main.cpp", []byte(`#include "math.h"
-int main() { return add_values(1, 2); }`))
-	gCpp := Build("", []*astcore.FileFacts{fH, fCpp, fMain})
-	if deps := gCpp.DirectDependents("native/math.cpp"); len(deps) == 0 || deps[0] != "native/main.cpp" {
-		t.Fatalf("expected main.cpp #include math.h to link native/math.cpp too, got %+v", deps)
-	}
-
-	// 3. Generic stem `service` in `apps/billing/service.ts` MUST NOT drag `apps/auth/service.test.ts`!
+	// 2. Generic stem `service` in `apps/billing/service.ts` MUST NOT drag `apps/auth/service.test.ts`!
 	fBill, _ := p.ParseFile("apps/billing/service.ts", []byte(`export function run() { return 1; }`))
 	fAuthT, _ := p.ParseFile("apps/auth/service.test.ts", []byte(`import { it, expect } from 'vitest'; it('ok', () => expect(1).toBe(1));`))
 	gPair := Build("", []*astcore.FileFacts{fBill, fAuthT})

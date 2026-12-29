@@ -88,7 +88,7 @@ func TestV3Block1SymbolEdgesGoPrecisionBarrelAndLeiden(t *testing.T) {
 	}
 }
 
-func TestV3Block1RedTeamGoReceiverMethodAndPythonRustBindings(t *testing.T) {
+func TestV3Block1RedTeamGoReceiverMethodAndPythonBindings(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/demo\n\ngo 1.24\n"), 0o644)
 
@@ -97,7 +97,6 @@ func TestV3Block1RedTeamGoReceiverMethodAndPythonRustBindings(t *testing.T) {
 	engFF, _ := p.ParseFile("internal/billing/engine.go", []byte("package billing\ntype Engine struct{}\nfunc (e *Engine) Charge() error { return nil }\n"))
 	callerFF, _ := p.ParseFile("cmd/api/pay.go", []byte("package api\nimport \"example.com/demo/internal/billing\"\nfunc Pay(e *billing.Engine) error { return e.Charge() }\n"))
 	pyFF, _ := p.ParseFile("svc/worker.py", []byte("from pkg.auth import verify_tok as vt\ndef run(x):\n    return vt(x)\n"))
-	rsFF, _ := p.ParseFile("src/lib.rs", []byte("pub use crate::core::{\n    Foo as Bar,\n    Baz,\n};\n"))
 
 	// Verify Go 0-arg method didn't miscount receiver as ParamCount=1
 	for _, s := range engFF.Symbols {
@@ -108,10 +107,6 @@ func TestV3Block1RedTeamGoReceiverMethodAndPythonRustBindings(t *testing.T) {
 	// Verify Python bindings populated!
 	if len(pyFF.Imports) == 0 || len(pyFF.Imports[0].Bindings) == 0 || pyFF.Imports[0].Bindings[0].LocalName != "vt" {
 		t.Fatalf("expected Python import binding `vt`, got: %+v", pyFF.Imports)
-	}
-	// Verify Rust multi-line brace-group bindings populated cleanly!
-	if len(rsFF.Imports) < 2 || len(rsFF.Imports[0].Bindings) == 0 || rsFF.Imports[0].Bindings[0].LocalName != "Bar" || !rsFF.Imports[0].Bindings[0].IsReExport {
-		t.Fatalf("expected Rust multi-line pub use binding `Bar` (re-export), got: %+v", rsFF.Imports)
 	}
 
 	g := Build(dir, []*astcore.FileFacts{engFF, callerFF})

@@ -193,7 +193,7 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 			scmBlobs[rel] = raw
 		}
 	}
-	parser := astcore.NewParserFromBlobsForRepo(repo.TopLevel, tomlBlobs, scmBlobs)
+	parser := astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
 
 	var customRules []model.RuleSpec
 	for _, rel := range ruleFiles {
@@ -231,18 +231,8 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 // single-file negative-cached `<cacheDir>/head-langs.json` keyed by headSHA (ZERO `git ls-tree`
 // spawns on steady-state Stop/PostToolUse/SubagentStop hooks!).
 func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string, fallback astcore.Parser) astcore.Parser {
-	return LoadTrustedParserCachedWithUnity(ctx, repo, headSHA, fallback, true)
-}
-
-// LoadTrustedParserCachedWithUnity skips `hasUnityProjectMarker` directory scans when checkUnity == false
-// (e.g. `loup hook stop` when no `.uxml`/`.uss` files changed!).
-func LoadTrustedParserCachedWithUnity(ctx context.Context, repo *gitrepo.Repo, headSHA string, fallback astcore.Parser, checkUnity bool) astcore.Parser {
 	if repo == nil || headSHA == "" {
 		return astcore.NewParser()
-	}
-	repoRootForUnity := ""
-	if checkUnity {
-		repoRootForUnity = repo.TopLevel
 	}
 	cacheDir := repo.CacheDir()
 	cachePath := ""
@@ -251,7 +241,7 @@ func LoadTrustedParserCachedWithUnity(ctx context.Context, repo *gitrepo.Repo, h
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var c cachedHeadLangs
 			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
-				return astcore.NewParserFromBlobsForRepo(repoRootForUnity, c.Toml, c.Scm)
+				return astcore.NewParserFromBlobs(c.Toml, c.Scm)
 			}
 		}
 	}
@@ -304,7 +294,7 @@ func LoadTrustedParserCachedWithUnity(ctx context.Context, repo *gitrepo.Repo, h
 			_ = model.AtomicWriteFile(cachePath, enc, 0o600)
 		}
 	}
-	return astcore.NewParserFromBlobsForRepo(repoRootForUnity, tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
 }
 
 // loadTrustedParser loads `.loup/languages/*.{toml,scm}` strictly from BaseRef so an AI commit
@@ -315,7 +305,7 @@ func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, 
 	}
 	treeFiles, err := repo.ListTreeFiles(ctx, baseRef, astcore.CustomLangsDir)
 	if err != nil || len(treeFiles) == 0 {
-		return astcore.NewParserFromBlobsForRepo(repo.TopLevel, nil, nil)
+		return astcore.NewParserFromBlobs(nil, nil)
 	}
 	var specs []string
 	for _, rel := range treeFiles {
@@ -347,7 +337,7 @@ func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, 
 			scmBlobs[rel] = raw
 		}
 	}
-	return astcore.NewParserFromBlobsForRepo(repo.TopLevel, tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
 }
 
 // loadTrustedAstGrepRules reads .loup/sg-rules/*.yml from BaseRef (never untrusted HEAD!).

@@ -274,7 +274,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 				}
 				stopFP, preloadedRaw := hooks.ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
 				if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
-					parser := loadTrustedHookParserCachedWithUnity(stopCtx, repo, headSHA, anyChangedUnityUI(changes))
+					parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
 					dec = hooks.HandleStopDiffOnlyWithRaw(stopCtx, repo, cfg, parser, changes, preloadedRaw, ev)
 					if stopCtx.Err() != nil {
 						stopTimedOut = true
@@ -425,20 +425,6 @@ func openRepoTrustedFromHeadInfo(ctx context.Context) (*gitrepo.Repo, config.Con
 // single-file SHA-keyed cache (`head-langs.json`, 0 `git ls-tree` spawns on steady-state hooks!).
 func loadTrustedHookParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string) astcore.Parser {
 	return verify.LoadTrustedParserCached(ctx, repo, headSHA, astcore.NewParser())
-}
-
-func loadTrustedHookParserCachedWithUnity(ctx context.Context, repo *gitrepo.Repo, headSHA string, checkUnity bool) astcore.Parser {
-	return verify.LoadTrustedParserCachedWithUnity(ctx, repo, headSHA, astcore.NewParser(), checkUnity)
-}
-
-func anyChangedUnityUI(changes []gitrepo.FileChange) bool {
-	for _, ch := range changes {
-		ext := strings.ToLower(filepath.Ext(ch.Path))
-		if ext == ".uxml" || ext == ".uss" {
-			return true
-		}
-	}
-	return false
 }
 
 // readHookStdin reads up to 2 MiB from hook stdin without ever hanging on interactive terminals

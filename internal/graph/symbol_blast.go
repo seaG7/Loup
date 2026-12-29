@@ -505,26 +505,9 @@ func isAllDigits(s string) bool {
 }
 
 func isSameDirNamespaceLang(lang astcore.Language) bool {
-	switch lang {
-	case astcore.LangGo, "c_sharp", "java", "kotlin", "swift":
-		return true
-	}
-	return false
-}
-
-func isNamespaceImportLang(lang astcore.Language) bool {
-	switch lang {
-	case "c_sharp", "java", "kotlin", "scala", "swift":
-		return true
-	}
-	return false
+	return lang == astcore.LangGo
 }
 
 func isNamespaceDirImportFile(relPath string) bool {
-	low := strings.ToLower(relPath)
-	return strings.HasSuffix(low, ".go") ||
-		strings.HasSuffix(low, ".cs") ||
-		strings.HasSuffix(low, ".java") ||
-		strings.HasSuffix(low, ".kt") ||
-		strings.HasSuffix(low, ".scala")
+	return strings.HasSuffix(strings.ToLower(relPath), ".go")
 }

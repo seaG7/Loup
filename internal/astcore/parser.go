@@ -11,10 +11,11 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// DefaultParser is Loup's unified 3-layer universal parser:
-//   - Layer 1: All 202 permissive gotreesitter grammars (pooled, lazy-loaded, CGO_ENABLED=0) + Go stdlib go/parser
-//   - Layer 2: Unified AST + ResolveTagsQuery + semantic node-family extractor (+ deep Go/TS/Py/Rust/SQL precision)
-//   - Layer 3: Zero-recompile `.loup/languages/*.toml` & `.loup/languages/*.scm` user extensions (1C/BSL, COBOL, DSLs)
+// DefaultParser is Loup's unified parser:
+//   - Core-3 native AST/graph/anti-cheat: Go (go/parser), TypeScript/JavaScript/TSX (+ zero-grammar .vue/.svelte), Python
+//   - Pure-Go SQL migration table extractor (zero tree-sitter SQL grammar)
+//   - Declarative `.loup/languages/*.toml` & `.loup/languages/*.scm` user extensions
+//   - Optional universal gotreesitter fallback when built with extra grammars
 //
 // SECURITY: Core built-in extensions ALWAYS take precedence over custom `.loup/languages/*.toml`
 // so a custom TOML file can NEVER shadow or blind built-in security/anti-cheat parsers!
@@ -22,15 +23,14 @@ type DefaultParser struct {
 	customByExt map[string]*compiledCustomLang
 	scmByLang   map[string]string
 	specHash    string
-	isUnity     bool
 }
 
-// NewParser returns the universal multi-language parser covering all 202 built-in languages.
+// NewParser returns the default multi-language parser.
 func NewParser() Parser {
 	return &DefaultParser{}
 }
 
-// NewParserWithRepo returns the universal multi-language parser with optional repo-local
+// NewParserWithRepo returns the parser with optional repo-local
 // `.loup/languages/*.toml` and `.loup/languages/*.scm` extensions loaded.
 func NewParserWithRepo(repoRoot string) Parser {
 	customByExt, scmByLang, hash := loadRepoLanguageExtensions(repoRoot)
@@ -38,25 +38,17 @@ func NewParserWithRepo(repoRoot string) Parser {
 		customByExt: customByExt,
 		scmByLang:   scmByLang,
 		specHash:    hash,
-		isUnity:     hasUnityProjectMarker(repoRoot),
 	}
 }
 
 // NewParserFromBlobs builds a trusted parser strictly from BaseRef-loaded `.loup/languages/*` blobs
 // so an AI commit cannot tamper with custom language specs to blind `verify.Run`!
 func NewParserFromBlobs(tomlBlobs, scmBlobs map[string][]byte) Parser {
-	return NewParserFromBlobsForRepo("", tomlBlobs, scmBlobs)
-}
-
-// NewParserFromBlobsForRepo builds a trusted parser strictly from BaseRef-loaded `.loup/languages/*` blobs
-// while preserving built-in Unity `.uxml`/`.uss` detection for `repoRoot`.
-func NewParserFromBlobsForRepo(repoRoot string, tomlBlobs, scmBlobs map[string][]byte) Parser {
 	customByExt, scmByLang, hash := compileLanguageBlobs(tomlBlobs, scmBlobs)
 	return &DefaultParser{
 		customByExt: customByExt,
 		scmByLang:   scmByLang,
 		specHash:    hash,
-		isUnity:     hasUnityProjectMarker(repoRoot),
 	}
 }
 
@@ -107,8 +99,6 @@ func coreBuiltinLang(ext string) (Language, bool) {
 		return LangJavaScript, true
 	case ".py":
 		return LangPython, true
-	case ".rs":
-		return LangRust, true
 	case ".sql":
 		return LangSQL, true
 	default:
@@ -161,9 +151,6 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 	if lang, ok := coreBuiltinLang(ext); ok {
 		return lang, true
 	}
-	if p.isUnity && (ext == ".uxml" || ext == ".uss") {
-		return Language(strings.TrimPrefix(ext, ".")), true
-	}
 	if ext == ".vue" || ext == ".svelte" {
 		return LangTypeScript, true
 	}
@@ -208,8 +195,6 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 			ff, err = parseGoFile(path, src)
 		case LangTypeScript, LangTSX, LangJavaScript, LangPython:
 			ff, err = parseTreeSitterFile(path, lang, src)
-		case LangRust:
-			ff, err = parseRustFile(path, src)
 		case LangSQL:
 			ff, err = parseSQLFile(path, src)
 		}
@@ -220,9 +205,6 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 			extractFrameworkRoutes(ff, src)
 		}
 		return ff, err
-	}
-	if p.isUnity && (ext == ".uxml" || ext == ".uss") {
-		return parseUnityUIFile(path, ext, src), nil
 	}
 	if ext == ".vue" || ext == ".svelte" {
 		scriptSrc, scriptLang := extractSFCScriptBlock(src)
@@ -460,4 +442,31 @@ func findLineCommentTail(lang Language, line string) string {
 		}
 	}
 	return ""
+}
+
+// parseSQLFile extracts SQL tables, columns, and `loup:allow` directives in pure Go
+// without embedding a tree-sitter SQL grammar.
+func parseSQLFile(path string, src []byte) (*FileFacts, error) {
+	text := string(src)
+	facts := &FileFacts{
+		SchemaVersion: model.CacheSchemaVersion,
+		Path:          filepath.ToSlash(path),
+		Lang:          LangSQL,
+		LineCount:     strings.Count(text, "\n") + 1,
+		DeclaredConst: make(map[string]bool),
+	}
+	extractLineDirectives(text, facts)
+	facts.Tables = extractSQLTablesAndColumns(src)
+	return facts, nil
+}
+
+func firstLineTrimmed(s string) string {
+	if idx := strings.IndexByte(s, '{'); idx > 0 {
+		s = s[:idx]
+	}
+	collapsed := strings.Join(strings.Fields(s), " ")
+	if len(collapsed) > 240 {
+		collapsed = collapsed[:240]
+	}
+	return collapsed
 }

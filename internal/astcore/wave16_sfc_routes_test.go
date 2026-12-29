@@ -33,14 +33,7 @@ func TestCycle3Wave16VueSvelteSFCAndFrameworkRoutes(t *testing.T) {
 		t.Fatalf("expected Next.js route /api/orders (group stripped), got %+v (err=%v)", nff, err)
 	}
 
-	// 3. ASP.NET [Route("api/[controller]")] and case-insensitive [CONTROLLER] resolve from OrdersController.
-	csSrc := []byte("[Route(\"api/[CONTROLLER]\")]\npublic class OrdersController {\n  [HttpGet(\"{id}\")]\n  public void Get(int id) {}\n}\n")
-	cff, err := p.ParseFile("Controllers/OrdersController.cs", csSrc)
-	if err != nil || cff == nil || len(cff.Routes) != 1 || cff.Routes[0].Path != "/api/orders/{id}" {
-		t.Fatalf("expected ASP.NET route /api/orders/{id}, got %+v (err=%v)", cff, err)
-	}
-
-	// 4. SFC hardening: Unicode İ/K, HTML comment, Vue 3.3 generic="T extends Array<string>",
+	// 3. SFC hardening: Unicode İ/K, HTML comment, Vue 3.3 generic="T extends Array<string>",
 	// self-closing <script src="..."/>, lang="tsx", and CRLF line numbers.
 	trickyVue := []byte("<template>\r\n  <div>İstanbul Kelvin</div>\r\n  <!-- <script>export function commentedOut() {}</script> -->\r\n</template>\r\n<script src=\"./external.js\" />\r\n<script setup lang=\"tsx\" generic=\"T extends Array<string>\">\r\nexport function renderItem(x: T) {\r\n  return <div>{x.length}</div>;\r\n}\r\n</script>\r\n")
 	tff, err := p.ParseFile("src/components/List.vue", trickyVue)

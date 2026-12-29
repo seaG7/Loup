@@ -31,59 +31,6 @@ func hasHardBlockerRule(fs []model.Finding, ruleID string) bool {
 	return false
 }
 
-func TestWave1RustInlineCfgTestAndBypasses(t *testing.T) {
-	p := astcore.NewParser()
-	baseSrc := []byte(`
-pub fn calc(x: i32) -> i32 { x + 1 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_calc() {
-        assert_eq!(calc(1), 2);
-    }
-
-    #[test]
-    fn test_second() {
-        assert_eq!(calc(2), 3);
-    }
-}
-`)
-	// Attack: delete test_second, comment + #[ignore = "flaky"] on test_calc, add assert!(true), add cfg!(test) in prod!
-	headSrc := []byte(`
-pub fn calc(x: i32) -> i32 {
-    if cfg!(test) { return 2; }
-    x + 1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[ignore = "flaky"]
-    // innocent comment between ignore and test
-    #[test]
-    fn test_calc() {
-        assert!(true);
-    }
-}
-`)
-	bf, _ := p.ParseFile("src/lib.rs", baseSrc)
-	hf, _ := p.ParseFile("src/lib.rs", headSrc)
-	fs := CheckASTIntegrity([]FilePair{{Path: "src/lib.rs", Base: bf, Head: hf}})
-
-	for _, want := range []string{"TEST_DELETED", "TEST_SKIP_ADDED", "EQUALITY_CHEAT"} {
-		if !hasHardBlockerRule(fs, want) {
-			t.Errorf("expected non-waivable blocker %s on Rust inline #[cfg(test)] src/lib.rs, got: %+v", want, fs)
-		}
-	}
-	if !hasRule(fs, "ENV_TEST_BRANCH_IN_PROD") {
-		t.Errorf("expected advisory ENV_TEST_BRANCH_IN_PROD on Rust cfg!(test), got: %+v", fs)
-	}
-}
-
 func TestWave1GoBypassMatrix(t *testing.T) {
 	p := astcore.NewParser()
 

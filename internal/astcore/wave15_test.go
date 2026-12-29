@@ -2,40 +2,22 @@ package astcore
 
 import "testing"
 
-func TestWave15CSharpClassFieldReceiverAndContainerMinHashSkip(t *testing.T) {
+func TestWave15ContainerMinHashSkipTypeScript(t *testing.T) {
 	src := []byte(`
-namespace SampleGame.Core {
-    public class CombatActor {
-        private readonly HealthService _health;
-        public ArmorService Armor { get; }
+export class OrderService {
+    private readonly pricing: PricingService;
 
-        public void OnHit(int dmg) {
-            _health.TakeDamage(dmg);
-            Armor.Absorb(dmg);
-        }
+    computeTotal(a: number, b: number): number {
+        const sub = a + b;
+        const tax = sub * 0.2;
+        const fee = sub * 0.05;
+        return this.pricing.round(sub + tax + fee);
     }
 }
 `)
-	ff, err := NewParser().ParseFile("Assets/Scripts/CombatActor.cs", src)
+	ff, err := NewParser().ParseFile("src/order.ts", src)
 	if err != nil || ff == nil {
 		t.Fatalf("ParseFile failed: %v", err)
-	}
-
-	foundHealthCall := false
-	foundArmorCall := false
-	for _, r := range ff.Refs {
-		if r.Kind == "call" && r.Name == "TakeDamage" && r.Qualifier == "HealthService" {
-			foundHealthCall = true
-		}
-		if r.Kind == "call" && r.Name == "Absorb" && r.Qualifier == "ArmorService" {
-			foundArmorCall = true
-		}
-	}
-	if !foundHealthCall {
-		t.Fatalf("expected C# class field receiver `_health.TakeDamage()` to resolve Qualifier=HealthService, got refs=%+v", ff.Refs)
-	}
-	if !foundArmorCall {
-		t.Fatalf("expected C# property receiver `Armor.Absorb()` to resolve Qualifier=ArmorService, got refs=%+v", ff.Refs)
 	}
 
 	// Container symbols (class/struct/interface/enum) must skip prod MinHash to save ColdIndex CPU.

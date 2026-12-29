@@ -5,7 +5,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -41,79 +40,43 @@ type langSuffixKey struct {
 	suffix string
 }
 
-type langPkgSymKey struct {
-	family string
-	dirSuf string
-	sym    string
-}
-
-type csNSKey struct {
-	fromAsm string
-	nsKey   string
-}
-
-// langFamily groups compatible languages so imports NEVER create false cross-language edges
-// (e.g. Java `java.util.List` never resolves to `internal/util/list.go`!).
+// langFamily groups compatible languages so imports NEVER create false cross-language edges.
 func langFamily(lang astcore.Language) string {
 	switch lang {
 	case astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript:
 		return "js"
-	case "c", "cpp", "objc":
-		return "c"
-	case "java", "kotlin", "scala":
-		return "jvm"
 	default:
 		return strings.ToLower(string(lang))
 	}
 }
 
-// depResolver resolves imports across ALL 202+ languages using language-partitioned indexes:
-// 1. Language-specific manifest resolvers (Go go.mod/go.work/nested, TS tsconfig paths, Rust crate::/super::/Cargo.toml, Python src/ & relative)
-// 2. A language-partitioned Repo Suffix-Trie / path-stem index (Java, Kotlin, C#, C/C++, PHP, Ruby, Swift, Dart, Elixir, Scala, Zig, 1C/BSL, etc.)
+// depResolver resolves Core-3 imports via manifest resolvers (Go go.mod/go.work/nested,
+// TS/JS tsconfig/package.json workspaces & exports, Python pyproject/src/ & relative)
+// plus a compact same-language suffix fallback for declarative `.loup/languages/*.toml` files.
 type depResolver struct {
 	byFile          map[string]uint32
 	pkgByLang       map[langDirKey][]uint32
 	bySuffix        map[langSuffixKey][]uint32
 	byDirSuf        map[langSuffixKey][]uint32
-	byNamespace     map[langSuffixKey][]uint32 // Declared package/namespace (e.g. C# `namespace SampleGame.Core`)
-	byPkgSym        map[langPkgSymKey][]uint32
 	goModules       []goModuleEntry
 	tsBaseURL       string
 	tsSubBaseURLs   map[string]string // per-package tsconfig baseUrl (pkgDir -> resolved base dir)
 	tsPaths         []tsPathRule
 	tsWorkspaces    map[string]tsWorkspacePkg // npm workspace pkg name -> package dir/entry
 	tsWorkspaceKeys []string                  // sorted longest-first for deterministic prefix resolution
-	rustCrates      map[string]rustCrateEntry // crate_name -> {srcDir, libFile}
 	pySourceRoots   []string                  // Python import roots from pyproject.toml & __init__.py layout
-	domRes          *domainResolver           // Unity .asmdef reachability filter for C# imports
-	fileByID        map[uint32]string         // fileNodeID -> POSIX path (for .asmdef filtering)
-	csNSMu          sync.RWMutex
-	csNSCache       map[csNSKey][]uint32 // memoized C# namespace resolution per (fromAsm, nsKey)
 }
 
 func newDepResolver(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32) *depResolver {
-	return newDepResolverWithDom(repoRoot, files, byFile, nil)
-}
-
-func newDepResolverWithDom(repoRoot string, files []*astcore.FileFacts, byFile map[string]uint32, domRes *domainResolver) *depResolver {
 	r := &depResolver{
 		byFile:       byFile,
-		fileByID:     make(map[uint32]string, len(byFile)),
 		pkgByLang:    make(map[langDirKey][]uint32, len(files)),
 		bySuffix:     make(map[langSuffixKey][]uint32, len(files)*4),
 		byDirSuf:     make(map[langSuffixKey][]uint32, len(files)*2),
-		byNamespace:  make(map[langSuffixKey][]uint32, len(files)),
-		byPkgSym:     make(map[langPkgSymKey][]uint32, len(files)*2),
 		tsWorkspaces: make(map[string]tsWorkspacePkg),
-		rustCrates:   make(map[string]rustCrateEntry),
-		domRes:       domRes,
-		csNSCache:    make(map[csNSKey][]uint32),
-	}
-	for fp, id := range byFile {
-		r.fileByID[id] = fp
 	}
 
-	var hasGo, hasJS, hasPy, hasRust bool
+	var hasGo, hasJS, hasPy bool
 	for _, f := range files {
 		if f == nil {
 			continue
@@ -125,8 +88,6 @@ func newDepResolverWithDom(repoRoot string, files []*astcore.FileFacts, byFile m
 			hasJS = true
 		case astcore.LangPython:
 			hasPy = true
-		case astcore.LangRust:
-			hasRust = true
 		}
 		if astcore.IsTestFile(f.Path) {
 			continue
@@ -156,9 +117,6 @@ func newDepResolverWithDom(repoRoot string, files []*astcore.FileFacts, byFile m
 			})
 			r.tsBaseURL, r.tsSubBaseURLs, r.tsPaths = readTSConfigPaths(repoRoot, r.tsWorkspaces)
 		}
-		if hasRust {
-			r.rustCrates = discoverRustCrates(repoRoot)
-		}
 	}
 	if hasPy {
 		r.pySourceRoots = discoverPythonSourceRoots(repoRoot, byFile)
@@ -180,39 +138,14 @@ func (r *depResolver) indexFile(f *astcore.FileFacts, id uint32) {
 	noExt := strings.TrimSuffix(f.Path, path.Ext(f.Path))
 	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(f.Path), id, 8)
 	indexPathSuffixes(r.bySuffix, fam, strings.ToLower(noExt), id, 8)
-	ns := strings.ToLower(strings.TrimSpace(f.Package))
-	if ns == "" && fam == "c_sharp" && r.domRes != nil {
-		ns = strings.ToLower(strings.TrimSpace(r.domRes.rootNamespaceForFile(f.Path)))
-	}
-	if ns != "" {
-		k := langSuffixKey{family: fam, suffix: ns}
-		if len(r.byNamespace[k]) < 256 {
-			r.byNamespace[k] = append(r.byNamespace[k], id)
-		}
-	}
 	if dir != "" {
 		indexPathSuffixes(r.byDirSuf, fam, strings.ToLower(dir), id, 64)
-		dirParts := strings.Split(strings.ToLower(dir), "/")
-		maxSegs := min(len(dirParts), 4)
-		for _, sym := range f.Symbols {
-			if !sym.Exported || sym.Name == "" || sym.ParentSym != "" {
-				continue
-			}
-			symLow := strings.ToLower(sym.Name)
-			for segs := 1; segs <= maxSegs; segs++ {
-				suf := strings.Join(dirParts[len(dirParts)-segs:], "/")
-				pk := langPkgSymKey{family: fam, dirSuf: suf, sym: symLow}
-				if len(r.byPkgSym[pk]) < 4 {
-					r.byPkgSym[pk] = append(r.byPkgSym[pk], id)
-				}
-			}
-		}
 	}
 }
 
 // cloneWithOverlay creates a fast copy of depResolver sharing immutable disk-scanned manifests O(1),
 // removing deletedIDs, and indexing any newly added/overridden FileFacts so CI overlays preserve
-// exact tsconfig/workspace/Go/Python/Rust/JVM import resolution!
+// exact tsconfig/workspace/Go/Python import resolution.
 func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []*astcore.FileFacts, deletedIDs map[uint32]bool) *depResolver {
 	if r == nil {
 		return nil
@@ -231,25 +164,16 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 	}
 	cp := &depResolver{
 		byFile:          newByFile,
-		fileByID:        make(map[uint32]string, len(newByFile)),
 		pkgByLang:       make(map[langDirKey][]uint32, len(r.pkgByLang)+len(overrides)),
 		bySuffix:        make(map[langSuffixKey][]uint32, len(r.bySuffix)+len(overrides)*4),
 		byDirSuf:        make(map[langSuffixKey][]uint32, len(r.byDirSuf)+len(overrides)*2),
-		byNamespace:     make(map[langSuffixKey][]uint32, len(r.byNamespace)+len(overrides)),
-		byPkgSym:        make(map[langPkgSymKey][]uint32, len(r.byPkgSym)+len(overrides)*2),
 		goModules:       r.goModules,
 		tsBaseURL:       r.tsBaseURL,
 		tsSubBaseURLs:   r.tsSubBaseURLs,
 		tsPaths:         r.tsPaths,
 		tsWorkspaces:    r.tsWorkspaces,
 		tsWorkspaceKeys: r.tsWorkspaceKeys,
-		rustCrates:      r.rustCrates,
 		pySourceRoots:   r.pySourceRoots,
-		domRes:          r.domRes,
-		csNSCache:       make(map[csNSKey][]uint32),
-	}
-	for fp, id := range newByFile {
-		cp.fileByID[id] = fp
 	}
 	for k, v := range r.pkgByLang {
 		if fv := filterIDs(v); len(fv) > 0 {
@@ -264,16 +188,6 @@ func (r *depResolver) cloneWithOverlay(newByFile map[string]uint32, overrides []
 	for k, v := range r.byDirSuf {
 		if fv := filterIDs(v); len(fv) > 0 {
 			cp.byDirSuf[k] = fv
-		}
-	}
-	for k, v := range r.byNamespace {
-		if fv := filterIDs(v); len(fv) > 0 {
-			cp.byNamespace[k] = fv
-		}
-	}
-	for k, v := range r.byPkgSym {
-		if fv := filterIDs(v); len(fv) > 0 {
-			cp.byPkgSym[k] = fv
 		}
 	}
 	for _, hf := range overrides {
@@ -329,45 +243,44 @@ func (r *depResolver) resolve(fromFile string, lang astcore.Language, target str
 		}
 		return nil, model.ConfAST
 
-	case astcore.LangRust:
-		if ids, ok := r.resolveRust(fromFile, target); ok {
-			return ids, model.ConfManifest
-		}
-		return nil, model.ConfAST
-
-	case "uxml", "uss":
-		if ids, ok := r.resolveUnityUI(fromFile, target); ok {
-			return ids, model.ConfExact
-		}
-		return nil, model.ConfAST
-
 	default:
-		return r.resolveUniversal(fromFile, lang, target)
+		return r.resolveGenericCustom(fromFile, lang, target)
 	}
 }
 
-func (r *depResolver) resolveUnityUI(fromFile, target string) ([]uint32, bool) {
-	t := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(target), `\`, "/"), "/")
-	if t == "" {
-		return nil, false
+// resolveGenericCustom resolves relative and same-language-family suffix imports
+// for declarative `.loup/languages/*.toml` extensions.
+func (r *depResolver) resolveGenericCustom(fromFile string, lang astcore.Language, target string) ([]uint32, model.EdgeConfidence) {
+	fam := langFamily(lang)
+	norm := strings.ReplaceAll(strings.TrimSpace(target), `\`, "/")
+	if norm == "" {
+		return nil, model.ConfAST
 	}
-	if id, ok := r.byFile[t]; ok {
-		return []uint32{id}, true
+	sameDir := path.Clean(path.Join(path.Dir(fromFile), norm))
+	if id, ok := r.byFile[sameDir]; ok {
+		return []uint32{id}, model.ConfAST
 	}
-	// Support nested Unity / mixed monorepo roots (`client/Assets/UI/Hud.uxml` referencing `project://database/Assets/...`)!
-	for _, anchor := range []string{"/Assets/", "/Packages/"} {
-		if idx := strings.Index(fromFile, anchor); idx > 0 {
-			prefixed := fromFile[:idx+1] + t
-			if id, ok := r.byFile[prefixed]; ok {
-				return []uint32{id}, true
-			}
+	slash := strings.Trim(strings.ToLower(strings.ReplaceAll(norm, "::", "/")), "/")
+	if slash == "" {
+		return nil, model.ConfAST
+	}
+	if ids := r.bySuffix[langSuffixKey{family: fam, suffix: slash}]; len(ids) > 0 && len(ids) <= 4 {
+		return ids, model.ConfAST
+	}
+	parts := strings.Split(slash, "/")
+	for start := 0; start < len(parts); start++ {
+		if len(parts)-start < 2 {
+			continue
+		}
+		sub := strings.Join(parts[start:], "/")
+		if ids := r.bySuffix[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 4 {
+			return ids, model.ConfAST
+		}
+		if ids := r.byDirSuf[langSuffixKey{family: fam, suffix: sub}]; len(ids) > 0 && len(ids) <= 64 {
+			return ids, model.ConfAST
 		}
 	}
-	rel := path.Clean(path.Join(path.Dir(fromFile), t))
-	if id, ok := r.byFile[rel]; ok {
-		return []uint32{id}, true
-	}
-	return nil, false
+	return nil, model.ConfAST
 }
 
 func (r *depResolver) resolveGo(target string) ([]uint32, bool) {

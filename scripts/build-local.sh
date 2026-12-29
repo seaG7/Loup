@@ -3,7 +3,7 @@ set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_PATH=${1:-"${HOME}/.local/bin/loup"}
-MAX_BYTES=${LOUP_MAX_BIN_BYTES:-28311552}
+MAX_BYTES=${LOUP_MAX_BIN_BYTES:-26214400}
 BUILD_TAGS=$(tr -d '\r\n' < "${REPO_ROOT}/scripts/build-tags.txt")
 
 mkdir -p "$(dirname -- "${OUT_PATH}")"

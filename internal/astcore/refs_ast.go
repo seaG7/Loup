@@ -578,76 +578,8 @@ func parsePyImportBindings(stmt string) []ImportBinding {
 	return out
 }
 
-// parseRustImportBindings parses `use a::b::{c as d, e};` and `pub use ...;`.
-func parseRustImportBindings(stmt string) []ImportBinding {
-	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
-	isReExport := strings.HasPrefix(t, "pub ")
-	idx := strings.Index(t, "use ")
-	if idx < 0 {
-		return nil
-	}
-	body := strings.TrimSpace(t[idx+4:])
-	var out []ImportBinding
-	if open := strings.IndexByte(body, '{'); open >= 0 {
-		if closeIdx := strings.IndexByte(body[open+1:], '}'); closeIdx >= 0 {
-			for part := range strings.SplitSeq(body[open+1:open+1+closeIdx], ",") {
-				p := strings.TrimSpace(part)
-				if p == "" || p == "self" {
-					continue
-				}
-				if orig, alias, ok := strings.Cut(p, " as "); ok {
-					out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig), IsReExport: isReExport})
-				} else {
-					out = append(out, ImportBinding{LocalName: p, ImportedName: p, IsReExport: isReExport})
-				}
-			}
-			return out
-		}
-	}
-	if orig, alias, ok := strings.Cut(body, " as "); ok {
-		seg := orig
-		if col := strings.LastIndex(seg, "::"); col >= 0 {
-			seg = seg[col+2:]
-		}
-		out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(seg), IsReExport: isReExport})
-	} else if col := strings.LastIndex(body, "::"); col >= 0 {
-		seg := strings.TrimSpace(body[col+2:])
-		if seg != "" {
-			out = append(out, ImportBinding{LocalName: seg, ImportedName: seg, IsNamespace: seg == "*", IsReExport: isReExport})
-		}
-	}
-	return out
-}
-
-func rustBindingFromExpanded(expanded string, isReExport bool) (ImportBinding, bool) {
-	item := strings.TrimSpace(expanded)
-	if item == "" {
-		return ImportBinding{}, false
-	}
-	if left, alias, hasAs := strings.Cut(item, " as "); hasAs {
-		imp := strings.TrimSpace(left)
-		if idx := strings.LastIndex(imp, "::"); idx >= 0 {
-			imp = imp[idx+2:]
-		}
-		al := strings.TrimSpace(alias)
-		if al != "" && al != "_" {
-			return ImportBinding{LocalName: al, ImportedName: imp, IsReExport: isReExport}, true
-		}
-		return ImportBinding{}, false
-	}
-	seg := item
-	if idx := strings.LastIndex(seg, "::"); idx >= 0 {
-		seg = seg[idx+2:]
-	}
-	seg = strings.TrimSpace(seg)
-	if seg == "" || seg == "self" || strings.ContainsAny(seg, "{}") {
-		return ImportBinding{}, false
-	}
-	return ImportBinding{LocalName: seg, ImportedName: seg, IsNamespace: seg == "*", IsReExport: isReExport}, true
-}
-
 // enrichRefsAndMeta finalizes FileFacts for ALL languages:
-// - populates Python/Rust import bindings when absent
+// - populates Python import bindings when absent
 // - bridges SymbolDecl.CallSites into compact FileFacts.Refs for languages without dedicated AST ref walkers
 // - extracts leading DocSummary / Deprecated / ParamCount / BranchCount fallback from source lines.
 func enrichRefsAndMeta(facts *FileFacts, src []byte) {
@@ -656,17 +588,13 @@ func enrichRefsAndMeta(facts *FileFacts, src []byte) {
 	}
 	lines := strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n")
 
-	// 1. Populate Python/Rust bindings if not yet populated (fallback for custom/legacy inputs)
-	if facts.Lang == LangPython || facts.Lang == LangRust {
+	// 1. Populate Python bindings if not yet populated (fallback for custom/legacy inputs)
+	if facts.Lang == LangPython {
 		for i := range facts.Imports {
 			if len(facts.Imports[i].Bindings) > 0 {
 				continue
 			}
-			if facts.Lang == LangPython {
-				facts.Imports[i].Bindings = parsePyImportBindings(facts.Imports[i].Target)
-			} else if b, ok := rustBindingFromExpanded(facts.Imports[i].Target, false); ok {
-				facts.Imports[i].Bindings = []ImportBinding{b}
-			}
+			facts.Imports[i].Bindings = parsePyImportBindings(facts.Imports[i].Target)
 		}
 	}
 

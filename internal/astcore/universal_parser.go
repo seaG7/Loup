@@ -72,7 +72,7 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	// 1. Symbol & Reference extraction via gotreesitter's built-in ResolveTagsQuery (84+ languages out of the box!).
 	seenSym := make(map[string]bool)
 	var tagRefs []SymbolRef
-	tagsQ := resolveUniversalTagsQuery(*entry)
+	tagsQ := grammars.ResolveTagsQuery(*entry)
 	for _, tag := range tagTreePooled(entry.Name, tsLang, tagsQ, tree) {
 		if tag.Name == "" {
 			continue
@@ -107,9 +107,6 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		}
 		kind := strings.TrimPrefix(tag.Kind, "definition.")
 		sig := firstLineTrimmed(spanText)
-		if strings.EqualFold(entry.Name, "c_sharp") {
-			sig = csharpDeclHeader(spanText)
-		}
 		sym := SymbolDecl{
 			Name:      tag.Name,
 			Kind:      kind,
@@ -141,16 +138,13 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 	//    - Universal Test Anti-Cheat (tests, skips, focus, tautologies, empty catch, early returns)
 	//    - Universal Production Security Signals (TLS/cert bypass)
 	seenTests := make(map[string]bool)
-	isCSharp := strings.EqualFold(entry.Name, "c_sharp")
 	// O(1) file-level byte pre-checks eliminate per-node node.Text(src)+strings.ToLower churn on 99% of files!
 	hasProdSignalKw := !isTest && hasUniversalProdSignalBytes(src)
 	hasTestAttrKw := hasUniversalTestAttrBytes(src)
-	canHaveRequireCall := !isCSharp && !strings.EqualFold(entry.Name, "java") && !strings.EqualFold(entry.Name, "kotlin") &&
+	canHaveRequireCall := !strings.EqualFold(entry.Name, "java") && !strings.EqualFold(entry.Name, "kotlin") &&
 		!strings.EqualFold(entry.Name, "c") && !strings.EqualFold(entry.Name, "cpp") &&
 		(bytes.Contains(src, []byte("require")) || bytes.Contains(src, []byte("include")) ||
 			bytes.Contains(src, []byte("alias ")) || bytes.Contains(src, []byte("import ")) || bytes.Contains(src, []byte("use ")))
-	var csVarDecls []csVarTypeDecl
-	var csMemberCallIdx []int
 	gts.Walk(root, func(node *gts.Node, _ int) gts.WalkAction {
 		if node.IsError() || node.IsMissing() {
 			facts.ErrorSpans = append(facts.ErrorSpans, ErrorSpan{
@@ -163,21 +157,6 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		line := int(node.StartPoint().Row) + 1
 		endLine := int(node.EndPoint().Row) + 1
 
-		if isCSharp && (kind == "namespace_declaration" || kind == "file_scoped_namespace_declaration") {
-			if ns := extractCSharpNamespace(node, tsLang, src); ns != "" && facts.Package == "" {
-				facts.Package = ns
-			}
-		}
-		if isCSharp {
-			collectCSharpRefs(node, kind, line, tsLang, src, &tagRefs, facts)
-			collectCSharpLocalVarDecl(node, kind, line, tsLang, src, &csVarDecls)
-		}
-		if isCSharp && kind == "using_directive" {
-			if spec, ok := extractCSharpUsingSpec(node, line, src); ok {
-				facts.Imports = append(facts.Imports, spec)
-			}
-			return gts.WalkSkipChildren
-		}
 		if isUniversalImportNode(kind) {
 			for _, target := range extractUniversalImportTargets(kind, node, tsLang, src) {
 				facts.Imports = append(facts.Imports, ImportSpec{
@@ -202,9 +181,6 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 				}
 			}
 			if ref, ok := extractUniversalMemberCallRef(node, tsLang, src, line); ok {
-				if isCSharp && ref.Qualifier != "" {
-					csMemberCallIdx = append(csMemberCallIdx, len(tagRefs))
-				}
 				tagRefs = append(tagRefs, ref)
 			}
 			if hasProdSignalKw {
@@ -302,64 +278,6 @@ func parseUniversalTreeSitterFile(path string, entry *grammars.LangEntry, src []
 		symIdx := newSymSpanIndex(facts.Symbols)
 		for i := range tagRefs {
 			tagRefs[i].EnclosingSymIdx = symIdx.find(tagRefs[i].Line)
-		}
-		if isCSharp && len(csMemberCallIdx) > 0 {
-			var csVarTypes map[scopedVarKey]string
-			var classEncBySym []int16
-			if len(csVarDecls) > 0 {
-				// Map each method/member symbol index to its enclosing class/struct symbol index
-				// so C# instance field & property calls like `_health.TakeDamage()` / `Armor.Absorb()`
-				// resolve to `HealthService.TakeDamage` / `ArmorService.Absorb`!
-				classEncBySym = buildEnclosingContainerIdx(facts.Symbols)
-				csVarTypes = make(map[scopedVarKey]string, min(len(csVarDecls), 128))
-				for _, d := range csVarDecls {
-					enc := symIdx.find(d.line)
-					if enc >= 0 && int(enc) < len(facts.Symbols) && !IsFuncOrMethodKind(facts.Symbols[enc].Kind) && classEncBySym[enc] >= 0 {
-						enc = classEncBySym[enc]
-					}
-					k := scopedVarKey{enc: enc, name: d.varName}
-					if _, exists := csVarTypes[k]; !exists && len(csVarTypes) >= 128 {
-						continue
-					}
-					csVarTypes[k] = d.tyName
-				}
-			}
-			var extraTypeRefs []SymbolRef
-			for _, idx := range csMemberCallIdx {
-				ref := &tagRefs[idx]
-				if csVarTypes != nil {
-					if ty, ok := csVarTypes[scopedVarKey{enc: ref.EnclosingSymIdx, name: ref.Qualifier}]; ok {
-						ref.Qualifier = ty
-					} else {
-						resolved := false
-						if ref.EnclosingSymIdx >= 0 && int(ref.EnclosingSymIdx) < len(classEncBySym) {
-							for c := classEncBySym[ref.EnclosingSymIdx]; c >= 0; c = classEncBySym[c] {
-								if ty, ok := csVarTypes[scopedVarKey{enc: c, name: ref.Qualifier}]; ok {
-									ref.Qualifier = ty
-									resolved = true
-									break
-								}
-							}
-						}
-						if !resolved {
-							if ty, ok := csVarTypes[scopedVarKey{enc: -1, name: ref.Qualifier}]; ok {
-								ref.Qualifier = ty
-							}
-						}
-					}
-				}
-				if isCSharpCustomTypeIdent(ref.Qualifier) {
-					extraTypeRefs = append(extraTypeRefs, SymbolRef{
-						Name:            ref.Qualifier,
-						Kind:            "type",
-						Line:            ref.Line,
-						EnclosingSymIdx: ref.EnclosingSymIdx,
-					})
-				}
-			}
-			if len(extraTypeRefs) > 0 {
-				tagRefs = append(tagRefs, extraTypeRefs...)
-			}
 		}
 		facts.Refs = compactSymbolRefs(append(facts.Refs, tagRefs...))
 	}
@@ -591,11 +509,6 @@ func normalizeUniversalSymKind(kind string) string {
 func extractUniversalNodeName(node *gts.Node, lang *gts.Language, src []byte) string {
 	if n := node.ChildByFieldName("name", lang); n != nil {
 		return strings.TrimSpace(n.Text(src))
-	}
-	if k := node.Type(lang); k == "method_declaration" || k == "property_declaration" || k == "constructor_declaration" {
-		if nm := extractCSharpMethodOrMemberName(node, lang, src); nm != "" {
-			return nm
-		}
 	}
 	if d := node.ChildByFieldName("declarator", lang); d != nil {
 		// Unwrap nested C/C++ pointer/reference/function declarators (`char *foo()`, `void Foo::bar()`)!
@@ -856,42 +769,6 @@ func assignUniversalParentSyms(syms []SymbolDecl) {
 			}
 		}
 	}
-}
-
-// buildEnclosingContainerIdx maps each symbol index to its innermost enclosing class/struct/interface/enum index (-1 if none).
-func buildEnclosingContainerIdx(syms []SymbolDecl) []int16 {
-	out := make([]int16, len(syms))
-	for i := range out {
-		out[i] = -1
-	}
-	var containers []int
-	for i, s := range syms {
-		if s.Kind == "class" || s.Kind == "struct" || s.Kind == "interface" || s.Kind == "enum" {
-			containers = append(containers, i)
-		}
-	}
-	if len(containers) == 0 {
-		return out
-	}
-	for i, s := range syms {
-		bestSpan := 1 << 30
-		bestIdx := int16(-1)
-		for _, ci := range containers {
-			if ci == i {
-				continue
-			}
-			c := syms[ci]
-			if c.StartLine <= s.StartLine && s.EndLine <= c.EndLine {
-				span := c.EndLine - c.StartLine
-				if span < bestSpan {
-					bestSpan = span
-					bestIdx = int16(ci)
-				}
-			}
-		}
-		out[i] = bestIdx
-	}
-	return out
 }
 
 func hasUniversalProdSignalBytes(src []byte) bool {

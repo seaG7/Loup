@@ -147,38 +147,6 @@ func TestX(t *testing.T) {
 	if !sawSkip {
 		t.Fatalf("expected TEST_SKIP_ADDED on `if 1 < 2 { t.Skip(...) }`")
 	}
-
-	// 5. C#/NUnit alias equality cheat + Assert.That(x, Is.EqualTo(x)) + Assert.Pass()
-	csTest := `using NUnit.Framework;
-public class MathTests {
-	[Test]
-	public void TestAlias() {
-		var actual = Calc();
-		var expected = actual;
-		Assert.That(actual, Is.EqualTo(expected));
-	}
-	[Test]
-	public void TestPassSkip() {
-		Assert.Pass("skip");
-	}
-}
-`
-	hfCS, err := p.ParseFile("MathTests.cs", []byte(csTest))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sawCSCheat, sawCSPass bool
-	for _, f := range CheckASTIntegrity([]FilePair{{Path: "MathTests.cs", Head: hfCS}}) {
-		if f.RuleID == "EQUALITY_CHEAT" {
-			sawCSCheat = true
-		}
-		if f.RuleID == "TEST_SKIP_ADDED" {
-			sawCSPass = true
-		}
-	}
-	if !sawCSCheat || !sawCSPass {
-		t.Fatalf("expected C#/NUnit EQUALITY_CHEAT (%v) and Assert.Pass TEST_SKIP_ADDED (%v)", sawCSCheat, sawCSPass)
-	}
 }
 
 func TestWave19AuthzTamperSecretsSlopSQLCalibration(t *testing.T) {

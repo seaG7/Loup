@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 )
 
@@ -25,14 +24,7 @@ func TestStageB_PolyglotImportsTestRunnersAndMixedStackArchetype(t *testing.T) {
 		t.Fatalf("expected app/payments domain, got %q", dom)
 	}
 
-	// 3. Tier-1/2 AST imports: C# global using (Tier-3 Zig/Elixir covered under !grammar_subset)
-	p := astcore.NewParser()
-	csFF, err := p.ParseFile("src/Global.cs", []byte("global using System.Text;\npublic class Svc {}\n"))
-	if err != nil || csFF == nil {
-		t.Fatalf("C# parse failed: %v", err)
-	}
-
-	// 4. Polyglot test command inference: Tier-1/2 runners (Android Gradle); Tier-3 runners cut in Wave 4
+	// 3. Test command inference: Gradle runner
 	andDir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(andDir, "app"), 0o755)
 	_ = os.WriteFile(filepath.Join(andDir, "build.gradle.kts"), []byte("plugins {}\n"), 0o644)

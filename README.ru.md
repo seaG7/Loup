@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/seaG7/Loup/actions/workflows/ci.yml/badge.svg)](https://github.com/seaG7/Loup/actions/workflows/ci.yml)
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Slim Grammars](https://img.shields.io/badge/Slim%20Binary-15%20AST%20Grammars-6366f1)](#уровни-поддержки-языков)
+[![Core-3 + SCIP](https://img.shields.io/badge/Core--3%20Native-Go%20%7C%20TS%2FJS%20%7C%20Python%20%2B%20SCIP-6366f1)](#уровни-поддержки-языков)
 [![Zero LLM](https://img.shields.io/badge/LLM%20Cost-%240%20Deterministic-10b981)](#почему-loup-устроен-иначе)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
@@ -32,7 +32,7 @@ Loup спроектирован вокруг того, что измеримо �
 | **Раздутый `AGENTS.md` и автогенерируемая документация** перегружают контекст и сжигают стартовые токены. | **Никакой автогенерируемой прозы для ИИ.** По умолчанию `loup init` создает `0` производных документов и `0` стартовых промпт-файлов (`startup_token_budget = 150`, компактный скилл `<= 120 tok`). Карты архитектуры открываются по запросу, а знания проекта подгружаются точечно (JIT) только для изменяемых файлов. |
 | **Инструменты конкурируют с нативными `Read`/`grep`**, вынуждая агента делать лишние вызовы. | **Компактный триггер-скилл (`<= 120 tok`).** Агент продолжает использовать нативное чтение и поиск для рутинных задач, а к Loup обращается за детерминированными фактами графа: зона влияния правок (`--impact`), дифф ветки (`--diff`), сжатие шумных логов и проектная память. |
 | **Хуки на каждое чтение файла** дают 20–50 лишних запусков процессов за сессию. | **Нулевой оверхед на чтение.** Профиль `minimal` срабатывает только на мутирующие команды/правки и diff-only `Stop` (`0 мс` на `Read`/`read_file`, in-process `PreToolUse p95 <= 25 мс`, diff-only `Stop p95 <= 150 мс` на `< 10k` файлах, `< 2 мс` на повторном чистом `Stop`, fail-open таймаут). |
-| **Универсальные настройки «для всех»** ломают Unity/Unreal-проекты и монорепозитории нерелевантными проверками. | **Тихая автоадаптация под архетип проекта.** Loup распознает Unity (`.asmdef`/`.asmref`/`.uxml`/`.uss`), Godot, Unreal, смешанные монорепозитории, веб-фронтенды, бэкенд-сервисы и CLI/ботов, исключая кеши/ассеты движков и подстраивая запуск тестов без ручной настройки. |
+| **Универсальные настройки «для всех»** ломают Unity/Unreal-проекты и монорепозитории нерелевантными проверками. | **Тихая автоадаптация под архетип проекта.** Loup распознает монорепозитории, веб-фронтенды, бэкенд-сервисы, CLI/ботов и игровые движки (Unity, Godot, Unreal), исключая кеши/ассеты (`Library/`, `Temp/`, `.meta`, `.prefab`) и подстраивая запуск тестов без ручной настройки и фреймворковых костылей. |
 | **Мягкие проверки легко обойти, а шумные боты вызывают усталость.** | **Необходные `BaseRef`-гейты и чистый PR UX.** Политики загружаются строго из `BaseRef`/`HEAD`, правила `HardBlocker` нельзя заглушить комментарием, inline-комментарии PR содержат **строго `SevBlocker`** (`<= 10`, `0` advisory-спама), а `loup review` выставляет строго информационный `Triage` (`routine`, `quick-scan`, `recommended`), который никогда не стопит CI. |
 | **Неизмеряемый инструмент может незаметно замедлять работу.** | **Честный 3-столповый локальный баланс.** `loup stats --gain` раздельно считает экономию сжатия (за вычетом `wrap recall`), цену JIT-контекста, реальные перехваты барьеров, задержки/таймауты хуков, авто-демоцию шумных advisory (`AUTO_DEMOTE`) и выдает прямой `ROI Verdict`. |
 
@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.sh 
 irm https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.ps1 | iex
 ```
 
-Или сборка slim-бинарника (12 грамматик) из исходников (Go 1.26+):
+Или сборка slim-бинарника Core-3 (`<= 25 MB`) из исходников (Go 1.26+):
 
 ```bash
 # macOS / Linux
@@ -130,7 +130,7 @@ loup stats --gain
 | Модуль | Зачем нужен | Команды и гарантии |
 | :--- | :--- | :--- |
 | **Детерминированный контроль коммитов и CI** | Ловит дефекты, которые пропускают обычные линтеры: удаление и ослабление тестов (`TEST_DELETED`, `ASSERTION_WEAKENED`, `SUT_MOCKED`), подмену правил/конфигов и локфайлов, поломку вызывающих модулей, опасный SQL, утечки секретов и правки сгенерированных файлов. | `loup check` (`--fix`, `--worktrees`, `--ingest`, `--adapters`, `baseline`, `rule`), `loup ci`. Политики берутся строго из `BaseRef`; `HardBlocker` не обходятся; 1-шаговые рецепты и стоп-кран на 3-м повторе (`[ESCALATE TO USER]`); за один проход формируются SARIF, `AgentFixPacket` v2 и квитанция проверки. |
-| **Графовый контекст по требованию и структурный поиск** | Заменяет чтение длинных файлов и раздутые промпты точечной выдачей из графа: точный список вызывающих модулей (с последними коммитами и Unity `.meta` GUID), обрамляющий символ (`file:line`), пакетное чтение тел AST-символов (`file#Symbol`), многошаговый поиск вызывающих (`--refs --depth N`), реализации интерфейсов (`--impls`), контекст по стектрейсу (`--from-error`) и поиск BM25F + триграммы + `--ast`. | `loup ctx` (`--impact`, `--diff`, `--task`, `--refs`, `--trace`, `--impls`, `--from-error`, `search`). **$0 LLM**, строго CLI-first с `0` налогом на MCP-схемы. |
+| **Графовый контекст по требованию и структурный поиск** | Заменяет чтение длинных файлов и раздутые промпты точечной выдачей из графа: точный список вызывающих модулей (с последними коммитами), обрамляющий символ (`file:line`), пакетное чтение тел AST-символов (`file#Symbol`), многошаговый поиск вызывающих (`--refs --depth N`), реализации интерфейсов (`--impls`), контекст по стектрейсу (`--from-error`) и поиск BM25F + триграммы + `--ast`. | `loup ctx` (`--impact`, `--diff`, `--task`, `--refs`, `--trace`, `--impls`, `--from-error`, `search`). **$0 LLM**, строго CLI-first с `0` налогом на MCP-схемы. |
 | **Единая база проектных знаний** | Держит архитектурные правила, инварианты, рабочие handoff-заметки и доменные термины синхронизированными с живыми AST-символами вместо устаревающих вики и раздутых промпт-файлов. | `.loup/rules/*.toml`, `// loup:invariant:`, `loup kb` (`add`, `new`, `list`, `check`, `handoff`, `prune`, `forget`, `reverify`), `loup doctor --context`. Автоматическая проверка AST-якорей в `docs/kb/*.md` и `.loup/memory.jsonl`. |
 | **Выборочный запуск тестов и сжатие логов без раздувания** | Избавляет от прогона всей тестовой базы на мелких правках и не дает тысячам строк логов забивать контекст, никогда не раздувая короткий вывод (`<= 30` строк). | `loup test` (`changed`, `--keep-going`, `verify.test_cmd`, скоупинг по пакетам монорепозитория с проверкой врапперов по `BaseRef`), `loup wrap` (`recall`, `discover`, `--sarif`, `--junit`, `--stdin`, `--from-gh`). 1 строка `PASS`, кластеризованная сводка ошибок + Strike-3 Pivot Brief, точный код возврата. |
 | **Минимальные хуки для Tier-1 агентов** | Применяет защитные ограничения и доставляет инварианты в момент правки в **4 нативных Tier-1 харнесах** (Claude Code, Codex CLI, Cursor, Google Antigravity) плюс открытый `.agents/skills/loup/SKILL.md` для остальных агентов и `git pre-commit`. | `loup hook` (`install`, `uninstall`, `git-install`, `pre`, `post`, `stop`, `subagent-stop`). `0 мс` на `Read`/`read_file`, in-process `PreToolUse p95 <= 25 мс`, diff-only `Stop p95 <= 150 мс`, opt-in `PostToolUse` O(1) подсказка (`>= 3` зависимых). |
@@ -141,16 +141,14 @@ loup stats --gain
 
 ## Уровни поддержки языков
 
-Loup поставляется в виде единого slim-бинарника на чистом Go (`CGO_ENABLED=0`, 12 отобранных грамматик в [`scripts/build-tags.txt`](scripts/build-tags.txt)) с честным разделением глубины анализа:
+Loup поставляется в виде единого slim-бинарника на чистом Go (`CGO_ENABLED=0`, `<= 25 MB`, 5 грамматик Core-3 в [`scripts/build-tags.txt`](scripts/build-tags.txt)) и построен вокруг честной **2-слойной модели**:
 
-1. **Tier 1 (глубокий граф с проверкой Precision/Recall/F1 в CI по Callers / BlastRadius / PairedTests):**
-   - **Go**, **TypeScript / TSX / JavaScript**, **Python** и **C# / Unity** (включая Unity `.asmdef`/`.asmref`/`.meta` GUID-ссылки, TS `this.<field>` / NestJS `@Module` / barrels / CJS / tsconfig references, Python `self.<attr>` / `__all__` / PEP 420 / `TYPE_CHECKING` / FastAPI `Depends`, Go generics, структурный матчинг интерфейсов и ограниченный OOP-dispatch).
-2. **Tier 2 (структурный AST и базовые проверки, 6 встроенных грамматик):**
-   - **Rust**, **Java**, **Kotlin**, **C**, **C++**, **SQL** (символы, импорты, связка C/C++ `.h <-> .cpp`, Cargo `[lib] path`, тесты, проверки безопасности и анти-чита без обещаний компиляторного вывода типов).
-3. **Конфиги и разметка (0 грамматик tree-sitter):**
-   - `JSON`, `YAML`, `TOML`, `XML/UXML`, `CSS/USS`, `HTML` разбираются стандартной библиотекой и легкими сканерами.
-4. **Tier 3 (нулевой вес в slim-бинарнике):**
-   - Декларативные оверлеи `.loup/languages/<lang>.{toml,scm}` (загружаются из `BaseRef` без перекомпиляции), опциональный импорт компиляторного индекса `index.scip` / `.loup/scip/*.scip`, опциональная полная сборка (`-tags gotreesitter_no_copyleft`) и внешние CI-сканеры (`--ingest` / `[[adapters]]`).
+1. **Универсальный слой управления (для любого Git-репозитория, без фреймворковых костылей):**
+   - `loup wrap` (сжатие логов без раздувания), `loup hook` (минимальные Tier-1 хуки), `loup kb` (проектная память и база знаний), `loup doctor --context`, `loup stats --gain`, `loup review`, `loup check --worktrees`, поиск секретов, защита политик/конфигов/локфайлов от подмены, защита `@generated`, проверка SQL-миграций на чистом Go, оркестрация внешних линтеров и SAST (`[[adapters]]` / `--ingest`) и тихие исключения кешей/ассетов движков (`WorkspaceTopology` для Unity/Godot/Unreal и монореп).
+   - **Компиляторно-точный граф для любого другого языка (`C#`, `Rust`, `Java`, `Kotlin`, `C++` и др.):** подключите `index.scip` / `.loup/scip/*.scip` (от `scip-dotnet`, `rust-analyzer`, `scip-java`, `scip-clang` и др.) либо декларативный оверлей `.loup/languages/<lang>.{toml,scm}` (загружается из `BaseRef`, без перекомпиляции).
+2. **Core-3 (встроенный глубокий AST, граф вызовов и анти-чит тестов без внешних индексеров):**
+   - **Go**, **TypeScript / TSX / JavaScript** (включая монорепозитории, `tsconfig` references, barrels, CJS, NestJS DI и zero-grammar `.vue`/`.svelte` `<script>` extraction) и **Python** (включая `pyproject.toml`/`uv`/`poetry`, `self.<attr>`, `__all__`, PEP 420, `TYPE_CHECKING` и FastAPI `Depends`), плюс чистый Go-разбор `CREATE/ALTER TABLE` для `.sql`-миграций.
+   - Языковой линтинг стиля и багов намеренно делегируется нативным инструментам (`golangci-lint`, `ruff`, `mypy`, `eslint`, `biome`) через `[[adapters]]` / `--ingest`.
 
 ---
 
@@ -176,7 +174,7 @@ flowchart TD
     L4["internal/rules (TOML и ast-grep) + internal/docindex (KB, память и BM25)"]
     L3A["internal/graph (CSR-граф, PageRank, потоки, SCIP, кеш CBOR+Zstd)"]
     L3B["internal/layout (чистый Go Sugiyama Layout — 0 внутренних зависимостей)"]
-    L2["internal/astcore (12-грамматичный slim AST + .loup/languages)"]
+    L2["internal/astcore (Core-3 чистый Go AST + .loup/languages)"]
     L1["internal/gitrepo + internal/config"]
     L0["internal/model (общие типы и коды возврата)"]
 

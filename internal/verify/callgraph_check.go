@@ -21,7 +21,7 @@ func CheckAlgorithmicReviewV2(repoRoot string, pairs []FilePair, repoFiles []*as
 }
 
 // CheckAlgorithmicReviewV2AtRef runs structural and call-graph gates with strict snapshot accuracy for `--ci`/`A..B`/`--history`:
-// 1. CIRCULAR_DEP_INTRODUCED (Blocker): Tarjan SCC Base vs Head (package-dir Go, asmdef C#, file-level polyglot).
+// 1. CIRCULAR_DEP_INTRODUCED (Blocker): Tarjan SCC Base vs Head (package-dir Go, file-level TS/JS/Python).
 // 2. PARTIAL_REFACTOR_BROKEN_CALLER: deleted pkg-qualified, same-pkg, or named-imported functions + AdvisoryOnly arity.
 // 3. DEPRECATED_SYMBOL_USED (AdvisoryOnly): newly added references to deprecated exported symbols.
 func CheckAlgorithmicReviewV2AtRef(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef string, pairs []FilePair, repoFiles []*astcore.FileFacts, headGraph *graph.Graph) []model.Finding {
@@ -209,20 +209,11 @@ func checkCircularDepIntroduced(repoRoot, headRef string, pairs []FilePair, base
 	return findings
 }
 
-// cycleNodeKey partitions Go at package-dir granularity, C# at explicit assembly granularity
-// (Unity `.asmdef` or `Assembly-CSharp` via `g.FileExplicitAssembly`, falling back to file granularity
-// for non-Unity C# without explicit assemblies so acyclic folder cross-imports never false-positive!),
-// and other languages (TS/JS/Python/Rust/Java) at file granularity.
-func cycleNodeKey(relPath string, g *graph.Graph) string {
+// cycleNodeKey partitions Go at package-dir granularity and other languages (TS/JS/Python) at file granularity.
+func cycleNodeKey(relPath string, _ *graph.Graph) string {
 	norm := filepath.ToSlash(relPath)
-	low := strings.ToLower(norm)
-	if strings.HasSuffix(low, ".go") {
+	if strings.HasSuffix(strings.ToLower(norm), ".go") {
 		return "dir:" + path.Dir(norm)
-	}
-	if strings.HasSuffix(low, ".cs") && g != nil {
-		if asm, ok := g.FileExplicitAssembly(norm); ok && asm != "" {
-			return "asm:" + asm
-		}
 	}
 	return "file:" + norm
 }

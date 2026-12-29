@@ -112,39 +112,8 @@ func TestMinHashType3CloneSimilarity(t *testing.T) {
 	}
 }
 
-func TestRustAndSQLParsers(t *testing.T) {
+func TestSQLPureGoParser(t *testing.T) {
 	p := NewParser()
-
-	rsSrc := []byte(`
-use std::collections::HashMap;
-
-pub struct Ledger {
-    pub total: i64,
-}
-
-pub fn build_client() {
-    let _ = builder().danger_accept_invalid_certs(true);
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    #[ignore]
-    fn test_ledger() {
-        assert_eq!(1 + 1, 2);
-    }
-}
-`)
-	rsFacts, err := p.ParseFile("src/ledger.rs", rsSrc)
-	if err != nil {
-		t.Fatalf("Rust ParseFile failed: %v", err)
-	}
-	if len(rsFacts.Tests) != 1 || !rsFacts.Tests[0].HasUncondSkip || rsFacts.Tests[0].MaxStrength != StrengthL4 {
-		t.Errorf("unexpected Rust test facts: %+v", rsFacts.Tests)
-	}
-	if len(rsFacts.Signals) == 0 || rsFacts.Signals[0].Kind != "auth_tls_downgrade" {
-		t.Errorf("expected Rust TLS downgrade signal, got %+v", rsFacts.Signals)
-	}
 
 	sqlSrc := []byte(`
 -- migration 001

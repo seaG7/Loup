@@ -294,7 +294,7 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			EndLine:         endLine,
 			LineCount:       endLine - line + 1,
 		}
-		if sym.LineCount >= 5 {
+		if sym.LineCount >= 5 && IsFuncOrMethodKind(sym.Kind) {
 			if isTest {
 				sym.BodySig, sym.HasBodySig = ComputeMinHash(node.Text(src))
 			} else {

@@ -41,11 +41,11 @@ func TestWave5A_RenderDiffUnityAsmdefAndExactOverflowCounts(t *testing.T) {
 		ChangedFiles: []string{"Assets/Scripts/Gameplay/Core/Damage.cs"},
 		Format:       "mermaid",
 	})
-	if !strings.Contains(out, "Gameplay.Core") {
-		t.Errorf("expected Unity .asmdef domain Gameplay.Core in RenderDiff, got:\n%s", out)
+	if !strings.Contains(out, "Assets/Gameplay") {
+		t.Errorf("expected domain Assets/Gameplay in RenderDiff, got:\n%s", out)
 	}
 	if strings.Contains(out, "Assets/Scripts") {
-		t.Errorf("RenderDiff leaked InferDomain path 'Assets/Scripts' instead of .asmdef:\n%s", out)
+		t.Errorf("RenderDiff leaked raw prefix 'Assets/Scripts' instead of domain:\n%s", out)
 	}
 
 	// Verify exact truncation/overflow count (maxChanged=8: 10 changed domains -> "+2 more", not "+4")

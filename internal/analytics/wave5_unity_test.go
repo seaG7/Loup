@@ -40,7 +40,7 @@ func TestWave5A_HotspotsAndSurvivalUseGraphFileDomainForUnityAsmdef(t *testing.T
 	for _, d := range hs.Domains {
 		hsDoms = append(hsDoms, d.Domain)
 	}
-	for _, want := range []string{"Gameplay.Core", "UI.HUD"} {
+	for _, want := range []string{"Assets/Gameplay", "Assets/UI"} {
 		if !slices.Contains(hsDoms, want) {
 			t.Errorf("expected hotspot domain %q, got %v", want, hsDoms)
 		}
@@ -69,14 +69,14 @@ func TestWave5A_HotspotsAndSurvivalUseGraphFileDomainForUnityAsmdef(t *testing.T
 		},
 	}
 	surv := EvaluateSurvivalFromCommitsWithGraph(commits, 1, 104, g)
-	foundSurvAsmdef := false
+	foundSurvDom := false
 	for _, m := range surv.Modules {
-		if m.Domain == "Gameplay.Core" && m.ReworkRate > 0 {
-			foundSurvAsmdef = true
+		if m.Domain == "Assets/Gameplay" && m.ReworkRate > 0 {
+			foundSurvDom = true
 		}
 	}
-	if !foundSurvAsmdef {
-		t.Errorf("expected survival module domain Gameplay.Core with >0 rework, got %+v", surv.Modules)
+	if !foundSurvDom {
+		t.Errorf("expected survival module domain Assets/Gameplay with >0 rework, got %+v", surv.Modules)
 	}
 
 	// Verify LoadAnalyticsSnapshot is zero-git-log and reports HasGitMetrics=false on empty cache,
@@ -100,7 +100,7 @@ func TestWave5A_HotspotsAndSurvivalUseGraphFileDomainForUnityAsmdef(t *testing.T
 		},
 	}
 	ent := ComputeStructuralEntropyFromCache(cloneFiles, g, nil, DefaultCoChangeOptions())
-	if ent.ClonedByDomain["Gameplay.Core"] != 2 {
-		t.Errorf("expected ClonedByDomain[Gameplay.Core]=2, got %+v", ent.ClonedByDomain)
+	if ent.ClonedByDomain["Assets/Gameplay"] != 2 {
+		t.Errorf("expected ClonedByDomain[Assets/Gameplay]=2, got %+v", ent.ClonedByDomain)
 	}
 }

@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -23,7 +20,6 @@ var (
 	errFrameGenericRe = model.NewLazyRegexp(`([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|mts|mjs|cjs|py|rs|cs|java|kt|kts|c|cc|cpp|cxx|h|hpp|rb|php|swift|dart|vue|svelte)):(\d+)(?::\d+)?`)
 	errFramePythonRe  = model.NewLazyRegexp(`File\s+"([^"]+\.py)",\s+line\s+(\d+)`)
 	errFrameCSharpRe  = model.NewLazyRegexp(`\bin\s+([^\r\n:]+\.cs):line\s+(\d+)`)
-	unityMetaGUIDRe   = model.NewLazyRegexp(`(?m)^guid:\s*([0-9a-fA-F]{32})\s*$`)
 )
 
 // runCtxFromError implements `loup ctx --from-error <path|->`: parses repo-local file:line frames
@@ -193,134 +189,4 @@ func recentCommitIntentForPaths(ctx context.Context, repo *gitrepo.Repo, rels []
 		return nil
 	}
 	return repo.RecentCommitSubjectsForPaths(ctx, rels, limit)
-}
-
-// scanUnityMetaGUIDRefsForTargets performs a strictly bounded (<=400ms, max 2000 files, <=2 MiB/file,
-// `%YAML` header required, skipping Library/Packages/Assets/Plugins) reverse-ref scan for Unity `.cs.meta`
-// GUIDs inside `.unity`, `.prefab`, and `.asset` YAML files so `loup ctx --impact` warns agents when a
-// script rename/refactor affects serialized Unity scenes/prefabs/ScriptableObjects.
-func scanUnityMetaGUIDRefsForTargets(repoRoot string, rels []string) string {
-	if repoRoot == "" || len(rels) == 0 {
-		return ""
-	}
-	type scriptGUID struct {
-		rel  string
-		guid []byte
-	}
-	var targets []scriptGUID
-	for _, rel := range rels {
-		if !strings.HasSuffix(strings.ToLower(rel), ".cs") {
-			continue
-		}
-		metaPath := filepath.Join(repoRoot, filepath.FromSlash(rel)+".meta")
-		raw, err := os.ReadFile(metaPath)
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		if m := unityMetaGUIDRe.FindStringSubmatch(string(raw)); len(m) >= 2 {
-			targets = append(targets, scriptGUID{
-				rel:  rel,
-				guid: []byte("guid: " + strings.ToLower(m[1])),
-			})
-		}
-	}
-	if len(targets) == 0 {
-		return ""
-	}
-	var assetsDirs []string
-	topo := config.DiscoverWorkspace(repoRoot)
-	for _, u := range topo.Units {
-		if u.Kind == config.ArchetypeUnity {
-			cand := filepath.Join(repoRoot, filepath.FromSlash(u.Root), "Assets")
-			if info, err := os.Stat(cand); err == nil && info.IsDir() {
-				assetsDirs = append(assetsDirs, cand)
-			}
-		}
-	}
-	if len(assetsDirs) == 0 {
-		cand := filepath.Join(repoRoot, "Assets")
-		if info, err := os.Stat(cand); err == nil && info.IsDir() {
-			assetsDirs = append(assetsDirs, cand)
-		}
-	}
-	if len(assetsDirs) == 0 {
-		return ""
-	}
-
-	const (
-		maxScanFiles     = 2000
-		maxAssetBytes    = 2 * 1024 * 1024
-		scanTimeBudget   = 400 * time.Millisecond
-		yamlHeaderPrefix = "%YAML"
-	)
-	deadline := time.Now().Add(scanTimeBudget)
-	scanned := 0
-	partial := false
-	hitsByScript := make(map[string][]string, len(targets))
-
-	for _, assetsDir := range assetsDirs {
-		if partial {
-			break
-		}
-		_ = filepath.WalkDir(assetsDir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				name := d.Name()
-				if config.IsEngineCacheDirName(name) || strings.EqualFold(name, "Plugins") {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if scanned >= maxScanFiles || time.Now().After(deadline) {
-				partial = true
-				return fs.SkipAll
-			}
-			ext := strings.ToLower(filepath.Ext(d.Name()))
-			if ext != ".unity" && ext != ".prefab" && ext != ".asset" {
-				return nil
-			}
-			scanned++
-			info, sErr := d.Info()
-			if sErr != nil || info.Size() == 0 || info.Size() > maxAssetBytes {
-				return nil
-			}
-			raw, rErr := os.ReadFile(p)
-			if rErr != nil || !bytes.HasPrefix(raw, []byte(yamlHeaderPrefix)) {
-				return nil
-			}
-			low := bytes.ToLower(raw)
-			relAsset, rErr := filepath.Rel(repoRoot, p)
-			if rErr != nil {
-				return nil
-			}
-			relAsset = filepath.ToSlash(relAsset)
-			for _, t := range targets {
-				if bytes.Contains(low, t.guid) {
-					hitsByScript[t.rel] = append(hitsByScript[t.rel], relAsset)
-				}
-			}
-			return nil
-		})
-	}
-
-	var b strings.Builder
-	for _, t := range targets {
-		hits := hitsByScript[t.rel]
-		if len(hits) == 0 {
-			continue
-		}
-		shown := hits[:min(8, len(hits))]
-		extra := ""
-		if len(hits) > len(shown) {
-			extra = fmt.Sprintf(" (+%d more)", len(hits)-len(shown))
-		}
-		partNote := ""
-		if partial {
-			partNote = " [partial scan]"
-		}
-		fmt.Fprintf(&b, "Unity Scene/Prefab Refs (%s, %d%s): %s%s\n", t.rel, len(hits), partNote, strings.Join(shown, ", "), extra)
-	}
-	return b.String()
 }

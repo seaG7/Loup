@@ -57,13 +57,13 @@ func ResolveStructLang(langName string) (astcore.Language, *gts.Language) {
 	case "py", "python":
 		return astcore.LangPython, grammars.PythonLanguage()
 	case "rs", "rust":
-		return astcore.LangRust, grammars.RustLanguage()
+		return astcore.LangRust, detectCompiledGrammar("file.rs")
 	case "java":
-		return astcore.Language("java"), grammars.JavaLanguage()
+		return astcore.Language("java"), detectCompiledGrammar("file.java")
 	case "cs", "csharp", "c_sharp":
-		return astcore.Language("csharp"), grammars.CSharpLanguage()
+		return astcore.Language("csharp"), detectCompiledGrammar("file.cs")
 	case "kt", "kotlin":
-		return astcore.Language("kotlin"), grammars.KotlinLanguage()
+		return astcore.Language("kotlin"), detectCompiledGrammar("file.kt")
 	case "php":
 		return astcore.Language("php"), detectCompiledGrammar("file.php")
 	case "rb", "ruby":
@@ -111,13 +111,13 @@ func resolveStructLangForFile(relPath, ruleLang string) (astcore.Language, *gts.
 	case ".py":
 		return astcore.LangPython, grammars.PythonLanguage()
 	case ".rs":
-		return astcore.LangRust, grammars.RustLanguage()
+		return astcore.LangRust, detectCompiledGrammar("file.rs")
 	case ".java":
-		return astcore.Language("java"), grammars.JavaLanguage()
+		return astcore.Language("java"), detectCompiledGrammar("file.java")
 	case ".cs":
-		return astcore.Language("csharp"), grammars.CSharpLanguage()
+		return astcore.Language("csharp"), detectCompiledGrammar("file.cs")
 	case ".kt", ".kts":
-		return astcore.Language("kotlin"), grammars.KotlinLanguage()
+		return astcore.Language("kotlin"), detectCompiledGrammar("file.kt")
 	case ".php":
 		return astcore.Language("php"), detectCompiledGrammar("file.php")
 	case ".rb":

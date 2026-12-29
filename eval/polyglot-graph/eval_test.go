@@ -203,85 +203,24 @@ def create_order(token: str) -> bool:
 	}
 }
 
-func TestEvalPolyglotRustCargoModAndImplEdges(t *testing.T) {
+func TestEvalCore3VueSFCAndPureGoSQLTables(t *testing.T) {
 	root := t.TempDir()
-	writeFixture(t, root, "Cargo.toml", "[package]\nname = \"ledger\"\nversion = \"0.1.0\"\n")
-	writeFixture(t, root, "src/lib.rs", `mod billing;
-pub use billing::Invoice;
-`)
-	writeFixture(t, root, "src/billing.rs", `pub trait Pricer {
-    fn total(&self) -> u64;
-}
+	writeFixture(t, root, "src/pricing.ts", `export function formatPrice(cents: number): string { return "$" + cents; }`)
+	writeFixture(t, root, "src/Cart.vue", "<template><div>{{ total }}</div></template>\n<script setup lang=\"ts\">\nimport { formatPrice } from './pricing';\nexport function renderCart(cents: number) { return formatPrice(cents); }\n</script>\n")
+	writeFixture(t, root, "migrations/001_orders.sql", "CREATE TABLE orders (id BIGINT PRIMARY KEY, total_cents INT NOT NULL);\n")
 
-pub const MAX_CENTS: u64 = 10000;
-
-pub struct Invoice {
-    pub cents: u64,
-}
-
-impl Pricer for Invoice {
-    fn total(&self) -> u64 {
-        self.cents
-    }
-}
-`)
-	files, g := buildRepoGraph(t, root, []string{"src/lib.rs", "src/billing.rs"})
-
-	var bill *astcore.FileFacts
+	files, g := buildRepoGraph(t, root, []string{"src/pricing.ts", "src/Cart.vue", "migrations/001_orders.sql"})
+	blast := g.BlastRadius([]string{"src/pricing.ts"}, 1)
+	if !slices.Contains(blast, "src/Cart.vue") {
+		t.Fatalf("expected src/Cart.vue in BlastRadius of src/pricing.ts, got %v", blast)
+	}
+	var sqlFF *astcore.FileFacts
 	for _, f := range files {
-		if f.Path == "src/billing.rs" {
-			bill = f
+		if f.Path == "migrations/001_orders.sql" {
+			sqlFF = f
 		}
 	}
-	foundConst, foundImplMethod := false, false
-	for _, s := range bill.Symbols {
-		if s.Name == "MAX_CENTS" {
-			foundConst = true
-		}
-		if s.Name == "total" && s.ParentSym == "Invoice" {
-			foundImplMethod = true
-		}
-	}
-	if !foundConst {
-		t.Fatalf("expected Rust pub const MAX_CENTS indexed, got %+v", bill.Symbols)
-	}
-	if !foundImplMethod {
-		t.Fatalf("expected Rust impl method total with ParentSym=Invoice, got %+v", bill.Symbols)
-	}
-
-	blast := g.BlastRadius([]string{"src/billing.rs"}, 1)
-	if !slices.Contains(blast, "src/lib.rs") {
-		t.Fatalf("expected Rust `mod billing;` in src/lib.rs to resolve EdgeImports to src/billing.rs, got blast=%v", blast)
-	}
-}
-
-func TestEvalPolyglotJavaLargePackageExactClassResolution(t *testing.T) {
-	root := t.TempDir()
-	var rels []string
-	for i := 1; i <= 11; i++ {
-		rel := filepath.ToSlash(filepath.Join("src/main/java/com/acme/billing", "Helper"+string(rune('A'+i-1))+".java"))
-		writeFixture(t, root, rel, "package com.acme.billing;\npublic class Helper"+string(rune('A'+i-1))+" { public void run() {} }\n")
-		rels = append(rels, rel)
-	}
-	invRel := "src/main/java/com/acme/billing/InvoiceService.java"
-	writeFixture(t, root, invRel, "package com.acme.billing;\npublic class InvoiceService { public int charge() { return 42; } }\n")
-	rels = append(rels, invRel)
-
-	ctrlRel := "src/main/java/com/acme/api/OrderController.java"
-	writeFixture(t, root, ctrlRel, `package com.acme.api;
-import com.acme.billing.InvoiceService;
-public class OrderController {
-    public int handle() {
-        InvoiceService svc = new InvoiceService();
-        return svc.charge();
-    }
-}
-`)
-	rels = append(rels, ctrlRel)
-
-	_, g := buildRepoGraph(t, root, rels)
-	blast := g.BlastRadius([]string{invRel}, 1)
-	if !slices.Contains(blast, ctrlRel) {
-		t.Fatalf("expected Java import in 12-file package to resolve exactly to InvoiceService.java, got blast=%v", blast)
+	if sqlFF == nil || len(sqlFF.Tables) != 1 || sqlFF.Tables[0].Name != "orders" {
+		t.Fatalf("expected pure-Go SQL table orders extracted, got %+v", sqlFF)
 	}
 }
