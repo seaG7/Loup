@@ -136,14 +136,8 @@ func mergeAntigravityHooks(filePath, binCmd, profile string, dryRun bool) error 
 		"Stop": []any{
 			map[string]any{"type": "command", "command": binCmd + " hook stop --agent antigravity", "timeout": 30},
 		},
-		"PreCompact": []any{
-			map[string]any{"type": "command", "command": binCmd + " hook pre-compact --agent antigravity", "timeout": 15},
-		},
-		"SessionStart": []any{
-			map[string]any{"type": "command", "command": binCmd + " hook session-start --agent antigravity", "timeout": 15},
-		},
 	}
-	if profile == "standard" || profile == "full" {
+	if profile == "full" {
 		loupEntry["PostToolUse"] = []any{
 			map[string]any{
 				"matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file",

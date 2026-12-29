@@ -20,7 +20,7 @@ func TestSpec16AutoWrapExtensionsAndNeutralDelegation(t *testing.T) {
 		cmd  string
 		want string
 	}{
-		{"git diff -w HEAD", "loup wrap -- git diff -w HEAD"},
+		{"pnpm -F @app/web test", "loup wrap -- pnpm -F @app/web test"},
 		{"pnpm exec vitest run", "loup wrap -- pnpm exec vitest run"},
 		{"poetry run pytest tests/", "loup wrap -- poetry run pytest tests/"},
 		{"msbuild MyGame.sln", "loup wrap -- msbuild MyGame.sln"},
@@ -30,6 +30,10 @@ func TestSpec16AutoWrapExtensionsAndNeutralDelegation(t *testing.T) {
 		if !ok || got != tc.want {
 			t.Fatalf("AutoWrapCommand(%q) = (%q, %v), want (%q, true)", tc.cmd, got, ok, tc.want)
 		}
+	}
+	// git diff must NOT auto-wrap (prevents wrap_recall inflation when agents inspect exact hunks!)
+	if _, ok := AutoWrapCommand("git diff -w HEAD", "claude", fakeLookPath); ok {
+		t.Fatalf("expected git diff -w HEAD to stay unwrapped")
 	}
 
 	// Non-git `-w` (watch mode) must STILL be rejected!

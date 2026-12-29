@@ -191,16 +191,19 @@ func TestV3Block4OpenFastCompactionLifecycleJITIndexAndLocalScope(t *testing.T) 
 		t.Fatalf("expected JIT index hit for internal/core/a.go, got ok=%v ent=%+v", ok, ent)
 	}
 
-	// 5. Local scope installs `.claude/settings.local.json` + lifecycle hooks & git-install
+	// 5. Local scope installs `.claude/settings.local.json` + compact lifecycle hooks (minimal default: no SubagentStop!)
 	res, err := InstallWithScope(dir, "claude", "local", false)
 	if err != nil || len(res.Files) != 1 || res.Files[0] != ".claude/settings.local.json" {
 		t.Fatalf("expected local scope to install .claude/settings.local.json, got %+v err=%v", res, err)
 	}
 	rawSettings, _ := os.ReadFile(filepath.Join(dir, ".claude", "settings.local.json"))
-	for _, want := range []string{"PreCompact", "SessionStart", "SubagentStop"} {
+	for _, want := range []string{"PreCompact", "SessionStart"} {
 		if !strings.Contains(string(rawSettings), want) {
 			t.Fatalf("expected lifecycle hook %q in settings.local.json", want)
 		}
+	}
+	if strings.Contains(string(rawSettings), "SubagentStop") {
+		t.Fatalf("minimal local scope should not wire SubagentStop by default")
 	}
 	gitHookPath, err := InstallGitHook(repo.CommonDir, false)
 	if err != nil {

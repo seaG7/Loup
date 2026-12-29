@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/verify"
 )
 
 const (
@@ -24,9 +25,13 @@ const (
 )
 
 type stopCleanCacheEntry struct {
-	HeadSHA     string    `json:"head_sha"`
-	Fingerprint string    `json:"fingerprint"`
-	VerifiedAt  time.Time `json:"verified_at"`
+	HeadSHA          string               `json:"head_sha"`
+	Fingerprint      string               `json:"fingerprint"`
+	VerifiedAt       time.Time            `json:"verified_at"`
+	IndexMtimeNs     int64                `json:"index_mtime_ns,omitzero"`
+	SessionHash      string               `json:"session_hash,omitzero"`
+	ChangesTruncated bool                 `json:"changes_truncated,omitzero"`
+	Changes          []gitrepo.FileChange `json:"changes,omitzero"`
 }
 
 // ComputeStopCleanFingerprint builds a deterministic content-and-policy fingerprint over HEAD,
@@ -92,6 +97,11 @@ func ComputeStopCleanFingerprintWithRaw(repo *gitrepo.Repo, headSHA string, cfg 
 		h.Write([]byte(ch.Kind))
 		h.Write([]byte{0})
 		if ch.Kind == gitrepo.ChangeDeleted {
+			// Verify the deleted file is STILL absent on disk so re-creating a deleted file
+			// with secrets or anti-cheat waivers can NEVER hit a cached clean fingerprint!
+			if _, lErr := os.Lstat(filepath.Join(repo.TopLevel, filepath.FromSlash(rel))); !os.IsNotExist(lErr) {
+				return "", rawByPath
+			}
 			continue
 		}
 		if raw, ok := rawByPath[rel]; ok {
@@ -149,19 +159,158 @@ func IsStopCleanCached(cacheDir, headSHA, fingerprint string) bool {
 // SaveStopCleanCached records a clean working-tree verification fingerprint in a single overwritten
 // `stop-clean.json` file (preventing `stop-clean-<sha>.json` accumulation across commits).
 func SaveStopCleanCached(cacheDir, headSHA, fingerprint string) {
+	SaveStopCleanCachedWithMeta(nil, cacheDir, headSHA, fingerprint, nil, "")
+}
+
+// SaveStopCleanCachedWithMeta also stores the verified FileChange set, session hash, and `.git/index` mtime so
+// subsequent Stop hooks in the same session with no Bash/subagent mutations skip `git.exe status` in <2ms!
+func SaveStopCleanCachedWithMeta(repo *gitrepo.Repo, cacheDir, headSHA, fingerprint string, changes []gitrepo.FileChange, sessionID string) {
 	if cacheDir == "" || headSHA == "" || fingerprint == "" {
 		return
 	}
 	_ = os.MkdirAll(cacheDir, 0o700)
+	var idxMtime int64
+	if repo != nil && repo.GitDir != "" {
+		if st, err := os.Stat(filepath.Join(repo.GitDir, "index")); err == nil {
+			idxMtime = st.ModTime().UnixNano()
+		}
+	}
+	sessHash := ""
+	if strings.TrimSpace(sessionID) != "" {
+		sessHash = sessionHashKey(sessionID)
+	}
+	truncated := len(changes) > 64
+	var slimChanges []gitrepo.FileChange
+	if !truncated {
+		slimChanges = make([]gitrepo.FileChange, 0, len(changes))
+		for _, ch := range changes {
+			slimChanges = append(slimChanges, gitrepo.FileChange{
+				Path:    filepath.ToSlash(ch.Path),
+				OldPath: filepath.ToSlash(ch.OldPath),
+				Kind:    ch.Kind,
+			})
+		}
+	}
 	raw, err := json.Marshal(stopCleanCacheEntry{
-		HeadSHA:     headSHA,
-		Fingerprint: fingerprint,
-		VerifiedAt:  time.Now().UTC(),
+		HeadSHA:          headSHA,
+		Fingerprint:      fingerprint,
+		VerifiedAt:       time.Now().UTC(),
+		IndexMtimeNs:     idxMtime,
+		SessionHash:      sessHash,
+		ChangesTruncated: truncated,
+		Changes:          slimChanges,
 	})
 	if err != nil {
 		return
 	}
 	writeHookFilePrivateAtomic(stopCleanCachePath(cacheDir), raw)
+}
+
+// TryStopCleanFastNoGit verifies a repeat clean Stop hook in <2ms with ZERO `git.exe` spawns when:
+//  1. `stop-clean.json` matches HEAD + SessionHash + `!ChangesTruncated` + `.git/index` mtime + tight TTL <= 2m,
+//  2. `session-edits-<hash>.txt` exists on disk, has NO `*bash*` mutations, and every edited path is in `ent.Changes`,
+//  3. NO sibling `session-edits-*.txt` (e.g. a subagent!) was modified since `ent.VerifiedAt - 2s`,
+//  4. Re-hashing `ent.Changes` in pure Go (including `os.IsNotExist` check for `ChangeDeleted`) reproduces `ent.Fingerprint`.
+//
+// Any index change, Bash command, subagent edit, missing session file, untracked edit, or modified byte safely falls back to `git status`.
+func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config, sessionID string) bool {
+	if repo == nil || headSHA == "" || strings.TrimSpace(sessionID) == "" || repo.CacheDir() == "" || repo.GitDir == "" {
+		return false
+	}
+	raw, err := os.ReadFile(stopCleanCachePath(repo.CacheDir()))
+	if err != nil {
+		return false
+	}
+	sessHash := sessionHashKey(sessionID)
+	var ent stopCleanCacheEntry
+	if json.Unmarshal(raw, &ent) != nil ||
+		ent.HeadSHA != headSHA ||
+		ent.Fingerprint == "" ||
+		ent.IndexMtimeNs == 0 ||
+		ent.ChangesTruncated ||
+		ent.SessionHash == "" ||
+		ent.SessionHash != sessHash ||
+		time.Since(ent.VerifiedAt) > 2*time.Minute {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(repo.GitDir, "index"))
+	if err != nil || st.ModTime().UnixNano() != ent.IndexMtimeNs {
+		return false
+	}
+	myFileName := "session-edits-" + sessHash + ".txt"
+	if _, err := os.Stat(filepath.Join(repo.CacheDir(), myFileName)); err != nil {
+		return false
+	}
+	// Reject if ANY sibling session-edits file (e.g. spawned subagent!) was touched around or after ent.VerifiedAt!
+	if entries, rErr := os.ReadDir(repo.CacheDir()); rErr == nil {
+		cutoff := ent.VerifiedAt.Add(-2 * time.Second)
+		for _, e := range entries {
+			if e.IsDir() || e.Name() == myFileName || !strings.HasPrefix(e.Name(), "session-edits-") || !strings.HasSuffix(e.Name(), ".txt") {
+				continue
+			}
+			if info, iErr := e.Info(); iErr == nil && !info.ModTime().Before(cutoff) {
+				return false
+			}
+		}
+	}
+	edited := LoadSessionEditedPaths(repo.CacheDir(), sessionID)
+	if edited["*bash*"] {
+		return false
+	}
+	if len(edited) > 0 {
+		known := make(map[string]bool, len(ent.Changes))
+		for _, ch := range ent.Changes {
+			known[filepath.ToSlash(ch.Path)] = true
+		}
+		for p := range edited {
+			if !known[p] {
+				return false
+			}
+		}
+	}
+	fp := ComputeStopCleanFingerprint(repo, headSHA, cfg, ent.Changes)
+	return fp != "" && fp == ent.Fingerprint
+}
+
+// IsPolicyOrHookRelPath checks a resolved repo-relative path against ALL authoritative policy,
+// hook config, and custom baseline targets (zero drift with `verify.IsPolicyFile` / `verify.IsAgentHookConfigFile`).
+func IsPolicyOrHookRelPath(rel, customBaseline string) bool {
+	if rel == "" {
+		return false
+	}
+	if verify.IsAgentHookConfigFile(rel) || verify.IsPolicyFile(rel) {
+		return true
+	}
+	if cb := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(customBaseline)), "./"); cb != "" && strings.EqualFold(rel, cb) {
+		return true
+	}
+	return false
+}
+
+// MayTouchPolicyPath returns true if any raw unresolved file path might target a Loup policy, rule,
+// CI workflow, hook config, or baseline file (fallback guard when symlink/repo-rel resolution fails).
+func MayTouchPolicyPath(paths []string) bool {
+	for _, raw := range paths {
+		norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"))
+		base := filepath.Base(norm)
+		if base == "loup.toml" || base == ".gitignore" || base == ".gitattributes" ||
+			base == "baseline.json" || base == "sgconfig.yml" || base == "sgconfig.yaml" ||
+			base == ".gitlab-ci.loup.yml" ||
+			strings.Contains(norm, "/.loup/") || strings.HasPrefix(norm, ".loup/") ||
+			strings.Contains(norm, "/.claude/") || strings.HasPrefix(norm, ".claude/") ||
+			strings.Contains(norm, "/.codex/") || strings.HasPrefix(norm, ".codex/") ||
+			strings.Contains(norm, "/.cursor/") || strings.HasPrefix(norm, ".cursor/") ||
+			strings.Contains(norm, "/.agents/") || strings.HasPrefix(norm, ".agents/") ||
+			strings.Contains(norm, "/.github/workflows/") || strings.HasPrefix(norm, ".github/workflows/") ||
+			strings.Contains(norm, "/.gemini/") || strings.HasPrefix(norm, ".gemini/") ||
+			strings.Contains(norm, "/.git/hooks/") || strings.HasPrefix(norm, ".git/hooks/") ||
+			strings.Contains(norm, "/.windsurf/") || strings.HasPrefix(norm, ".windsurf/") ||
+			strings.Contains(norm, "/.grok/") || strings.HasPrefix(norm, ".grok/") ||
+			strings.Contains(norm, "/.opencode/") || strings.HasPrefix(norm, ".opencode/") {
+			return true
+		}
+	}
+	return false
 }
 
 // MarkFilesHookSeen stamps session JIT seen-markers for relPaths (used by `loup ctx` and
@@ -185,7 +334,7 @@ func MarkFilesHookSeen(cacheDir, sessKey string, relPaths []string) {
 
 // RecordSessionEditedPaths appends edited relative file paths lock-free via O_APPEND
 // so concurrent Windows subagents never race on CreateTemp+Rename (`Access Denied`).
-// Deduplication happens on read in LoadSessionEditedPaths.
+// Deduplication happens on read in LoadSessionEditedPaths; overflow fails closed to `*bash*`.
 func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	if cacheDir == "" || strings.TrimSpace(sessionID) == "" || len(relPaths) == 0 {
 		return
@@ -193,25 +342,60 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	_ = os.MkdirAll(cacheDir, 0o700)
 	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
 	info, statErr := os.Stat(p)
-	if statErr == nil && info.Size() >= maxSessionEditsBytes {
-		if time.Since(info.ModTime()) > 2*time.Minute {
+	existing := LoadSessionEditedPaths(cacheDir, sessionID)
+	// Once `*bash*` is recorded, Stop/SubagentStop always fail closed to full `git status`;
+	// compact oversized files once and avoid all further appends!
+	if existing["*bash*"] {
+		if statErr == nil && info.Size() > 8*1024 {
+			writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
+		} else if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
 			now := time.Now()
 			_ = os.Chtimes(p, now, now)
 		}
 		return
 	}
-	// Best-effort deduplication: skip appending paths already recorded so long sessions stay <2 KiB!
-	existing := LoadSessionEditedPaths(cacheDir, sessionID)
-	var b strings.Builder
+	var toAppend []string
+	hitBash := false
 	for _, rel := range relPaths {
-		if norm := strings.TrimPrefix(filepath.ToSlash(rel), "./"); norm != "" && !existing[norm] {
+		norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+		if norm == "" {
+			continue
+		}
+		if norm == "*bash*" {
+			hitBash = true
+		}
+		if !existing[norm] {
 			existing[norm] = true
-			b.WriteString(norm)
-			b.WriteByte('\n')
+			toAppend = append(toAppend, norm)
 		}
 	}
-	if b.Len() == 0 {
-		// Throttle NTFS Chtimes to once per 2 minutes (cuts 95% of Windows PreToolUse metadata writes + Defender scans!).
+	// Overflow (>256 unique paths or >=64 KiB) or >8 KiB duplicate bloat: fail closed to `*bash*` if overflowing,
+	// or compact deduplicated unique paths cleanly without ever dropping a path or `*bash*`!
+	if hitBash && statErr == nil && info.Size() > 8*1024 {
+		writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
+		return
+	}
+	if len(existing) > 256 || (statErr == nil && info.Size() >= maxSessionEditsBytes) {
+		writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
+		// Fallback lock-free append in case Windows atomic rename lost a race, guaranteeing `*bash*` is present!
+		if !LoadSessionEditedPaths(cacheDir, sessionID)["*bash*"] {
+			if f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString("*bash*\n")
+				_ = f.Close()
+			}
+		}
+		return
+	}
+	if statErr == nil && info.Size() > 8*1024 {
+		uniq := make([]string, 0, len(existing))
+		for k := range existing {
+			uniq = append(uniq, k)
+		}
+		slices.Sort(uniq)
+		writeHookFilePrivateAtomic(p, []byte(strings.Join(uniq, "\n")+"\n"))
+		return
+	}
+	if len(toAppend) == 0 {
 		if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
 			now := time.Now()
 			_ = os.Chtimes(p, now, now)
@@ -222,7 +406,7 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	if err != nil {
 		return
 	}
-	_, _ = f.WriteString(b.String())
+	_, _ = f.WriteString(strings.Join(toAppend, "\n") + "\n")
 	_ = f.Close()
 }
 

@@ -954,7 +954,7 @@ func renderImpactReport(
 		fmt.Fprintf(&b, "Paired Tests: %s%s\n", strings.Join(shown, ", "), extra)
 	}
 	if len(cmds) > 0 {
-		fmt.Fprintf(&b, "Run Commands: %s\n", strings.Join(cmds, " ; "))
+		fmt.Fprintf(&b, "Run Targeted Tests: loup test  (direct: %s)\n", strings.Join(cmds, " ; "))
 	}
 	for _, r := range activeRules {
 		for _, sc := range r.Scope {

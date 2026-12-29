@@ -63,16 +63,19 @@ func installSkillWithMode(repoRoot string, forceClaude bool, dryRun bool) ([]str
 		dirExists(filepath.Join(repoRoot, ".cline")) || hasClineDir || fileExists(filepath.Join(repoRoot, ".clinerules")) ||
 		dirExists(filepath.Join(repoRoot, ".grok"))
 	var files []string
+	hasClaudeDir := dirExists(filepath.Join(repoRoot, ".claude"))
 	targets := []struct {
 		rel     string
 		content string
 		when    bool
 	}{
-		{claudeSkillRelPath, claudeSkillMD(hasCLITests), forceClaude || dirExists(filepath.Join(repoRoot, ".claude"))},
-		{agentsSkillRelPath, claudeSkillMD(hasCLITests), forceClaude || hasUniversalDir},
+		// Avoid duplicate skill frontmatter: install `.claude/skills/loup/SKILL.md` only when `.claude/` exists,
+		// and `.agents/skills/loup/SKILL.md` as the universal standard (when forced or universal dir present, avoiding double-install when only `.claude/` exists!).
+		{claudeSkillRelPath, claudeSkillMD(hasCLITests), hasClaudeDir},
+		{agentsSkillRelPath, claudeSkillMD(hasCLITests), hasUniversalDir || (forceClaude && !hasClaudeDir)},
 		{cursorRuleRelPath, cursorRuleMDC(hasCLITests), dirExists(filepath.Join(repoRoot, ".cursor"))},
-		{clineRuleRelPath, claudeSkillMD(hasCLITests), hasClineDir},
-		{windsurfRuleRelPath, claudeSkillMD(hasCLITests), hasWindsurfDir},
+		{clineRuleRelPath, clineRuleMD(hasCLITests), hasClineDir},
+		{windsurfRuleRelPath, windsurfRuleMD(hasCLITests), hasWindsurfDir},
 	}
 	for _, t := range targets {
 		if !t.when {
@@ -255,6 +258,32 @@ description: On-demand Loup impact, test compression, scoped invariants, and int
 alwaysApply: false
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
+- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
+` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
+`
+}
+
+func windsurfRuleMD(hasCLITests bool) string {
+	testTrigger := ""
+	if hasCLITests {
+		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
+	}
+	return `---
+trigger: model_decision
+description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.
+---
+Use native file read/grep for routine lookups. Use Loup only when needed:
+- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
+` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
+`
+}
+
+func clineRuleMD(hasCLITests bool) string {
+	testTrigger := ""
+	if hasCLITests {
+		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
+	}
+	return `Use native file read/grep for routine lookups. Use Loup only when needed:
 - Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
 ` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `

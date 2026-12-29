@@ -73,6 +73,18 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 	ph := strings.ToLower(strings.TrimSpace(phase))
 
 	switch ag {
+	case "claude":
+		if ph == "pre" && dec.Blocked {
+			raw, _ := json.Marshal(map[string]any{
+				"hookSpecificOutput": map[string]any{
+					"hookEventName":            "PreToolUse",
+					"permissionDecision":       "deny",
+					"permissionDecisionReason": dec.Message,
+				},
+			})
+			return model.ExitOK, string(raw), ""
+		}
+
 	case "cursor":
 		switch ph {
 		case "stop":
@@ -92,10 +104,10 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 				})
 				return model.ExitOK, string(raw), ""
 			}
-			// P0-2: Check AdditionalContext BEFORE Claude-shaped StdoutJSON so Cursor receives native `additional_context`!
+			// Never emit `"permission": "allow"` alongside `additional_context` — let Cursor's
+			// own user-approval policy govern edits when Loup only injects context!
 			if dec.AdditionalContext != "" {
 				raw, _ := json.Marshal(map[string]any{
-					"permission":         "allow",
 					"additional_context": dec.AdditionalContext,
 				})
 				return model.ExitOK, string(raw), ""
@@ -103,44 +115,21 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 			if dec.StdoutJSON != "" {
 				return model.ExitOK, dec.StdoutJSON, ""
 			}
-			// Never emit a blind `{"permission":"allow"}` passthrough on Cursor shell hooks
-			// (let Cursor's own user-approval policy govern when Loup neither blocks nor rewrites!).
 			return model.ExitOK, "{}", ""
 		case "post":
-			if dec.Blocked {
-				return ExitHookBlock, "", dec.Message
+			// Cursor `afterFileEdit` cannot reject edits via exit 2; deliver blocker/context via `additional_context`.
+			msg := dec.AdditionalContext
+			if dec.Blocked && dec.Message != "" {
+				msg = dec.Message
 			}
-			if dec.AdditionalContext != "" {
+			if msg != "" {
 				raw, _ := json.Marshal(map[string]any{
-					"additional_context": dec.AdditionalContext,
+					"additional_context": msg,
 				})
 				return model.ExitOK, string(raw), ""
 			}
 			return model.ExitOK, "", ""
 		}
-
-	case "gemini":
-		// Gemini CLI parses stdout as strict JSON on exit 0 across BeforeTool/AfterTool/PreCompress/SessionStart.
-		if dec.Blocked {
-			raw, _ := json.Marshal(map[string]any{
-				"decision": "deny",
-				"reason":   dec.Message,
-			})
-			return model.ExitOK, string(raw), ""
-		}
-		if dec.AdditionalContext != "" {
-			raw, _ := json.Marshal(map[string]any{
-				"decision": "allow",
-				"hookSpecificOutput": map[string]any{
-					"additionalContext": dec.AdditionalContext,
-				},
-			})
-			return model.ExitOK, string(raw), ""
-		}
-		if ph == "stop" {
-			return model.ExitOK, "{}", ""
-		}
-		return model.ExitOK, `{"decision":"allow"}`, ""
 
 	case "antigravity":
 		// Antigravity parses stdout as strict protojson camelCase (unknown keys fail open).
@@ -185,12 +174,6 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 			}
 			return model.ExitOK, "{}", ""
 		}
-
-	case "windsurf", "grok":
-		if dec.Blocked {
-			return ExitHookBlock, "", dec.Message
-		}
-		return model.ExitOK, "", ""
 	}
 
 	if dec.Blocked {

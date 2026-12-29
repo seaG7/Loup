@@ -114,12 +114,9 @@ func TestWave28AutoWrapGlobalFlagsScopedSAndModernRunners(t *testing.T) {
 		}
 	}
 
-	// Allowed modern runners, scoped `-s` outside pytest/git, and safe `git --no-pager` / `-C <dir>`!
+	// Allowed modern runners & scoped `-s` outside pytest (git diff/status/log stay unwrapped to prevent wrap_recall waste!)
 	shouldWrap := []string{
 		"make -s test",
-		"git --no-pager diff",
-		"git -C apps/api status",
-		"git --no-pager -C sub log",
 		"cargo nextest run",
 		"uv run python -m pytest tests/",
 		"uv run python3 -m mypy src/",
@@ -163,7 +160,7 @@ func TestWave28CursorEventNameAndCompactionHooks(t *testing.T) {
 		t.Fatalf("cursor preToolUse must emit updated_input, got %q", got)
 	}
 
-	// Verify Cursor & Antigravity installers register preCompact & sessionStart!
+	// Verify Cursor & Antigravity minimal installers keep only PreToolUse + Stop (zero unscoped SessionStart stalls)!
 	dir := t.TempDir()
 	if _, err := InstallWithProfile(dir, "cursor", "repo", "minimal", false); err != nil {
 		t.Fatalf("install cursor: %v", err)
@@ -177,11 +174,11 @@ func TestWave28CursorEventNameAndCompactionHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	cHooks := cDoc["hooks"].(map[string]any)
-	if _, ok := cHooks["preCompact"]; !ok {
-		t.Fatalf("cursor hooks missing preCompact: %s", string(cRaw))
+	if _, ok := cHooks["preToolUse"]; !ok {
+		t.Fatalf("cursor hooks missing preToolUse: %s", string(cRaw))
 	}
-	if _, ok := cHooks["sessionStart"]; !ok {
-		t.Fatalf("cursor hooks missing sessionStart: %s", string(cRaw))
+	if _, ok := cHooks["sessionStart"]; ok {
+		t.Fatalf("cursor minimal hooks must omit unscoped sessionStart: %s", string(cRaw))
 	}
 
 	if _, err := InstallWithProfile(dir, "antigravity", "repo", "minimal", false); err != nil {
@@ -191,7 +188,7 @@ func TestWave28CursorEventNameAndCompactionHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(aRaw), `"PreCompact"`) || !strings.Contains(string(aRaw), `"SessionStart"`) {
-		t.Fatalf("antigravity hooks missing PreCompact/SessionStart: %s", string(aRaw))
+	if strings.Contains(string(aRaw), `"SessionStart"`) || strings.Contains(string(aRaw), `"PreCompact"`) {
+		t.Fatalf("antigravity minimal hooks must omit unscoped SessionStart/PreCompact: %s", string(aRaw))
 	}
 }

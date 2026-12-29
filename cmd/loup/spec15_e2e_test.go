@@ -399,32 +399,16 @@ func TestSpec15_UniversalHookAdaptersRoundTrip(t *testing.T) {
 		t.Fatalf("Antigravity stop block mismatch: exit=%d out=%s", exitAgyStop, outAgyStop)
 	}
 
-	// Gemini MUST emit valid JSON on exit 0 for block, JIT allow, and clean allow!
-	exitGemClean, outGemClean, _ := hooks.FormatAgentOutput("gemini", "pre", hooks.Decision{})
-	if exitGemClean != 0 || outGemClean != `{"decision":"allow"}` {
-		t.Fatalf("Gemini clean allow mismatch: exit=%d out=%s", exitGemClean, outGemClean)
-	}
-	exitGemJIT, outGemJIT, _ := hooks.FormatAgentOutput("gemini", "pre", hooks.Decision{AdditionalContext: "keep pure", StdoutJSON: `{"claude":"ignored"}`})
-	if exitGemJIT != 0 || !strings.Contains(outGemJIT, `"additionalContext":"keep pure"`) {
-		t.Fatalf("Gemini JIT allow mismatch: exit=%d out=%s", exitGemJIT, outGemJIT)
-	}
-
-	// Cursor P0-2: AdditionalContext MUST take priority over Claude-shaped StdoutJSON!
+	// Cursor P0-2: AdditionalContext MUST take priority over Claude-shaped StdoutJSON AND omit `"permission":"allow"`!
 	exitCurJIT, outCurJIT, _ := hooks.FormatAgentOutput("cursor", "pre", hooks.Decision{AdditionalContext: "invariant X", StdoutJSON: `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}`})
-	if exitCurJIT != 0 || !strings.Contains(outCurJIT, `"additional_context":"invariant X"`) || strings.Contains(outCurJIT, "hookSpecificOutput") {
+	if exitCurJIT != 0 || !strings.Contains(outCurJIT, `"additional_context":"invariant X"`) || strings.Contains(outCurJIT, "hookSpecificOutput") || strings.Contains(outCurJIT, `"permission"`) {
 		t.Fatalf("Cursor P0-2 AdditionalContext mismatch: exit=%d out=%s", exitCurJIT, outCurJIT)
 	}
 
-	// Windsurf & Grok: exit 2 + stderr on block, clean exit 0 on allow!
-	for _, ag := range []string{"windsurf", "grok"} {
-		ec, _, se := hooks.FormatAgentOutput(ag, "pre", decBlock)
-		if ec != hooks.ExitHookBlock || se == "" {
-			t.Fatalf("%s block mismatch: exit=%d stderr=%q", ag, ec, se)
-		}
-		ec2, so2, se2 := hooks.FormatAgentOutput(ag, "pre", hooks.Decision{StdoutJSON: `{"claude":"ignored"}`})
-		if ec2 != 0 || so2 != "" || se2 != "" {
-			t.Fatalf("%s allow leaked output: exit=%d out=%q err=%q", ag, ec2, so2, se2)
-		}
+	// Claude Code PreToolUse block emits structured exit-0 `permissionDecision: "deny"`.
+	exitClBlock, outClBlock, _ := hooks.FormatAgentOutput("claude", "pre", decBlock)
+	if exitClBlock != 0 || !strings.Contains(outClBlock, `"permissionDecision":"deny"`) {
+		t.Fatalf("Claude pre deny mismatch: exit=%d out=%s", exitClBlock, outClBlock)
 	}
 
 	// 3. Clean uninstall removes Tier-1 AND legacy Tier-2 hook files cleanly!

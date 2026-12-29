@@ -51,7 +51,9 @@ type AuditReport struct {
 	ColdASTNote       string             `json:"cold_ast_note,omitzero"`
 }
 
-// AuditContextFiles audits AGENTS.md, CLAUDE.md, .cursorrules, and .github/copilot-instructions.md
+// AuditContextFiles audits root AI context files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
+// `.github/copilot-instructions.md`), native scoped rule directories (`.claude/rules/*.md`, `.agents/rules/*.md`,
+// `.cursor/rules/*.mdc`, `.clinerules/*.md`, `.windsurf/rules/*.md`), and progressive-disclosure Agent Skills
 // for IFScale instruction bloat, linter/rule duplication, and live-AST path/symbol staleness.
 func AuditContextFiles(repoRoot string, g *graph.Graph, activeRules []model.RuleSpec) AuditReport {
 	rep := AuditReport{Passed: true}

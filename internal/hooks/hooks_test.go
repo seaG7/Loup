@@ -215,10 +215,10 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 	}
 	cfg.Hooks.AutoWrap = true
 
-	// 1. Safe test/build/lint commands MUST auto-wrap for claude & opencode when AutoWrap=true, preserving sibling fields!
-	// Wave 12: Claude defaults to permissionDecision="ask" (preserving human approval!); "allow" requires AutoWrapAllow=true!
+	// 1. Safe test/build/lint commands MUST auto-wrap for claude when AutoWrap=true, preserving sibling fields!
+	// Wave 12: Claude omits permissionDecision when AutoWrapAllow=false (preserving host allowlist!); "allow" requires AutoWrapAllow=true!
 	t.Setenv("LOUP_IN_WRAP", "")
-	for _, agent := range []string{"claude", "opencode"} {
+	for _, agent := range []string{"claude"} {
 		for _, cmd := range []string{"go test ./...", "pytest tests/", "npx vitest run", "cargo test --workspace", "eslint src/", "ruff check .", "golangci-lint run", "bun test", "dotnet test"} {
 			dec := HandlePreWithLookPath(ctx, repo, cfg, Event{
 				Agent:     agent,
@@ -236,9 +236,6 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 			}
 			if agent == "claude" && (strings.Contains(dec.StdoutJSON, `"permissionDecision":"allow"`) || strings.Contains(dec.StdoutJSON, `"permissionDecision":"ask"`)) {
 				t.Fatalf("Claude auto-wrap MUST omit permissionDecision when auto_wrap_allow=false (delegating to host allowlist without forcing ask): %s", dec.StdoutJSON)
-			}
-			if agent == "opencode" && strings.Contains(dec.StdoutJSON, "permissionDecision") {
-				t.Fatalf("OpenCode auto-wrap should not emit Claude-only permissionDecision: %s", dec.StdoutJSON)
 			}
 		}
 	}
@@ -282,11 +279,12 @@ func TestWave5AutoWrapSafetyAndSkipGuards(t *testing.T) {
 	if code, out, _ := FormatAgentOutput("cursor", "pre", Decision{}); out != "{}" || code != 0 {
 		t.Fatalf("cursor pre passthrough must return {} with exit 0 (never blind allow), got: %q code=%d", out, code)
 	}
-	// Compact-Stream safe read-only commands wrap; dangerous/secret/machine-format variants MUST NOT wrap!
-	for _, safeRead := range []string{"git status", "git diff main", "git log -n 20", "gh pr view 42", "docker ps", "kubectl get pods"} {
-		dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": safeRead}}, nil, fakeLookPath)
-		if !strings.Contains(dec.StdoutJSON, "loup wrap -- "+safeRead) {
-			t.Fatalf("expected safe read-only command %q to auto-wrap, got: %q", safeRead, dec.StdoutJSON)
+	// Read-only git/gh/docker/kubectl commands MUST NOT auto-wrap (use explicit `loup wrap` when desired;
+	// silent auto-wrap on `git diff` causes wrap_recall token inflation!).
+	for _, readCmd := range []string{"git status", "git diff main", "git log -n 20", "gh pr view 42", "docker ps", "kubectl get pods"} {
+		dec := HandlePreWithLookPath(ctx, repo, cfg, Event{Agent: "claude", ToolName: "Bash", ToolInput: map[string]any{"command": readCmd}}, nil, fakeLookPath)
+		if dec.StdoutJSON != "" {
+			t.Fatalf("expected read-only command %q NOT to auto-wrap, got: %q", readCmd, dec.StdoutJSON)
 		}
 	}
 	for _, unsafeRead := range []string{

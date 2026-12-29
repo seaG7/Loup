@@ -23,11 +23,11 @@ func TestWave23_AutoWrapExemptsPytestDebugAndGHRunLog(t *testing.T) {
 		}
 	}
 
-	// Regular noisy pytest run and gh pr view still auto-wrap cleanly!
+	// Regular noisy pytest run still auto-wraps cleanly, while `gh pr list` stays unwrapped (explicit `loup wrap` only)!
 	if _, ok := AutoWrapCommand("uv run pytest tests/test_orders.py", "claude", fakeLook); !ok {
 		t.Fatalf("expected regular `uv run pytest tests/test_orders.py` to still auto-wrap")
 	}
-	if _, ok := AutoWrapCommand("gh pr list", "claude", fakeLook); !ok {
-		t.Fatalf("expected `gh pr list` to still auto-wrap")
+	if _, ok := AutoWrapCommand("gh pr list", "claude", fakeLook); ok {
+		t.Fatalf("expected `gh pr list` NOT to auto-wrap")
 	}
 }

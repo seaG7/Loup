@@ -27,23 +27,22 @@ type InstallResult struct {
 }
 
 // Install merges idempotent Loup native hook entries into the chosen agent config(s)
-// (`claude`, `cursor`, `codex`, `opencode`, or `all`) at repo scope (backwards-compatible default).
+// (`claude`, `cursor`, `codex`, `antigravity`, or `all`) at repo scope using the default minimal profile.
 func Install(repoRoot, agent string, dryRun bool) (*InstallResult, error) {
-	return InstallWithProfile(repoRoot, agent, "repo", "full", dryRun)
+	return InstallWithProfile(repoRoot, agent, "repo", "minimal", dryRun)
 }
 
-// InstallWithScope installs native Loup hooks at `scope` (`local`, `repo`, or `global`) with the full profile.
+// InstallWithScope installs native Loup hooks at `scope` (`local`, `repo`, or `global`) with the minimal profile.
 func InstallWithScope(repoRoot, agent, scope string, dryRun bool) (*InstallResult, error) {
-	return InstallWithProfile(repoRoot, agent, scope, "full", dryRun)
+	return InstallWithProfile(repoRoot, agent, scope, "minimal", dryRun)
 }
 
 // InstallWithProfile installs native Loup hooks at `scope` (`local` | `repo` | `global`)
 // and `profile` (`minimal` | `standard` | `full`):
-//   - "minimal": PreToolUse (fast guard) + Stop (diff gate) + PreCompact/SessionStart (compaction continuity, 0ms hot-path)
-//   - "standard": adds PostToolUse + SubagentStop
-//   - "full": all events (same hooks with full depth)
+//   - "minimal" (default) / "standard": PreToolUse (fast guard) + Stop (diff gate) + Claude compact-only PreCompact/SessionStart
+//   - "full": opts into PostToolUse + SubagentStop (extra OS spawns per edit/subagent)
 //
-// In "local" scope, non-Claude agents (`codex`, `cursor`, `opencode`) install locally into untracked files
+// In "local" scope, non-Claude agents (`codex`, `cursor`, `antigravity`) install locally into untracked files
 // excluded via `<repo.CommonDir>/info/exclude` (worktree-safe!), or report an explicit skip hint if already tracked.
 func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*InstallResult, error) {
 	targets, err := resolveAgents(agent)
@@ -61,9 +60,9 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 	}
 	prof := strings.ToLower(strings.TrimSpace(profile))
 	switch prof {
-	case "", "full":
-		prof = "full"
-	case "minimal", "standard":
+	case "", "minimal":
+		prof = "minimal"
+	case "standard", "full":
 	default:
 		return nil, fmt.Errorf("unsupported hook profile %q (expected minimal | standard | full)", profile)
 	}
@@ -432,7 +431,7 @@ func mergeClaudeOrCodexHooks(filePath, agentName, binCmd, profile string, dryRun
 			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook stop --agent " + agentName, "timeout": 30}},
 		},
 	}
-	if profile == "standard" || profile == "full" {
+	if profile == "full" {
 		desired["PostToolUse"] = map[string]any{
 			"matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch",
 			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook post --agent " + agentName, "timeout": 15}},
@@ -485,12 +484,10 @@ func mergeCursorHooks(filePath, binCmd, profile string, dryRun bool) error {
 		hooksObj = make(map[string]any)
 	}
 	desired := map[string]map[string]any{
-		"preToolUse":   {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
-		"stop":         {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
-		"preCompact":   {"command": binCmd + " hook pre-compact --agent cursor", "timeout": 15},
-		"sessionStart": {"command": binCmd + " hook session-start --agent cursor", "timeout": 15},
+		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
+		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
 	}
-	if profile == "standard" || profile == "full" {
+	if profile == "full" {
 		desired["afterFileEdit"] = map[string]any{"command": binCmd + " hook post --agent cursor", "timeout": 15}
 	}
 	for _, eventName := range []string{"beforeShellExecution", "preToolUse", "afterFileEdit", "stop", "preCompact", "sessionStart"} {

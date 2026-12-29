@@ -27,12 +27,11 @@ func AutoWrapCommand(cmdStr, agent string, lookPath func(string) (string, error)
 	return AutoWrapCommandWithRepo(context.Background(), nil, cmdStr, agent, lookPath)
 }
 
-// AutoWrapCommandWithRepo wraps bare allowlisted runners, safe `cd <dir> && <allowlisted>` RHS,
-// clean-vs-HEAD `./gradlew` / `./mvnw` wrappers, and safe read-only Compact-Stream commands
-// while hard-exempting secret-bearing commands and dangerous flags.
+// AutoWrapCommandWithRepo wraps bare allowlisted test/build/lint runners, safe `cd <dir> && <allowlisted>` RHS,
+// and clean-vs-HEAD `./gradlew` / `./mvnw` wrappers while hard-exempting secret-bearing commands and dangerous flags.
 func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, agent string, lookPath func(string) (string, error)) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "claude", "opencode", "codex", "cursor", "antigravity":
+	case "claude", "codex", "cursor", "antigravity":
 	default:
 		return "", false
 	}
@@ -151,7 +150,7 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 		case lf == "-exec" || strings.HasPrefix(lf, "-exec=") || lf == "--exec" || strings.HasPrefix(lf, "--exec=") ||
 			lf == "-toolexec" || strings.HasPrefix(lf, "-toolexec=") || lf == "--toolexec" || strings.HasPrefix(lf, "--toolexec="):
 			return "", false
-		case lf == "--watch" || (lf == "-w" && base0 != "git" && base0 != "npm") || lf == "--watchall" || lf == "--watch-all" || lf == "--watch-only" ||
+		case lf == "--watch" || (lf == "-w" && base0 != "npm") || lf == "--watchall" || lf == "--watch-all" || lf == "--watch-only" ||
 			lf == "--ui" || lf == "--interactive" || lf == "-i" || lf == "--pdb" || lf == "--trace" || lf == "--web":
 			return "", false
 		case lf == "-bench" || strings.HasPrefix(lf, "-bench=") || lf == "--bench" || strings.HasPrefix(lf, "--bench=") ||
@@ -601,14 +600,6 @@ func isAllowlistedNoisyRunnerCI(fields []string, hasCIEnv bool) bool {
 		return cmd1 == "test" || cmd1 == "check"
 	case "bundle":
 		return cmd1 == "exec" && cmd2 == "rspec"
-	case "git":
-		return isSafeCompactGitCommand(fields[1:])
-	case "gh":
-		return isSafeCompactGHCommand(fields[1:])
-	case "docker":
-		return isSafeCompactDockerCommand(fields[1:])
-	case "kubectl":
-		return isSafeCompactKubectlCommand(fields[1:])
 	}
 	return false
 }
@@ -849,143 +840,6 @@ func isAllowlistedScriptName(name string) bool {
 			"fix", "autofix", "write", "format", "fmt",
 			"cov", "coverage", "bench", "benchmark", "perf", "fuzz",
 			"json", "junit", "report":
-			return false
-		}
-	}
-	return true
-}
-
-// isSafeCompactGitCommand allows strictly read-only, non-machine-parsed `git [--no-pager] [-C <safe-dir>] status|diff|log|show`
-// while hard-blocking RCE/config/write flags (`-c`, `--output`, `--ext-diff`, `--textconv`) and `git show <ref>:<file>` blob reads!
-func isSafeCompactGitCommand(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	i := 0
-	for i < len(args) {
-		raw := strings.Trim(args[i], `"'`)
-		low := strings.ToLower(raw)
-		if low == "--no-pager" {
-			i++
-			continue
-		}
-		if raw == "-C" {
-			if i+1 >= len(args) {
-				return false
-			}
-			dir := strings.Trim(args[i+1], `"'`)
-			if !isSafeRepoRelSubdir(dir) {
-				return false
-			}
-			i += 2
-			continue
-		}
-		if strings.HasPrefix(raw, "-") {
-			return false // Rejects other global flags before subcommand (`git -c ...`, `git --exec-path ...`, `--git-dir`, etc.)!
-		}
-		break
-	}
-	if i >= len(args) {
-		return false
-	}
-	sub := strings.ToLower(strings.Trim(args[i], `"'`))
-	switch sub {
-	case "status", "diff", "log", "show":
-	default:
-		return false
-	}
-	for _, a := range args[i+1:] {
-		clean := strings.Trim(a, `"'`)
-		low := strings.ToLower(clean)
-		// NEVER wrap `git show HEAD:file.go` blob reads (compactGitDiff would strip non-diff lines)!
-		if sub == "show" && strings.Contains(clean, ":") {
-			return false
-		}
-		// Reject dangerous exec/write/config flags and machine-parsed or patch-search output flags!
-		switch {
-		case low == "-c" || strings.HasPrefix(low, "-c") || strings.HasPrefix(low, "--config-env") ||
-			strings.HasPrefix(low, "--exec-path") || strings.HasPrefix(low, "--git-dir") || strings.HasPrefix(low, "--work-tree"):
-			return false
-		case low == "--output" || strings.HasPrefix(low, "--output=") || low == "--ext-diff" || low == "--textconv" ||
-			low == "--no-index" || low == "--raw" || low == "-z" || low == "--numstat" || low == "--shortstat" ||
-			low == "--name-only" || low == "--name-status" || low == "--stat" || low == "--quiet" || low == "-q" ||
-			low == "--exit-code" || low == "--check" || low == "--binary" || low == "--porcelain" ||
-			strings.HasPrefix(low, "--porcelain=") || low == "--short" || low == "--ignored" ||
-			strings.HasPrefix(low, "--format") || strings.HasPrefix(low, "--pretty") || low == "--oneline" ||
-			low == "--graph" || low == "--no-patch" || low == "-s" || low == "-p" || low == "--patch" ||
-			low == "-g" || strings.HasPrefix(clean, "-S") || strings.HasPrefix(clean, "-G"):
-			return false
-		}
-		// Combined short flags like `-sb`, `-pz`, `-su`
-		if strings.HasPrefix(low, "-") && !strings.HasPrefix(low, "--") && len(low) > 2 {
-			if strings.ContainsAny(low[1:], "spgzq") {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isSafeCompactGHCommand(args []string) bool {
-	if len(args) < 2 {
-		return false
-	}
-	a0 := strings.ToLower(strings.Trim(args[0], `"'`))
-	a1 := strings.ToLower(strings.Trim(args[1], `"'`))
-	ok := (a0 == "pr" && (a1 == "list" || a1 == "view" || a1 == "diff")) ||
-		(a0 == "issue" && (a1 == "list" || a1 == "view")) ||
-		(a0 == "run" && (a1 == "list" || a1 == "view"))
-	if !ok {
-		return false
-	}
-	for _, a := range args[2:] {
-		low := strings.ToLower(strings.Trim(a, `"'`))
-		// Exempt `gh run view --log` / `--log-failed` / `--exit-status` (top-truncating CI logs loses the failure tail!).
-		if low == "--web" || low == "-w" || low == "--json" || strings.HasPrefix(low, "--json=") ||
-			low == "--jq" || strings.HasPrefix(low, "--jq=") || low == "--template" || strings.HasPrefix(low, "--template=") ||
-			low == "--log" || low == "--log-failed" || low == "--exit-status" {
-			return false
-		}
-	}
-	return true
-}
-
-func isSafeCompactDockerCommand(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	sub := strings.ToLower(strings.Trim(args[0], `"'`))
-	if sub != "ps" && sub != "logs" {
-		return false
-	}
-	for _, a := range args[1:] {
-		low := strings.ToLower(strings.Trim(a, `"'`))
-		if low == "-f" || low == "--follow" || low == "--format" || strings.HasPrefix(low, "--format=") ||
-			low == "-q" || low == "--quiet" {
-			return false
-		}
-		if strings.HasPrefix(low, "-") && !strings.HasPrefix(low, "--") && strings.ContainsAny(low[1:], "fq") {
-			return false
-		}
-	}
-	return true
-}
-
-func isSafeCompactKubectlCommand(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	sub := strings.ToLower(strings.Trim(args[0], `"'`))
-	if sub != "get" && sub != "logs" {
-		return false
-	}
-	for _, a := range args[1:] {
-		low := strings.ToLower(strings.Trim(a, `"'`))
-		if low == "-f" || low == "--follow" || low == "-w" || low == "--watch" || low == "--watch-only" ||
-			low == "-o" || strings.HasPrefix(low, "-o") || low == "--output" || strings.HasPrefix(low, "--output=") {
-			return false
-		}
-		if strings.HasPrefix(low, "-") && !strings.HasPrefix(low, "--") && strings.ContainsAny(low[1:], "fwo") {
 			return false
 		}
 	}

@@ -227,9 +227,43 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	var dec hooks.Decision
 	switch phase {
 	case "pre":
-		dec = hooks.HandlePre(ctx, repo, cfg, ev, nil)
+		// Symlink-safe, custom-baseline-aware fast edit path for agents that drop PreToolUse AdditionalContext
+		// (e.g. Antigravity): resolve every path via gitrepo.ToRepoRel FIRST, verify against authoritative
+		// IsPolicyOrHookRelPath + custom baseline_path, record session-edits & hook telemetry!
+		fastEditHandled := false
+		if repo != nil && !hooks.AgentSupportsAdditionalContext(*agent) && strings.TrimSpace(ev.ExtractCommand()) == "" {
+			if fps := ev.ExtractFilePaths(); len(fps) > 0 {
+				touchesPolicy := false
+				var rels []string
+				for _, fp := range fps {
+					rel := gitrepo.ToRepoRel(repo.TopLevel, fp)
+					if rel == "" {
+						if hooks.MayTouchPolicyPath([]string{fp}) {
+							touchesPolicy = true
+							break
+						}
+						continue
+					}
+					if hooks.IsPolicyOrHookRelPath(rel, cfg.Verify.BaselinePath) {
+						touchesPolicy = true
+						break
+					}
+					rels = append(rels, rel)
+				}
+				if !touchesPolicy {
+					if sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID)); len(rels) > 0 && sessID != "" {
+						hooks.RecordSessionEditedPaths(repo.CacheDir(), sessID, rels)
+					}
+					hookReason = "fast_edit"
+					fastEditHandled = true
+				}
+			}
+		}
+		if !fastEditHandled {
+			dec = hooks.HandlePre(ctx, repo, cfg, ev, nil)
+		}
 	case "post":
-		if prof != "minimal" && !hooks.IsReadOnlyTool(ev.ToolName) {
+		if prof == "full" && !hooks.IsReadOnlyTool(ev.ToolName) {
 			parser := loadTrustedHookParserCached(ctx, repo, headSHA)
 			dec = hooks.HandlePost(ctx, repo, cfg, parser, ev)
 		}
@@ -239,14 +273,14 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 	case "session-start":
 		dec = hooks.HandleSessionStart(ctx, repo, ev)
 		// Opportunistically refresh stale kb-cache.json once per session under a tight 500ms budget
-		// (NEVER on Stop!) so PreToolUse stays fresh after commits without delaying Stop turns.
-		if repo != nil && headSHA != "" && cfg.Hooks.JITContext && hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
+		// ONLY for agents that actually consume AdditionalContext (eliminates 1.3s noop stalls on Antigravity!).
+		if repo != nil && headSHA != "" && cfg.Hooks.JITContext && hooks.AgentSupportsAdditionalContext(*agent) && hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
 			warmCtx, warmCancel := context.WithTimeout(ctx, 500*time.Millisecond)
 			hooks.WarmHeadJITCacheLight(warmCtx, repo, headSHA, cfg.Docs.KBDirs)
 			warmCancel()
 		}
 	case "subagent-stop":
-		if prof != "minimal" && !hooks.IsReadOnlySubagentStop(repo, ev, true) {
+		if prof == "full" && !hooks.IsReadOnlySubagentStop(repo, ev, true) {
 			budgetMs := cfg.Hooks.StopTimeoutMs
 			if budgetMs <= 0 {
 				budgetMs = defaultStopTimeoutMs(false)
@@ -261,42 +295,51 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		// Strictly diff-only Stop contour (North Star §4): ZERO full-repo indexRepoWithOpts,
 		// ZERO CSR graph build, and ZERO synchronous WarmHeadJITCacheLight on Stop!
 		if repo != nil && !stopTimedOut && !hooks.IsReadOnlySubagentStop(repo, ev, false) {
-			budgetMs := cfg.Hooks.StopTimeoutMs
-			if budgetMs <= 0 {
-				budgetMs = defaultStopTimeoutMs(false)
-			}
-			stopCtx, stopCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
-			changes, cErr := stopChanges, stopDiffErr
-			if !stopDiffPreloaded {
-				changes, cErr = repo.DiffWorkingTreeFast(stopCtx)
-			}
-			if cErr == nil && len(changes) > 0 {
-				hookReason = fmt.Sprintf("dirty:%d", len(changes))
-				// Adaptive total wall-clock headroom (never additive) for larger diffs.
-				if len(changes) > 15 && cfg.Hooks.StopTimeoutMs <= 0 {
-					stopCancel()
-					stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(true))*time.Millisecond))
+			// Zero-`git.exe` fast path (<2ms on Windows!): if HEAD + `.git/index` mtime + verified dirty file
+			// hashes are unchanged and no non-readonly Bash command ran in this session, skip `git status`!
+			sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID))
+			if !stopDiffPreloaded && hooks.TryStopCleanFastNoGit(repo, headSHA, cfg, sessID) {
+				hookReason = "clean_cached_nogit"
+			} else {
+				budgetMs := cfg.Hooks.StopTimeoutMs
+				if budgetMs <= 0 {
+					budgetMs = defaultStopTimeoutMs(false)
 				}
-				stopFP, preloadedRaw := hooks.ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
-				if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
-					parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
-					dec = hooks.HandleStopDiffOnlyWithRaw(stopCtx, repo, cfg, parser, changes, preloadedRaw, ev)
-					if stopCtx.Err() != nil {
-						stopTimedOut = true
-						hookReason = "timeout:parse"
-					} else if !dec.Blocked {
-						hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, stopFP)
+				stopCtx, stopCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(budgetMs)*time.Millisecond))
+				changes, cErr := stopChanges, stopDiffErr
+				if !stopDiffPreloaded {
+					changes, cErr = repo.DiffWorkingTreeFast(stopCtx)
+				}
+				if cErr == nil && len(changes) > 0 {
+					hookReason = fmt.Sprintf("dirty:%d", len(changes))
+					// Adaptive total wall-clock headroom (never additive) for larger diffs.
+					if len(changes) > 15 && cfg.Hooks.StopTimeoutMs <= 0 {
+						stopCancel()
+						stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(true))*time.Millisecond))
 					}
-				} else {
-					hookReason = "clean_cached"
+					stopFP, preloadedRaw := hooks.ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
+					if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
+						parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
+						dec = hooks.HandleStopDiffOnlyWithRaw(stopCtx, repo, cfg, parser, changes, preloadedRaw, ev)
+						if stopCtx.Err() != nil {
+							stopTimedOut = true
+							hookReason = "timeout:parse"
+						} else if !dec.Blocked {
+							hooks.SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, stopFP, changes, sessID)
+						}
+					} else {
+						hookReason = "clean_cached"
+					}
+				} else if cErr == nil {
+					hookReason = "clean"
+					cleanFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, nil)
+					hooks.SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, cleanFP, nil, sessID)
+				} else if stopCtx.Err() != nil {
+					stopTimedOut = true
+					hookReason = "timeout:diff"
 				}
-			} else if cErr == nil {
-				hookReason = "clean"
-			} else if stopCtx.Err() != nil {
-				stopTimedOut = true
-				hookReason = "timeout:diff"
+				stopCancel()
 			}
-			stopCancel()
 		}
 	}
 
