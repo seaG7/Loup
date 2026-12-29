@@ -1,6 +1,6 @@
 # Loup Benchmarks & Field Validation
 
-Loup publishes reproducible, environment-tagged empirical measurements across real repositories rather than synthetic claims. Current slim release builds ship `5` Core-3 AST grammars (`go`, `python`, `typescript`, `tsx`, `javascript` from `scripts/build-tags.txt`, `23.14 MB` on `windows/amd64`, Go `1.26.4`, ceiling `<= 25.0 MB`). The historical multi-repo field table below records the `2026-12-25` Cycle 2 baseline (`26.71 MB`, 15 grammars) without per-repository threshold tuning.
+Loup publishes reproducible, environment-tagged empirical measurements across real repositories rather than synthetic claims. Current slim release builds ship `5` Core-3 AST grammars (`go`, `python`, `typescript`, `tsx`, `javascript` from `scripts/build-tags.txt`, `22.76 MB` on `windows/amd64`, Go `1.26.4`, ceiling `<= 25.0 MB`). The historical multi-repo field table below records the `2026-12-25` Cycle 2 baseline (`26.71 MB`, 15 grammars) without per-repository threshold tuning.
 
 ---
 
@@ -72,7 +72,7 @@ Measured on `2026-12-25` (`windows/amd64`, `go1.26.4`, slim binary `26.71 MB` / 
 ## 4. Honest Limitations & Where Loup Adds Overhead
 
 1. **Windows OS process-spawn overhead (`190–265 ms` without Defender exclusion):**
-   Even when `PreToolUse` finishes in `2–3 ms` inside Go, spawning a `26.7 MB` Go executable on Windows without a Windows Defender folder exclusion adds `~170–220 ms` of OS/AV overhead. With a warm OS page cache / Defender exclusion (measured by `loup doctor`), spawn drops to **`~17 ms`**. `loup doctor` measures local spawn time and prints a single-line exclusion hint when `> 100 ms`.
+   Even when `PreToolUse` finishes in `2–3 ms` inside Go, spawning a `22.8 MB` Go executable on Windows without a Windows Defender folder exclusion adds `~170–220 ms` of OS/AV overhead. With a warm OS page cache / Defender exclusion (measured by `loup doctor`), spawn drops to **`~17–60 ms`**. `loup doctor` measures local spawn time and prints a single-line exclusion hint when `> 100 ms`.
 2. **Windows `git.exe` spawns on surgical CLI reads (`~318 ms` warm `ctx file#Sym`):**
    Although the surgical fast path bypasses full-repo indexing (cutting `5,853 ms` to `318 ms`, `18.4x` faster), Windows `git.exe` subprocess startup for repo discovery and telemetry metadata still accounts for ~280 ms of wall time.
 3. **100k+ file NTFS repositories (`unity-benchmark`):**
@@ -88,7 +88,7 @@ Measured on `2026-12-25` (`windows/amd64`, `go1.26.4`, slim binary `26.71 MB` / 
 
 | Metric | Target Budget | Verification Path |
 | :--- | :--- | :--- |
-| Slim static binary (`scripts/build-tags.txt`, 5 Core-3 AST grammars) | `<= 25.0 MB` (current: `23.14 MB`) | `.github/workflows/ci.yml` + `scripts/install-local.ps1` |
+| Slim static binary (`scripts/build-tags.txt`, 5 Core-3 AST grammars) | `<= 25.0 MB` (current: `22.76 MB`) | `.github/workflows/ci.yml` + `scripts/install-local.ps1` |
 | Startup agent skill context (`SKILL.md` / `loup.mdc`) | `<= 120 tok` (`startup_token_budget = 150`) | `loup doctor --context` (`Grade A`) + `wave6b_skill_budget_test.go` |
 | `PreToolUse` in-process p95 latency (`Read`) | `<= 5.0 ms` (`0 ms` silent on `Read`) | `eval/battle_test.go` + `hook-trace.tsv` |
 | `Stop` diff-only timeout rate | `< 1.0%` | `eval/battle_test.go` + `loup stats --gain` |
