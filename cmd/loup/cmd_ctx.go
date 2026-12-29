@@ -195,6 +195,9 @@ func cmdCtx(ctx context.Context, args []string) int {
 
 	// Fast-path `loup ctx #Sym` and unique bare `loup ctx UniqueSym` using SkipGraph: true (0 graph build!).
 	// Skipped when `--explain` is requested so budget/ranking rationale always runs full ContextSliceMulti.
+	var preFiles []*astcore.FileFacts
+	var prePaths []string
+	var preCache *graph.FactsCache
 	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag && strings.TrimSpace(*taskFlag) == "" {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
 			filesOnly, _, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
@@ -212,7 +215,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		if len(posArgs) == 1 && isBareSymbolIdent(posArgs[0]) {
 			if _, statErr := os.Stat(filepath.Join(repo.TopLevel, posArgs[0])); statErr != nil {
-				filesOnly, _, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
+				filesOnly, _, pathsOnly, cacheOnly := indexRepoFull(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
 				if uniqueTarget, ok := findUniqueBareSymbolTarget(filesOnly, posArgs[0]); ok {
 					out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, filesOnly, []symbolTarget{uniqueTarget}, *offsetFlag, *maxLinesFlag, true, false)
 					if sErr == nil {
@@ -224,11 +227,18 @@ func cmdCtx(ctx context.Context, args []string) int {
 						return model.ExitOK
 					}
 				}
+				// Ambiguous bare symbol: reuse the already-indexed FileFacts & cache instead of double-indexing!
+				preFiles, prePaths, preCache = filesOnly, pathsOnly, cacheOnly
 			}
 		}
 	}
 
-	files, g, workingFiles, factsCache := indexRepoFull(ctx, repo, parser, indexOpts{SkipJITWarm: true})
+	files, g, workingFiles, factsCache := indexRepoFull(ctx, repo, parser, indexOpts{
+		SkipJITWarm:     true,
+		PreindexedFiles: preFiles,
+		PreindexedPaths: prePaths,
+		PreindexedCache: preCache,
+	})
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
 	//   - `loup ctx <file>#<Symbol> [<file2>#<Symbol2> ...]` -> batch AST body read + compact imports
@@ -243,7 +253,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 		activeRules, _ := rules.LoadDir(repo.TopLevel)
 		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-		out, iErr := renderImpactReport(ctx, repo, g, files, workingFiles, activeRules, memRecs, posArgs)
+		kbNotes, _ := indexDocs(ctx, repo, cfg, workingFiles)
+		out, iErr := renderImpactReport(ctx, repo, g, files, workingFiles, activeRules, memRecs, posArgs, kbNotes...)
 		if iErr != nil {
 			fmt.Fprintf(os.Stderr, "loup ctx --impact: %v\n", iErr)
 			return model.ExitRuntimeError
@@ -756,6 +767,7 @@ func renderImpactReport(
 	activeRules []model.RuleSpec,
 	memRecords []model.MemoryRecord,
 	paths []string,
+	kbNotes ...model.KBNote,
 ) (string, error) {
 	repoRoot := ""
 	if repo != nil {
@@ -863,6 +875,20 @@ func renderImpactReport(
 			fmt.Fprintf(&b, " (+%d more)", len(callers)-shownN)
 		}
 		b.WriteByte('\n')
+		if impls := g.ImplementorsOf(st[0], st[1]); len(impls) > 0 {
+			shownI := min(8, len(impls))
+			fmt.Fprintf(&b, "Implementors (%s#%s, %d):", st[0], st[1], len(impls))
+			for i, im := range impls[:shownI] {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				fmt.Fprintf(&b, " %s#%s", im.File, im.Name)
+			}
+			if len(impls) > shownI {
+				fmt.Fprintf(&b, " (+%d more)", len(impls)-shownI)
+			}
+			b.WriteByte('\n')
+		}
 	}
 
 	pairedSeeds := rels
@@ -889,16 +915,35 @@ func renderImpactReport(
 	}
 	cmds := graph.InferTestCommands(repoRoot, pairedForCmd)
 
-	if len(blast1) > 0 {
-		shown := blast1[:min(12, len(blast1))]
-		extra := ""
-		if len(blast1) > len(shown) {
-			extra = fmt.Sprintf(" (+%d more)", len(blast1)-len(shown))
+	if allTargetsHaveSym {
+		// For symbol-level impact, avoid polluting Direct Callers with unrelated file-level importers!
+		if len(symCallerFiles) > 0 {
+			shown := symCallerFiles[:min(12, len(symCallerFiles))]
+			extra := ""
+			if len(symCallerFiles) > len(shown) {
+				extra = fmt.Sprintf(" (+%d more)", len(symCallerFiles)-len(shown))
+			}
+			fmt.Fprintf(&b, "Symbol-Scoped Caller Files (%d): %s%s\n", len(symCallerFiles), strings.Join(shown, ", "), extra)
+		} else if len(blast1) > 0 {
+			shown := blast1[:min(8, len(blast1))]
+			extra := ""
+			if len(blast1) > len(shown) {
+				extra = fmt.Sprintf(" (+%d more)", len(blast1)-len(shown))
+			}
+			fmt.Fprintf(&b, "File-Level Importers (0 direct symbol callers, %d): %s%s\n", len(blast1), strings.Join(shown, ", "), extra)
 		}
-		fmt.Fprintf(&b, "Direct Callers (1-hop, %d): %s%s\n", len(blast1), strings.Join(shown, ", "), extra)
-	}
-	if len(blast2) > len(blast1) {
-		fmt.Fprintf(&b, "2-Hop Blast Radius: %d file(s)\n", len(blast2))
+	} else {
+		if len(blast1) > 0 {
+			shown := blast1[:min(12, len(blast1))]
+			extra := ""
+			if len(blast1) > len(shown) {
+				extra = fmt.Sprintf(" (+%d more)", len(blast1)-len(shown))
+			}
+			fmt.Fprintf(&b, "Direct Callers (1-hop, %d): %s%s\n", len(blast1), strings.Join(shown, ", "), extra)
+		}
+		if len(blast2) > len(blast1) {
+			fmt.Fprintf(&b, "2-Hop Blast Radius: %d file(s)\n", len(blast2))
+		}
 	}
 	if len(paired) > 0 {
 		shown := paired[:min(8, len(paired))]
@@ -964,6 +1009,57 @@ func renderImpactReport(
 	}
 	for _, line := range staleImpactMems {
 		b.WriteString(line)
+	}
+	// Surface active KB notes anchored to any target file/symbol (capped at 5 to preserve tight token budget).
+	shownKB := 0
+	for _, note := range kbNotes {
+		if shownKB >= 5 {
+			break
+		}
+		if note.Status != "" && note.Status != "active" {
+			continue
+		}
+		matched := false
+		for _, ap := range note.AppliesPaths {
+			apNorm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(ap)), "./")
+			if apNorm == "" || apNorm == "*" || apNorm == "**" || apNorm == "**/*" {
+				continue
+			}
+			for _, rp := range rels {
+				if graph.MatchGlobPath(apNorm, rp) || rp == apNorm || strings.HasPrefix(rp, strings.TrimSuffix(apNorm, "/")+"/") {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched && len(note.AppliesSyms) > 0 {
+			for _, as := range note.AppliesSyms {
+				for _, st := range symTargets {
+					if as == st[0]+"#"+st[1] || as == st[1] {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					for _, rp := range rels {
+						if strings.HasPrefix(as, rp+"#") {
+							matched = true
+							break
+						}
+					}
+				}
+				if matched {
+					break
+				}
+			}
+		}
+		if matched {
+			fmt.Fprintf(&b, "KB [%s]: %s (%s)\n", cmp.Or(note.ID, note.File), cmp.Or(note.Title, note.File), note.File)
+			shownKB++
+		}
 	}
 	if commits := recentCommitIntentForPaths(ctx, repo, rels, 3); len(commits) > 0 {
 		b.WriteString("Recent Commits:\n")

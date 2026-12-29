@@ -52,6 +52,15 @@ func cmdTest(ctx context.Context, args []string) int {
 	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw)")
 	budget := fs.Int("budget", 1500, "Max token budget for failure Repair Brief (~4 chars/token)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry recording")
+	// Split `-- <extra-args>` passthrough before flag parsing so `loup test -- -v -run TestFoo` works!
+	var extraTestArgs []string
+	for i, a := range args {
+		if a == "--" {
+			extraTestArgs = append([]string(nil), args[i+1:]...)
+			args = args[:i]
+			break
+		}
+	}
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -133,28 +142,57 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 	}
 
-	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
-	var transitive []string
-	if g != nil {
-		// Keep directly changed files in Tier 1 and 1-hop symbol blast-radius dependents in Tier 2!
-		transitive = g.SymbolBlastRadius(changedPaths, 1)
-	}
-	rawPaired := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
-	// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
-	pairedTests := make([]string, 0, len(rawPaired))
-	for _, pt := range rawPaired {
-		if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
+	// 0-index fast path: when every changed code/test file is ALREADY a test file (and customCmd is empty),
+	// skip full repo indexing and directly run those surviving (non-deleted) changed test files!
+	allChangedAreTests := customCmd == "" && len(changes) > 0
+	sawTestChange := false
+	var directTestPaths []string
+	for _, ch := range changes {
+		if isNonCodeDocOrConfigPath(ch.Path) {
 			continue
 		}
-		pairedTests = append(pairedTests, pt)
+		if astcore.IsTestFile(ch.Path) {
+			sawTestChange = true
+			if ch.Kind != gitrepo.ChangeDeleted {
+				directTestPaths = append(directTestPaths, ch.Path)
+			}
+		} else {
+			allChangedAreTests = false
+			break
+		}
+	}
+	var pairedTests []string
+	if allChangedAreTests && sawTestChange {
+		pairedTests = directTestPaths
+	} else {
+		parser := astcore.NewParserWithRepo(repo.TopLevel)
+		files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
+		var transitive []string
+		if g != nil {
+			// Keep directly changed files in Tier 1 and 1-hop symbol blast-radius dependents in Tier 2!
+			transitive = g.SymbolBlastRadius(changedPaths, 1)
+		}
+		rawPaired := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
+		// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
+		pairedTests = make([]string, 0, len(rawPaired))
+		for _, pt := range rawPaired {
+			if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
+				continue
+			}
+			pairedTests = append(pairedTests, pt)
+		}
 	}
 	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
 	if customCmd != "" {
-		if parts := strings.Fields(customCmd); len(parts) > 0 {
+		if parts := splitShellTokensQuoted(customCmd); len(parts) > 0 {
 			bin := parts[0]
 			isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
 			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
+		}
+	}
+	if len(extraTestArgs) > 0 {
+		for i := range specs {
+			specs[i].Args = append(specs[i].Args, extraTestArgs...)
 		}
 	}
 	if *listOnly {
@@ -235,7 +273,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			}
 		}()
 
-		runErr := cmd.Run()
+		runErr := gitrepo.RunCmdWithTreeKill(ctx, cmd)
 		close(doneCh)
 		elapsed := time.Since(start)
 
@@ -304,30 +342,39 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 		shortLog := cleanLines <= wrapShortLogLineThreshold
 		loopBroken := false
-		if cacheDir != "" && len(brief.Failures) > 0 {
-			primarySig := strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
+		primarySig := ""
+		if len(brief.Failures) > 0 {
+			primarySig = strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
 			if brief.Failures[0].Source == "wrap-exit" && brief.Failures[0].Details != "" {
 				if errLine := firstMeaningfulErrorLine(brief.Failures[0].Details); errLine != "" {
 					primarySig += " | " + errLine
 				}
 			}
-			loopBroken, _ = digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, primarySig, false)
 		}
 		rendered := cleanRaw
 		if cleanLines == 0 {
 			rendered = fmt.Sprintf("loup test: command exited with code %d: %s\n", exitCode, cmdStr)
+		}
+		logID := ""
+		if !shortLog {
+			brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
+			rendered = brief.FormatTextWithBudget(*budget)
+			if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) && len(rendered)+90 < len(cleanRaw) {
+				logID, _ = digest.SaveWrapLogWithMeta(cacheDir, fullArgs, raw, exitCode)
+			}
+		}
+		if cacheDir != "" && primarySig != "" {
+			reproForThrash := cmdStr
+			if digest.IsSecretBearingCommand(fullArgs) {
+				reproForThrash = ""
+			}
+			loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
 		}
 		pivotSuffix := ""
 		if loopBroken && cacheDir != "" && len(brief.Failures) > 0 {
 			pivotSuffix = buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief)
 		}
 		if !shortLog {
-			brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
-			rendered = brief.FormatTextWithBudget(*budget)
-			logID := ""
-			if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) && len(rendered)+90 < len(cleanRaw) {
-				logID, _ = digest.SaveWrapLogWithMeta(cacheDir, fullArgs, raw, exitCode)
-			}
 			if cacheDir != "" && len(brief.Failures) > 0 {
 				if loopBroken {
 					rendered += "\n" + digest.WrapThrashDiagnostic + "\n" + pivotSuffix
@@ -345,7 +392,12 @@ func cmdTest(ctx context.Context, args []string) int {
 				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", logID, linesHint)
 			}
 		}
-		rendered, _ = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
+		var fellBackToRaw bool
+		rendered, fellBackToRaw = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
+		if fellBackToRaw && logID != "" && cacheDir != "" {
+			_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".log.zst"))
+			_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".meta.json"))
+		}
 		if brief.RawLines < rawLines {
 			brief.RawLines = rawLines
 		}
@@ -396,6 +448,38 @@ func isSlowOrNonUnitTestPath(relPath string) bool {
 // at execution time when it is a regular non-symlink file AND NOT git-tracked (preventing PR-committed
 // `.venv/bin/pytest` RCE bypasses while letting local developer virtualenvs run cleanly!).
 func resolveUntrackedLocalVenvPytest(ctx context.Context, repo *gitrepo.Repo, workDir, repoRoot string) string {
+	var sub string
+	if runtime.GOOS == "windows" {
+		sub = filepath.Join("Scripts", "pytest.exe")
+	} else {
+		sub = filepath.Join("bin", "pytest")
+	}
+	checkVenvDir := func(vDir string) string {
+		vInfo, err := os.Lstat(vDir)
+		if err != nil || !vInfo.IsDir() || vInfo.Mode()&os.ModeSymlink != 0 {
+			return ""
+		}
+		cand := filepath.Join(vDir, sub)
+		bInfo, bErr := os.Lstat(cand)
+		if bErr != nil || bInfo.IsDir() || bInfo.Mode()&os.ModeSymlink != 0 {
+			return ""
+		}
+		// SECURITY P0: Refuse any git-tracked `.venv`/`venv` pytest binary (PR supply-chain attack vector!).
+		if repo != nil {
+			if rel := gitrepo.ToRepoRel(repo.TopLevel, cand); rel != "" {
+				if out, gErr := gitrepo.NewCommand(ctx, repo.TopLevel, "--no-optional-locks", "ls-files", "--error-unmatch", "--", rel).CombinedOutput(); gErr == nil || len(strings.TrimSpace(string(out))) > 0 {
+					return ""
+				}
+			}
+		}
+		return cand
+	}
+	// Honor active developer `$VIRTUAL_ENV` first (when non-symlink and not git-tracked inside repo).
+	if envVenv := strings.TrimSpace(os.Getenv("VIRTUAL_ENV")); envVenv != "" {
+		if cand := checkVenvDir(envVenv); cand != "" {
+			return cand
+		}
+	}
 	roots := []string{workDir}
 	if repoRoot != "" && repoRoot != workDir {
 		roots = append(roots, repoRoot)
@@ -405,34 +489,55 @@ func resolveUntrackedLocalVenvPytest(ctx context.Context, repo *gitrepo.Repo, wo
 			continue
 		}
 		for _, venv := range []string{".venv", "venv"} {
-			vDir := filepath.Join(root, venv)
-			vInfo, err := os.Lstat(vDir)
-			if err != nil || !vInfo.IsDir() || vInfo.Mode()&os.ModeSymlink != 0 {
-				continue
+			if cand := checkVenvDir(filepath.Join(root, venv)); cand != "" {
+				return cand
 			}
-			var sub string
-			if runtime.GOOS == "windows" {
-				sub = filepath.Join("Scripts", "pytest.exe")
-			} else {
-				sub = filepath.Join("bin", "pytest")
-			}
-			cand := filepath.Join(vDir, sub)
-			bInfo, bErr := os.Lstat(cand)
-			if bErr != nil || bInfo.IsDir() || bInfo.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			// SECURITY P0: Refuse any git-tracked `.venv`/`venv` pytest binary (PR supply-chain attack vector!).
-			if repo != nil {
-				if rel := gitrepo.ToRepoRel(repo.TopLevel, cand); rel != "" {
-					if out, gErr := exec.CommandContext(ctx, "git", "-C", repo.TopLevel, "ls-files", "--error-unmatch", "--", rel).CombinedOutput(); gErr == nil || len(strings.TrimSpace(string(out))) > 0 {
-						continue
-					}
-				}
-			}
-			return cand
 		}
 	}
 	return ""
+}
+
+// splitShellTokensQuoted splits a trusted `verify.test_cmd` string honoring single and double quotes
+// so `pytest -k "not slow" tests/` preserves `"not slow"` as a single argv token!
+func splitShellTokensQuoted(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			inTok = true
+		case ' ', '\t', '\r', '\n':
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteByte(c)
+			inTok = true
+		}
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // isLocalWrapperCleanAgainstBase (Spec 15B P0-5) verifies that a local repo wrapper (and its

@@ -31,6 +31,24 @@ func ruleOvrPct(rh RuleHealth) float64 {
 	return p
 }
 
+func ruleAdvFixPct(rh RuleHealth) float64 {
+	denom := max(rh.AdvisoryFired30d, 1)
+	p := float64(rh.AdvisoryFixed30d) * 100 / float64(denom)
+	if p > 100 {
+		return 100
+	}
+	return p
+}
+
+func ruleAdvOvrPct(rh RuleHealth) float64 {
+	denom := max(rh.AdvisoryFired30d, rh.AdvisoryOverridden30d, 1)
+	p := float64(rh.AdvisoryOverridden30d) * 100 / float64(denom)
+	if p > 100 {
+		return 100
+	}
+	return p
+}
+
 func formatTopCountMap(m map[string]int, limit int) string {
 	type kv struct {
 		k string
@@ -66,27 +84,24 @@ func computeWindowTrend7d(events []model.CommitRunEvent, now time.Time) *WindowT
 	cut7 := now.Add(-7 * 24 * time.Hour)
 	cut14 := now.Add(-14 * 24 * time.Hour)
 	var td WindowTrendDelta
+	var currEvents, prevEvents []model.CommitRunEvent
 	for _, ev := range events {
 		if ev.Timestamp.IsZero() || ev.Timestamp.Before(cut14) {
 			continue
-		}
-		catches := 0
-		if ev.HookBlocked > 0 {
-			catches = ev.HookBlocked
-		} else if (ev.Source == "check" || ev.Source == "mcp_verify") && !ev.Passed {
-			catches = 1
 		}
 		isCurr := !ev.Timestamp.Before(cut7)
 		if isCurr {
 			td.CurrRuns++
 			td.CurrTokensSaved += ev.TokensSavedEst
-			td.CurrCatches += catches
+			currEvents = append(currEvents, ev)
 		} else {
 			td.PrevRuns++
 			td.PrevTokensSaved += ev.TokensSavedEst
-			td.PrevCatches += catches
+			prevEvents = append(prevEvents, ev)
 		}
 	}
+	td.CurrCatches = CountPreCICatches(currEvents)
+	td.PrevCatches = CountPreCICatches(prevEvents)
 	if td.CurrRuns == 0 && td.PrevRuns == 0 {
 		return nil
 	}
@@ -101,6 +116,14 @@ type CommandLatencyStats struct {
 	Runs   int    `json:"runs"`
 	P50Ms  int    `json:"p50_ms"`
 	P95Ms  int    `json:"p95_ms"`
+}
+
+// PhaseLatencyStats summarizes p50/p95 internal pipeline phase timings (`ev.PhaseMs`).
+type PhaseLatencyStats struct {
+	Phase string `json:"phase"`
+	Runs  int    `json:"runs"`
+	P50Ms int    `json:"p50_ms"`
+	P95Ms int    `json:"p95_ms"`
 }
 
 // HealthReport is the compact self-diagnostics payload rendered by `loup stats --health`.
@@ -120,6 +143,8 @@ type HealthReport struct {
 	CacheHitPct        float64               `json:"cache_hit_pct,omitzero"`
 	CacheHitByKind     map[string]float64    `json:"cache_hit_by_kind,omitzero"`
 	CommandLatencies   []CommandLatencyStats `json:"command_latencies,omitzero"`
+	PhaseLatencies     []PhaseLatencyStats   `json:"phase_latencies,omitzero"`
+	AgentCounts        map[string]int        `json:"agent_counts,omitzero"`
 	CtxTruncatedCount  int                   `json:"ctx_truncated,omitzero"`
 	LocalCheckRuns     int                   `json:"local_check_runs,omitzero"`
 	LocalCheckPassed   int                   `json:"local_check_passed,omitzero"`
@@ -204,13 +229,33 @@ func BuildHealthReport(
 		}
 	}
 
-	// Command latency percentiles by Source
+	// Command latency percentiles by Source + internal PhaseMs + Agent breakdown
 	dursBySrc := make(map[string][]int)
+	dursByPhase := make(map[string][]int)
+	agentCounts := make(map[string]int)
 	for _, ev := range events {
 		if ev.DurationMs > 0 {
 			src := cmp.Or(ev.Source, "check")
 			dursBySrc[src] = append(dursBySrc[src], ev.DurationMs)
 		}
+		for ph, ms := range ev.PhaseMs {
+			if ph != "" && ms > 0 {
+				dursByPhase[ph] = append(dursByPhase[ph], ms)
+			}
+		}
+		if ev.Source != "hook" {
+			if ag := strings.TrimSpace(ev.Agent); ag != "" {
+				agentCounts[ag]++
+			}
+		}
+	}
+	for ag, cnt := range evalTrace.ByAgent {
+		if ag != "" && cnt > 0 {
+			agentCounts[ag] += cnt
+		}
+	}
+	if len(agentCounts) > 0 {
+		rep.AgentCounts = agentCounts
 	}
 	for src, durs := range dursBySrc {
 		slices.Sort(durs)
@@ -223,6 +268,21 @@ func BuildHealthReport(
 	}
 	slices.SortFunc(rep.CommandLatencies, func(a, b CommandLatencyStats) int {
 		return cmp.Compare(a.Source, b.Source)
+	})
+	for ph, durs := range dursByPhase {
+		slices.Sort(durs)
+		rep.PhaseLatencies = append(rep.PhaseLatencies, PhaseLatencyStats{
+			Phase: ph,
+			Runs:  len(durs),
+			P50Ms: durs[(len(durs)-1)*50/100],
+			P95Ms: durs[(len(durs)-1)*95/100],
+		})
+	}
+	slices.SortFunc(rep.PhaseLatencies, func(a, b PhaseLatencyStats) int {
+		if c := cmp.Compare(b.P95Ms, a.P95Ms); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Phase, b.Phase)
 	})
 
 	degraded := false
@@ -304,6 +364,17 @@ func (r HealthReport) FormatCLI() string {
 		}
 		fmt.Fprintf(&b, "  CLI Latency:       %s\n", strings.Join(parts, " | "))
 	}
+	if len(r.PhaseLatencies) > 0 {
+		topN := min(len(r.PhaseLatencies), 5)
+		parts := make([]string, 0, topN)
+		for _, pl := range r.PhaseLatencies[:topN] {
+			parts = append(parts, fmt.Sprintf("%s p50=%dms/p95=%dms(n=%d)", pl.Phase, pl.P50Ms, pl.P95Ms, pl.Runs))
+		}
+		fmt.Fprintf(&b, "  Phase Breakdown:   %s\n", strings.Join(parts, " | "))
+	}
+	if len(r.AgentCounts) > 0 {
+		fmt.Fprintf(&b, "  Agents Seen:       %s\n", formatTopCountMap(r.AgentCounts, 6))
+	}
 	if r.CtxTruncatedCount > 0 {
 		fmt.Fprintf(&b, "  Ctx Truncations:   %d run(s) hit --budget ceiling\n", r.CtxTruncatedCount)
 	}
@@ -318,7 +389,7 @@ func (r HealthReport) FormatCLI() string {
 		b.WriteString("  Noisy Rules (AUTO_DEMOTE candidates):\n")
 		for _, rh := range r.AutoDemoteRules {
 			fmt.Fprintf(&b, "    • %-30s fired30d=%d fix=%d(%.0f%%) ovr=%d(%.0f%%)\n",
-				rh.RuleID, rh.AdvisoryFired30d, rh.AdvisoryFixed30d, ruleFixPct(rh), rh.AdvisoryOverridden30d, ruleOvrPct(rh))
+				rh.RuleID, rh.AdvisoryFired30d, rh.AdvisoryFixed30d, ruleAdvFixPct(rh), rh.AdvisoryOverridden30d, ruleAdvOvrPct(rh))
 		}
 	}
 	if len(r.DeadRules90d) > 0 {

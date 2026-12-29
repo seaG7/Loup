@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -32,6 +33,7 @@ type scipDoc struct {
 	relPath     string
 	occurrences []scipOccurrence
 	implRels    []scipImplRel
+	symNames    map[string]string // scip symbol -> display_name from Document.symbols
 }
 
 type scipImplRel struct {
@@ -43,6 +45,7 @@ type scipOccurrence struct {
 	symbol      string
 	symbolRoles int32
 	startLine   int32
+	endLine     int32 // populated from SCIP Occurrence.enclosing_range (field 7) when present
 }
 
 // overlaySCIP auto-detects `.loup/index.scip`, `index.scip`, and multi-unit `.loup/scip/*.scip`
@@ -198,34 +201,161 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		return 0
 	}
 	// Resolve sub-unit `project_root` (e.g. `.loup/scip/web.scip` with `file:///repo/apps/web`) into repo-relative doc paths!
+	var openRoot *os.Root
+	if repoRoot != "" {
+		if r, rErr := os.OpenRoot(repoRoot); rErr == nil {
+			openRoot = r
+			defer openRoot.Close()
+		}
+	}
 	if prefix := scipProjectRootPrefix(projectRootURI, repoRoot); prefix != "" {
 		for i := range docs {
 			if _, exists := g.byFile[docs[i].relPath]; !exists {
 				prefixed := path.Clean(path.Join(prefix, docs[i].relPath))
 				if _, okPref := g.byFile[prefixed]; okPref {
 					docs[i].relPath = prefixed
+				} else if openRoot != nil {
+					if st, sErr := openRoot.Lstat(filepath.FromSlash(prefixed)); sErr == nil && !st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+						docs[i].relPath = prefixed
+					}
 				}
 			}
 		}
 	}
 
-	// Staleness guard: ONLY stat files actually referenced in docs (never walking 10K repo files!).
+	// Single-stat staleness & existence cache so each SCIP doc path is stat'd at most ONCE!
 	// If a referenced file's mtime > index.scip mtime (or index.scip.sha mismatches HEAD), downgrade its edges to ConfAST.
-	staleFile := make(map[string]bool)
-	if shaMismatch {
-		for _, d := range docs {
-			staleFile[d.relPath] = true
+	staleFile := make(map[string]bool, len(docs))
+	existsOnDisk := make(map[string]bool, len(docs))
+	for _, d := range docs {
+		if _, checked := staleFile[d.relPath]; checked {
+			continue
 		}
-	} else if repoRoot != "" && !scipMtime.IsZero() {
-		for _, d := range docs {
-			if _, checked := staleFile[d.relPath]; checked {
+		if openRoot != nil && d.relPath != "" && filepath.IsLocal(filepath.FromSlash(d.relPath)) {
+			if st, sErr := openRoot.Lstat(filepath.FromSlash(d.relPath)); sErr == nil && !st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+				existsOnDisk[d.relPath] = true
+				staleFile[d.relPath] = shaMismatch || (!scipMtime.IsZero() && st.ModTime().After(scipMtime))
 				continue
 			}
-			full := filepath.Join(repoRoot, filepath.FromSlash(d.relPath))
-			if st, sErr := os.Stat(full); sErr == nil && st.ModTime().After(scipMtime) {
-				staleFile[d.relPath] = true
-			} else {
-				staleFile[d.relPath] = false
+		}
+		staleFile[d.relPath] = shaMismatch
+	}
+
+	// Standalone SCIP synthesis (P0-A1): in slim Core-3 release binaries, non-Core-3 files (.rs, .cs, .java, .kt, .cpp, etc.)
+	// are not parsed by tree-sitter and are absent from g.byFile. Synthesize their NodeFile & NodeExportedSymbol nodes
+	// directly from SCIP Document.occurrences / SymbolInformation so Layer 1 + SCIP works 100% in slim builds!
+	if g.byFile == nil {
+		g.byFile = make(map[string]uint32)
+	}
+	if g.byCanonical == nil {
+		g.byCanonical = make(map[string]uint32)
+	}
+	synthesizedAny := false
+	for _, d := range docs {
+		if d.relPath == "" {
+			continue
+		}
+		if _, exists := g.byFile[d.relPath]; exists {
+			continue
+		}
+		if config.IsVendoredPath(d.relPath) || scipPathInEngineCache(d.relPath) {
+			continue
+		}
+		// When repoRoot is provided, require the file to actually exist on disk (no ghost nodes from stale SCIP);
+		// when repoRoot == "" (unit tests calling OverlaySCIPBytes directly), allow synthesizing in-memory!
+		if openRoot != nil && !existsOnDisk[d.relPath] {
+			continue
+		}
+		fid := uint32(len(g.Nodes))
+		canon := "file:" + d.relPath
+		dom := InferDomain(d.relPath)
+		g.Nodes = append(g.Nodes, model.Node{
+			ID:          fid,
+			Kind:        model.NodeFile,
+			Name:        path.Base(d.relPath),
+			File:        d.relPath,
+			CanonicalID: canon,
+			Domain:      dom,
+		})
+		g.byFile[d.relPath] = fid
+		g.byCanonical[canon] = fid
+		synthesizedAny = true
+
+		// Synthesize symbol nodes for non-local definitions in this SCIP document.
+		// Prefer `scipShortSymbolName` (preserving `Type.Method` for interface caller propagation),
+		// falling back to `SymbolInformation.display_name` only when descriptor extraction is empty.
+		seenSymName := make(map[string]bool)
+		var synthNodeIDs []uint32
+		maxDocOccLine := uint32(1)
+		for _, occ := range d.occurrences {
+			if uint32(max(1, int(occ.startLine))) > maxDocOccLine {
+				maxDocOccLine = uint32(occ.startLine)
+			}
+			if occ.endLine > 0 && uint32(occ.endLine) > maxDocOccLine {
+				maxDocOccLine = uint32(occ.endLine)
+			}
+			if occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") ||
+				occ.symbolRoles&scipRoleDefinition == 0 || occ.symbolRoles&scipRoleForwardDef != 0 {
+				continue
+			}
+			symName := scipShortSymbolName(occ.symbol)
+			if symName == "" {
+				symName = d.symNames[occ.symbol]
+			}
+			if symName == "" || seenSymName[symName] {
+				continue
+			}
+			seenSymName[symName] = true
+			sid := uint32(len(g.Nodes))
+			sCanon := "sym:" + d.relPath + "#" + symName
+			sl := uint32(max(1, int(occ.startLine)))
+			el := sl
+			if occ.endLine >= occ.startLine && occ.endLine > 0 {
+				el = uint32(occ.endLine)
+			}
+			g.Nodes = append(g.Nodes, model.Node{
+				ID:          sid,
+				Kind:        model.NodeExportedSymbol,
+				Name:        symName,
+				File:        d.relPath,
+				StartLine:   sl,
+				EndLine:     el,
+				CanonicalID: sCanon,
+				Domain:      dom,
+			})
+			g.byCanonical[sCanon] = sid
+			g.Edges = append(g.Edges, model.Edge{
+				From:       fid,
+				To:         sid,
+				Kind:       model.EdgeDefines,
+				Confidence: model.ConfCompiler,
+			})
+			synthNodeIDs = append(synthNodeIDs, sid)
+		}
+		// When SCIP occurrences omit `enclosing_range`, approximate each synthesized symbol's EndLine
+		// from the next definition's StartLine (or maxDocOccLine) so multi-line function bodies resolve CallerSym!
+		if len(synthNodeIDs) > 0 {
+			slices.SortFunc(synthNodeIDs, func(a, b uint32) int {
+				if g.Nodes[a].StartLine != g.Nodes[b].StartLine {
+					if g.Nodes[a].StartLine < g.Nodes[b].StartLine {
+						return -1
+					}
+					return 1
+				}
+				if a < b {
+					return -1
+				}
+				return 1
+			})
+			for i, sid := range synthNodeIDs {
+				if g.Nodes[sid].EndLine > g.Nodes[sid].StartLine {
+					continue // Exact enclosing_range already decoded
+				}
+				if i+1 < len(synthNodeIDs) && g.Nodes[synthNodeIDs[i+1]].StartLine > g.Nodes[sid].StartLine {
+					g.Nodes[sid].EndLine = g.Nodes[synthNodeIDs[i+1]].StartLine - 1
+				} else if maxDocOccLine > g.Nodes[sid].StartLine {
+					g.Nodes[sid].EndLine = maxDocOccLine
+				}
 			}
 		}
 	}
@@ -301,6 +431,9 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		}
 	}
 	if len(symDefs) == 0 {
+		if synthesizedAny && len(g.outOffsets) > 0 {
+			g.buildCSR()
+		}
 		return 0
 	}
 
@@ -403,27 +536,29 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 				callerNode, hasCallerSym = findClosestSymAtLine(fromID, occ.startLine)
 			}
 			for _, def := range defList {
-				if def.fileID == fromID {
-					continue
-				}
 				isStalePair := fromStale || staleFile[def.file]
 				edgeConf := model.ConfCompiler
 				if isStalePair {
 					edgeConf = model.ConfAST
 				}
-				if fromIsTest {
-					testPairs[[2]uint32{fromID, def.fileID}] = true
-				} else {
-					pairCount[[2]uint32{fromID, def.fileID}]++
-				}
-				if addOrUpgradeEdge(fromID, def.fileID, model.EdgeImports, edgeConf) {
-					added++
+				if def.fileID != fromID {
+					if fromIsTest {
+						testPairs[[2]uint32{fromID, def.fileID}] = true
+					} else {
+						pairCount[[2]uint32{fromID, def.fileID}]++
+					}
+					if addOrUpgradeEdge(fromID, def.fileID, model.EdgeImports, edgeConf) {
+						added++
+					}
 				}
 				// On stale SCIP files, emit file-level edges ONLY (do not map stale line numbers to shifted current symbols!).
 				if isStalePair {
 					continue
 				}
 				if def.hasSym {
+					if def.fileID == fromID && (!hasCallerSym || callerNode.ID == def.symID) {
+						continue
+					}
 					srcID := fromID
 					if hasCallerSym {
 						srcID = callerNode.ID
@@ -564,14 +699,49 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		propChanged = g.propagatePostSCIPInterfaceCallers()
 	}
 
-	if added > 0 || pruned || propChanged {
+	if added > 0 || pruned || propChanged || synthesizedAny {
 		g.symLeafOnce = sync.Once{}
 		g.symCallersByLeaf = nil
 	}
-	if (added > 0 || pruned || propChanged) && len(g.outOffsets) > 0 {
+	if (added > 0 || pruned || propChanged || synthesizedAny) && len(g.outOffsets) > 0 {
 		g.buildCSR()
 	}
 	return added
+}
+
+func scipPathInEngineCache(rel string) bool {
+	for seg := range strings.SplitSeq(rel, "/") {
+		if config.IsEngineCacheDirName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// scipShortSymbolName extracts a human-readable identifier from a SCIP symbol string
+// (e.g. `scip-go gomod pkg 1.0 pkg/Auth#Validate().` -> `Auth.Validate`, `...#Foo.` -> `Foo`).
+func scipShortSymbolName(sym string) string {
+	s := strings.TrimSpace(sym)
+	if s == "" {
+		return ""
+	}
+	// SCIP format: `<scheme> <manager> <pkg> <ver> <descriptors>` (5 space-separated parts, descriptors last).
+	if idx := strings.LastIndexByte(s, ' '); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	if slash := strings.LastIndexByte(s, '/'); slash >= 0 && slash+1 < len(s) {
+		s = s[slash+1:]
+	}
+	// Strip SCIP descriptor punctuation (`().`, `.`, `#`, `:`, `!`, `()`, `[T]`) while keeping `Type.Method`.
+	s = strings.TrimRight(s, ".#:!()")
+	s = strings.ReplaceAll(s, "().", ".")
+	s = strings.ReplaceAll(s, "()", "")
+	s = strings.ReplaceAll(s, "#", ".")
+	s = strings.Trim(s, ". ")
+	if s == "" || len(s) > 96 {
+		return ""
+	}
+	return s
 }
 
 // decodeSCIPIndex implements a strict, bounded pure-Go proto3 wire decoder for `scip.Index`.
@@ -738,14 +908,22 @@ func decodeSCIPDocument(buf []byte, occBudget int) (scipDoc, int, bool) {
 				doc.occurrences = append(doc.occurrences, occ)
 			}
 		case fieldNum == 3 && wireType == 2:
-			// SCIP Document.symbols (`repeated SymbolInformation`): decode `is_implementation` relationships -> EdgeExtends!
+			// SCIP Document.symbols (`repeated SymbolInformation`): decode `display_name` + `is_implementation` relationships!
 			sub, nextPos, ok := readProtoBytes(buf, pos)
 			if !ok {
 				return scipDoc{}, 0, false
 			}
 			pos = nextPos
-			if rels, ok := decodeSCIPSymbolInfoImpls(sub); ok && len(rels) > 0 {
-				doc.implRels = append(doc.implRels, rels...)
+			if symID, dispName, rels, ok := decodeSCIPSymbolInfo(sub); ok {
+				if symID != "" && dispName != "" {
+					if doc.symNames == nil {
+						doc.symNames = make(map[string]string)
+					}
+					doc.symNames[symID] = dispName
+				}
+				if len(rels) > 0 {
+					doc.implRels = append(doc.implRels, rels...)
+				}
 			}
 		default:
 			nextPos, ok := skipProtoField(buf, pos, wireType)
@@ -813,6 +991,27 @@ func decodeSCIPOccurrence(buf []byte) (scipOccurrence, bool) {
 			}
 			pos += vn
 			occ.symbolRoles = int32(v)
+		case fieldNum == 7 && wireType == 2:
+			// SCIP Occurrence.enclosing_range (packed repeated int32): 3-elem [sLine, sChar, eChar] or 4-elem [sLine, sChar, eLine, eChar].
+			sub, nextPos, ok := readProtoBytes(buf, pos)
+			if !ok {
+				return scipOccurrence{}, false
+			}
+			pos = nextPos
+			var vals []int32
+			for rPos := 0; rPos < len(sub); {
+				v, rn := binary.Uvarint(sub[rPos:])
+				if rn <= 0 {
+					return scipOccurrence{}, false
+				}
+				rPos += rn
+				vals = append(vals, int32(v))
+			}
+			if len(vals) == 4 {
+				occ.endLine = vals[2] + 1
+			} else if len(vals) == 3 {
+				occ.endLine = vals[0] + 1
+			}
 		default:
 			nextPos, ok := skipProtoField(buf, pos, wireType)
 			if !ok {
@@ -824,53 +1023,59 @@ func decodeSCIPOccurrence(buf []byte) (scipOccurrence, bool) {
 	return occ, true
 }
 
-// decodeSCIPSymbolInfoImpls extracts `is_implementation` relationships from a SCIP `SymbolInformation` message
-// (field 1 = symbol, field 4 = repeated Relationship{field 1 = symbol, field 3 = is_implementation}).
-func decodeSCIPSymbolInfoImpls(buf []byte) ([]scipImplRel, bool) {
-	var sym string
+// decodeSCIPSymbolInfo extracts symbol ID, optional `display_name` (field 6), and `is_implementation`
+// relationships (field 4 = repeated Relationship{field 1 = symbol, field 3 = is_implementation}).
+func decodeSCIPSymbolInfo(buf []byte) (sym string, displayName string, impls []scipImplRel, ok bool) {
 	var targets []string
 	pos := 0
 	for pos < len(buf) {
 		tag, n := binary.Uvarint(buf[pos:])
 		if n <= 0 {
-			return nil, false
+			return "", "", nil, false
 		}
 		pos += n
 		fieldNum := tag >> 3
 		wireType := tag & 0x7
 		switch {
 		case fieldNum == 1 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return nil, false
+			sub, nextPos, rOK := readProtoBytes(buf, pos)
+			if !rOK {
+				return "", "", nil, false
 			}
 			pos = nextPos
 			sym = string(sub)
 		case fieldNum == 4 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return nil, false
+			sub, nextPos, rOK := readProtoBytes(buf, pos)
+			if !rOK {
+				return "", "", nil, false
 			}
 			pos = nextPos
-			if tgt, isImpl, ok := decodeSCIPRelationship(sub); ok && isImpl && tgt != "" {
+			if tgt, isImpl, rOK2 := decodeSCIPRelationship(sub); rOK2 && isImpl && tgt != "" {
 				targets = append(targets, tgt)
 			}
+		case fieldNum == 6 && wireType == 2:
+			sub, nextPos, rOK := readProtoBytes(buf, pos)
+			if !rOK {
+				return "", "", nil, false
+			}
+			pos = nextPos
+			displayName = strings.TrimSpace(string(sub))
 		default:
-			nextPos, ok := skipProtoField(buf, pos, wireType)
-			if !ok {
-				return nil, false
+			nextPos, rOK := skipProtoField(buf, pos, wireType)
+			if !rOK {
+				return "", "", nil, false
 			}
 			pos = nextPos
 		}
 	}
 	if sym == "" || len(targets) == 0 {
-		return nil, true
+		return sym, displayName, nil, true
 	}
 	out := make([]scipImplRel, 0, len(targets))
 	for _, t := range targets {
 		out = append(out, scipImplRel{implSymbol: sym, ifaceSymbol: t})
 	}
-	return out, true
+	return sym, displayName, out, true
 }
 
 func decodeSCIPRelationship(buf []byte) (targetSym string, isImpl bool, ok bool) {

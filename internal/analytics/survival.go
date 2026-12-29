@@ -8,14 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 )
 
@@ -85,7 +84,8 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 func ComputeCodeSurvivalWithGraph(ctx context.Context, repoRoot string, lookbackDays, minCommits int, g *graph.Graph) (*SurvivalReport, error) {
 	lookbackDays = cmp.Or(lookbackDays, 104)
 
-	cmd := exec.CommandContext(ctx, "git",
+	cmd := gitrepo.NewCommand(ctx, repoRoot,
+		"--no-optional-locks",
 		"-c", "core.quotepath=false",
 		"log",
 		fmt.Sprintf("--since=%d.days", lookbackDays),
@@ -99,8 +99,6 @@ func ComputeCodeSurvivalWithGraph(ctx context.Context, repoRoot string, lookback
 		":(exclude)*.lock", ":(exclude)package-lock.json", ":(exclude)pnpm-lock.yaml",
 		":(exclude)go.sum", ":(exclude)*.min.js", ":(exclude)*.min.css",
 	)
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("git log survival pipe: %w", err)

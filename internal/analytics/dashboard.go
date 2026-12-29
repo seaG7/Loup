@@ -188,10 +188,10 @@ func (r *FullReport) FormatCLI() string {
 		b.WriteString("\n[3. CI Runs & Self-Audit] No recorded runs yet (run `loup check` / `loup test` / `loup wrap`).\n")
 	}
 
-	if r.Hotspots != nil {
-		fmt.Fprintf(&b, "\n[4. Code Health & Maintenance Hotspots] Repo Health: %.1f/10 (%s)\n", r.Hotspots.RepoCodeHealth, r.Hotspots.RepoHealthTier)
+	if r.Hotspots != nil && len(r.Hotspots.TopHotspots) > 0 {
+		b.WriteString("\n[4. Maintenance Hotspots (90d Churn x Complexity)]\n")
 		for _, h := range r.Hotspots.TopHotspots[:min(5, len(r.Hotspots.TopHotspots))] {
-			fmt.Fprintf(&b, "  • %-36s health=%4.1f  churn90d=%-3d  hotspot=%.1f\n", h.Path, h.CodeHealth, h.Churn90d, h.HotspotScore)
+			fmt.Fprintf(&b, "  • %-36s churn90d=%-3d  hotspot=%.1f\n", h.Path, h.Churn90d, h.HotspotScore)
 		}
 	}
 	if r.Knowledge != nil && r.Knowledge.BusFactor > 0 {
@@ -351,11 +351,6 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 		}
 		sum.LoopBreaks += ev.LoopBreaks
 		sum.AutofixesApplied += ev.AutofixesApplied
-		if ev.HookBlocked > 0 {
-			sum.PreCICatches += ev.HookBlocked
-		} else if (ev.Source == "check" || ev.Source == "mcp_verify") && !ev.Passed {
-			sum.PreCICatches++
-		}
 		if ev.Source == "hook" {
 			durUs := -1
 			if ev.HookDurationUs > 0 {
@@ -446,6 +441,7 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 			sum.AvgDurationBySource[k] = durSumBySrc[k] / cnt
 		}
 	}
+	sum.PreCICatches = CountPreCICatches(events)
 	sum.Trend7d = computeWindowTrend7d(events, time.Now().UTC())
 	sum.NetCompressionTokens = sum.TokensSaved - sum.TokensRecalled - sum.WrapInflationTokens
 	sum.JITMultiTurnCostEst = sum.JITTokensInjected * defaultJITMultiTurnFactor
@@ -756,8 +752,8 @@ func populateGainHookStats(sum *GainSummary, trace HookTraceSummary, hookLatUs [
 	sum.HookTotalWallMs = int((totalUs + 500) / 1000)
 	slices.Sort(hookLatUs)
 	sum.HookSamples = len(hookLatUs)
-	sum.HookP50Ms = hookLatUs[(len(hookLatUs)-1)*50/100] / 1000
-	sum.HookP95Ms = hookLatUs[(len(hookLatUs)-1)*95/100] / 1000
+	sum.HookP50Ms = ceilUsToMs(hookLatUs[(len(hookLatUs)-1)*50/100])
+	sum.HookP95Ms = ceilUsToMs(hookLatUs[(len(hookLatUs)-1)*95/100])
 	for ph, durs := range phaseDursUs {
 		slices.Sort(durs)
 		p50Us := durs[(len(durs)-1)*50/100]
@@ -765,8 +761,8 @@ func populateGainHookStats(sum *GainSummary, trace HookTraceSummary, hookLatUs [
 		sum.HookByPhase = append(sum.HookByPhase, HookPhaseStats{
 			Phase: ph,
 			Calls: len(durs),
-			P50Ms: p50Us / 1000,
-			P95Ms: p95Us / 1000,
+			P50Ms: ceilUsToMs(p50Us),
+			P95Ms: ceilUsToMs(p95Us),
 			P50Us: p50Us,
 			P95Us: p95Us,
 		})
@@ -853,9 +849,9 @@ func (r *FullReport) RenderMarkdown() string {
 		}
 	}
 	if r.Hotspots != nil && len(r.Hotspots.TopHotspots) > 0 {
-		fmt.Fprintf(&b, "\n## Code Health & Maintenance Hotspots (Repo Health: %.1f/10)\n\n| File | Code Health | 90d Churn | Hotspot Score |\n| :--- | :---: | :---: | :---: |\n", r.Hotspots.RepoCodeHealth)
+		b.WriteString("\n## Maintenance Hotspots (90d Churn x Complexity)\n\n| File | 90d Churn | Hotspot Score |\n| :--- | :---: | :---: |\n")
 		for _, h := range r.Hotspots.TopHotspots[:min(8, len(r.Hotspots.TopHotspots))] {
-			fmt.Fprintf(&b, "| `%s` | **%.1f** | %d | %.1f |\n", h.Path, h.CodeHealth, h.Churn90d, h.HotspotScore)
+			fmt.Fprintf(&b, "| `%s` | %d | %.1f |\n", h.Path, h.Churn90d, h.HotspotScore)
 		}
 	}
 	if r.Knowledge != nil && r.Knowledge.BusFactor > 0 {

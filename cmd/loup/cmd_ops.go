@@ -495,15 +495,39 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 			mb := float64(info.Size()) / (1024 * 1024)
 			st := "PASS"
 			msg := fmt.Sprintf("%.1f MB (%s)", mb, filepath.Base(exe))
-			if mb > 27.0 {
+			if mb > 25.0 {
 				st = "RISK"
 				buildScript := "scripts/build-local.sh"
 				if runtime.GOOS == "windows" {
 					buildScript = "scripts/install-local.ps1"
 				}
-				msg += " — rebuild slim 12-grammar binary via " + buildScript + " for faster hook spawn"
+				msg += " — rebuild slim 5-grammar Core-3 binary via " + buildScript + " for faster hook spawn"
 			}
 			out = append(out, setup.DoctorItem{Status: st, Check: "binary_size", Message: msg})
+		}
+	}
+
+	// Read-only live hook-trace.tsv health summary (NEW-3: 0 disk writes, worktree-aware sharedRunsDir + stats-window!)
+	if repo, _, oErr := gitrepo.OpenFast(ctx, repoRoot); oErr == nil && repo != nil {
+		runsDir := sharedRunsDir(repo)
+		tracePath := filepath.Join(runsDir, analytics.HookTraceFileName)
+		if _, sErr := os.Stat(tracePath); sErr == nil {
+			var tr analytics.HookTraceSummary
+			if sw, ok := analytics.LoadStatsWindow(runsDir); ok && !sw.ResetAt.IsZero() {
+				tr = analytics.LoadHookTrace(runsDir, sw.ResetAt)
+			} else {
+				tr = analytics.LoadHookTraceRolling(runsDir, 14, 200)
+			}
+			if tr.TotalCalls > 0 {
+				stopBudget := analytics.DefaultStopP95BudgetMs(runtime.GOOS, isLargeGitIndex(repo))
+				st := "PASS"
+				msg := fmt.Sprintf("%d hook events | Pre p95=%dms | Stop p95=%dms (budget %dms) | timeouts=%d",
+					tr.TotalCalls, tr.PreP95Ms, tr.StopP95Ms, stopBudget, tr.StopTimeouts)
+				if tr.PreP95Ms > 25 || tr.StopP95Ms > stopBudget || tr.StopTimeouts > 0 {
+					st = "RISK"
+				}
+				out = append(out, setup.DoctorItem{Status: st, Check: "hook_latency", Message: msg})
+			}
 		}
 	}
 

@@ -15,7 +15,6 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
-	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/verify"
@@ -497,30 +496,6 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 	return Decision{}
 }
 
-// HandleStop runs full `verify.Run` (with cached Graph & RepoFiles so boundary_deny, clones & cross-file cheats all run!)
-// on the dirty working tree before the agent finishes.
-// Strictly honors BOTH Claude/Codex `stop_hook_active` AND Cursor `loop_count > 0` to prevent infinite agent stop loops!
-func HandleStop(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, ev Event) Decision {
-	return HandleStopWithGraph(ctx, repo, cfg, parser, nil, nil, ev)
-}
-
-// HandleStopWithGraph passes the pre-indexed Graph and RepoFiles (parsed with HEAD-trusted parser) into verify.Run.
-func HandleStopWithGraph(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, ev Event) Decision {
-	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil {
-		return Decision{}
-	}
-	changes, err := repo.DiffWorkingTree(ctx, "HEAD")
-	if err != nil || len(changes) == 0 {
-		return Decision{}
-	}
-	return HandleStopWithChanges(ctx, repo, cfg, parser, g, repoFiles, changes, ev)
-}
-
-// HandleStopWithChanges avoids duplicate DiffWorkingTree calls and loads custom rules strictly from committed HEAD!
-func HandleStopWithChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, changes []gitrepo.FileChange, ev Event) Decision {
-	return HandleStopWithKB(ctx, repo, cfg, parser, g, repoFiles, nil, changes, ev)
-}
-
 // HandleStopDiffOnly runs strictly diff-only, O(changed_files), EFPR < 1% verification for `loup hook stop`
 // (North Star §4: zero full-repo indexing, zero CSR graph build, zero heuristic complexity/health/taint/UI-slop).
 func HandleStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, changes []gitrepo.FileChange, ev Event) Decision {
@@ -569,34 +544,6 @@ func truncateHookUTF8(s string, maxBytes int) string {
 		i--
 	}
 	return s[:i]
-}
-
-// HandleStopWithKB runs full verify.Run on the dirty working tree INCLUDING KBNotes integrity checks!
-func HandleStopWithKB(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, g *graph.Graph, repoFiles []*astcore.FileFacts, kbNotes []model.KBNote, changes []gitrepo.FileChange, ev Event) Decision {
-	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
-		return Decision{}
-	}
-	customRules := loadHeadRules(ctx, repo)
-	headSHA := ev.HeadSHA
-	if headSHA == "" {
-		headSHA, _ = repo.HeadSHA(ctx)
-	}
-	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
-		BaseRef:             "HEAD",
-		CurrentSHA:          headSHA,
-		Stage:               string(verify.StageLocal),
-		Config:              cfg,
-		CustomRules:         customRules,
-		Graph:               g,
-		RepoFiles:           repoFiles,
-		KBNotes:             kbNotes,
-		TrustedPolicyLoaded: true,
-		TrustedParserLoaded: true,
-	})
-	if err != nil || rep == nil || rep.BlockerCount == 0 {
-		return Decision{} // Strictly silent on clean Stop (zero stderr noise on exit 0!)
-	}
-	return formatStopBlockerDecision(repo, rep, changes, ev)
 }
 
 func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, _ []gitrepo.FileChange, ev Event) Decision {

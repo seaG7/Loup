@@ -137,13 +137,17 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 		t.Fatalf("expected PreToolUse policy-tampering block, got %+v", decTamper)
 	}
 
-	// 4. Stop hook blocks on dirty blocker, and respects stop_hook_active=true to prevent infinite loops!
-	decStop := HandleStop(ctx, repo, cfg, parser, Event{HookEventName: "Stop", StopHookActive: false})
+	// 4. Stop hook (diff-only) blocks on dirty blocker, and respects stop_hook_active=true to prevent infinite loops!
+	changesStop, err := repo.DiffWorkingTreeFast(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decStop := HandleStopDiffOnly(ctx, repo, cfg, parser, changesStop, Event{HookEventName: "Stop", StopHookActive: false})
 	if !decStop.Blocked {
 		t.Fatalf("expected Stop hook to block dirty t.Skip, got %+v", decStop)
 	}
 	rawActive, _ := json.Marshal(Event{HookEventName: "Stop", StopHookActive: true})
-	decLoopSafe := HandleStop(ctx, repo, cfg, parser, ParseEvent(rawActive))
+	decLoopSafe := HandleStopDiffOnly(ctx, repo, cfg, parser, changesStop, ParseEvent(rawActive))
 	if decLoopSafe.Blocked {
 		t.Fatalf("expected Stop hook to allow exit when stop_hook_active=true, got %+v", decLoopSafe)
 	}
@@ -162,7 +166,7 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 		}
 	}
 	//    - Cursor `stop` with `loop_count: 1` MUST NOT infinite-loop!
-	decCursorStop := HandleStop(ctx, repo, cfg, parser, Event{HookEventName: "stop", LoopCount: 1})
+	decCursorStop := HandleStopDiffOnly(ctx, repo, cfg, parser, changesStop, Event{HookEventName: "stop", LoopCount: 1})
 	if decCursorStop.Blocked {
 		t.Fatalf("expected Cursor stop with loop_count=1 to exit cleanly, got %+v", decCursorStop)
 	}
@@ -521,12 +525,25 @@ message = "Core must never import app."
 		t.Fatalf("expected PostToolUse 1-line signature impact nudge, got: %s", decPost.StdoutJSON)
 	}
 
-	// 3. HandleStopWithGraph catches real boundary_deny rule violation!
+	// 3. verify.Run with graph catches real boundary_deny rule violation (while Stop stays diff-only fast)!
 	_ = os.WriteFile(filepath.Join(dir, "internal", "core", "calc.go"), []byte("package core\n\nimport _ \"example.com/w5/internal/app\"\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644)
 	gAfter, factsAfter := buildGraphAndCache(repoFiles)
-	decStop := HandleStopWithGraph(ctx, repo, cfg, parser, gAfter, factsAfter, Event{HookEventName: "Stop"})
-	if !decStop.Blocked || !strings.Contains(decStop.Message, "core-no-app") {
-		t.Fatalf("expected HandleStopWithGraph to block boundary_deny violation core-no-app, got: %+v", decStop)
+	changesBoundary, err := repo.DiffWorkingTree(ctx, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customRules := loadHeadRules(ctx, repo)
+	repB, err := verify.Run(ctx, repo, parser, changesBoundary, verify.Options{
+		BaseRef:             "HEAD",
+		Config:              cfg,
+		CustomRules:         customRules,
+		Graph:               gAfter,
+		RepoFiles:           factsAfter,
+		TrustedPolicyLoaded: true,
+		TrustedParserLoaded: true,
+	})
+	if err != nil || repB == nil || repB.BlockerCount == 0 {
+		t.Fatalf("expected verify.Run to block boundary_deny violation core-no-app, got err=%v rep=%+v", err, repB)
 	}
 }
 

@@ -215,9 +215,10 @@ type FileFacts struct {
 	DeclaredConst map[string]bool     `cbor:"15,keyasint,omitempty"`
 	EnvKeys        []string            `cbor:"17,keyasint,omitempty"`
 	JWTVerifyCount int                 `cbor:"18,keyasint,omitempty"`
-	Invariants     []InvariantNote     `cbor:"19,keyasint,omitempty"`
-	Refs           []SymbolRef         `cbor:"20,keyasint,omitempty"`
-	BuildTag       string              `cbor:"21,keyasint,omitempty"`
+	Invariants     []InvariantNote              `cbor:"19,keyasint,omitempty"`
+	Refs           []SymbolRef                  `cbor:"20,keyasint,omitempty"`
+	BuildTag       string                       `cbor:"21,keyasint,omitempty"`
+	StructFields   map[string]map[string]string `cbor:"22,keyasint,omitempty"`
 }
 
 // Parser is the isolated AST parser boundary (mitigating single-library bus factor).

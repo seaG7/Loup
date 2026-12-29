@@ -167,6 +167,14 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 				return model.ExitOK, dec.StdoutJSON, ""
 			}
 			return model.ExitOK, "{}", ""
+		case "session-start":
+			if dec.AdditionalContext != "" {
+				raw, _ := json.Marshal(map[string]any{
+					"additionalContext": dec.AdditionalContext,
+				})
+				return model.ExitOK, string(raw), ""
+			}
+			return model.ExitOK, "{}", ""
 		default:
 			if dec.Blocked {
 				raw, _ := json.Marshal(map[string]any{

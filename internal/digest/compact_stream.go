@@ -28,10 +28,11 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 	for i := 1; i < len(args); i++ {
 		tok := strings.Trim(args[i], `"'`)
 		if strings.HasPrefix(tok, "-") {
-			// Skip value for flags that take an argument before subcommand (`git -C/-c`, `pnpm --filter`, `npm --prefix`)
+			// Skip value for flags that take an argument before subcommand (`git -C/-c`, `pnpm -F/--filter`, `npm --prefix/-w/--workspace`, `uv run --package/--extra/--group/--python/-p`)
 			if (base0 == "git" && (tok == "-C" || tok == "-c")) ||
-				(base0 == "pnpm" && strings.EqualFold(tok, "--filter")) ||
-				(base0 == "npm" && strings.EqualFold(tok, "--prefix")) {
+				(base0 == "pnpm" && (tok == "-F" || strings.EqualFold(tok, "--filter"))) ||
+				(base0 == "npm" && (strings.EqualFold(tok, "--prefix") || strings.EqualFold(tok, "-w") || strings.EqualFold(tok, "--workspace"))) ||
+				(base0 == "uv" && sub1 == "run" && (tok == "-p" || strings.EqualFold(tok, "--package") || strings.EqualFold(tok, "--extra") || strings.EqualFold(tok, "--group") || strings.EqualFold(tok, "--python"))) {
 				if i+1 < len(args) {
 					i++
 				}
@@ -193,7 +194,11 @@ func CompactStream(args []string, raw []byte, budgetTokens int, filters []WrapFi
 	case cmdClass == "rg" || cmdClass == "grep":
 		out = compactGrepOutput(lines)
 	case strings.HasPrefix(cmdClass, "docker ") || strings.HasPrefix(cmdClass, "kubectl "):
-		out = compactDedupLogs(lines)
+		out = compactDedupLogsStripTS(lines)
+		if len(out) == 0 {
+			return "", false
+		}
+		return capCompactOutputKeepTail(out, maxChars), true
 	default:
 		out = compactDedupLogs(lines)
 	}
@@ -590,6 +595,111 @@ func compactDedupLogs(lines []string) []string {
 	}
 	flush()
 	return out
+}
+
+var logLeadingTSRe = model.NewLazyRegexp(`^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+|\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s+)`)
+
+// compactDedupLogsStripTS normalizes leading timestamps before collapsing consecutive duplicate
+// container/pod log lines so repeated heartbeat/polling lines collapse cleanly!
+func compactDedupLogsStripTS(lines []string) []string {
+	var out []string
+	var prevNorm, prevRaw string
+	repeat := 0
+	flush := func() {
+		if prevRaw == "" {
+			return
+		}
+		if repeat > 1 {
+			out = append(out, fmt.Sprintf("%s  (x%d)", prevRaw, repeat))
+		} else {
+			out = append(out, prevRaw)
+		}
+		prevNorm, prevRaw, repeat = "", "", 0
+	}
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		norm := logLeadingTSRe.ReplaceAllString(ln, "")
+		if norm == prevNorm {
+			repeat++
+			prevRaw = ln // Keep latest timestamped occurrence
+			continue
+		}
+		flush()
+		prevNorm = norm
+		prevRaw = ln
+		repeat = 1
+	}
+	flush()
+	return out
+}
+
+// capCompactOutputKeepTail preserves head (25%) + crash TAIL (75%) so `docker logs` / `kubectl logs`
+// never truncate the final panic/stacktrace at the bottom of the stream!
+func capCompactOutputKeepTail(lines []string, maxChars int) string {
+	total := 0
+	for _, ln := range lines {
+		total += len(ln) + 1
+	}
+	if total <= maxChars {
+		return capCompactOutput(lines, maxChars)
+	}
+	headBudget := maxChars / 4
+	tailBudget := maxChars - headBudget - 96
+	if tailBudget < 200 {
+		return capCompactOutput(lines, maxChars)
+	}
+	var headLines []string
+	headLen := 0
+	headIdx := 0
+	for headIdx < len(lines) {
+		ln := lines[headIdx]
+		if headLen+len(ln)+1 > headBudget {
+			break
+		}
+		headLines = append(headLines, ln)
+		headLen += len(ln) + 1
+		headIdx++
+	}
+	var tailLines []string
+	tailLen := 0
+	tailIdx := len(lines) - 1
+	for tailIdx >= headIdx {
+		ln := lines[tailIdx]
+		if tailLen+len(ln)+1 > tailBudget {
+			if len(tailLines) > 0 {
+				break
+			}
+			// Clip an oversized single final line UTF-8 safely so maxChars budget is always respected!
+			clipMax := max(64, tailBudget-24)
+			if len(ln) > clipMax {
+				cut := clipMax
+				for cut > 0 && (ln[cut]&0xC0) == 0x80 {
+					cut--
+				}
+				ln = ln[:cut] + "...(truncated)"
+			}
+		}
+		tailLines = append(tailLines, ln)
+		tailLen += len(ln) + 1
+		tailIdx--
+	}
+	slices.Reverse(tailLines)
+	omitted := max(0, (tailIdx+1)-headIdx)
+	var b strings.Builder
+	for _, ln := range headLines {
+		b.WriteString(ln)
+		b.WriteByte('\n')
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "... (%d middle lines omitted to preserve log tail)\n", omitted)
+	}
+	for _, ln := range tailLines {
+		b.WriteString(ln)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func capCompactOutput(lines []string, maxChars int) string {

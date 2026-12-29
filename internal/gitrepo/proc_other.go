@@ -38,3 +38,28 @@ func runGitCmdWithTreeKill(ctx context.Context, cmd *exec.Cmd) error {
 func attachKillJob(_ context.Context, _ *exec.Cmd) func() {
 	return func() {}
 }
+
+// RunCmdWithTreeKill runs cmd in its own process group and kills the entire process group on ctx cancellation.
+func RunCmdWithTreeKill(ctx context.Context, cmd *exec.Cmd) error {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		cmd.SysProcAttr.Setpgid = true
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		case <-done:
+		}
+	}()
+	err := cmd.Wait()
+	close(done)
+	return err
+}

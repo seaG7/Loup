@@ -1,10 +1,12 @@
 package review
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/model"
@@ -21,8 +23,26 @@ func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any 
 	ruleSeen := make(map[string]bool)
 	sarifRules := make([]map[string]any, 0)
 	results := make([]map[string]any, 0)
+	fpOccCount := make(map[string]int)
 
-	for _, f := range findings {
+	sorted := slices.Clone(findings)
+	slices.SortFunc(sorted, func(a, b model.Finding) int {
+		if c := cmp.Compare(filepath.ToSlash(a.File), filepath.ToSlash(b.File)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Line, b.Line); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.EndLine, b.EndLine); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.RuleID, b.RuleID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Message, b.Message)
+	})
+
+	for _, f := range sorted {
 		if f.OverriddenBy != "" {
 			continue
 		}
@@ -43,7 +63,13 @@ func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any 
 		if f.EndLine >= line {
 			region["endLine"] = f.EndLine
 		}
-		fpSum := sha256.Sum256([]byte(f.RuleID + "\x00" + filepath.ToSlash(f.File) + "\x00" + strings.TrimSpace(f.Message)))
+		fpBase := f.RuleID + "\x00" + filepath.ToSlash(f.File) + "\x00" + strings.TrimSpace(f.Message)
+		fpOccCount[fpBase]++
+		fpInput := fpBase
+		if fpOccCount[fpBase] > 1 {
+			fpInput = fmt.Sprintf("%s\x00#%d", fpBase, fpOccCount[fpBase])
+		}
+		fpSum := sha256.Sum256([]byte(fpInput))
 		res := map[string]any{
 			"ruleId":  f.RuleID,
 			"level":   level,

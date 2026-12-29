@@ -135,36 +135,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 
 	// 2. Run RULE_TAMPERING_IN_CODE_COMMIT on RAW UNFILTERED changes (including OldPath for git mv!) BEFORE ExcludePaths!
 	// Skip pure CRLF/LF line-ending-only diffs on modified policy files (0 semantic byte change on Windows).
-	rawPaths := make([]string, 0, len(changes)*2)
-	touchedLoupTOML := false
-	for _, ch := range changes {
-		if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && repo != nil && opts.BaseRef != "" && IsPolicyFile(ch.Path) {
-			if baseB, bErr := repo.ShowFile(ctx, opts.BaseRef, ch.Path); bErr == nil && len(baseB) > 0 {
-				headB, hErr := readTargetFileBytes(ctx, repo, opts, ch.Path)
-				if hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
-					continue
-				}
-			}
-		}
-		rawPaths = append(rawPaths, ch.Path)
-		if strings.EqualFold(filepath.ToSlash(ch.Path), config.DefaultFileName) {
-			touchedLoupTOML = true
-		}
-		if ch.OldPath != "" {
-			rawPaths = append(rawPaths, ch.OldPath)
-			if strings.EqualFold(filepath.ToSlash(ch.OldPath), config.DefaultFileName) {
-				touchedLoupTOML = true
-			}
-		}
-	}
-	var baseTOML, headTOML []byte
-	if touchedLoupTOML && repo != nil {
-		if opts.BaseRef != "" {
-			baseTOML, _ = repo.ShowFile(ctx, opts.BaseRef, config.DefaultFileName)
-		}
-		headTOML, _ = readTargetFileBytes(ctx, repo, opts, config.DefaultFileName)
-	}
-	rep.Findings = append(rep.Findings, CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, policyCfg.Verify.BaselinePath)...)
+	rep.Findings = append(rep.Findings, CheckRuleTamperingInRepo(ctx, repo, changes, opts.BaseRef, opts.HeadRef, opts.StagedOnly, policyCfg.Verify.BaselinePath)...)
 
 	// Filter by trusted include/exclude paths, vendored third-party paths, and archetype excludes,
 	// while STILL running RULES_FILE_BACKDOOR, secrets & lockfile checks on excluded text files!

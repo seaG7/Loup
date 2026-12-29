@@ -17,6 +17,7 @@ import (
 type compiledRuleSet struct {
 	primaries   []*CompiledPattern
 	allExtra    []*CompiledPattern
+	anyExtra    []*CompiledPattern
 	notPat      *CompiledPattern
 	insidePat   *CompiledPattern
 	hasPat      *CompiledPattern
@@ -77,6 +78,16 @@ func compileRuleSet(r model.RuleSpec, langName string) (*compiledRuleSet, error)
 			rs.allExtra = append(rs.allExtra, cp)
 		}
 	}
+	if len(r.Any) > 0 && (r.Pattern != "" || len(r.All) > 0) {
+		for _, ap := range r.Any {
+			cp, err := compileOne(ap)
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			rs.anyExtra = append(rs.anyExtra, cp)
+		}
+	}
 
 	var err error
 	if rs.notPat, err = compileOne(r.Not); err != nil {
@@ -126,6 +137,9 @@ func (rs *compiledRuleSet) Close() {
 	for _, cp := range rs.allExtra {
 		cp.Close()
 	}
+	for _, cp := range rs.anyExtra {
+		cp.Close()
+	}
 	rs.notPat.Close()
 	rs.insidePat.Close()
 	rs.hasPat.Close()
@@ -158,25 +172,45 @@ func (rs *compiledRuleSet) matchTree(root *gts.Node, tsLang *gts.Language, src [
 			if !okAll {
 				continue
 			}
-			// Thread `binds` through every relational predicate so shared `$VAR` bindings are enforced
-			// and positive predicates (`inside`/`has`/`follows`/`precedes`) merge newly bound vars into `binds`!
-			if rs.notPat != nil && subtreeMatchesPatternWithBinds(rs.notPat, node, tsLang, src, binds, false) {
-				continue
+			anyBranches := rs.anyExtra
+			if len(anyBranches) == 0 {
+				anyBranches = []*CompiledPattern{nil}
 			}
-			if rs.insidePat != nil && !ancestorMatchesPatternWithBinds(rs.insidePat, node, tsLang, src, binds) {
-				continue
+			matchedBranch := false
+			var matchedBinds map[string]string
+			for _, extra := range anyBranches {
+				trial := cloneStringMap(binds)
+				if extra != nil {
+					b2 := 4096
+					if !matchCSTNode(extra, extra.Root, node, tsLang, src, trial, &b2) {
+						continue
+					}
+				}
+				// Thread `trial` through every relational predicate so shared `$VAR` bindings are enforced
+				// and positive predicates (`inside`/`has`/`follows`/`precedes`) merge newly bound vars into `trial`!
+				if rs.notPat != nil && subtreeMatchesPatternWithBinds(rs.notPat, node, tsLang, src, trial, false) {
+					continue
+				}
+				if rs.insidePat != nil && !ancestorMatchesPatternWithBinds(rs.insidePat, node, tsLang, src, trial) {
+					continue
+				}
+				if rs.hasPat != nil && !subtreeMatchesPatternWithBinds(rs.hasPat, node, tsLang, src, trial, true) {
+					continue
+				}
+				if rs.followsPat != nil && !siblingMatchesPatternWithBinds(rs.followsPat, node, tsLang, src, trial, true) {
+					continue
+				}
+				if rs.precedesPat != nil && !siblingMatchesPatternWithBinds(rs.precedesPat, node, tsLang, src, trial, false) {
+					continue
+				}
+				if !constraintsSatisfied(rs.constraints, trial) {
+					continue
+				}
+				matchedBranch = true
+				matchedBinds = trial
+				break
 			}
-			if rs.hasPat != nil && !subtreeMatchesPatternWithBinds(rs.hasPat, node, tsLang, src, binds, true) {
-				continue
-			}
-			if rs.followsPat != nil && !siblingMatchesPatternWithBinds(rs.followsPat, node, tsLang, src, binds, true) {
-				continue
-			}
-			if rs.precedesPat != nil && !siblingMatchesPatternWithBinds(rs.precedesPat, node, tsLang, src, binds, false) {
-				continue
-			}
-			// Check optional regex constraints on captured meta-variables
-			if !constraintsSatisfied(rs.constraints, binds) {
+			if !matchedBranch {
 				continue
 			}
 
@@ -190,7 +224,7 @@ func (rs *compiledRuleSet) matchTree(root *gts.Node, tsLang *gts.Language, src [
 				EndByte:   int(node.EndByte()),
 				StartLine: int(node.StartPoint().Row) + 1,
 				EndLine:   int(node.EndPoint().Row) + 1,
-				Bindings:  binds,
+				Bindings:  matchedBinds,
 			})
 			break
 		}

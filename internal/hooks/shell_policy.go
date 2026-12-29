@@ -198,7 +198,8 @@ func inlineScriptMutatesProtectedPath(script string, extraPolicy []string, hookC
 	}
 	if !hookConfigOnly {
 		checkList = append(checkList,
-			"loup.toml", ".loup/rules/", ".loup/sg-rules/", ".loup/languages/",
+			"loup.toml", "sgconfig.yml", "sgconfig.yaml",
+			".loup/rules/", ".loup/sg-rules/", ".loup/languages/",
 			".loup/baseline.json", ".loup/filters.toml",
 			".github/workflows/loup-check.yml", ".gitlab-ci.loup.yml",
 			".gitleaksignore", ".trivyignore",
@@ -314,6 +315,119 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 				}
 			}
 			return false
+		case "go":
+			if len(args) == 0 || strings.ToLower(args[0]) != "vet" {
+				return false
+			}
+			for i := 1; i < len(args); i++ {
+				la := strings.ToLower(args[i])
+				norm := "-" + strings.TrimLeft(la, "-")
+				if strings.HasPrefix(norm, "-vettool") || strings.HasPrefix(norm, "-toolexec") ||
+					norm == "-mod=mod" || (norm == "-mod" && i+1 < len(args) && strings.EqualFold(args[i+1], "mod")) {
+					return false
+				}
+			}
+			continue
+		case "tsc":
+			hasNoEmit := false
+			for i := 0; i < len(args); i++ {
+				la := strings.ToLower(args[i])
+				if la == "--noemit=false" || (la == "--noemit" && i+1 < len(args) && strings.EqualFold(args[i+1], "false")) {
+					return false
+				}
+				if la == "--noemit" || la == "--noemit=true" {
+					hasNoEmit = true
+				}
+				if la == "--build" || la == "-b" || la == "--init" || la == "--incremental" || la == "-i" ||
+					la == "--declaration" || la == "-d" || la == "--emitdeclarationonly" ||
+					la == "--out" || strings.HasPrefix(la, "--out=") ||
+					la == "--outdir" || strings.HasPrefix(la, "--outdir=") ||
+					la == "--outfile" || strings.HasPrefix(la, "--outfile=") ||
+					la == "--tsbuildinfofile" || strings.HasPrefix(la, "--tsbuildinfofile=") ||
+					la == "--generatetrace" || strings.HasPrefix(la, "--generatetrace=") {
+					return false
+				}
+			}
+			if !hasNoEmit {
+				return false
+			}
+			continue
+		case "ruff":
+			if len(args) == 0 || strings.ToLower(args[0]) != "check" {
+				return false
+			}
+			for _, a := range args[1:] {
+				la := strings.ToLower(a)
+				if la == "--fix" || strings.HasPrefix(la, "--fix=") ||
+					la == "--fix-only" || strings.HasPrefix(la, "--fix-only=") ||
+					la == "--unsafe-fixes" || strings.HasPrefix(la, "--unsafe-fixes=") ||
+					la == "--add-noqa" || strings.HasPrefix(la, "--add-noqa=") ||
+					la == "--output-file" || strings.HasPrefix(la, "--output-file=") ||
+					la == "--cache-dir" || strings.HasPrefix(la, "--cache-dir=") ||
+					strings.HasPrefix(la, "-o") {
+					return false
+				}
+			}
+			continue
+		case "pyright", "basedpyright":
+			for _, a := range args {
+				la := strings.ToLower(a)
+				if la == "--createstub" || strings.HasPrefix(la, "--createstub=") ||
+					la == "--writebaseline" || strings.HasPrefix(la, "--writebaseline=") ||
+					la == "-w" || la == "--watch" {
+					return false
+				}
+			}
+			continue
+		case "gh":
+			if len(args) < 2 {
+				return false
+			}
+			res, act := strings.ToLower(args[0]), strings.ToLower(args[1])
+			switch res {
+			case "pr", "issue", "run", "release", "repo":
+				switch act {
+				case "view", "list", "status", "diff", "checks":
+					continue
+				}
+			}
+			return false
+		case "docker":
+			if len(args) == 0 {
+				return false
+			}
+			switch strings.ToLower(args[0]) {
+			case "ps", "images", "inspect", "version", "info":
+				continue
+			case "logs":
+				for _, a := range args[1:] {
+					la := strings.ToLower(a)
+					if la == "-f" || la == "--follow" {
+						return false
+					}
+				}
+				continue
+			}
+			return false
+		case "kubectl":
+			if len(args) == 0 {
+				return false
+			}
+			sub := strings.ToLower(args[0])
+			switch sub {
+			case "get", "describe", "logs", "top", "version", "cluster-info":
+				for _, a := range args[1:] {
+					la := strings.ToLower(a)
+					if (sub == "cluster-info" && la == "dump") ||
+						la == "-f" || la == "--follow" || la == "-w" || la == "--watch" ||
+						la == "--raw" || strings.HasPrefix(la, "--raw=") ||
+						kubectlSensitiveResourceRe.MatchString(la) {
+						return false
+					}
+				}
+				continue
+			}
+			return false
 		default:
 			return false
 		}
@@ -337,6 +451,8 @@ func isProtectedShellPolicyToken(raw string, extraPolicy []string) bool {
 	}
 	switch {
 	case p == "loup.toml" || strings.HasSuffix(p, "/loup.toml"),
+		p == "sgconfig.yml" || strings.HasSuffix(p, "/sgconfig.yml"),
+		p == "sgconfig.yaml" || strings.HasSuffix(p, "/sgconfig.yaml"),
 		p == ".loup/rules" || strings.HasSuffix(p, "/.loup/rules") || strings.Contains(p, ".loup/rules/"),
 		p == ".loup/sg-rules" || strings.HasSuffix(p, "/.loup/sg-rules") || strings.Contains(p, ".loup/sg-rules/"),
 		p == ".loup/languages" || strings.HasSuffix(p, "/.loup/languages") || strings.Contains(p, ".loup/languages/"),

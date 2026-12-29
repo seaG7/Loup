@@ -487,6 +487,11 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 			qual := imp.Alias
 			if qual == "" {
 				qual = path.Base(strings.Split(t, "::")[0])
+				if caller.Lang == astcore.LangGo && isGoMajorVersionSeg(qual) {
+					if parent := path.Base(path.Dir(t)); parent != "" && parent != "." && parent != "/" {
+						qual = parent
+					}
+				}
 				if strings.Contains(t, "::") {
 					segs := strings.Split(t, "::")
 					if len(segs) >= 2 {
@@ -652,15 +657,111 @@ func importMatchesSpecificFileOrNamedSymbol(ctx context.Context, repo *gitrepo.R
 		}
 		return false
 	case astcore.LangPython:
-		// Require explicit `from <mod> import ... <symName>` targeting the file/module!
-		if _, afterImport, ok := strings.Cut(t, " import "); ok {
-			return containsWholeWord(afterImport, symName)
+		// Require explicit `from <mod> import ... <symName>` (without alias shadowing) AND verify `<mod>` resolves to targetNoExt!
+		modPart, afterImport, ok := strings.Cut(t, " import ")
+		if !ok || !pythonImportListBindsSymbol(afterImport, symName) {
+			return false
 		}
-		return false
+		return pythonImportModuleMatchesTarget(callerDir, modPart, targetNoExt, symName)
 	case astcore.LangRust:
 		return strings.HasSuffix(t, "::"+symName)
 	}
 	return false
+}
+
+// pythonImportListBindsSymbol checks whether `afterImport` (e.g. `(foo, bar as baz)`) imports `symName`
+// under its own local name (ignoring `other as symName` and `symName as alias` where local name != symName).
+func isGoMajorVersionSeg(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func pythonImportListBindsSymbol(afterImport, symName string) bool {
+	cleaned := strings.NewReplacer("(", "", ")", "", "\r", "", "\n", " ", "\\", " ").Replace(afterImport)
+	for item := range strings.SplitSeq(cleaned, ",") {
+		fields := strings.Fields(item)
+		if len(fields) == 0 {
+			continue
+		}
+		orig := fields[0]
+		local := orig
+		if len(fields) >= 3 && fields[1] == "as" {
+			local = fields[2]
+		}
+		if orig == symName && local == symName {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonImportModuleMatchesTarget verifies that `<modPart>` in `from <modPart> import ... <symName>`
+// resolves to `targetNoExt` (handling relative `.mod`/`..mod`, package `__init__`, and `src/`/`lib/` layouts)
+// so deleting `utils.parse` never false-positives on `from urllib.parse import parse`.
+func pythonImportModuleMatchesTarget(callerDir, modPart, targetNoExt, symName string) bool {
+	mod := strings.TrimSpace(modPart)
+	if mod == "" {
+		return false
+	}
+	normTarget := strings.TrimSuffix(strings.TrimPrefix(path.Clean(targetNoExt), "./"), "/__init__")
+	if strings.HasPrefix(mod, ".") {
+		dots := 0
+		for dots < len(mod) && mod[dots] == '.' {
+			dots++
+		}
+		rem := strings.TrimSpace(mod[dots:])
+		baseDir := callerDir
+		if baseDir == "." {
+			baseDir = ""
+		}
+		for i := 1; i < dots; i++ {
+			if baseDir == "" || baseDir == "." {
+				return false // Relative dots overflowed above repo root!
+			}
+			baseDir = path.Dir(baseDir)
+			if baseDir == "." {
+				baseDir = ""
+			}
+		}
+		if rem == "" {
+			// `from . import symName` -> matches `<baseDir>/<symName>.py` OR `<baseDir>/__init__.py`
+			candMod := path.Clean(path.Join(baseDir, symName))
+			return normTarget == candMod || (baseDir != "" && normTarget == baseDir)
+		}
+		relPath := strings.ReplaceAll(rem, ".", "/")
+		resolved := path.Clean(path.Join(baseDir, relPath))
+		return normTarget == resolved || normTarget == path.Clean(path.Join(resolved, symName))
+	}
+	modPath := strings.ReplaceAll(mod, ".", "/")
+	isMultiSeg := strings.Contains(modPath, "/")
+	matchTarget := func(candidate string) bool {
+		if normTarget == candidate {
+			return true
+		}
+		// Standard Python source roots (`src/`, `lib/`): `src/pkg/mod.py` matches `pkg.mod` or `mod`.
+		for _, root := range []string{"src/", "lib/"} {
+			if strings.TrimPrefix(normTarget, root) == candidate {
+				return true
+			}
+		}
+		// Allow arbitrary nested prefix ONLY for multi-segment package paths (`pkg/sub`), never bare single segments!
+		if isMultiSeg && strings.HasSuffix(normTarget, "/"+candidate) {
+			return true
+		}
+		return false
+	}
+	if matchTarget(modPath) {
+		return true
+	}
+	// Package re-export / submodule import: `from pkg.sub import mod_or_sym`
+	return matchTarget(modPath + "/" + symName)
 }
 
 func tsSourceImportsSymbolFromTarget(src, impTarget, symName string) bool {

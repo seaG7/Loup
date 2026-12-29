@@ -470,3 +470,42 @@ func firstLineTrimmed(s string) string {
 	}
 	return collapsed
 }
+
+func splitTopLevelArgs(inner string) []string {
+	var args []string
+	depth := 0
+	inQuote := byte(0)
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(inner) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if start < len(inner) {
+		args = append(args, strings.TrimSpace(inner[start:]))
+	}
+	return args
+}

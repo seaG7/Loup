@@ -117,7 +117,7 @@ runs:
           {
             printf '%s\n' go.mod go.sum
             [ -f scripts/build-tags.txt ] && printf '%s\n' scripts/build-tags.txt
-            find cmd internal -type f -name '*.go'
+            find cmd internal -type f \( -name '*.go' -o -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.toml' -o -name '*.json' -o -name '*.md' -o -name '*.scm' -o -name '*.txt' -o -name '*.tmpl' -o -name '*.yml' -o -name '*.yaml' \)
           } | LC_ALL=C sort | xargs $HASH_CMD | $HASH_CMD | awk '{print substr($1,1,16)}'
         )
         echo "arch=${ARCH}" >> "$GITHUB_OUTPUT"

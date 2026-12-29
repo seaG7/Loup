@@ -155,6 +155,59 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	return plan, nil
 }
 
+// UninstallLocal removes ONLY local caches and the local pre-commit Loup block without reading
+// `.loup/.manifest.json` or touching any git-tracked team files (`AGENTS.md`, `.github/workflows`, `loup.toml`).
+func UninstallLocal(repoRoot, cacheDir string) ([]string, error) {
+	return uninstallLocalCachesAndPreCommit(repoRoot, cacheDir), nil
+}
+
+func uninstallLocalCachesAndPreCommit(repoRoot, cacheDir string) []string {
+	var removed []string
+	if cacheDir != "" {
+		for _, f := range []string{
+			"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
+			"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json", "stats-window.json",
+			"dashboard.html", "map.html",
+			"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
+			"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",
+			"head-config.json", "head-langs.json", "cache-prune.stamp",
+			"local.toml", "manifest.json", "jit-index.json", "session-state.jsonl",
+		} {
+			if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
+				removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
+			}
+		}
+		if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				n := e.Name()
+				if strings.HasPrefix(n, "hook-") || strings.HasPrefix(n, "compact-") ||
+					strings.HasPrefix(n, "head-config-") || strings.HasPrefix(n, "design-profile-") ||
+					strings.HasPrefix(n, "wrap-thrash-") || strings.HasPrefix(n, "stop-clean") ||
+					strings.HasPrefix(n, "session-edits-") || strings.HasPrefix(n, "filters-head-") {
+					if os.Remove(filepath.Join(cacheDir, n)) == nil {
+						removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, n)))
+					}
+				}
+			}
+		}
+		for _, sub := range []string{"docs", "head-blobs", "wrap-logs"} {
+			subDir := filepath.Join(cacheDir, sub)
+			if info, sErr := os.Stat(subDir); sErr == nil && info.IsDir() {
+				if os.RemoveAll(subDir) == nil {
+					removed = append(removed, filepath.ToSlash(subDir))
+				}
+			}
+		}
+	}
+	if ok, _ := stripMarkedBlock(filepath.Join(filepath.Dir(resolveGitConfigPath(repoRoot)), "hooks", "pre-commit"), "# --- LOUP-PRE-COMMIT-START ---", "# --- LOUP-PRE-COMMIT-END ---"); ok {
+		removed = append(removed, ".git/hooks/pre-commit (loup block)")
+	}
+	return removed
+}
+
 // Uninstall cleanly removes Loup artifacts recorded in .loup/.manifest.json (team) or <cacheDir>/manifest.json (local).
 // Without purge: preserves user rules, loup.toml, team-committed tracked files during local uninstall, and local metrics (<git-dir>/loup/runs.jsonl).
 func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
@@ -201,48 +254,7 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 		}
 	}
 
-	if cacheDir != "" {
-		for _, f := range []string{
-			"facts.cbor.zst", "facts-delta.cbor", "facts.lock", "graph.cbor.zst", "docs.cbor.zst",
-			"search.cbor.zst", "read-symmap.json", "hook-trace.tsv", "advisory-demoted.json", "stats-window.json",
-			"dashboard.html", "map.html",
-			"kb-cache.json", "worktree-cache.json", "analytics-cache.json",
-			"design-profile.json", "stop-clean.json", "head-baseline.json", "filters-head.cache",
-			"head-config.json", "head-langs.json", "cache-prune.stamp",
-			"local.toml", "manifest.json", "jit-index.json", "session-state.jsonl",
-		} {
-			if err := os.Remove(filepath.Join(cacheDir, f)); err == nil {
-				removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, f)))
-			}
-		}
-		if entries, rErr := os.ReadDir(cacheDir); rErr == nil {
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				n := e.Name()
-				if strings.HasPrefix(n, "hook-") || strings.HasPrefix(n, "compact-") ||
-					strings.HasPrefix(n, "head-config-") || strings.HasPrefix(n, "design-profile-") ||
-					strings.HasPrefix(n, "wrap-thrash-") || strings.HasPrefix(n, "stop-clean") ||
-					strings.HasPrefix(n, "session-edits-") || strings.HasPrefix(n, "filters-head-") {
-					if os.Remove(filepath.Join(cacheDir, n)) == nil {
-						removed = append(removed, filepath.ToSlash(filepath.Join(cacheDir, n)))
-					}
-				}
-			}
-		}
-		for _, sub := range []string{"docs", "head-blobs", "wrap-logs"} {
-			subDir := filepath.Join(cacheDir, sub)
-			if info, sErr := os.Stat(subDir); sErr == nil && info.IsDir() {
-				if os.RemoveAll(subDir) == nil {
-					removed = append(removed, filepath.ToSlash(subDir))
-				}
-			}
-		}
-	}
-	if ok, _ := stripMarkedBlock(filepath.Join(filepath.Dir(resolveGitConfigPath(repoRoot)), "hooks", "pre-commit"), "# --- LOUP-PRE-COMMIT-START ---", "# --- LOUP-PRE-COMMIT-END ---"); ok {
-		removed = append(removed, ".git/hooks/pre-commit (loup block)")
-	}
+	removed = append(removed, uninstallLocalCachesAndPreCommit(repoRoot, cacheDir)...)
 	if purge {
 		for _, rel := range []string{config.DefaultFileName, ".loup", "docs/loup"} {
 			full := filepath.Join(repoRoot, filepath.FromSlash(rel))

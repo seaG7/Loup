@@ -120,8 +120,8 @@ func TestP0_HookTraceSubMillisecondAndPerPhasePercentilesAndDaysWindow(t *testin
 	if trace.TotalCalls != 5 || trace.NoOpCalls != 1 || trace.AutoWraps != 1 || trace.Restores != 1 {
 		t.Fatalf("unexpected hook trace summary: %+v", trace)
 	}
-	if len(trace.ByPhase) != 3 || trace.ByPhase[0].Phase != "pre" || trace.ByPhase[0].Calls != 3 || trace.ByPhase[0].P50Ms != 0 {
-		t.Fatalf("expected sub-ms pre p50=0ms across 3 calls, got %+v", trace.ByPhase)
+	if len(trace.ByPhase) != 3 || trace.ByPhase[0].Phase != "pre" || trace.ByPhase[0].Calls != 3 || trace.ByPhase[0].P50Us != 900 || trace.ByPhase[0].P50Ms != 1 {
+		t.Fatalf("expected sub-ms pre p50=900us (ceil 1ms) across 3 calls, got %+v", trace.ByPhase)
 	}
 
 	oldEv := model.CommitRunEvent{Timestamp: now.AddDate(0, 0, -20), Source: "wrap", CmdClass: "go test", TokensSavedEst: 9000, Passed: true}

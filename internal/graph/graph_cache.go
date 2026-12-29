@@ -227,6 +227,18 @@ func ComputeGraphFingerprintWithSnapshot(
 		return cmp.Compare(a.Path, b.Path)
 	})
 	for _, f := range sorted {
+		// Warm fast path: when a file is clean (not in dirtyMap) and we have its exact git BlobOID,
+		// hash (Path, Lang, BlobOID) directly instead of iterating over every symbol, ref, route, and table!
+		if dirtyMap != nil && !dirtyMap[f.Path] {
+			if oid := blobOIDs[f.Path]; oid != "" {
+				writePart("Foid")
+				writePart(f.Path)
+				writePart(string(f.Lang))
+				writePart(oid)
+				writeEnd()
+				continue
+			}
+		}
 		writePart("F")
 		writePart(f.Path)
 		writePart(string(f.Lang))
@@ -284,6 +296,28 @@ func ComputeGraphFingerprintWithSnapshot(
 			writePart(tb.Name)
 			writeInt(tb.Line)
 			writeEnd()
+		}
+		if len(f.StructFields) > 0 {
+			stNames := make([]string, 0, len(f.StructFields))
+			for st := range f.StructFields {
+				stNames = append(stNames, st)
+			}
+			slices.Sort(stNames)
+			for _, st := range stNames {
+				fm := f.StructFields[st]
+				fNames := make([]string, 0, len(fm))
+				for fn := range fm {
+					fNames = append(fNames, fn)
+				}
+				slices.Sort(fNames)
+				for _, fn := range fNames {
+					writePart("SF")
+					writePart(st)
+					writePart(fn)
+					writePart(fm[fn])
+					writeEnd()
+				}
+			}
 		}
 	}
 

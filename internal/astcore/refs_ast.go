@@ -14,7 +14,7 @@ var (
 	tsNamedImportRe = model.NewLazyRegexp(`(?s)\{([^}]*)\}`)
 	tsStarAsRe      = model.NewLazyRegexp(`\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
 	tsDefaultImpRe  = model.NewLazyRegexp(`^import\s+(?:type\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|from\b)`)
-	pyFromImportRe  = model.NewLazyRegexp(`^from\s+\S+\s+import\s+(.+)$`)
+	pyFromImportRe  = model.NewLazyRegexp(`^from\s+(?:\.+\s*|\S+\s+)import\s+(.+)$`)
 	pyDirectImpRe   = model.NewLazyRegexp(`^import\s+(.+)$`)
 )
 
@@ -155,7 +155,7 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			if name := strings.TrimSpace(node.Text(src)); len(name) >= 2 && name[0] >= 'A' && name[0] <= 'Z' {
 				if p := node.Parent(); p != nil {
 					pk := p.Type(lang)
-					if pk != "interface_declaration" && pk != "type_alias_declaration" && pk != "class_declaration" && pk != "enum_declaration" {
+					if pk != "interface_declaration" && pk != "type_alias_declaration" && pk != "class_declaration" && pk != "abstract_class_declaration" && pk != "enum_declaration" {
 						ln := int(node.StartPoint().Row) + 1
 						rawRefs = append(rawRefs, SymbolRef{
 							Name:            name,
@@ -480,7 +480,8 @@ func tsArgsInfo(argsNode *gts.Node, lang *gts.Language) (count int, hasSpread bo
 
 func findAncestorClass(node *gts.Node, lang *gts.Language, src []byte) string {
 	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
-		if cur.Type(lang) == "class_declaration" || cur.Type(lang) == "class" {
+		k := cur.Type(lang)
+		if k == "class_declaration" || k == "abstract_class_declaration" || k == "class" {
 			if nm := cur.ChildByFieldName("name", lang); nm != nil {
 				return nm.Text(src)
 			}
@@ -766,22 +767,31 @@ func compactSymbolRefs(refs []SymbolRef) []SymbolRef {
 		kind string
 		enc  int16
 	}
+	// Prioritize call/extends/implements/value refs BEFORE `type` refs so type-heavy Go/TS files
+	// never starve bottom-of-file call edges under the 512-ref cap!
 	seen := make(map[refKey]bool, min(len(refs), maxCachedRefsPerFile))
 	out := make([]SymbolRef, 0, min(len(refs), maxCachedRefsPerFile))
-	for _, r := range refs {
-		if r.Name == "" || len(r.Name) > 96 {
-			continue
-		}
-		k := refKey{name: r.Name, qual: r.Qualifier, kind: r.Kind, enc: r.EnclosingSymIdx}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		out = append(out, r)
-		if len(out) >= maxCachedRefsPerFile {
-			break
+	addPass := func(wantType bool) {
+		for _, r := range refs {
+			if len(out) >= maxCachedRefsPerFile {
+				return
+			}
+			if (r.Kind == "type") != wantType {
+				continue
+			}
+			if r.Name == "" || len(r.Name) > 96 {
+				continue
+			}
+			k := refKey{name: r.Name, qual: r.Qualifier, kind: r.Kind, enc: r.EnclosingSymIdx}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, r)
 		}
 	}
+	addPass(false)
+	addPass(true)
 	return out
 }
 

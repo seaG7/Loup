@@ -75,20 +75,62 @@ func cmdInit(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if *uninstall {
-		removed, err := setup.Uninstall(repo.TopLevel, repo.CacheDir(), *purge)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "loup init --uninstall: %v\n", err)
-			return model.ExitRuntimeError
+		var removed []string
+		if *teamMode || *purge {
+			// Explicit `--uninstall --team` or `--uninstall --purge`: full repo uninstall including tracked files.
+			r, uErr := setup.Uninstall(repo.TopLevel, repo.CacheDir(), *purge)
+			if uErr != nil {
+				fmt.Fprintf(os.Stderr, "loup init --uninstall: %v\n", uErr)
+				return model.ExitRuntimeError
+			}
+			removed = append(removed, r...)
+			if hRes, hErr := hooks.Uninstall(repo.TopLevel, "every"); hErr == nil && hRes != nil {
+				removed = append(removed, hRes.Files...)
+			}
+			if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "every", "local"); hErr == nil && hRes != nil {
+				removed = append(removed, hRes.Files...)
+			}
+			removed = append(removed, setup.UninstallSkillAndMCP(repo.TopLevel)...)
+		} else {
+			// Safe default (P0-C6): remove local caches, local hooks, and ONLY untracked Loup files;
+			// NEVER delete git-tracked team hooks/skills/loup.toml unless `--team` or `--purge` is passed!
+			trackedSet := make(map[string]bool)
+			if idxFiles, iErr := repo.ListIndexFiles(ctx); iErr == nil {
+				for _, f := range idxFiles {
+					trackedSet[strings.ToLower(filepath.ToSlash(f))] = true
+				}
+			}
+			if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "every", "local"); hErr == nil && hRes != nil {
+				removed = append(removed, hRes.Files...)
+			}
+			// Remove untracked local skill files written by `loup init --local` without touching git-tracked team files
+			// or user-owned sibling entries in `.claude/settings.local.json` / `.agents/hooks.json` (handled surgically above!).
+			untrackedCandidates := []string{
+				".agents/skills/loup/SKILL.md",
+				".claude/skills/loup/SKILL.md",
+				".cursor/rules/loup.mdc",
+			}
+			for _, rel := range untrackedCandidates {
+				if trackedSet[strings.ToLower(rel)] {
+					continue
+				}
+				full := filepath.Join(repo.TopLevel, filepath.FromSlash(rel))
+				if os.Remove(full) == nil {
+					removed = append(removed, rel)
+					pruneEmptyParentDirsUpTo(filepath.Dir(full), repo.TopLevel)
+				}
+			}
+			// Clean sterile `.git/loup/` caches & local pre-commit hook ONLY (never touch tracked `.loup/.manifest.json` files!).
+			if r, uErr := setup.UninstallLocal(repo.TopLevel, repo.CacheDir()); uErr == nil {
+				removed = append(removed, r...)
+			}
 		}
-		if hRes, hErr := hooks.Uninstall(repo.TopLevel, "every"); hErr == nil && hRes != nil {
-			removed = append(removed, hRes.Files...)
-		}
-		if hRes, hErr := hooks.UninstallWithScope(repo.TopLevel, "every", "local"); hErr == nil && hRes != nil {
-			removed = append(removed, hRes.Files...)
-		}
-		removed = append(removed, setup.UninstallSkillAndMCP(repo.TopLevel)...)
 		_ = hooks.RemoveLocalRepoExcludes(repo.TopLevel)
-		fmt.Printf("loup uninstall: removed %d item(s)\n", len(removed))
+		if !*teamMode && !*purge {
+			fmt.Printf("loup uninstall (local-only): removed %d item(s) (pass --team to also remove tracked repo hooks/skills)\n", len(removed))
+		} else {
+			fmt.Printf("loup uninstall: removed %d item(s)\n", len(removed))
+		}
 		for _, r := range removed {
 			fmt.Printf("  - %s\n", r)
 		}
@@ -218,7 +260,11 @@ func cmdInit(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if *autoWrapFlag && !*dryRun {
-		enableLocalAutoWrap(repo.CacheDir())
+		if *teamMode {
+			enableAutoWrapInTOML(filepath.Join(repo.TopLevel, config.DefaultFileName))
+		} else {
+			enableLocalAutoWrap(repo.CacheDir())
+		}
 	}
 	if !*dryRun {
 		invalidateRepoSnapshot()
@@ -337,16 +383,35 @@ func cmdInit(ctx context.Context, args []string) int {
 	return model.ExitOK
 }
 
+func pruneEmptyParentDirsUpTo(dir, stopRoot string) {
+	cleanStop := filepath.Clean(stopRoot)
+	cur := filepath.Clean(dir)
+	for cur != "" && cur != cleanStop && strings.HasPrefix(cur, cleanStop+string(filepath.Separator)) {
+		entries, err := os.ReadDir(cur)
+		if err != nil || len(entries) > 0 {
+			break
+		}
+		_ = os.Remove(cur)
+		cur = filepath.Dir(cur)
+	}
+}
+
 // enableLocalAutoWrap surgically enables `auto_wrap = true` in `<cacheDir>/local.toml` without clobbering sibling keys.
 func enableLocalAutoWrap(cacheDir string) {
 	if cacheDir == "" {
 		return
 	}
-	localPath := filepath.Join(cacheDir, "local.toml")
-	raw, err := os.ReadFile(localPath)
+	_ = os.MkdirAll(cacheDir, 0o755)
+	enableAutoWrapInTOML(filepath.Join(cacheDir, "local.toml"))
+}
+
+func enableAutoWrapInTOML(tomlPath string) {
+	if tomlPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(tomlPath)
 	if err != nil {
-		_ = os.MkdirAll(cacheDir, 0o755)
-		_ = os.WriteFile(localPath, []byte("[hooks]\nauto_wrap = true\n"), 0o644)
+		_ = os.WriteFile(tomlPath, []byte("[hooks]\nauto_wrap = true\n"), 0o644)
 		return
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
@@ -377,7 +442,7 @@ func enableLocalAutoWrap(cacheDir string) {
 			lines = append(lines, "", "[hooks]", "auto_wrap = true")
 		}
 	}
-	_ = os.WriteFile(localPath, []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n")+"\n"), 0o644)
+	_ = os.WriteFile(tomlPath, []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n")+"\n"), 0o644)
 }
 
 // printDay1Diagnostic prints an immediate, factual structural + frontend Design System snapshot on Day 1
@@ -433,8 +498,12 @@ func printDay1Diagnostic(ctx context.Context, repo *gitrepo.Repo, cfg config.Con
 	}
 	fmt.Printf("Day-1 Scan: %d prod/test files | oversized(>1000 LOC)=%d | top hubs: %s | doctor findings=%d\n",
 		len(files), oversized, hubStr, risks)
+	if len(files) == 0 && len(workingFiles) > 0 {
+		fmt.Println("Note: 0 Core-3 (Go/TS/JS/Python) source files detected — Universal Control Plane (wrap, hooks, kb, secrets, tamper, review) is active.")
+		fmt.Println("      For compiler-accurate graph/impact/map on Rust, C#, Java, Kotlin, or C++, generate `index.scip` (or `.loup/scip/*.scip`).")
+	}
 	if linters := detectInstalledLinters(repoRoot, workingFiles); len(linters) > 0 {
-		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml or run `loup check --ingest <report>`\n",
+		fmt.Printf("Detected Linters: %s — add [[adapters]] to loup.toml (enable with `--adapters` or `LOUP_ALLOW_ADAPTERS=1`) or pass `--ingest <fmt>:<path>`\n",
 			strings.Join(linters, ", "))
 		if snippet := adapterHintSnippet(linters[0]); snippet != "" {
 			fmt.Printf("  Example (loup.toml):\n%s\n", snippet)

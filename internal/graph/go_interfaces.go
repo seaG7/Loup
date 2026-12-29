@@ -40,6 +40,58 @@ func isGenericNominalLifecycleMethod(name string) bool {
 	return false
 }
 
+// injectStdlibEmbeddedInterfaceMethods populates known Go stdlib embedded interfaces
+// (e.g. io.Closer, io.Reader, io.Writer, fmt.Stringer, error) via `add(methodName, paramCount)`
+// so interfaces embedding them alongside local methods aren't discarded as opaque external embeds.
+func injectStdlibEmbeddedInterfaceMethods(qual, name string, add func(meth string, params int)) bool {
+	switch qual + "." + name {
+	case ".error":
+		add("Error", 0)
+		return true
+	case "io.Closer":
+		add("Close", 0)
+		return true
+	case "io.Reader":
+		add("Read", 1)
+		return true
+	case "io.Writer":
+		add("Write", 1)
+		return true
+	case "io.ReadCloser":
+		add("Read", 1)
+		add("Close", 0)
+		return true
+	case "io.WriteCloser":
+		add("Write", 1)
+		add("Close", 0)
+		return true
+	case "io.ReadWriter":
+		add("Read", 1)
+		add("Write", 1)
+		return true
+	case "io.ReadWriteCloser":
+		add("Read", 1)
+		add("Write", 1)
+		add("Close", 0)
+		return true
+	case "fmt.Stringer":
+		add("String", 0)
+		return true
+	case "sort.Interface":
+		add("Len", 0)
+		add("Less", 2)
+		add("Swap", 2)
+		return true
+	case "context.Context":
+		add("Deadline", 0)
+		add("Done", 0)
+		add("Err", 0)
+		add("Value", 1)
+		return true
+	}
+	return false
+}
+
 // propagateNominalInterfaceCallers propagates callers of `Interface.Method` along existing EdgeExtends
 // edges to implementing concrete classes (`Impl.Method`) for nominal OOP languages (TS, C#, Java,
 // Kotlin, Python, Rust), strictly capped at <=12 implementors per interface and emitted AFTER direct edges.
@@ -394,14 +446,23 @@ func matchGoStructuralInterfaces(
 				if outer == nil {
 					continue
 				}
+				addStdMethod := func(meth string, params int) {
+					if _, exists := outer.methods[meth]; !exists {
+						outer.methods[meth] = goMethodMeta{paramCount: params}
+					}
+				}
 				targetDir, ok := resolveTargetDir(ref.Qualifier)
 				if !ok {
-					outer.hasExternalEmbed = true
+					if !injectStdlibEmbeddedInterfaceMethods(ref.Qualifier, ref.Name, addStdMethod) {
+						outer.hasExternalEmbed = true
+					}
 					continue
 				}
 				embedded := ifaces[targetDir+"\x00"+ref.Name]
 				if embedded == nil {
-					outer.hasExternalEmbed = true
+					if !injectStdlibEmbeddedInterfaceMethods(ref.Qualifier, ref.Name, addStdMethod) {
+						outer.hasExternalEmbed = true
+					}
 					continue
 				}
 				if embedded != outer {
@@ -515,17 +576,21 @@ func matchGoStructuralInterfaces(
 			}
 			if allOK {
 				matched = append(matched, ct)
-				if len(matched) > 6 {
+				if len(matched) > 24 {
 					break
 				}
 			}
 		}
-		if len(matched) == 0 || len(matched) > 6 {
+		if len(matched) == 0 || len(matched) > 24 {
 			continue
 		}
+		propagateCallers := len(matched) <= 12
 		for _, ct := range matched {
 			if ct.typeTgt.symID != 0 && iface.typeTgt.symID != 0 && ct.typeTgt.symID != iface.typeTgt.symID {
 				addUniqueEdge(ct.typeTgt.symID, iface.typeTgt.symID, model.EdgeExtends, model.ConfAST)
+			}
+			if !propagateCallers {
+				continue
 			}
 			for m, im := range iface.methods {
 				cmTgt := ct.methods[m].tgt

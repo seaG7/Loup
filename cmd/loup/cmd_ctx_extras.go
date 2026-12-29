@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	errFrameGenericRe = model.NewLazyRegexp(`([A-Za-z0-9_./\\-]+\.(?:go|ts|tsx|js|jsx|mts|mjs|cjs|py|rs|cs|java|kt|kts|c|cc|cpp|cxx|h|hpp|rb|php|swift|dart|vue|svelte)):(\d+)(?::\d+)?`)
+	errFrameGenericRe = model.NewLazyRegexp(`([A-Za-z0-9_./\\()\[\]-]+\.(?:go|ts|tsx|js|jsx|mts|mjs|cjs|py|rs|cs|java|kt|kts|c|cc|cpp|cxx|h|hpp|rb|php|swift|dart|vue|svelte)):(\d+)(?::\d+)?`)
 	errFramePythonRe  = model.NewLazyRegexp(`File\s+"([^"]+\.py)",\s+line\s+(\d+)`)
 	errFrameCSharpRe  = model.NewLazyRegexp(`\bin\s+([^\r\n:]+\.cs):line\s+(\d+)`)
 )
@@ -148,6 +148,22 @@ func extractRepoLocalErrorFrames(repoRoot, text string, maxFrames int) []fileLin
 			return
 		}
 		norm := strings.ReplaceAll(strings.TrimSpace(rawPath), `\`, "/")
+		// Trim unbalanced leading `(` / `[` prefixes (`at fn (app/(group)/[id]/page.tsx`, `Error(app/foo.go`, `[src/a.ts`)
+		// while preserving balanced Next.js route groups `(group)` and dynamic segments `[id]`!
+		for strings.Count(norm, "(") > strings.Count(norm, ")") {
+			idx := strings.IndexByte(norm, '(')
+			if idx < 0 {
+				break
+			}
+			norm = norm[idx+1:]
+		}
+		for strings.Count(norm, "[") > strings.Count(norm, "]") {
+			idx := strings.IndexByte(norm, '[')
+			if idx < 0 {
+				break
+			}
+			norm = norm[idx+1:]
+		}
 		norm = strings.TrimPrefix(norm, "file://")
 		rel := gitrepo.ToRepoRel(repoRoot, norm)
 		if rel == "" {
@@ -170,8 +186,10 @@ func extractRepoLocalErrorFrames(repoRoot, text string, maxFrames int) []fileLin
 		seen[key] = true
 		out = append(out, fileLineTarget{RelFile: rel, Line: ln})
 	}
-	for _, m := range errFramePythonRe.FindAllStringSubmatch(text, -1) {
-		tryAdd(m[1], m[2])
+	// Python tracebacks print outermost entrypoint first and root-cause frame LAST -> iterate bottom-up!
+	pyMatches := errFramePythonRe.FindAllStringSubmatch(text, -1)
+	for i := len(pyMatches) - 1; i >= 0; i-- {
+		tryAdd(pyMatches[i][1], pyMatches[i][2])
 	}
 	for _, m := range errFrameCSharpRe.FindAllStringSubmatch(text, -1) {
 		tryAdd(m[1], m[2])

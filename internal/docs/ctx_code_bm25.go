@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docindex"
@@ -66,42 +65,7 @@ func mergeMemoryRecords(recs []model.MemoryRecord, legacy []MemoryEntry) []model
 }
 
 func tokenizeCodeQuery(s string) []string {
-	var out []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() >= 2 {
-			tok := strings.ToLower(cur.String())
-			if !isCodeQueryStopWord(tok) {
-				out = append(out, tok)
-			}
-		}
-		cur.Reset()
-	}
-	runes := []rune(s)
-	for i, r := range runes {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			// Split camelCase / PascalCase / Acronym boundaries (`HTTPServer` -> `http`, `server`)
-			if i > 0 && unicode.IsUpper(r) {
-				if unicode.IsLower(runes[i-1]) || (unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) {
-					flush()
-				}
-			}
-			cur.WriteRune(unicode.ToLower(r))
-		} else {
-			flush()
-		}
-	}
-	flush()
-	return out
-}
-
-func isCodeQueryStopWord(w string) bool {
-	switch w {
-	case "the", "and", "for", "with", "from", "into", "that", "this", "add", "fix", "use", "get", "set", "new",
-		"go", "ts", "tsx", "js", "py", "rs", "md", "src", "internal", "pkg", "cmd", "lib", "app":
-		return true
-	}
-	return false
+	return docindex.TokenizeStemmed(s)
 }
 
 // renderConstraintsSections emits Shift-Left rules & code-anchored invariants + `.loup/memory.md`

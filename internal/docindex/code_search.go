@@ -169,14 +169,18 @@ func ReciprocalRankFusion(k float64, rankings ...[]string) map[string]float64 {
 	return scores
 }
 
-// TokenizeStemmed splits camelCase/snake_case/paths, filters stopwords, and applies lightweight English stemming.
+// TokenizeStemmed splits camelCase/snake_case/paths, filters code stopwords, and applies lightweight English stemming.
 func TokenizeStemmed(s string) []string {
+	return tokenizeSplitStem(s, isSearchStopWord)
+}
+
+func tokenizeSplitStem(s string, isStop func(string) bool) []string {
 	var out []string
 	var cur strings.Builder
 	flush := func() {
 		if cur.Len() >= 2 {
 			tok := stemToken(strings.ToLower(cur.String()))
-			if len(tok) >= 2 && !isSearchStopWord(tok) {
+			if len(tok) >= 2 && (isStop == nil || !isStop(tok)) {
 				out = append(out, tok)
 			}
 		}
@@ -207,23 +211,34 @@ func stemToken(w string) string {
 	switch {
 	case strings.HasSuffix(w, "ies") && n > 5:
 		return w[:n-3] + "y"
+	case strings.HasSuffix(w, "ation") && n > 6:
+		// Align `validation`/`authentication`/`configuration` with `validate`/`validates`/`validating`/`validated` -> `validat`.
+		return w[:n-5] + "at"
+	case strings.HasSuffix(w, "ates") && n > 6:
+		return w[:n-2]
+	case strings.HasSuffix(w, "ate") && n > 5:
+		return w[:n-1]
+	case strings.HasSuffix(w, "tion") && n > 6:
+		return w[:n-3]
 	case strings.HasSuffix(w, "ing") && n > 5:
 		base := w[:n-3]
 		if len(base) >= 2 && base[len(base)-1] == base[len(base)-2] {
 			return base[:len(base)-1]
 		}
 		return base
-	case strings.HasSuffix(w, "tion") && n > 6:
-		return w[:n-3]
 	case strings.HasSuffix(w, "ed") && n > 4:
 		base := w[:n-2]
 		if len(base) >= 2 && base[len(base)-1] == base[len(base)-2] {
 			return base[:len(base)-1]
 		}
 		return base
-	case strings.HasSuffix(w, "es") && n > 4:
+	case (strings.HasSuffix(w, "sses") || strings.HasSuffix(w, "shes") || strings.HasSuffix(w, "xes") || strings.HasSuffix(w, "zes") ||
+		strings.HasSuffix(w, "tches") || strings.HasSuffix(w, "nches") || strings.HasSuffix(w, "rches")) && n > 5:
+		// Only strip `-es` after true sibilants (`matches->match`, `classes->class`, `boxes->box`, `branches->branch`);
+		// silent-e plurals (`routes->route`, `types->type`, `files->file`, `rules->rule`, `caches->cache`, `nodes->node`, `edges->edge`)
+		// fall through to `-s` so singular and plural match identically!
 		return w[:n-2]
-	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && n > 4:
+	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && !strings.HasSuffix(w, "us") && !strings.HasSuffix(w, "is") && n > 4:
 		return w[:n-1]
 	}
 	return w

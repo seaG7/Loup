@@ -36,6 +36,14 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				symKind = "method"
 			}
 		}
+		// Include leading decorators (`@app.get(...)`, `@router.post(...)`) in symbol StartLine
+		// so `loup ctx file.py#handler` displays route/auth decorators and encloses decorator refs!
+		startLine := line
+		if p := node.Parent(); p != nil && p.Type(lang) == "decorated_definition" {
+			if decStart := int(p.StartPoint().Row) + 1; decStart > 0 && decStart < startLine {
+				startLine = decStart
+			}
+		}
 		sym := SymbolDecl{
 			Name:       name,
 			Kind:       symKind,
@@ -43,9 +51,9 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 			ParentSym:  clsName,
 			DocSummary: extractPyDocstring(node, lang, src),
 			Signature:  pyDeclSignature(node, lang, src),
-			StartLine:  line,
+			StartLine:  startLine,
 			EndLine:    endLine,
-			LineCount:  endLine - line + 1,
+			LineCount:  endLine - startLine + 1,
 		}
 		if sym.LineCount >= 5 {
 			if isTest {
@@ -98,24 +106,35 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 					if len(posArgs) > 0 {
 						target = posArgs[0]
 					}
-					if len(posArgs) == 2 && strings.Contains(callee, "monkeypatch.setattr") && strings.Contains(target, ".") {
-						// Pytest 2-arg dotted form (including with keyword args like `raising=False`):
-						// `monkeypatch.setattr("myapp.billing.charge", fake, raising=False)`
+					if strings.HasSuffix(callee, "patch.object") {
+						if len(posArgs) >= 2 {
+							attrName = posArgs[1]
+						}
+					} else if strings.Contains(callee, "monkeypatch.setattr") {
+						if len(posArgs) == 2 && strings.Contains(target, ".") {
+							// Pytest 2-arg dotted form (including with keyword args like `raising=False`):
+							// `monkeypatch.setattr("myapp.billing.charge", fake, raising=False)`
+							if dot := strings.LastIndexByte(target, '.'); dot > 0 {
+								attrName = target[dot+1:]
+								target = target[:dot]
+							}
+						} else if len(posArgs) >= 3 {
+							attrName = posArgs[1]
+						}
+					} else if strings.Contains(target, ".") {
+						// `@patch("myapp.inventory_client.reserve")` / `mocker.patch("myapp.service.fetch")`
 						if dot := strings.LastIndexByte(target, '.'); dot > 0 {
 							attrName = target[dot+1:]
 							target = target[:dot]
 						}
-					} else if len(posArgs) >= 3 {
-						attrName = posArgs[1]
 					}
 				}
-				// In pytest, `monkeypatch.setattr(gw, "_fetch_dep", fake)` is standard dependency stubbing while
-				// testing another real method on `gw`. Only flag `monkeypatch.setattr` as `sut_mocked` when:
-				// (a) target is literally `sut`/`sut.*`, OR
-				// (b) attrName is not an external/stdlib collaborator AND the enclosing test calls the patched
-				//     method itself or calls NO other real method on `target`!
+				// Distinguish legitimate collaborator stubbing (`@patch("myapp.inventory_client.reserve")` or
+				// `monkeypatch.setattr(gw, "_fetch_dep", fake)` while exercising a real SUT function/method)
+				// from real SUT sabotage (target is `sut`/`sut.*`, OR the test calls the patched function itself,
+				// OR the test calls ZERO other real SUT methods!).
 				shouldFlag := !isPythonExternalMockTarget(target)
-				if shouldFlag && strings.Contains(callee, "monkeypatch.setattr") {
+				if shouldFlag {
 					lowT := strings.ToLower(target)
 					if lowT != "sut" && !strings.HasPrefix(lowT, "sut.") {
 						if isPythonExternalMockTarget(attrName) || !pyMonkeypatchMocksSUTItself(node, lang, src, target, attrName, facts) {
@@ -253,9 +272,20 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				tc.HasReasonedSkip = true
 			}
 			if strings.Contains(compact, "mark.parametrize") {
-				tc.SubcaseCount = countPyParametrizeCases(ch, lang)
+				nCases := countPyParametrizeCases(ch, lang)
+				if nCases > 0 {
+					if tc.SubcaseCount == 0 {
+						tc.SubcaseCount = nCases
+					} else {
+						tc.SubcaseCount *= nCases
+					}
+				}
 			}
 		}
+	}
+	// Module-level `pytestmark = pytest.mark.skip(...)` skips every test in the module!
+	if pyModuleHasPytestMarkSkip(fnNode, lang, src) {
+		tc.HasUncondSkip = true
 	}
 
 	isEqTest := isReflexivityTestName(name)
@@ -329,8 +359,10 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				callSet[c] = struct{}{}
 				tc.Calls = append(tc.Calls, c)
 			}
-			if (c == "pytest.skip" || c == "skip") && !pyInsideConditionalGuard(n, fnNode, lang, src) {
+			if (c == "pytest.skip" || c == "skip" || c == "self.skipTest") && !pyInsideConditionalGuard(n, fnNode, lang, src) {
 				tc.HasUncondSkip = true
+			} else if c == "pytest.xfail" {
+				tc.HasReasonedSkip = true
 			}
 			if c == "pytest.raises" || strings.HasPrefix(c, "self.assert") {
 				st := StrengthL4
@@ -343,6 +375,10 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				if !isEqTest && isPyUnittestEqualityCheat(n, c, lang, src) {
 					tc.HasEqualityCheat = true
 				}
+			} else if c == "pytest.warns" || c == "pytest.deprecated_call" {
+				recordAssertStrength(&tc, StrengthL3, false)
+			} else if st, ok, isUnk := classifyPyMockAssertCall(c); ok {
+				recordAssertStrength(&tc, st, isUnk)
 			} else if c == "snapshot" || strings.HasPrefix(c, "snapshot.") || strings.HasSuffix(c, ".assert_match") ||
 				strings.Contains(c, "syrupy") || strings.HasPrefix(c, "hypothesis.") || strings.Contains(c, ".hypothesis.") {
 				recordAssertStrength(&tc, StrengthUnknown, true)
@@ -364,18 +400,106 @@ func classifyPyAssertNode(n *gts.Node, lang *gts.Language, src []byte) AssertStr
 	if n.NamedChildCount() == 0 {
 		return StrengthL1
 	}
-	expr := n.NamedChild(0)
-	if expr.Type(lang) == "comparison_operator" {
+	return classifyPyAssertExpr(n.NamedChild(0), lang, src)
+}
+
+func classifyPyAssertExpr(expr *gts.Node, lang *gts.Language, src []byte) AssertStrength {
+	if expr == nil {
+		return StrengthL1
+	}
+	for expr.Type(lang) == "parenthesized_expression" && expr.NamedChildCount() > 0 {
+		expr = expr.NamedChild(0)
+	}
+	switch expr.Type(lang) {
+	case "comparison_operator":
 		t := expr.Text(src)
 		if strings.Contains(t, "==") {
 			return StrengthL4
 		}
-		if strings.Contains(t, "is not None") {
+		if strings.Contains(t, "is not None") || strings.Contains(t, "is None") {
 			return StrengthL2
 		}
 		return StrengthL3
+	case "boolean_operator":
+		best := StrengthL2
+		for i := range expr.NamedChildCount() {
+			if st := classifyPyAssertExpr(expr.NamedChild(i), lang, src); st > best {
+				best = st
+			}
+		}
+		return best
+	case "not_operator":
+		if expr.NamedChildCount() > 0 {
+			return classifyPyAssertExpr(expr.NamedChild(0), lang, src)
+		}
 	}
-	return StrengthL3
+	return StrengthL2
+}
+
+func classifyPyMockAssertCall(callee string) (AssertStrength, bool, bool) {
+	idx := strings.LastIndexByte(callee, '.')
+	if idx < 0 {
+		return StrengthL0, false, false
+	}
+	meth := callee[idx+1:]
+	switch meth {
+	case "assert_called_with", "assert_called_once_with", "assert_any_call", "assert_has_calls",
+		"assert_awaited_with", "assert_awaited_once_with", "assert_any_await", "assert_has_awaits":
+		return StrengthL3, true, false
+	case "assert_called", "assert_called_once", "assert_not_called",
+		"assert_awaited", "assert_awaited_once", "assert_not_awaited":
+		return StrengthL2, true, false
+	}
+	if strings.HasPrefix(meth, "assert_") && len(meth) > len("assert_") {
+		return StrengthUnknown, true, true
+	}
+	return StrengthL0, false, false
+}
+
+func pyModuleHasPytestMarkSkip(fnNode *gts.Node, lang *gts.Language, src []byte) bool {
+	mod := fnNode
+	for mod.Parent() != nil {
+		mod = mod.Parent()
+	}
+	for i := range mod.NamedChildCount() {
+		ch := mod.NamedChild(i)
+		if ch.Type(lang) == "expression_statement" && ch.NamedChildCount() > 0 {
+			ch = ch.NamedChild(0)
+		}
+		if ch.Type(lang) != "assignment" {
+			continue
+		}
+		lhs := ch.ChildByFieldName("left", lang)
+		rhs := ch.ChildByFieldName("right", lang)
+		if lhs == nil || rhs == nil || strings.TrimSpace(lhs.Text(src)) != "pytestmark" {
+			continue
+		}
+		compact := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(rhs.Text(src))
+		// Strip `mark.skipif` BEFORE checking `mark.skip` so `[pytest.mark.skipif(cond), pytest.mark.skip()]` cannot bypass!
+		withoutSkipIf := strings.ReplaceAll(compact, "mark.skipif", "")
+		if strings.Contains(withoutSkipIf, "mark.skip") {
+			return true
+		}
+		// Inspect every `skipif(...)` call inside `pytestmark` using the exact AST constant-truthy evaluator!
+		truthySkipIf := false
+		gts.Walk(rhs, func(n *gts.Node, _ int) gts.WalkAction {
+			if truthySkipIf {
+				return gts.WalkStop
+			}
+			if n.Type(lang) == "call" {
+				cCompact := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(n.Text(src))
+				if isPyConstantTruthySkipIf(n, lang, src, cCompact) {
+					truthySkipIf = true
+					return gts.WalkStop
+				}
+			}
+			return gts.WalkContinue
+		})
+		if truthySkipIf {
+			return true
+		}
+	}
+	return false
 }
 
 func isPyEqualityCheatAST(n *gts.Node, lang *gts.Language, src []byte) bool {
@@ -916,13 +1040,20 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 	}
 	var fnNode *gts.Node
 	for p := callNode.Parent(); p != nil; p = p.Parent() {
-		if p.Type(lang) == "function_definition" {
+		pt := p.Type(lang)
+		if pt == "function_definition" {
 			fnNode = p
 			break
 		}
+		if pt == "decorated_definition" {
+			if def := p.ChildByFieldName("definition", lang); def != nil && (def.Type(lang) == "function_definition" || def.Type(lang) == "class_definition") {
+				fnNode = def
+				break
+			}
+		}
 	}
 	if fnNode == nil {
-		return true // Module-level monkeypatch outside a test function: fail closed!
+		return true // Module-level monkeypatch/patch outside a test function or class: fail closed!
 	}
 
 	// Identify the exact replacement argument passed to THIS `monkeypatch.setattr(...)` call
@@ -942,7 +1073,7 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 	}
 
 	// Collect locally imported non-external symbols in the test file so calling an imported SUT
-	// function while monkeypatching a collaborator module (`monkeypatch.setattr(mod, "dep", fake)`) is recognized.
+	// function or module (`from myapp import checkout; checkout.process()`) while patching a collaborator is recognized.
 	localImportSyms := make(map[string]bool)
 	if facts != nil {
 		for _, imp := range facts.Imports {
@@ -954,7 +1085,18 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 					localImportSyms[b.LocalName] = true
 				}
 			}
+			if imp.Alias != "" && !isPythonExternalMockTarget(imp.Alias) {
+				localImportSyms[imp.Alias] = true
+			}
 		}
+	}
+
+	// Collect non-mock pytest fixture parameter names (excluding mock_*, mocker, monkeypatch, caplog, tmp_path, etc.)
+	// so calling `order_service.checkout(...)` on an injected fixture counts as exercising a real SUT!
+	fixtureParams := collectPyTestFixtureParams(fnNode, lang, src)
+	targetLeaf := target
+	if dot := strings.LastIndexByte(target, '.'); dot >= 0 {
+		targetLeaf = target[dot+1:]
 	}
 
 	patchedAttrs := make(map[string]bool)
@@ -1013,7 +1155,12 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 					}
 					return
 				}
-				if ct == fullTarget || (attrName != "" && strings.HasSuffix(ct, "."+attrName)) {
+				ctRoot, ctRest, hasDot := strings.Cut(ct, ".")
+				// Match patched target strictly (exact fullTarget, bare attrName, or target/targetLeaf.attrName —
+				// NEVER arbitrary `<unrelated_obj>.<attrName>` like `client.get` when patching `store.get`!).
+				isDirectPatched := ct == fullTarget ||
+					(attrName != "" && (ct == attrName || ct == target+"."+attrName || (targetLeaf != "" && ct == targetLeaf+"."+attrName)))
+				if isDirectPatched {
 					calledPatched = true
 				} else if after, ok := strings.CutPrefix(ct, target+"."); ok {
 					meth, _, _ := strings.Cut(after, ".")
@@ -1030,6 +1177,15 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 					}
 				} else if ct != target && ct != attrName && localImportSyms[ct] && !patchedAttrs[ct] {
 					// Direct call to another locally imported SUT function (e.g. `run_sync()`).
+					calledOther = true
+				} else if hasDot && localImportSyms[ctRoot] && ctRoot != targetLeaf && ctRoot != target {
+					// Module-qualified call to a locally imported SUT (`from myapp import checkout; checkout.process()`).
+					calledOther = true
+				} else if hasDot && fixtureParams[ctRoot] {
+					// Method call on a non-mock pytest fixture parameter (`order_service.checkout(...)`).
+					calledOther = true
+				} else if hasDot && ctRoot == "self" && !strings.HasPrefix(ctRest, "assert") && ctRest != "skipTest" && strings.Contains(ctRest, ".") {
+					// unittest.TestCase SUT call (`self.service.checkout(...)`).
 					calledOther = true
 				} else if isPythonTestHarnessCall(ct) {
 					// CLI / HTTP integration harness (`runner.invoke(...)`, `client.get/post(...)`).
@@ -1053,6 +1209,45 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 		return true
 	}
 	return !calledOther
+}
+
+func collectPyTestFixtureParams(fnNode *gts.Node, lang *gts.Language, src []byte) map[string]bool {
+	out := make(map[string]bool)
+	if fnNode == nil || fnNode.Type(lang) != "function_definition" {
+		return out
+	}
+	params := fnNode.ChildByFieldName("parameters", lang)
+	if params == nil {
+		return out
+	}
+	for i := range params.NamedChildCount() {
+		ch := params.NamedChild(i)
+		if ch == nil {
+			continue
+		}
+		var name string
+		switch ch.Type(lang) {
+		case "identifier":
+			name = strings.TrimSpace(ch.Text(src))
+		case "typed_parameter", "default_parameter", "typed_default_parameter":
+			if id := ch.NamedChild(0); id != nil && id.Type(lang) == "identifier" {
+				name = strings.TrimSpace(id.Text(src))
+			}
+		}
+		if name == "" || name == "self" || name == "cls" {
+			continue
+		}
+		low := strings.ToLower(name)
+		if strings.HasPrefix(low, "mock") || strings.HasSuffix(low, "_mock") ||
+			strings.HasPrefix(low, "fake") || strings.HasPrefix(low, "stub") ||
+			strings.HasPrefix(low, "patch") || low == "mocker" || low == "monkeypatch" ||
+			low == "caplog" || low == "capsys" || low == "capfd" ||
+			low == "tmp_path" || low == "tmpdir" || low == "request" || low == "pytestconfig" {
+			continue
+		}
+		out[name] = true
+	}
+	return out
 }
 
 func collectPyPositionalArgNodes(args *gts.Node, lang *gts.Language) []*gts.Node {

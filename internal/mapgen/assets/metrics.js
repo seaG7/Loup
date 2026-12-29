@@ -8,20 +8,23 @@ function renderMetricsPanel(){
   const kpiGrid = el("div", "m-grid");
   const netTok = (h.net_token_delta || 0);
   const netStr = (netTok >= 0 ? "+" : "") + netTok + " tok";
+  const stopStr = (h.stop_p95_ms || 0) > 0 ? ("stop p95 " + h.stop_p95_ms + "ms") : "stop p95 n/a";
   const hookStr = (h.hook_samples || 0) > 0
-    ? ("p50 " + (h.hook_p50_ms || 0) + "ms / p95 " + (h.hook_p95_ms || 0) + "ms (n=" + h.hook_samples + ")")
+    ? ("pre p95 " + (h.pre_p95_ms || 0) + "ms | " + stopStr + ((h.stop_timeouts || 0) > 0 ? (" | timeouts " + h.stop_timeouts) : ""))
     : "hook latency n/a";
   const reworkVal = h.survival_insufficient ? "n/a" : Math.round((h.overall_rework_rate || 0) * 100) + "%";
   const digestSub = (h.digest_runs || 0) > 0
     ? ("digest 1-shot: " + Math.round((h.digest_1shot_rate || 0) * 100) + "% (" + h.digest_runs + " runs)")
     : "digest 1-shot: n/a";
   const catchSub = (h.autofixes_applied || 0) > 0 ? (hookStr + " | autofixes " + h.autofixes_applied) : hookStr;
+  const jitTok = (h.jit_tokens_injected != null) ? h.jit_tokens_injected : (h.tokens_injected || 0);
+  const tokSub = "saved " + (h.tokens_saved || 0) + " | recalled " + (h.tokens_recalled || 0) + " | jit " + jitTok + ((h.wrap_inflations || 0) > 0 ? (" | inflations " + h.wrap_inflations) : "");
   const kpis = [
-    ["First-Green Rate", h.total_sessions ? Math.round((h.first_green_rate || 0) * 100) + "%" : "n/a", (h.total_sessions || 0) + " sessions"],
-    ["Net Token Balance", netStr, "saved " + (h.tokens_saved || 0) + " | injected " + (h.tokens_injected || 0)],
+    ["ROI Verdict", h.roi_verdict || "NEUTRAL", (h.total_sessions || 0) + " sessions | 1st-green " + (h.total_sessions ? Math.round((h.first_green_rate || 0) * 100) + "%" : "n/a")],
+    ["Net Token Balance", netStr, tokSub],
     ["14d Rework Rate", reworkVal, h.survival_insufficient ? "need >=50 commits" : "lines rewritten <14d"],
     ["AST Clone Ratio", ((h.ast_clone_ratio || 0) * 100).toFixed(1) + "%", "MinHash structural dupes"],
-    ["Pre-CI Catches", String(h.pre_ci_catches || 0), catchSub],
+    ["Prevented Defects", String(h.pre_ci_catches || 0), catchSub],
     ["Loop Breaks", String(h.loop_breaks || 0), digestSub]
   ];
   kpis.forEach(([label, val, sub]) => {

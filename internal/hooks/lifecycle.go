@@ -823,20 +823,42 @@ func LookupJITCallersAndSUTs(cacheDir string, failPaths []string) (callers []str
 // TryLoadHeadConfigFromCache loads `<cacheDir>/head-config.json` in <0.5ms with ZERO git forks
 // if it already matches headSHA. Returns (cfg, true) on hit, or (zero, false) on miss.
 func TryLoadHeadConfigFromCache(repo *gitrepo.Repo, headSHA string) (config.Config, bool) {
-	if repo == nil || headSHA == "" || repo.CacheDir() == "" {
+	return tryLoadHeadConfigFromCacheOpts(repo, headSHA, false)
+}
+
+// TryLoadHeadConfigForPre loads `<cacheDir>/head-config.json` purely from disk (0 git.exe forks,
+// 0 JSON writes) for the PreToolUse hot path, accepting a recent cached snapshot (<= 24h TTL) across
+// commits so committing never stalls PreToolUse with a synchronous `git show HEAD:loup.toml`.
+// Fresh commits are refreshed off-hot-path in Stop, SessionStart, and `loup check`.
+func TryLoadHeadConfigForPre(repo *gitrepo.Repo, headSHA string) (config.Config, bool) {
+	return tryLoadHeadConfigFromCacheOpts(repo, headSHA, true)
+}
+
+func tryLoadHeadConfigFromCacheOpts(repo *gitrepo.Repo, headSHA string, allowStale24h bool) (config.Config, bool) {
+	if repo == nil || repo.CacheDir() == "" {
+		return config.Config{}, false
+	}
+	if !allowStale24h && headSHA == "" {
 		return config.Config{}, false
 	}
 	type headConfigCache struct {
 		HeadSHA string        `json:"head_sha"`
 		Config  config.Config `json:"config"`
 	}
-	raw, err := os.ReadFile(filepath.Join(repo.CacheDir(), "head-config.json"))
+	p := filepath.Join(repo.CacheDir(), "head-config.json")
+	if allowStale24h {
+		fi, err := os.Stat(p)
+		if err != nil || time.Since(fi.ModTime()) > 24*time.Hour {
+			return config.Config{}, false
+		}
+	}
+	raw, err := os.ReadFile(p)
 	if err != nil {
 		return config.Config{}, false
 	}
 	var c headConfigCache
 	c.Config = config.Default()
-	if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
+	if json.Unmarshal(raw, &c) == nil && (allowStale24h || c.HeadSHA == headSHA) {
 		config.NormalizeAndApplyEnv(&c.Config)
 		config.ApplyLocalOverrides(&c.Config, repo.CacheDir())
 		return c.Config, true
@@ -919,11 +941,11 @@ func writeHookFilePrivateAtomic(path string, data []byte) {
 		return
 	}
 	_ = f.Close()
-	for range 5 {
+	for attempt := range 10 {
 		if err := os.Rename(tmp, path); err == nil {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
 	}
 	_ = os.Remove(tmp)
 }

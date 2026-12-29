@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"math"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 )
 
@@ -60,12 +60,12 @@ func ComputeKnowledgeDistributionWithGraph(ctx context.Context, repoRoot string,
 	if repoRoot == "" {
 		return rep
 	}
-	cmd := exec.CommandContext(ctx, "git",
+	cmd := gitrepo.NewCommand(ctx, repoRoot,
+		"--no-optional-locks",
 		"-c", "core.quotepath=false",
 		"log", "--use-mailmap", "--since=180.days", "--first-parent", "-m", "-M40%", "-n800",
 		"--name-status", "--format=LOUP_KN\x1f%at\x1f%aN",
 	)
-	cmd.Dir = repoRoot
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

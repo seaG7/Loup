@@ -143,43 +143,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		trustedCheckCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
 		trustedLoaded = true
 		trustedPre := trustedCheckCfg
-		rawPaths := make([]string, 0, len(changes)*2)
-		var baseTOML, headTOML []byte
-		for _, ch := range changes {
-			if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && diffBase != "" && verify.IsPolicyFile(ch.Path) {
-				if baseB, bErr := repo.ShowFile(ctx, diffBase, ch.Path); bErr == nil && len(baseB) > 0 {
-					var headB []byte
-					var hErr error
-					if *stagedFlag {
-						headB, hErr = repo.ShowStagedFile(ctx, ch.Path)
-					} else if headRef == "" {
-						headB, hErr = repo.ReadWorkingFile(ch.Path)
-					} else {
-						headB, hErr = repo.ShowFile(ctx, headRef, ch.Path)
-					}
-					if hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
-						continue
-					}
-				}
-			}
-			rawPaths = append(rawPaths, ch.Path)
-			if ch.OldPath != "" {
-				rawPaths = append(rawPaths, ch.OldPath)
-			}
-			if strings.EqualFold(filepath.ToSlash(ch.Path), "loup.toml") || strings.EqualFold(filepath.ToSlash(ch.OldPath), "loup.toml") {
-				if diffBase != "" {
-					baseTOML, _ = repo.ShowFile(ctx, diffBase, "loup.toml")
-				}
-				if *stagedFlag {
-					headTOML, _ = repo.ShowStagedFile(ctx, "loup.toml")
-				} else if headRef == "" {
-					headTOML, _ = repo.ReadWorkingFile("loup.toml")
-				} else {
-					headTOML, _ = repo.ShowFile(ctx, headRef, "loup.toml")
-				}
-			}
-		}
-		if tamp := verify.CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, trustedPre.Verify.BaselinePath); len(tamp) > 0 {
+		if tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, diffBase, headRef, *stagedFlag, trustedPre.Verify.BaselinePath); len(tamp) > 0 {
 			tampRep := &verify.Report{
 				BaseRef:      diffBase,
 				HeadRef:      cmp.Or(headRef, "WORKING_TREE"),
@@ -272,7 +236,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", ingErr)
 		return model.ExitRuntimeError
 	}
-	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag)
+	adapterFindings, supersededRules, _ := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag)
 	extFindings := append(slices.Clone(ingestedFindings), adapterFindings...)
 	verifyStart := time.Now()
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
@@ -399,7 +363,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 			}
 			postSuperseded := supersededRules
 			if *adaptersFlag {
-				postAdapter, postSup := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, true)
+				postAdapter, postSup, _ := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, true)
 				postExt = append(postExt, postAdapter...)
 				postSuperseded = postSup
 			}

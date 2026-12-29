@@ -31,6 +31,7 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 	}
 	needExports := false
 	needBoundary := false
+	needRepoFiles := false
 	needRaw := false
 	needCST := false
 	results := make([]*BacktestResult, len(ruleSpecs))
@@ -45,6 +46,9 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 		switch r.Kind {
 		case model.RuleBoundaryDeny, model.RuleBoundaryAllow, model.RuleLayers, model.RuleIndependence, model.RulePublicInterface:
 			needBoundary = true
+			if len(r.DenyExternal) > 0 {
+				needRepoFiles = true
+			}
 		case model.RuleASTPattern:
 			needRaw = true
 			needCST = true
@@ -128,7 +132,7 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 					if _, ok := localParser.Supports(ch.Path); !ok {
 						continue
 					}
-					if needExports || needBoundary {
+					if needExports || needBoundary || needRepoFiles {
 						addSpec(c.SHA + ":" + ch.Path)
 					}
 					if needExports && ch.Kind != gitrepo.ChangeAdded {
@@ -172,9 +176,9 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 					if _, ok := localParser.Supports(ch.Path); !ok || !hasHead {
 						continue
 					}
-					if needBoundary || needExports {
+					if needBoundary || needExports || needRepoFiles {
 						hf, _ := localParser.ParseFile(ch.Path, headB)
-						if hf != nil && needBoundary {
+						if hf != nil && (needBoundary || needRepoFiles) {
 							parsedHead = append(parsedHead, hf)
 						}
 						if needExports {
@@ -199,6 +203,7 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 
 				evalCtx := rules.EvalContext{
 					Graph:            evalGraph,
+					RepoFiles:        parsedHead,
 					ChangedFiles:     changedFiles,
 					ChangedExports:   changedExports,
 					SchemaChanged:    schemaChanged,

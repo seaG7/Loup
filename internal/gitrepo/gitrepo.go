@@ -78,7 +78,7 @@ func Open(ctx context.Context, dir string) (*Repo, error) {
 }
 
 func openWithGitCLI(ctx context.Context, dir string) (*Repo, error) {
-	out, err := runGit(ctx, dir, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--is-shallow-repository")
+	out, err := runGit(ctx, dir, "--no-optional-locks", "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--is-shallow-repository")
 	if err != nil {
 		return nil, fmt.Errorf("open git repo at %s: %w", dir, err)
 	}
@@ -116,14 +116,19 @@ func (r *Repo) CacheDir() string {
 	return filepath.Join(r.GitDir, "loup")
 }
 
-// CurrentBranch returns the checked-out branch name (or "HEAD" if detached/unborn).
+// CurrentBranch returns the checked-out branch name (including unborn HEAD symbolic ref, or "HEAD" if detached).
 func (r *Repo) CurrentBranch(ctx context.Context) string {
 	if r != nil {
-		if br, sha, ok := readHeadFast(r.GitDir, r.CommonDir); ok && br != "" && sha != "" {
+		if br, _, ok := readHeadFast(r.GitDir, r.CommonDir); ok && br != "" {
 			return br
 		}
 	}
-	out, err := r.git(ctx, "rev-parse", "--abbrev-ref", "HEAD")
+	if out, err := r.git(ctx, "--no-optional-locks", "symbolic-ref", "--short", "HEAD"); err == nil {
+		if br := strings.TrimSpace(out); br != "" {
+			return br
+		}
+	}
+	out, err := r.git(ctx, "--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return "HEAD"
 	}
@@ -180,11 +185,11 @@ func (r *Repo) resolveLocalOrOrigin(ctx context.Context, ref string) string {
 	if ref == "" {
 		return ""
 	}
-	if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+	if _, err := r.git(ctx, "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
 		return ref
 	}
 	if !strings.HasPrefix(ref, "origin/") && !strings.HasPrefix(ref, "refs/") {
-		if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "origin/"+ref+"^{commit}"); err == nil {
+		if _, err := r.git(ctx, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "origin/"+ref+"^{commit}"); err == nil {
 			return "origin/" + ref
 		}
 	}
@@ -216,11 +221,11 @@ func (r *Repo) ResolveDefaultBranch(ctx context.Context, explicitBase, configDef
 	); ci != "" {
 		return r.resolveLocalOrOrigin(ctx, ci)
 	}
-	if out, err := r.git(ctx, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
+	if out, err := r.git(ctx, "--no-optional-locks", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
 		ref := strings.TrimSpace(out)
 		if ref != "" {
 			local := strings.TrimPrefix(ref, "origin/")
-			if _, verifyErr := r.git(ctx, "rev-parse", "--verify", "--quiet", local+"^{commit}"); verifyErr == nil {
+			if _, verifyErr := r.git(ctx, "--no-optional-locks", "rev-parse", "--verify", "--quiet", local+"^{commit}"); verifyErr == nil {
 				return local
 			}
 			return ref
@@ -245,7 +250,7 @@ func (r *Repo) MergeBase(ctx context.Context, baseRef, headRef string) (string, 
 	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
 		return "", fmt.Errorf("invalid git ref starting with '-'")
 	}
-	out, err := r.git(ctx, "merge-base", baseRef, headRef)
+	out, err := r.git(ctx, "--no-optional-locks", "merge-base", baseRef, headRef)
 	if err != nil {
 		low := strings.ToLower(err.Error())
 		if r.IsShallow && !strings.Contains(low, "not a valid object name") && !strings.Contains(low, "unknown revision") {
@@ -262,7 +267,7 @@ func (r *Repo) DiffRange(ctx context.Context, baseRef, headRef string) ([]FileCh
 	if strings.HasPrefix(baseRef, "-") || strings.HasPrefix(headRef, "-") {
 		return nil, fmt.Errorf("invalid git ref starting with '-'")
 	}
-	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef, headRef)
+	raw, err := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef, headRef)
 	if err != nil {
 		return nil, fmt.Errorf("git diff %s..%s: %w", baseRef, headRef, err)
 	}
@@ -417,7 +422,18 @@ func (r *Repo) diffNumStatImpl(ctx context.Context, baseRef, headRef string, kno
 	} else if baseRef != "" {
 		args = append(args, baseRef)
 	}
-	if raw, err := r.gitBytes(ctx, args...); err == nil && len(raw) > 0 {
+	raw, err := r.gitBytes(ctx, args...)
+	if err != nil && baseRef == "HEAD" && (headRef == "" || headRef == ":0") && isUnbornHeadErr(err) {
+		// Unborn HEAD (0 commits): fall back to Git's universal EmptyTreeSHA so initial commits get accurate numstat!
+		fbArgs := slices.Clone(args)
+		for i := range fbArgs {
+			if fbArgs[i] == "HEAD" {
+				fbArgs[i] = EmptyTreeSHA
+			}
+		}
+		raw, err = r.gitBytes(ctx, fbArgs...)
+	}
+	if err == nil && len(raw) > 0 {
 		tokens := bytes.Split(raw, []byte{0})
 		for i := 0; i < len(tokens); i++ {
 			tok := tokens[i]
@@ -517,7 +533,7 @@ func (r *Repo) ListTreePathsExist(ctx context.Context, ref string, candidates []
 
 // ListTreeFiles lists tracked POSIX paths under prefix at a specific git ref.
 func (r *Repo) ListTreeFiles(ctx context.Context, ref, prefix string) ([]string, error) {
-	args := []string{"-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", ref}
+	args := []string{"--no-optional-locks", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", ref}
 	if prefix != "" {
 		args = append(args, "--", filepath.ToSlash(prefix))
 	}
@@ -539,12 +555,6 @@ func (r *Repo) ListTreeFiles(ctx context.Context, ref, prefix string) ([]string,
 // Used alongside ListBlobOIDs so clean tracked files hit cache with ZERO disk reads!
 func (r *Repo) DirtyPaths(ctx context.Context) (map[string]bool, error) {
 	return r.statusPaths(ctx, "--untracked-files=no")
-}
-
-// DirtyAndUntrackedPaths returns all modified, deleted, AND non-ignored untracked POSIX relative paths
-// (used by MCP session cache invalidation so new files never serve stale context!).
-func (r *Repo) DirtyAndUntrackedPaths(ctx context.Context) (map[string]bool, error) {
-	return r.statusPaths(ctx, "--untracked-files=all")
 }
 
 func (r *Repo) statusPaths(ctx context.Context, untrackedFlag string) (map[string]bool, error) {
@@ -573,7 +583,7 @@ func (r *Repo) statusPaths(ctx context.Context, untrackedFlag string) (map[strin
 // ShowFile reads the file content at a specific git ref, normalized to LF.
 func (r *Repo) ShowFile(ctx context.Context, ref, relPath string) ([]byte, error) {
 	spec := ref + ":" + filepath.ToSlash(relPath)
-	raw, err := r.gitBytes(ctx, "show", spec)
+	raw, err := r.gitBytes(ctx, "--no-optional-locks", "show", spec)
 	if err != nil {
 		return nil, err
 	}
@@ -710,7 +720,7 @@ func (r *Repo) RecentCommits(ctx context.Context, n int) ([]CommitInfo, error) {
 		return nil, nil
 	}
 	format := "%H%x1f%P%x1f%aI%x1f%an%x1f%s%x1e"
-	out, err := r.git(ctx, "log", "--first-parent", fmt.Sprintf("-n%d", n), "--format="+format)
+	out, err := r.git(ctx, "--no-optional-locks", "log", "--first-parent", fmt.Sprintf("-n%d", n), "--format="+format)
 	if err != nil {
 		return nil, fmt.Errorf("git log --first-parent: %w", err)
 	}
@@ -743,7 +753,7 @@ func (r *Repo) IsMergeCommit(ctx context.Context, ref string) bool {
 	if r == nil || ref == "" || strings.HasPrefix(ref, "-") {
 		return false
 	}
-	out, err := r.git(ctx, "show", "-s", "--no-walk", "--format=%P", ref)
+	out, err := r.git(ctx, "--no-optional-locks", "show", "-s", "--no-walk", "--format=%P", ref)
 	if err != nil {
 		return false
 	}
@@ -757,7 +767,7 @@ func (r *Repo) IsMergeCommit(ctx context.Context, ref string) bool {
 
 // ListWorktrees returns all active non-bare git worktrees for the repository.
 func (r *Repo) ListWorktrees(ctx context.Context) ([]WorktreeInfo, error) {
-	out, err := r.git(ctx, "worktree", "list", "--porcelain")
+	out, err := r.git(ctx, "--no-optional-locks", "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, fmt.Errorf("git worktree list: %w", err)
 	}

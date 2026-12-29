@@ -23,20 +23,21 @@ var (
 	ansiRe          = model.NewLazyRegexp(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	ghTsRe          = model.NewLazyRegexp(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+`)
 	infraRe         = model.NewLazyRegexp(`(?i)(ETIMEDOUT|ECONNRESET|502 Bad Gateway|503 Service Unavailable|rate limit exceeded|TLS handshake timeout|Killed\s*$|exit (code|status) 137|OOMKilled|signal: killed|out of memory|connection refused|context deadline exceeded)`)
-	compileRe       = model.NewLazyRegexp(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|error\s+(?:CS|MSB|C|LNK|FS)\d{4}:|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types|undefined reference to|\.py:\d+(?::\d+)?:\s+error:\s+.*\[[a-z0-9_-]+\])`)
-	failStartRe     = model.NewLazyRegexp(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|ERROR at (?:setup|teardown) of \S|ERROR collecting \S+|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|fatal error:|SIGSEGV:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*×\s+\S|^\s*\d+\)\s+\[|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+:\s+(?:(?:fatal\s+)?error\b|[A-Z]{1,4}\d{3,4}\b|lint/\S+|.*\([a-z0-9_-]+\)$|\S)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.py:\d+:\s+(?:error:|E\s+|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|^[A-Z]{1,4}\d{3,4}\s+\S)`)
-	blockSplitRe    = model.NewLazyRegexp(`^(--- FAIL:|ERROR at (?:setup|teardown) of \S|ERROR collecting \S+|WARNING:\s+DATA RACE|Failure/Error:|fatal error:|SIGSEGV:|●\s+\S|FAIL\s{2,}\S|×\s+\S|\d+\)\s+\[|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error\s+TS\d+)|\d+:\d+\s+(?:error|warning)\s+\S|(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+:\s+\S|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.py:\d+:\s+(?:error:|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|[A-Z]{1,4}\d{3,4}\s+\S)`)
+	compileRe       = model.NewLazyRegexp(`(?i)(syntax error:|SyntaxError:|undefined:|cannot use .* as|imported and not used|declared and not used|not enough arguments|too many arguments|does not implement|cannot assign|redeclared in this block|unknown field|cannot convert|has no field or method|TS\d{4}:|error\[E\d{4}\]|error\s+(?:CS|MSB|C|LNK|FS)\d{4}:|ModuleNotFoundError|ImportError|cannot find package|no required module provides|unresolved import|mismatched types|undefined reference to|\.py:\d+(?::\d+)?(?::\s+error:\s+.*\[[a-z0-9_-]+\]|\s+-\s+error:))`)
+	failStartRe     = model.NewLazyRegexp(`(--- FAIL:|FAIL[\t ]+\S|\bFAILED\b|ERROR at (?:setup|teardown) of \S|ERROR collecting \S+|WARNING:\s+DATA RACE|Failure/Error:|FAILURES!|AssertionError|Expected:|Received:|got .* want|panic:|fatal error:|SIGSEGV:|error\[E\d{4}\]|^\s*●\s+\S|^_{4,}\s+\S|^----\s+\S+.*stdout\s+----|^\s*[×✕]\s+\S|^\s*\d+\)\s+\[|^error:\s+\S|^\[ERROR\]\s+\S|^\s*Failed\s+\S+\s+\[|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error(?:\s+TS\d+|:))|^\s*\d+:\d+\s+error\s+\S|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+(?::\s+(?:(?:fatal\s+)?error\b|[A-Z]{1,6}\d{3,4}\b|lint/\S+|.*\([a-z0-9_-]+\)$|\S)|\s+lint/\S+)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.py:\d+:\s+(?:error:|E\s+|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)|^(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|^[A-Z]{1,6}\d{3,4}\s+\S)`)
+	blockSplitRe    = model.NewLazyRegexp(`^(--- FAIL:|ERROR at (?:setup|teardown) of \S|ERROR collecting \S+|WARNING:\s+DATA RACE|Failure/Error:|fatal error:|SIGSEGV:|●\s+\S|FAIL\s{2,}\S|[×✕]\s+\S|\d+\)\s+\[|FAILED\s+\S|Failed\s+\S+\s+\[|\[ERROR\]\s+\S|____+\s+\S|----\s+\S+.*stdout\s+----|error(?:\[E\d{4}\])?:|(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.[a-zA-Z0-9]+(?:\(\d+,\d+\):\s*(?:fatal\s+)?error\s+(?:TS|CS|MSB|C|LNK|FS)\d+|:\d+:\d+\s+-\s+error(?:\s+TS\d+|:))|\d+:\d+\s+(?:error|warning)\s+\S|(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:go|py|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css|cs|c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\d+(?::\s+\S|\s+lint/\S+)|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.py:\d+:\s+(?:error:|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)|(?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\-]+\.(?:c|cc|cpp|h|hpp|java|kt|swift|dart|zig):\d+:\s+(?:fatal\s+)?error:|[A-Z]{1,6}\d{3,4}\s+\S)`)
 	noiseLineRe     = model.NewLazyRegexp(`(?i)^(\s*--- PASS:|\s*PASS(?:\s+\S|$)|go: downloading |Downloading |npm warn |added \d+ packages|Resolved \d+ packages? in |Prepared \d+ packages? in |Installed \d+ packages? in |Uninstalled \d+ packages? in |Built \S+ @ |Audited \d+ packages? in |##\[endgroup\]|\s*ok\s+\S+\s+\d|\s*[✓✔√]\s+|\S+::\S+\s+PASSED\b|.*?\bPASSED\s+\[\s*\d+%\]|error:\s+(?:could not compile|aborting due to)\b)`)
 	goFailPkgRe     = model.NewLazyRegexp(`^FAIL\t(\S+)\s+`)
 	goRunTestRe     = model.NewLazyRegexp(`^=== (?:RUN|CONT)\s+(\S+)`)
 	goBuildHdrRe    = model.NewLazyRegexp(`^#\s+\S+`)
 	eslintFileRe    = model.NewLazyRegexp(`^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|svelte)$`)
 	eslintDiagRe    = model.NewLazyRegexp(`^\s*(\d+):(\d+)\s+(error|warning)\s+`)
-	prefixedLintRe  = model.NewLazyRegexp(`:\d+:\d+:\s+(?:error\b|warning\b|[A-Z]{1,4}\d{3,4}\b|lint/\S+|.*\([a-z0-9_-]+\)$)`)
+	prefixedLintRe  = model.NewLazyRegexp(`:\d+:\d+(?::\s+(?:error\b|warning\b|[A-Z]{1,6}\d{3,4}\b|lint/\S+|.*\([a-z0-9_-]+\)$)|\s+lint/\S+|\s+-\s+error:)`)
 	pyLineErrRe     = model.NewLazyRegexp(`\.py:\d+:\s+(?:error:|E\s+|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b)`)
 	cargoFailLineRe = model.NewLazyRegexp(`^test\s+(\S+)\s+\.\.\.\s+FAILED$`)
 	cargoStdoutRe   = model.NewLazyRegexp(`^----\s+(\S+)\s+stdout\s+----$`)
 	failHeaderRe    = model.NewLazyRegexp(`^FAIL\s+\S+`)
+	jsTestTimeRe    = model.NewLazyRegexp(`\s*(?:\(\s*\d+(?:\.\d+)?\s*m?s\s*\)|\d+(?:\.\d+)?\s*m?s)$`)
 	pytestSummaryRe = model.NewLazyRegexp(`^=+\s*short test summary info\s*=+$`)
 	ownerRepoRe     = model.NewLazyRegexp(`^[\w.-]+/[\w.-]+$`)
 	runIDRe         = model.NewLazyRegexp(`^\d+$`)
@@ -85,6 +86,7 @@ func ParseRawLog(raw []byte) *Brief {
 	var lastRunCmd string
 	var currentBlock []string
 	var lastLintFile string
+	var lastJSFailFile string
 	var lastGoRunTest string
 	var blockPanicGoTest string
 	blockStartLine := 0
@@ -110,13 +112,26 @@ func ParseRawLog(raw []byte) *Brief {
 		if blockPanicGoTest != "" && (strings.HasPrefix(title, "panic:") || strings.HasPrefix(title, "fatal error:") || strings.HasPrefix(title, "SIGSEGV:")) {
 			title = "--- FAIL: " + blockPanicGoTest + " (panic)"
 		}
+		repro := lastRunCmd
+		if repro == "" && lastJSFailFile != "" {
+			if rest, ok := strings.CutPrefix(title, "● "); ok {
+				name := strings.TrimSpace(jsTestTimeRe.ReplaceAllString(strings.TrimSpace(rest), ""))
+				repro = fmt.Sprintf("npx jest %s -t %q", lastJSFailFile, name)
+			} else if rest, ok := strings.CutPrefix(title, "✕ "); ok {
+				name := strings.TrimSpace(jsTestTimeRe.ReplaceAllString(strings.TrimSpace(rest), ""))
+				repro = fmt.Sprintf("npx jest %s -t %q", lastJSFailFile, name)
+			} else if rest, ok := strings.CutPrefix(title, "× "); ok {
+				name := strings.TrimSpace(jsTestTimeRe.ReplaceAllString(strings.TrimSpace(rest), ""))
+				repro = fmt.Sprintf("npx vitest run %s -t %q", lastJSFailFile, name)
+			}
+		}
 		brief.FailureClasses[fc]++
 		brief.Failures = append(brief.Failures, FailureItem{
 			Source:       "raw-log",
 			FailureClass: fc,
 			Title:        title,
 			Details:      text,
-			ReproCmd:     lastRunCmd,
+			ReproCmd:     repro,
 			RawStartLine: blockStartLine,
 			RawEndLine:   blockEndLine,
 		})
@@ -143,6 +158,7 @@ func ParseRawLog(raw []byte) *Brief {
 			flushBlock()
 			lastRunCmd = ""
 			lastLintFile = ""
+			lastJSFailFile = ""
 			lastGoRunTest = ""
 			sawPytestDetail = false
 			inPytestSummary = false
@@ -153,6 +169,7 @@ func ParseRawLog(raw []byte) *Brief {
 		if cmd, ok := strings.CutPrefix(strings.TrimSpace(line), "##[group]Run "); ok {
 			flushBlock()
 			lastLintFile = ""
+			lastJSFailFile = ""
 			lastGoRunTest = ""
 			sawPytestDetail = false
 			inPytestSummary = false
@@ -302,14 +319,25 @@ func ParseRawLog(raw []byte) *Brief {
 			}
 		}
 
+		// Capture Jest/Vitest file path from `FAIL  src/a.test.ts` banners (whether inFailure or starting fresh!).
+		if failHeaderRe.MatchString(trimmed) {
+			if flds := strings.Fields(trimmed); len(flds) >= 2 && strings.Contains(flds[1], ".") {
+				lastJSFailFile = flds[1]
+			}
+		}
+
 		if isEslintDiag || failStartRe.MatchString(line) || compileRe.MatchString(line) || infraRe.MatchString(line) ||
 			integrityBlockRe.MatchString(line) || contractBreakRe.MatchString(line) || lintStyleRe.MatchString(line) {
 			if inFailure && (isEslintDiag || blockSplitRe.MatchString(trimmed)) {
-				// 1. Do NOT flush a 1-line Jest/Vitest `FAIL  src/a.test.ts` file banner as an orphan failure
-				//    when followed immediately by `● Suite > test` or `× test`!
-				if len(currentBlock) == 1 && failHeaderRe.MatchString(strings.TrimSpace(currentBlock[0])) &&
-					(strings.HasPrefix(trimmed, "● ") || strings.HasPrefix(trimmed, "× ")) {
-					currentBlock[0] = diagLine
+				// 1. Do NOT flush a Jest/Vitest `FAIL  src/a.test.ts` file banner (with optional indented `describe` headers)
+				//    as an orphan failure when followed by `● Suite > test`, `× test`, or `✕ test`!
+				if len(currentBlock) >= 1 && len(currentBlock) <= 4 && failHeaderRe.MatchString(strings.TrimSpace(currentBlock[0])) &&
+					(strings.HasPrefix(trimmed, "● ") || strings.HasPrefix(trimmed, "× ") || strings.HasPrefix(trimmed, "✕ ")) {
+					if flds := strings.Fields(strings.TrimSpace(currentBlock[0])); len(flds) >= 2 && strings.Contains(flds[1], ".") {
+						lastJSFailFile = flds[1]
+					}
+					currentBlock = []string{diagLine}
+					blockStartLine = brief.RawLines
 					blockEndLine = brief.RawLines
 					blankStreak = 0
 					continue
@@ -869,7 +897,7 @@ func isActiveTestBlock(lines []string) bool {
 	}
 	first := strings.TrimSpace(lines[0])
 	return strings.HasPrefix(first, "--- FAIL:") || strings.HasPrefix(first, "● ") ||
-		strings.HasPrefix(first, "× ") || strings.HasPrefix(first, "____") ||
+		strings.HasPrefix(first, "× ") || strings.HasPrefix(first, "✕ ") || strings.HasPrefix(first, "____") ||
 		strings.HasPrefix(first, "---- ") ||
 		strings.HasPrefix(first, "ERROR collecting ") || strings.HasPrefix(first, "ERROR at ")
 }

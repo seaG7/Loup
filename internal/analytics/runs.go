@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -98,7 +99,16 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 		}
 	}
 	runsPath := filepath.Join(cacheDir, RunsFileName)
-	f, err := os.OpenFile(runsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	var f *os.File
+	for attempt := range 6 {
+		f, err = os.OpenFile(runsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err == nil {
+			break
+		}
+		if attempt < 5 {
+			time.Sleep(time.Duration(attempt+1) * 2 * time.Millisecond)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -110,10 +120,14 @@ func AppendRunEvent(cacheDir string, ev model.CommitRunEvent) error {
 	if cErr != nil {
 		return cErr
 	}
-	// Keep local runs.jsonl bounded (<4 MiB -> trim safely under 3 MiB), strictly off the hook hot path!
+	// Keep local runs.jsonl and hook-trace.tsv bounded strictly off the hook & read-only paths!
 	if ev.Source != "hook" {
 		if info, sErr := os.Stat(runsPath); sErr == nil && info.Size() > 4*1024*1024 {
 			compactRunsJSONL(cacheDir, runsPath, 2000)
+		}
+		tracePath := filepath.Join(cacheDir, HookTraceFileName)
+		if info, sErr := os.Stat(tracePath); sErr == nil && info.Size() > maxHookTraceBytes {
+			trimHookTraceFile(cacheDir, tracePath, keepHookTraceLines)
 		}
 	}
 	return nil
@@ -166,6 +180,7 @@ func compactRunsJSONLAt(cacheDir, runsPath string, keepLines int, now time.Time)
 	if err != nil {
 		return
 	}
+	origSize := int64(len(raw))
 	var lines [][]byte
 	start := 0
 	for i := 0; i < len(raw); i++ {
@@ -277,23 +292,43 @@ func compactRunsJSONLAt(cacheDir, runsPath string, keepLines int, now time.Time)
 		return
 	}
 	tmpName := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
 	for i, ln := range lines {
 		if !keepIdx[i] {
 			continue
 		}
-		_, _ = tmp.Write(ln)
-		_, _ = tmp.Write([]byte{'\n'})
+		if _, wErr := tmp.Write(ln); wErr != nil {
+			cleanupTmp()
+			return
+		}
+		if _, wErr := tmp.Write([]byte{'\n'}); wErr != nil {
+			cleanupTmp()
+			return
+		}
 	}
-	_ = tmp.Sync()
-	if tmp.Close() != nil {
+	// Preserve any concurrent hook appends written while compaction was building the temp file!
+	if rf, rErr := os.Open(runsPath); rErr == nil {
+		if _, seekErr := rf.Seek(origSize, io.SeekStart); seekErr == nil {
+			if _, copyErr := io.Copy(tmp, rf); copyErr != nil {
+				_ = rf.Close()
+				cleanupTmp()
+				return
+			}
+		}
+		_ = rf.Close()
+	}
+	if tmp.Sync() != nil || tmp.Close() != nil {
 		_ = os.Remove(tmpName)
 		return
 	}
-	for range 5 {
+	for attempt := range 10 {
 		if os.Rename(tmpName, runsPath) == nil {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
 	}
 	_ = os.Remove(tmpName)
 }
@@ -323,6 +358,41 @@ func LoadRunEvents(cacheDir string) ([]model.CommitRunEvent, error) {
 		}
 	}
 	return events, sc.Err()
+}
+
+// CountPreCICatches computes the canonical, deduplicated Pre-CI Catches counter shared across
+// `loup stats`, `loup stats --gain`, `loup stats --health`, and `map.html#metrics` so repeated
+// identical local checks at the same SHA/state never double-count catches.
+func CountPreCICatches(events []model.CommitRunEvent) int {
+	sorted := slices.Clone(events)
+	slices.SortFunc(sorted, func(a, b model.CommitRunEvent) int {
+		return a.Timestamp.Compare(b.Timestamp)
+	})
+	catches := 0
+	lastCheckByBranch := make(map[string]model.CommitRunEvent)
+	for _, ev := range sorted {
+		branch := cmp.Or(ev.Branch, "default")
+		src := ev.Source
+		isCheckEvent := src == "" || src == "check" || src == "ci" || src == "mcp_verify"
+		prevCheck, hadPrevCheck := lastCheckByBranch[branch]
+		dupSameCheckState := isCheckEvent && hadPrevCheck &&
+			ev.CommitSHA != "" && prevCheck.CommitSHA == ev.CommitSHA &&
+			ev.Source == prevCheck.Source &&
+			ev.LinesChanged == prevCheck.LinesChanged &&
+			ev.Passed == prevCheck.Passed &&
+			maps.Equal(ev.FindingsByRule, prevCheck.FindingsByRule) &&
+			maps.Equal(ev.AdvisoriesByRule, prevCheck.AdvisoriesByRule) &&
+			maps.Equal(ev.OverridesByRule, prevCheck.OverridesByRule)
+		if ev.HookBlocked > 0 {
+			catches += ev.HookBlocked
+		} else if !dupSameCheckState && (src == "" || src == "check" || src == "mcp_verify") && !ev.Passed {
+			catches++
+		}
+		if isCheckEvent {
+			lastCheckByBranch[branch] = ev
+		}
+	}
+	return catches
 }
 
 // AggregateRuns computes Failure-to-Green, Failure Taxonomy, Suppression Pressure,
@@ -401,11 +471,6 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 			if ev.HookBlocked == 0 {
 				m.TokensInjected += ev.TokensInjectedEst
 			}
-		}
-		if ev.HookBlocked > 0 {
-			m.PreCICatches += ev.HookBlocked
-		} else if !dupSameCheckState && (src == "check" || src == "mcp_verify") && !ev.Passed {
-			m.PreCICatches++
 		}
 
 		// Key digest/wrap/test causality per (branch, CmdClass, CmdTarget) so interleaved `git diff`
@@ -632,6 +697,7 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		}
 		m.RuleHealth = append(m.RuleHealth, *h)
 	}
+	m.PreCICatches = CountPreCICatches(sorted)
 	slices.SortFunc(m.RuleHealth, func(a, b RuleHealth) int {
 		if c := cmp.Compare(b.FiredCount, a.FiredCount); c != 0 {
 			return c
@@ -751,7 +817,7 @@ func buildWeeklyBuckets(sorted []model.CommitRunEvent, now time.Time, weeks int)
 		}
 		if ev.HookBlocked > 0 {
 			a.catches += ev.HookBlocked
-		} else if !dupSameCheck && (src == "check" || src == "mcp_verify") && !ev.Passed {
+		} else if !dupSameCheck && (src == "" || src == "check" || src == "mcp_verify") && !ev.Passed {
 			a.catches++
 		}
 	}

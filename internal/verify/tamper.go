@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"context"
 	"path/filepath"
 
 	"slices"
@@ -22,7 +23,9 @@ var (
 	toolchainJSONBuildExclRe  = model.NewLazyRegexp(`(?i)^\s*"(?:exclude|ignore)"\s*:\s*\[([^\]]*)\]`)
 	toolchainStrictFlagRe     = model.NewLazyRegexp(`(?i)("(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*true\b|(?:^|[\s"'])(?:-race|--strict)(?:[\s"']|$))`)
 	toolchainScopeNarrowRe   = model.NewLazyRegexp(`(?i)(?:--ignore=\S+|-k\s+["']not\s+)`)
-	toolchainRemovedStepRe   = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|pytest|vitest|jest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
+	toolchainRemovedStepRe   = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|go\s+vet|pytest|vitest|jest|playwright|node\s+--test|tsc|mypy|pyright|basedpyright|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
+	toolchainMultilineKeyRe  = model.NewLazyRegexp(`(?i)^\s*["']?[a-z0-9_-]*\b(disable|disabled|ignore|ignored|exclude|excluded|suppress|suppressed)\b[a-z0-9_-]*["']?\s*(?::\s*(?:\[.*)?|=\s*\[.*)`)
+	toolchainListItemRe      = model.NewLazyRegexp(`^\s*(?:-\s+["']?[A-Za-z0-9_./:@*-]+["']?|["'][A-Za-z0-9_./:@*-]+["'](?:\s*,\s*["'][A-Za-z0-9_./:@*-]+["'])*\s*,?\s*\]?)\s*(?:#.*|//.*)?$`)
 )
 
 // CheckRuleTampering blocks weakening/editing .loup/rules/*, .loup/sg-rules/*, .loup/baseline.json, or loup.toml inside a code/test commit.
@@ -34,16 +37,29 @@ func CheckRuleTampering(changedPaths []string) []model.Finding {
 // self-sabotage (exempts pure setup/init commits ONLY when no prod/test code changed AND any newly added
 // loup.toml does not weaken defaults!). Optional extraPolicyPaths protects custom `verify.baseline_path`.
 func CheckRuleTamperingWithTOML(changedPaths []string, baseLoupTOML, headLoupTOML []byte, extraPolicyPaths ...string) []model.Finding {
+	return CheckRuleTamperingWithOptions(changedPaths, len(baseLoupTOML) > 0, baseLoupTOML, headLoupTOML, extraPolicyPaths...)
+}
+
+// CheckRuleTamperingWithOptions is the canonical policy-separation check taking an explicit baseHasLoupTOML
+// flag so editing .loup/rules/* + CLAUDE.md/AGENTS.md without touching loup.toml can never masquerade as Day-0 init.
+func CheckRuleTamperingWithOptions(changedPaths []string, baseHasLoupTOML bool, baseLoupTOML, headLoupTOML []byte, extraPolicyPaths ...string) []model.Finding {
 	extraSet := make(map[string]bool, len(extraPolicyPaths))
 	for _, ep := range extraPolicyPaths {
 		if n := strings.ToLower(strings.TrimSpace(filepath.ToSlash(ep))); n != "" {
 			extraSet[n] = true
 		}
 	}
+	touchesLoupTOML := false
+	for _, p := range changedPaths {
+		if strings.EqualFold(filepath.ToSlash(p), config.DefaultFileName) {
+			touchesLoupTOML = true
+			break
+		}
+	}
 	var policyFiles []string
 	hasCodeOrTest := false
 	hasNonSetupAIFile := false
-	isNewSetup := len(baseLoupTOML) == 0
+	isNewSetup := !baseHasLoupTOML && touchesLoupTOML
 	for _, p := range changedPaths {
 		p = filepath.ToSlash(p)
 		l := strings.ToLower(p)
@@ -64,7 +80,19 @@ func CheckRuleTamperingWithTOML(changedPaths []string, baseLoupTOML, headLoupTOM
 		return nil
 	}
 	if !hasCodeOrTest && !hasNonSetupAIFile {
-		if len(baseLoupTOML) == 0 && len(headLoupTOML) > 0 && loupTOMLWeakensDefaults(headLoupTOML) {
+		if baseHasLoupTOML && touchesLoupTOML && len(headLoupTOML) == 0 {
+			return []model.Finding{{
+				RuleID:      "RULE_TAMPERING_IN_CODE_COMMIT",
+				Category:    "agent-sec",
+				Severity:    model.SevBlocker,
+				HardBlocker: true,
+				File:        config.DefaultFileName,
+				Line:        1,
+				Message:     "Protected loup.toml deleted or emptied",
+				FixHint:     "Restore loup.toml; removing repo verification policy requires an explicit reviewed change outside automated agent edits.",
+			}}
+		}
+		if !baseHasLoupTOML && len(headLoupTOML) > 0 && loupTOMLWeakensDefaults(headLoupTOML) {
 			return []model.Finding{{
 				RuleID:      "RULE_TAMPERING_IN_CODE_COMMIT",
 				Category:    "agent-sec",
@@ -97,6 +125,80 @@ func CheckRuleTamperingWithTOML(changedPaths []string, baseLoupTOML, headLoupTOM
 		})
 	}
 	return out
+}
+
+// CheckRuleTamperingInRepo is the single shared repo-aware policy-tampering precheck used across
+// check, ci, stop, and adapter paths. It normalizes CRLF-only policy diffs and determines baseHasLoupTOML
+// from BaseRef even when loup.toml itself was not modified.
+func CheckRuleTamperingInRepo(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo.FileChange, baseRef, headRef string, staged bool, extraPolicyPaths ...string) []model.Finding {
+	if len(changes) == 0 {
+		return nil
+	}
+	readHead := func(p string) ([]byte, error) {
+		if repo == nil {
+			return nil, nil
+		}
+		if staged {
+			return repo.ShowStagedFile(ctx, p)
+		}
+		if headRef == "" {
+			return repo.ReadWorkingFile(p)
+		}
+		return repo.ShowFile(ctx, headRef, p)
+	}
+	extraSet := make(map[string]bool, len(extraPolicyPaths))
+	for _, ep := range extraPolicyPaths {
+		if n := strings.ToLower(strings.TrimSpace(filepath.ToSlash(ep))); n != "" {
+			extraSet[n] = true
+		}
+	}
+	rawPaths := make([]string, 0, len(changes)*2)
+	touchedLoupTOML := false
+	hasAnyPolicy := false
+	for _, ch := range changes {
+		pNorm := filepath.ToSlash(ch.Path)
+		if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && repo != nil && baseRef != "" && (IsPolicyFile(pNorm) || extraSet[strings.ToLower(pNorm)]) {
+			if baseB, bErr := repo.ShowFile(ctx, baseRef, ch.Path); bErr == nil && len(baseB) > 0 {
+				if headB, hErr := readHead(ch.Path); hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
+					continue
+				}
+			}
+		}
+		rawPaths = append(rawPaths, ch.Path)
+		if IsPolicyFile(pNorm) || extraSet[strings.ToLower(pNorm)] {
+			hasAnyPolicy = true
+		}
+		if strings.EqualFold(pNorm, config.DefaultFileName) {
+			touchedLoupTOML = true
+		}
+		if ch.OldPath != "" {
+			oldNorm := filepath.ToSlash(ch.OldPath)
+			rawPaths = append(rawPaths, ch.OldPath)
+			if IsPolicyFile(oldNorm) || extraSet[strings.ToLower(oldNorm)] {
+				hasAnyPolicy = true
+			}
+			if strings.EqualFold(oldNorm, config.DefaultFileName) {
+				touchedLoupTOML = true
+			}
+		}
+	}
+	if !hasAnyPolicy {
+		return nil
+	}
+	var baseTOML, headTOML []byte
+	baseHasLoupTOML := false
+	if repo != nil {
+		if baseRef != "" {
+			if b, err := repo.ShowFile(ctx, baseRef, config.DefaultFileName); err == nil {
+				baseTOML = b
+				baseHasLoupTOML = true
+			}
+		}
+		if touchedLoupTOML {
+			headTOML, _ = readHead(config.DefaultFileName)
+		}
+	}
+	return CheckRuleTamperingWithOptions(rawPaths, baseHasLoupTOML, baseTOML, headTOML, extraPolicyPaths...)
 }
 
 // CheckToolchainConfigTampering performs diff-aware weakening detection on repo linter, ignore, and CI configs
@@ -168,10 +270,7 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		isTSOrPkgJSON := isTSConfig || isPkgJSON
 		isMakefileOrWorkflow := baseNameLower == "makefile" || baseNameLower == "gnumakefile" ||
 			strings.HasPrefix(strings.ToLower(p), ".github/workflows/") || strings.HasPrefix(baseNameLower, ".gitlab-ci.")
-		var headLines []string
-		if isTSOrPkgJSON {
-			headLines = strings.Split(headStr, "\n")
-		}
+		headLines := strings.Split(headStr, "\n")
 		flagged := false
 		for _, ln := range addedLineNums {
 			code := stripLineCommentsPreservingStrings(added[ln], true, false)
@@ -207,6 +306,22 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 					Line:           ln,
 					Message:        "Toolchain/CI config weakened by adding `" + strings.TrimSpace(m) + "` in " + p,
 					FixHint:        "Fix the failing check instead of disabling linter rules or weakening CI gates.",
+				})
+				flagged = true
+				break
+			}
+			// Multiline YAML/TOML/JSON disable/ignore list blocks (e.g. `.golangci.yml` `disable:\n  - errcheck`,
+			// `ruff.toml` `ignore = [\n  "E501",\n]`)!
+			if multiKey, ok := detectMultilineWeakenAtLine(code, headLines, ln, isTSOrPkgJSON); ok {
+				out = append(out, model.Finding{
+					RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
+					Category:       "agent-sec",
+					Severity:       model.SevBlocker,
+					NoInlineWaiver: true,
+					File:           p,
+					Line:           ln,
+					Message:        "Toolchain/CI config weakened in multiline `" + multiKey + "` block in " + p,
+					FixHint:        "Fix the failing check instead of adding entries to `" + multiKey + "` in " + p + ".",
 				})
 				flagged = true
 				break
@@ -303,13 +418,119 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 
 func toolchainStepDomain(tok string) string {
 	switch tok {
-	case "npm test", "pnpm test", "yarn test", "bun test", "vitest", "jest":
+	case "npm test", "pnpm test", "yarn test", "bun test", "vitest", "jest", "node --test":
 		return "js-test"
 	case "eslint", "biome check", "oxlint":
 		return "js-lint"
 	default:
 		return "" // Go/Python/Rust/security scanners & `loup check/ci` require exact preservation
 	}
+}
+
+// detectMultilineWeakenAtLine catches newly added multiline YAML/TOML/JSON disable/ignore blocks
+// (e.g. `.golangci.yml` `disable:\n  - errcheck`, `ruff.toml` `ignore = [\n  "E501"\n]`)
+// while exempting benign keys (`paths-ignore`) and benign `tsconfig.json` build-output excludes.
+func detectMultilineWeakenAtLine(code string, headLines []string, lineNum int, isTSOrPkgJSON bool) (string, bool) {
+	if lineNum < 1 || lineNum > len(headLines) {
+		return "", false
+	}
+	// Case 1: The header line itself (`disable:` or `ignore = [`) was added with at least one non-empty item below it.
+	if m := toolchainMultilineKeyRe.FindStringSubmatch(code); len(m) >= 2 && !toolchainBenignKeyRe.MatchString(code) {
+		if isTSOrPkgJSON && isBenignJSONBuildExcludeAtLine(code, headLines, lineNum) {
+			return "", false
+		}
+		keyIndent := leadingSpaces(headLines[lineNum-1])
+		inBracket := strings.Contains(code, "[")
+		for i := lineNum; i < len(headLines) && i < lineNum+40; i++ {
+			c := stripLineCommentsPreservingStrings(headLines[i], true, false)
+			trim := strings.TrimSpace(c)
+			if trim == "" {
+				continue
+			}
+			if inBracket {
+				if strings.HasPrefix(trim, "]") {
+					return "", false
+				}
+				if toolchainListItemRe.MatchString(c) {
+					return strings.ToLower(m[1]), true
+				}
+				return "", false
+			}
+			ind := leadingSpaces(headLines[i])
+			if ind < keyIndent {
+				return "", false
+			}
+			if ind == keyIndent && !strings.HasPrefix(trim, "-") {
+				return "", false
+			}
+			if strings.HasPrefix(trim, "-") && toolchainListItemRe.MatchString(c) {
+				return strings.ToLower(m[1]), true
+			}
+			return "", false
+		}
+		return "", false
+	}
+	// Case 2: A new list entry (`- errcheck` or `"E501",`) was added inside an EXISTING multiline disable/ignore block.
+	if !toolchainListItemRe.MatchString(code) {
+		return "", false
+	}
+	trim := strings.TrimSpace(code)
+	isYAMLItem := strings.HasPrefix(trim, "-")
+	itemIndent := leadingSpaces(headLines[lineNum-1])
+	for i := lineNum - 2; i >= 0 && i >= lineNum-252; i-- {
+		c := stripLineCommentsPreservingStrings(headLines[i], true, false)
+		ct := strings.TrimSpace(c)
+		if ct == "" {
+			continue
+		}
+		if isYAMLItem {
+			ind := leadingSpaces(headLines[i])
+			if strings.HasPrefix(ct, "-") && ind >= itemIndent {
+				continue
+			}
+			if ind < itemIndent || (ind == itemIndent && strings.HasSuffix(ct, ":")) {
+				if toolchainBenignKeyRe.MatchString(c) {
+					return "", false
+				}
+				if m := toolchainMultilineKeyRe.FindStringSubmatch(c); len(m) >= 2 {
+					return strings.ToLower(m[1]), true
+				}
+				return "", false
+			}
+			return "", false
+		}
+		// Bracketed TOML/JSON array item: scan upward until enclosing key = [ or ].
+		if strings.Contains(ct, "]") && !strings.Contains(ct, "[") {
+			return "", false
+		}
+		if strings.Contains(ct, "[") {
+			if toolchainBenignKeyRe.MatchString(c) {
+				return "", false
+			}
+			if isTSOrPkgJSON && isBenignJSONBuildExcludeAtLine(c, headLines, i+1) {
+				return "", false
+			}
+			if m := toolchainMultilineKeyRe.FindStringSubmatch(c); len(m) >= 2 {
+				return strings.ToLower(m[1]), true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func leadingSpaces(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			n++
+		} else if s[i] == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
 }
 
 func isBenignJSONBuildExcludeAtLine(code string, headLines []string, lineNum int) bool {
@@ -653,6 +874,10 @@ func isPolicyFile(p string) bool {
 	l := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(p), "./"))
 	return IsAgentHookConfigFile(l) ||
 		l == "loup.toml" ||
+		l == "sgconfig.yml" ||
+		l == "sgconfig.yaml" ||
+		strings.HasSuffix(l, "/sgconfig.yml") ||
+		strings.HasSuffix(l, "/sgconfig.yaml") ||
 		l == ".loup/baseline.json" ||
 		l == ".loup/filters.toml" ||
 		strings.HasPrefix(l, ".loup/rules/") ||

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pelletier/go-toml/v2"
@@ -333,6 +334,16 @@ func pruneWrapLogs(dir string, keep int) {
 	}
 }
 
+// RemoveWrapLog deletes a saved wrap log and its metadata sidecar (e.g. when zero-inflation falls back to raw output).
+func RemoveWrapLog(cacheDir, id string) {
+	if cacheDir == "" || !wrapLogIDRe.MatchString(id) {
+		return
+	}
+	dir := filepath.Join(cacheDir, wrapLogsDirName)
+	_ = os.Remove(filepath.Join(dir, id+".log.zst"))
+	_ = os.Remove(filepath.Join(dir, id+".meta.json"))
+}
+
 const (
 	defaultRecallBudgetChars = 10000 // ~2500 tokens hard cap (prevents 34k-token recall dumps!)
 	maxRecallLineChars       = 400
@@ -356,10 +367,48 @@ func RecallWrapLog(cacheDir, id string, startLine, endLine int, grepPat string, 
 	return RecallWrapLogWithBudget(cacheDir, id, startLine, endLine, grepPat, tailN, defaultRecallBudgetChars)
 }
 
+// LatestWrapLogID returns the most recently saved wrap log ID in `<cacheDir>/wrap-logs` (for `--last`).
+func LatestWrapLogID(cacheDir string) (string, error) {
+	if cacheDir == "" {
+		return "", fmt.Errorf("no wrap log cache directory")
+	}
+	dir := filepath.Join(cacheDir, wrapLogsDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("no saved wrap logs found")
+	}
+	var bestID string
+	var bestTime time.Time
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log.zst") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".log.zst")
+		if !wrapLogIDRe.MatchString(id) {
+			continue
+		}
+		if fi, sErr := e.Info(); sErr == nil {
+			if bestID == "" || fi.ModTime().After(bestTime) {
+				bestID = id
+				bestTime = fi.ModTime()
+			}
+		}
+	}
+	if bestID == "" {
+		return "", fmt.Errorf("no saved wrap logs found")
+	}
+	return bestID, nil
+}
+
 // RecallWrapLogWithBudget retrieves a filtered slice of a locally stored wrap log bounded by BOTH
 // per-line soft cap (`maxRecallLineChars`) and total `maxChars` budget (<=0 uses `defaultRecallBudgetChars`).
 // Strictly validates `id` against `^[a-f0-9]{8,16}$` to guarantee zero path traversal.
 func RecallWrapLogWithBudget(cacheDir, id string, startLine, endLine int, grepPat string, tailN, maxChars int) (string, error) {
+	return RecallWrapLogWithContext(cacheDir, id, startLine, endLine, grepPat, 0, tailN, maxChars)
+}
+
+// RecallWrapLogWithContext supports `-C <contextLines>` surrounding `--grep` matches.
+func RecallWrapLogWithContext(cacheDir, id string, startLine, endLine int, grepPat string, grepCtx, tailN, maxChars int) (string, error) {
 	id = strings.TrimSpace(id)
 	if !wrapLogIDRe.MatchString(id) {
 		return "", fmt.Errorf("invalid wrap log id %q (expected 8-16 lowercase hex chars)", id)
@@ -393,21 +442,45 @@ func RecallWrapLogWithBudget(cacheDir, id string, startLine, endLine int, grepPa
 		if err != nil {
 			return "", fmt.Errorf("invalid --grep regex: %w", err)
 		}
+		ctxN := max(0, min(grepCtx, 20))
+		emitted := make(map[int]bool)
 		var b strings.Builder
 		matches := 0
+		lastEmitted := -1
 		for i, ln := range lines {
-			if re.MatchString(ln) {
-				entry := fmt.Sprintf("%d: %s\n", i+1, clipRecallLine(ln))
+			if !re.MatchString(ln) {
+				continue
+			}
+			matches++
+			lo := max(0, i-ctxN)
+			hi := min(len(lines)-1, i+ctxN)
+			if lastEmitted >= 0 && lo > lastEmitted+1 && ctxN > 0 {
+				b.WriteString("--\n")
+			}
+			budgetHit := false
+			for j := lo; j <= hi; j++ {
+				if emitted[j] {
+					continue
+				}
+				emitted[j] = true
+				sep := "-"
+				if j == i || re.MatchString(lines[j]) {
+					sep = ":"
+				}
+				entry := fmt.Sprintf("%d%s %s\n", j+1, sep, clipRecallLine(lines[j]))
 				if b.Len() > 0 && b.Len()+len(entry) > maxChars {
 					fmt.Fprintf(&b, "... (capped at %d chars budget; narrow --grep or --lines)\n", maxChars)
+					budgetHit = true
 					break
 				}
 				b.WriteString(entry)
-				matches++
-				if matches >= 200 {
+				lastEmitted = j
+			}
+			if budgetHit || matches >= 200 {
+				if !budgetHit && matches >= 200 {
 					b.WriteString("... (capped at 200 matching lines)\n")
-					break
 				}
+				break
 			}
 		}
 		if matches == 0 {

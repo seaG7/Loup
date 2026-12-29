@@ -239,6 +239,34 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		inDeg[pair[1]]++
 	}
 
+	// Stage 1b: Run Tarjan SCC on the FULL domain graph BEFORE hub separation so cycles involving
+	// SharedFoundations or CompositionRoots are ALWAYS recorded and surfaced!
+	allInputEdges := make([]InputEdge, 0, len(edgeMap))
+	for pair, w := range edgeMap {
+		allInputEdges = append(allInputEdges, InputEdge{From: pair[0], To: pair[1], Weight: w})
+	}
+	slices.SortFunc(allInputEdges, func(a, b InputEdge) int {
+		if c := cmp.Compare(a.From, b.From); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.To, b.To)
+	})
+	fullSCCs := TarjanSCC(allIDs, allInputEdges)
+	fullSCCIdx := make(map[string]int, len(allIDs))
+	inCycleNode := make(map[string]bool)
+	for idx, comp := range fullSCCs {
+		for _, id := range comp {
+			fullSCCIdx[id] = idx + 1
+			inCycleNode[id] = true
+		}
+	}
+	fullCycleEdgeSet := make(map[[2]string]bool)
+	for pair := range edgeMap {
+		if fullSCCIdx[pair[0]] > 0 && fullSCCIdx[pair[0]] == fullSCCIdx[pair[1]] {
+			fullCycleEdgeSet[pair] = true
+		}
+	}
+
 	// Stage 2: Adaptive Component-Aware Dual Hub Separation (STRICTLY BEFORE Transitive Reduction!).
 	// Computes weakly connected components so multi-stack repos (e.g. frontend + backend) cleanly
 	// separate shared foundations & composition roots per stack without global-count dilution.
@@ -289,10 +317,9 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		return cmp.Compare(a.To, b.To)
 	})
 
-	// Stage 3: Tarjan SCC + Provably Acyclic Feedback-Arc Reversal
+	// Stage 3: Tarjan SCC + Provably Acyclic Feedback-Arc Reversal on core subgraph for Sugiyama layering
 	sccs := TarjanSCC(coreIDs, coreEdges)
 	sccIndex := make(map[string]int, len(coreIDs))
-	inCycleNode := make(map[string]bool)
 	for idx, comp := range sccs {
 		for _, id := range comp {
 			sccIndex[id] = idx + 1
@@ -484,7 +511,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		w := edgeMap[pair]
 		isCore := coreSet[u] && coreSet[v]
 		isRev := reversedSet[pair]
-		isCyc := cycleEdgeSet[pair]
+		isCyc := cycleEdgeSet[pair] || fullCycleEdgeSet[pair]
 		dagPair := pair
 		if isRev {
 			dagPair = [2]string{v, u}
@@ -517,7 +544,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		SharedFoundations: sharedFoundations,
 		Edges:             primaryOut,
 		AllEdges:          allOut,
-		Cycles:            sccs,
+		Cycles:            fullSCCs,
 		Width:             math.Round(canvasW),
 		Height:            canvasH,
 		CollapsedCount:    collapsedCount,

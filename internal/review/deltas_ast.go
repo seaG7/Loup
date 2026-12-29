@@ -153,12 +153,19 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 			continue
 		}
 
+		// Skip brand-new files for delta comparison (there is no baseline to regress from!).
+		if bStr == "" || ch.Kind == gitrepo.ChangeAdded {
+			continue
+		}
+
 		// CST-based behavioral counts (skips comments and string literals -> 0% comment/string FP!)
 		bC := countBehavioralCST(norm, []byte(bStr))
 		hC := countBehavioralCST(norm, []byte(hStr))
 
-		if bStr != "" && bC.guards >= 2 && hC.guards < bC.guards-1 {
-			add(norm, 1, "guard_removed", fmt.Sprintf("Guard/early-return checks decreased (%d -> %d)", bC.guards, hC.guards))
+		if bC.guards >= 2 && hC.guards < bC.guards-1 {
+			headLineCount := max(1, strings.Count(hStr, "\n")+1)
+			guardLine := min(max(1, firstDroppedGuardLine(bC.guardLines, hC.guardLines)), headLineCount)
+			add(norm, guardLine, "guard_removed", fmt.Sprintf("Guard/early-return checks decreased (%d -> %d)", bC.guards, hC.guards))
 		}
 		if hC.concurrency > bC.concurrency {
 			add(norm, max(1, hC.firstConcLine), "concurrency_delta", fmt.Sprintf("Concurrency primitives increased (%d -> %d)", bC.concurrency, hC.concurrency))
@@ -170,8 +177,25 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 	return out
 }
 
+func firstDroppedGuardLine(baseLines, headLines []int) int {
+	if len(baseLines) == 0 {
+		return 1
+	}
+	headSet := make(map[int]bool, len(headLines))
+	for _, ln := range headLines {
+		headSet[ln] = true
+	}
+	for _, ln := range baseLines {
+		if !headSet[ln] {
+			return ln
+		}
+	}
+	return baseLines[0]
+}
+
 type cstBehaviorCounts struct {
 	guards        int
+	guardLines    []int
 	concurrency   int
 	sideEffects   int
 	firstConcLine int
@@ -217,10 +241,12 @@ func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
 		case "if_statement", "if_expression", "assert_statement":
 			if k == "assert_statement" {
 				c.guards++
+				c.guardLines = append(c.guardLines, ln)
 			} else if body := n.ChildByFieldName("consequence", lang); body != nil {
 				bt := body.Text(raw)
 				if strings.Contains(bt, "return") || strings.Contains(bt, "throw") || strings.Contains(bt, "raise") || strings.Contains(bt, "panic") {
 					c.guards++
+					c.guardLines = append(c.guardLines, ln)
 				}
 			}
 		case "call_expression", "call", "method_invocation", "invocation_expression", "new_expression":

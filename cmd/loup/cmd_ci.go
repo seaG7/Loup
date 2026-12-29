@@ -100,35 +100,9 @@ func cmdCI(ctx context.Context, args []string) int {
 	if sinks.receiptOut != "" {
 		policySHA = verify.ComputePolicyTreeSHA256(ctx, repo, diffBase, trustedCfg)
 	}
-	var adaptersRun []string
-	if *adaptersFlag || os.Getenv("LOUP_ALLOW_ADAPTERS") == "1" {
-		for _, ad := range trustedCfg.Adapters {
-			if n := strings.TrimSpace(ad.Name); n != "" {
-				adaptersRun = append(adaptersRun, n)
-			}
-		}
-	}
 
 	if len(changes) > 0 {
-		rawPaths := make([]string, 0, len(changes)*2)
-		var baseTOML, headTOML []byte
-		for _, ch := range changes {
-			rawPaths = append(rawPaths, ch.Path)
-			if ch.OldPath != "" {
-				rawPaths = append(rawPaths, ch.OldPath)
-			}
-			if strings.EqualFold(filepath.ToSlash(ch.Path), "loup.toml") || strings.EqualFold(filepath.ToSlash(ch.OldPath), "loup.toml") {
-				if diffBase != "" {
-					baseTOML, _ = repo.ShowFile(ctx, diffBase, "loup.toml")
-				}
-				if headRef == "" {
-					headTOML, _ = repo.ReadWorkingFile("loup.toml")
-				} else {
-					headTOML, _ = repo.ShowFile(ctx, headRef, "loup.toml")
-				}
-			}
-		}
-		if tamp := verify.CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, trustedCfg.Verify.BaselinePath); len(tamp) > 0 {
+		if tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, diffBase, headRef, false, trustedCfg.Verify.BaselinePath); len(tamp) > 0 {
 			tampRep := &verify.Report{
 				BaseRef:      diffBase,
 				HeadRef:      cmp.Or(headRef, "HEAD"),
@@ -272,7 +246,7 @@ func cmdCI(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", ingErr)
 		return model.ExitRuntimeError
 	}
-	adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, trustedCfg, changes, diffBase, headRef, *adaptersFlag)
+	adapterFindings, supersededRules, adaptersRun := runTrustedAdapters(ctx, repo, trustedCfg, changes, diffBase, headRef, *adaptersFlag)
 	extFindings = append(extFindings, adapterFindings...)
 
 	// Load cached-first hotspot scores using the exact same helper as `loup review` for 100% HumanReviewTier parity!
@@ -414,7 +388,7 @@ func cmdBaseline(ctx context.Context, args []string) int {
 				return code
 			}
 			if len(changes) > 0 {
-				adapterFindings, supersededRules := runTrustedAdapters(ctx, repo, cfg, changes, diffBase, headRef, *adaptersFlag)
+				adapterFindings, supersededRules, _ := runTrustedAdapters(ctx, repo, cfg, changes, diffBase, headRef, *adaptersFlag)
 				extFindings = append(extFindings, adapterFindings...)
 				rep, rErr := verify.Run(ctx, repo, parser, changes, verify.Options{
 					BaseRef:          diffBase,

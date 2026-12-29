@@ -340,12 +340,6 @@ func (idx *CodeSearchIndex) SearchWithOptions(query string, opts SearchOptions) 
 		path  string
 		score float64
 	}
-	testWeight := func(docID uint32) float64 {
-		if !opts.IncludeTests && idx.Docs[docID].IsTest {
-			return defaultTestWeight
-		}
-		return 1.0
-	}
 
 	// 1. O(postings) Fielded BM25F accumulation
 	var bm25Paths []string
@@ -377,7 +371,6 @@ func (idx *CodeSearchIndex) SearchWithOptions(query string, opts SearchOptions) 
 		}
 		bm25List := make([]scored, 0, len(acc))
 		for docID, sc := range acc {
-			sc *= testWeight(docID)
 			if sc > 0 {
 				bm25List = append(bm25List, scored{docID: docID, path: idx.Docs[docID].Path, score: sc})
 			}
@@ -421,7 +414,7 @@ func (idx *CodeSearchIndex) SearchWithOptions(query string, opts SearchOptions) 
 					triList = append(triList, scored{
 						docID: docID,
 						path:  idx.Docs[docID].Path,
-						score: ratio * testWeight(docID),
+						score: ratio,
 					})
 				}
 			}

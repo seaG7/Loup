@@ -9,12 +9,6 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 )
 
-// FlowStep represents one stage in a horizontal execution flow trace.
-type FlowStep struct {
-	Kind  string `json:"kind"` // route | file | domain | table
-	Label string `json:"label"`
-}
-
 // DiffSummaryInput carries changed paths and optional hidden co-change coupling pairs
 // (passed from Layer 8 cmd/loup so Layer 5 view never imports analytics!).
 type DiffSummaryInput struct {

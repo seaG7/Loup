@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"math"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 )
 
@@ -187,12 +187,12 @@ func computeDecayChurn90d(ctx context.Context, repoRoot string, now time.Time) (
 	if repoRoot == "" {
 		return raw, decay
 	}
-	cmd := exec.CommandContext(ctx, "git",
+	cmd := gitrepo.NewCommand(ctx, repoRoot,
+		"--no-optional-locks",
 		"-c", "core.quotepath=false",
 		"log", "--since=90.days", "--first-parent", "-m", "-M40%", "-n500",
 		"--name-status", "--format=LOUP_HS\x1f%at\x1f%an",
 	)
-	cmd.Dir = repoRoot
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

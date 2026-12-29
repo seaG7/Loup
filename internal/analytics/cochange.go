@@ -5,12 +5,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -452,12 +452,12 @@ func MineHiddenCoChanges(changesets []Changeset, g *graph.Graph, opts CoChangeOp
 }
 
 func fetchGitChangesets(ctx context.Context, repoRoot string, maxCommits int) ([]Changeset, error) {
-	cmd := exec.CommandContext(ctx, "git",
+	cmd := gitrepo.NewCommand(ctx, repoRoot,
+		"--no-optional-locks",
 		"-c", "core.quotepath=false",
 		"log", "-m", "--first-parent", "-M40%", fmt.Sprintf("-n%d", maxCommits),
 		"--name-status", "--format=LOUP_CS\x1f%an",
 	)
-	cmd.Dir = repoRoot
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

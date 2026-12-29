@@ -114,8 +114,9 @@ var (
 	vendorSecretRules []vendorSecretRule
 
 	// Generic hardcoded secret assignment -> STRICTLY AdvisoryOnly: true (len >= 20, entropy >= 4.3, mixed classes, non-UUID/path)
-	genericSecretAssignRe = model.NewLazyRegexp(`(?i)\b[a-z0-9_]*(?:api_?key|secret_?key|auth_?token|access_?token|private_?key|client_?secret|signing_?key|webhook_?secret|db_?password)[a-z0-9_]*\s*(?::=|=|:)\s*["']([A-Za-z0-9_+=/.-]{20,})["']`)
-	uuidLiteralRe         = model.NewLazyRegexp(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	genericSecretAssignRe    = model.NewLazyRegexp(`(?i)\b[a-z0-9_]*(?:api_?key|secret_?key|auth_?token|access_?token|private_?key|client_?secret|signing_?key|webhook_?secret|db_?password)[a-z0-9_]*\s*(?::=|=|:)\s*["']([A-Za-z0-9_+=/.-]{20,})["']`)
+	genericSecretEnvUnquotRe = model.NewLazyRegexp(`(?i)^\s*(?:export\s+)?[A-Z0-9_]*(?:API_?KEY|SECRET_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PRIVATE_?KEY|CLIENT_?SECRET|SIGNING_?KEY|WEBHOOK_?SECRET|DB_?PASSWORD)[A-Z0-9_]*\s*=\s*([A-Za-z0-9_+=/.-]{20,})\s*(?:#.*)?$`)
+	uuidLiteralRe            = model.NewLazyRegexp(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	b64PEMProbeRe         = model.NewLazyRegexp(`\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]{24,}`)
 )
 
@@ -164,7 +165,7 @@ func initSecretRulesAC() {
 			{"NuGet API key", []string{"oy2"}, model.NewLazyRegexp(`\b(oy2[a-z0-9]{43})\b`), 1, 3.5},
 			{"Clojars deploy token", []string{"clojars_"}, model.NewLazyRegexp(`\b(CLOJARS_[A-Za-z0-9]{40,})\b`), 1, 3.5},
 			// Payments & Commerce
-			{"Stripe Live Secret Key", []string{"sk_live_", "rk_live_"}, model.NewLazyRegexp(`\b((?:sk|rk)_live_[A-Za-z0-9]{20,})\b`), 1, 3.6},
+			{"Stripe / Clerk Live Secret Key", []string{"sk_live_", "rk_live_"}, model.NewLazyRegexp(`\b((?:sk|rk)_live_[A-Za-z0-9_-]{20,})\b`), 1, 3.6},
 			{"Stripe Webhook Secret", []string{"whsec_"}, model.NewLazyRegexp(`\b(whsec_[A-Za-z0-9]{32,})\b`), 1, 3.6},
 			{"Square Access Token", []string{"sq0atp-", "sq0csp-", "eaaa"}, model.NewLazyRegexp(`\b((?:sq0(?:atp|csp)-[A-Za-z0-9_-]{22,}|EAAA[A-Za-z0-9_-]{60}))\b`), 1, 3.6},
 			{"Shopify token", []string{"shpat_", "shpca_", "shppa_", "shpss_"}, model.NewLazyRegexp(`\b(shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32})\b`), 1, 3.4},
@@ -189,7 +190,6 @@ func initSecretRulesAC() {
 			{"Linear API key", []string{"lin_api_"}, model.NewLazyRegexp(`\b(lin_api_[A-Za-z0-9]{36,})\b`), 1, 3.6},
 			{"Notion integration token", []string{"ntn_", "secret_"}, model.NewLazyRegexp(`\b((?:ntn_[A-Za-z0-9]{40,}|secret_[A-Za-z0-9]{43}))\b`), 1, 3.6},
 			{"Airtable PAT", []string{"airtable", "pat"}, model.NewLazyRegexp(`\b(pat[A-Za-z0-9]{14}\.[a-f0-9]{64})\b`), 1, 3.5},
-			{"Clerk secret key", []string{"sk_live_"}, model.NewLazyRegexp(`\b(sk_live_[A-Za-z0-9]{40,})\b`), 1, 3.6},
 			{"Figma PAT", []string{"figd_"}, model.NewLazyRegexp(`\b(figd_[A-Za-z0-9_-]{40})\b`), 1, 3.6},
 			{"Mapbox secret token", []string{"sk.eyj"}, model.NewLazyRegexp(`\b(sk\.eyJ[A-Za-z0-9_-]{60,})\b`), 1, 3.8},
 			{"1Password service token", []string{"ops_eyj"}, model.NewLazyRegexp(`\b(ops_eyJ[A-Za-z0-9+/=]{100,})\b`), 1, 3.8},
@@ -278,10 +278,18 @@ func isVerifiedGitHubTokenCRC32(tok string) bool {
 }
 
 // scanLineGenericSecretAdvisory checks for generic hardcoded secret variable assignments
-// (`api_key = "..."`, `client_secret = "..."`) with strict anti-FP thresholds (len >= 20, entropy >= 4.3,
-// mixed classes, non-UUID, non-path, non-placeholder) — ALWAYS returns AdvisoryOnly: true!
+// (`api_key = "..."`, `client_secret = "..."`, plus unquoted `API_KEY=...` inside `.env*` files)
+// with strict anti-FP thresholds (len >= 20, entropy >= 4.3, mixed classes, non-UUID, non-path, non-placeholder)
+// — ALWAYS returns AdvisoryOnly: true!
 func scanLineGenericSecretAdvisory(line string) (string, bool) {
+	return scanLineGenericSecretAdvisoryForPath("", line)
+}
+
+func scanLineGenericSecretAdvisoryForPath(relPath, line string) (string, bool) {
 	m := genericSecretAssignRe.FindStringSubmatch(line)
+	if len(m) < 2 && isDotEnvPath(relPath) {
+		m = genericSecretEnvUnquotRe.FindStringSubmatch(line)
+	}
 	if len(m) < 2 {
 		return "", false
 	}
@@ -296,6 +304,17 @@ func scanLineGenericSecretAdvisory(line string) (string, bool) {
 		return fmt.Sprintf("High-entropy literal assigned to secret-like identifier (len=%d, H=%.2f)", len(val), shannonEntropy(val)), true
 	}
 	return "", false
+}
+
+func isDotEnvPath(relPath string) bool {
+	if relPath == "" {
+		return false
+	}
+	base := strings.ToLower(relPath)
+	if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
+		base = base[slash+1:]
+	}
+	return base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
 }
 
 func padB64(s string) string {

@@ -12,8 +12,11 @@ import (
 )
 
 func TestWave21_RollingVerdictAndPlatformStopBudget(t *testing.T) {
-	if got := DefaultStopP95BudgetMs("windows", false); got != 500 {
-		t.Fatalf("expected windows Stop p95 budget 500ms, got %d", got)
+	if got := DefaultStopP95BudgetMs("windows", false); got != 150 {
+		t.Fatalf("expected North Star Stop p95 budget 150ms on windows, got %d", got)
+	}
+	if got := DefaultStopP95BudgetMs("windows", true); got != 300 {
+		t.Fatalf("expected North Star Stop p95 budget 300ms on large windows repo, got %d", got)
 	}
 	if got := DefaultStopP95BudgetMs("linux", false); got != 150 {
 		t.Fatalf("expected linux Stop p95 budget 150ms, got %d", got)

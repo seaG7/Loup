@@ -294,14 +294,131 @@ func DetectAndParseExternal(format string, raw []byte, repoRoot string) ([]model
 		return ParseBiomeJSON(trimmed, repoRoot)
 	case "ast-grep":
 		return ParseAstGrepJSON(trimmed, repoRoot)
+	case "trivy":
+		return ParseTrivyJSON(trimmed, repoRoot)
 	default:
-		return nil, fmt.Errorf("unsupported external format %q (expected auto|sarif|gitleaks|trufflehog|squawk|oasdiff|biome|ast-grep)", format)
+		return nil, fmt.Errorf("unsupported external format %q (expected auto|sarif|gitleaks|trufflehog|squawk|oasdiff|biome|ast-grep|trivy)", format)
 	}
+}
+
+// ParseTrivyJSON normalizes Trivy native JSON (`trivy fs --format json`) AND Trivy SARIF output
+// into standard Loup findings (Vulnerabilities, Misconfigurations, and Secrets).
+func ParseTrivyJSON(raw []byte, repoRoot string) ([]model.Finding, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if bytes.Contains(trimmed, []byte(`"runs"`)) && (bytes.Contains(trimmed, []byte(`"sarif`)) || bytes.Contains(trimmed, []byte(`"2.1.0"`))) {
+		return ParseSARIFWithFixes(trimmed, repoRoot)
+	}
+	var doc struct {
+		Results []struct {
+			Target          string `json:"Target"`
+			Vulnerabilities []struct {
+				VulnerabilityID  string `json:"VulnerabilityID"`
+				PkgName          string `json:"PkgName"`
+				InstalledVersion string `json:"InstalledVersion"`
+				FixedVersion     string `json:"FixedVersion"`
+				Severity         string `json:"Severity"`
+				Title            string `json:"Title"`
+			} `json:"Vulnerabilities"`
+			Misconfigurations []struct {
+				ID            string `json:"ID"`
+				Title         string `json:"Title"`
+				Message       string `json:"Message"`
+				Resolution    string `json:"Resolution"`
+				Severity      string `json:"Severity"`
+				CauseMetadata struct {
+					StartLine int `json:"StartLine"`
+				} `json:"CauseMetadata"`
+			} `json:"Misconfigurations"`
+			Secrets []struct {
+				RuleID    string `json:"RuleID"`
+				Title     string `json:"Title"`
+				Severity  string `json:"Severity"`
+				StartLine int    `json:"StartLine"`
+			} `json:"Secrets"`
+		} `json:"Results"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return nil, fmt.Errorf("parse trivy json: %w", err)
+	}
+	trivySev := func(s string) (model.Severity, bool) {
+		switch strings.ToUpper(strings.TrimSpace(s)) {
+		case "CRITICAL", "HIGH":
+			return model.SevBlocker, false
+		default:
+			return model.SevAdvisory, true
+		}
+	}
+	var out []model.Finding
+	for _, res := range doc.Results {
+		file := normalizeSARIFURIInRepo(res.Target, repoRoot)
+		if file == "" {
+			if repoRoot != "" && res.Target != "" && (strings.Contains(res.Target, "..") || strings.HasPrefix(strings.ToLower(res.Target), "file://") || filepath.IsAbs(res.Target)) {
+				continue // Reject path traversal / out-of-repo URI!
+			}
+			file = res.Target
+		}
+		for _, v := range res.Vulnerabilities {
+			sev, adv := trivySev(v.Severity)
+			hint := "Upgrade vulnerable dependency."
+			if v.FixedVersion != "" {
+				hint = fmt.Sprintf("Upgrade %s (%s) to %s.", v.PkgName, v.InstalledVersion, v.FixedVersion)
+			}
+			out = append(out, model.Finding{
+				RuleID:       "TRIVY:" + cmp.Or(v.VulnerabilityID, "VULN"),
+				Category:     "tool:trivy",
+				Severity:     sev,
+				AdvisoryOnly: adv,
+				External:     true,
+				DedupDomain:  "supply-chain",
+				File:         file,
+				Line:         1,
+				Message:      fmt.Sprintf("%s@%s: %s", v.PkgName, v.InstalledVersion, cmp.Or(v.Title, v.VulnerabilityID)),
+				FixHint:      hint,
+			})
+		}
+		for _, m := range res.Misconfigurations {
+			sev, adv := trivySev(m.Severity)
+			out = append(out, model.Finding{
+				RuleID:       "TRIVY:" + cmp.Or(m.ID, "MISCONFIG"),
+				Category:     "tool:trivy",
+				Severity:     sev,
+				AdvisoryOnly: adv,
+				External:     true,
+				DedupDomain:  "iac",
+				File:         file,
+				Line:         max(1, m.CauseMetadata.StartLine),
+				Message:      cmp.Or(m.Message, m.Title, m.ID),
+				FixHint:      m.Resolution,
+			})
+		}
+		for _, sec := range res.Secrets {
+			out = append(out, model.Finding{
+				RuleID:      "TRIVY:" + cmp.Or(sec.RuleID, "SECRET"),
+				Category:    "tool:trivy",
+				Severity:    model.SevBlocker,
+				HardBlocker: true,
+				External:    true,
+				DedupDomain: "secret",
+				File:        file,
+				Line:        max(1, sec.StartLine),
+				Message:     cmp.Or(sec.Title, "Secret detected by Trivy"),
+				FixHint:     "Remove secret and rotate credentials.",
+			})
+		}
+	}
+	return out, nil
 }
 
 func sniffExternalFormat(trimmed []byte) string {
 	if bytes.Contains(trimmed, []byte(`"runs"`)) && (bytes.Contains(trimmed, []byte(`"sarif`)) || bytes.Contains(trimmed, []byte(`"2.1.0"`)) || bytes.Contains(trimmed, []byte(`"results"`))) {
 		return "sarif"
+	}
+	if bytes.Contains(trimmed, []byte(`"SchemaVersion"`)) && bytes.Contains(trimmed, []byte(`"Results"`)) &&
+		(bytes.Contains(trimmed, []byte(`"Vulnerabilities"`)) || bytes.Contains(trimmed, []byte(`"Misconfigurations"`)) || bytes.Contains(trimmed, []byte(`"Secrets"`)) || bytes.Contains(trimmed, []byte(`"ArtifactName"`))) {
+		return "trivy"
 	}
 	if bytes.Contains(trimmed, []byte(`"diagnostics"`)) && bytes.Contains(trimmed, []byte(`"location"`)) {
 		return "biome"

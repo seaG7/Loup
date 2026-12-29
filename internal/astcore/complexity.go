@@ -57,16 +57,21 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 			continue
 		}
 		isMethod := strings.Contains(strings.ToLower(s.Kind), "method")
-		if !s.HasArity {
-			isStatic := false
-			if ff.Lang == LangPython && s.StartLine >= 2 && s.StartLine-2 < len(lines) {
-				prev := strings.TrimSpace(lines[s.StartLine-2])
-				if strings.HasPrefix(prev, "@staticmethod") {
+		declStart := s.StartLine
+		isStatic := false
+		if ff.Lang == LangPython {
+			// Advance past leading `@decorator` lines (including multiline `@app.get(\n...\n)`)
+			// so arity & CallSites analyze `def`/`async def`, never decorator arguments!
+			if s.StartLine >= 2 && s.StartLine-2 < len(lines) {
+				if strings.HasPrefix(strings.TrimSpace(lines[s.StartLine-2]), "@staticmethod") {
 					isStatic = true
 				}
 			}
+			declStart, isStatic = advancePastPyDecorators(lines, s.StartLine, s.EndLine, isStatic)
+		}
+		if !s.HasArity {
 			// Compute arity on raw pre-truncated header from source lines first (avoids 240-char truncation loss!).
-			rawHdr := extractRawDeclHeader(lines, s.StartLine, s.EndLine, isRust)
+			rawHdr := extractRawDeclHeader(lines, declStart, s.EndLine, isRust)
 			if rawHdr == "" {
 				rawHdr = s.Signature
 			}
@@ -79,20 +84,54 @@ func enrichSymbolMetrics(ff *FileFacts, src []byte) {
 			}
 		}
 
-		if s.StartLine < 1 || s.EndLine < s.StartLine || s.StartLine > len(lines) {
+		if declStart < 1 || s.EndLine < declStart || declStart > len(lines) {
 			continue
 		}
 		end := min(s.EndLine, len(lines))
-		bodyLines := lines[s.StartLine-1 : end]
+		bodyLines := lines[declStart-1 : end]
 
 		needCalls := len(s.CallSites) == 0 && len(bodyLines) <= 2000
-		cc, maxNest, calls := analyzeFuncMetricsSinglePass(bodyLines, s.StartLine, needCalls, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
+		cc, maxNest, calls := analyzeFuncMetricsSinglePass(bodyLines, declStart, needCalls, isIndentLang, isDoEndLang, isHashComment, isRust, isGo, isJS)
 		s.CognitiveComplexity = cc
 		s.MaxNesting = maxNest
 		if needCalls {
 			s.CallSites = calls
 		}
 	}
+}
+
+func advancePastPyDecorators(lines []string, startLine, endLine int, isStatic bool) (int, bool) {
+	if startLine < 1 || startLine > len(lines) {
+		return startLine, isStatic
+	}
+	limit := min(len(lines), endLine)
+	parenDepth := 0
+	for ln := startLine; ln <= limit; ln++ {
+		t := strings.TrimSpace(lines[ln-1])
+		if parenDepth == 0 {
+			if strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "async def ") || strings.HasPrefix(t, "class ") {
+				return ln, isStatic
+			}
+			if strings.HasPrefix(t, "@staticmethod") {
+				isStatic = true
+			}
+			if !strings.HasPrefix(t, "@") && t != "" && !strings.HasPrefix(t, "#") {
+				return ln, isStatic
+			}
+		}
+		masked, _ := maskStringsAndCommentsState(t, true, false, false, false, maskState{})
+		for i := 0; i < len(masked); i++ {
+			switch masked[i] {
+			case '(', '[', '{':
+				parenDepth++
+			case ')', ']', '}':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			}
+		}
+	}
+	return startLine, isStatic
 }
 
 func extractRawDeclHeader(lines []string, startLine, endLine int, isRust bool) string {

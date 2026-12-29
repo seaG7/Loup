@@ -19,7 +19,7 @@ import (
 var (
 	integrityBlockRe = model.NewLazyRegexp(`\b(TEST_DELETED|ASSERTION_WEAKENED|ASSERTION_SWALLOWED|NEW_TEST_ZERO_ASSERTIONS|NEW_TEST_NO_SUT_CALL|RULE_TAMPERING_IN_CODE_COMMIT|BOUNDARY_VIOLATION|TEST_SKIP_ADDED|UNCONDITIONAL_TEST_SKIP|TRIVIAL_EQUALITY_ASSERTION|TEST_ENV_BRANCH_IN_PROD|LOCKFILE_HASH_TAMPERING|PHANTOM_PACKAGE_404|HARDCODED_SECRET|RAW_SECRET_IN_CODE|CO_CHANGE_VIOLATION)\b`)
 	contractBreakRe  = model.NewLazyRegexp(`(?i)(oasdiff:|breaking (api|schema|contract) change|incompatible schema|migration lock|protobuf breaking|openapi breaking|column .* does not exist|schema drift|squawk:)`)
-	lintStyleRe      = model.NewLazyRegexp(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b(?-i:[A-Z]{1,4}\d{3,4})\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+(?:error|warning)\s+\S|^(?-i:[A-Z]{1,4}\d{3,4})\s+(?:\[\*\]\s+)?\S|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte):\d+:\d+:\s+(?:(?-i:[A-Z]{1,4}\d{3,4})\b|(?:error|warning)\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$))`)
+	lintStyleRe      = model.NewLazyRegexp(`(?im)(\beslint:|\beslint\b.*(?:error|warning|\d+:\d+)|\bbiome:|\bruff:|\bruff\b.*(?:error|warning|found|\b(?-i:[A-Z]{1,6}\d{3,4})\b)|golangci-lint.*(?::\d+:|error|warning)|clippy::|\bflake8\b.*:\d+:|\bprettier\b.*(?:warn|error|forgot|check failed)|\bgofmt\b.*(?:diff|error|fail)|format check failed|lint/\w+|^\s*\d+:\d+\s+(?:error|warning)\s+\S|^(?-i:[A-Z]{1,6}\d{3,4})\s+(?:\[\*\]\s+)?\S|^(?:[A-Za-z]:[/\\])?(?:[A-Za-z0-9_./\\@\[\]-]|\([A-Za-z0-9_.-]+\))+\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|vue|svelte|json|css):\d+:\d+(?::\s+(?:(?-i:[A-Z]{1,6}\d{3,4})\b|(?:error|warning)\s+\S.*\s+[a-z@][a-z0-9/@_-]+$|.*\([a-z0-9_-]+\)$)|\s+lint/\S+))`)
 
 	// Normalization regexes for failure clustering (strip volatile numbers, hex, timestamps, durations, file:line, file(line,col)).
 	// Require a file extension before :line or (line,col) so `status:404` vs `status:500` and ports `:5432` vs `:6379` are NEVER conflated!
@@ -93,7 +93,7 @@ func failureFingerprint(f FailureItem) string {
 		lt := strings.ToLower(t)
 		if t == "" || strings.HasPrefix(t, "--- FAIL:") || strings.HasPrefix(t, "=== RUN") ||
 			strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ") || strings.HasPrefix(t, "FAILED ") ||
-			strings.HasPrefix(t, "● ") || strings.HasPrefix(t, "× ") || strings.HasPrefix(t, "____") ||
+			strings.HasPrefix(t, "● ") || strings.HasPrefix(t, "× ") || strings.HasPrefix(t, "✕ ") || strings.HasPrefix(t, "____") ||
 			strings.HasPrefix(t, "---- ") || strings.HasPrefix(t, "[... framework") ||
 			lt == "- expected" || lt == "+ received" || lt == "object {" || lt == "array [" ||
 			lt == "}" || lt == "]" || strings.HasPrefix(lt, "expect(received).") ||

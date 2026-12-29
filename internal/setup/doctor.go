@@ -267,15 +267,15 @@ func RunDoctorWithTrackedCount(repoRoot string, cfg config.Config, files []*astc
 		items = append(items, DoctorItem{Status: "PASS", Check: "oversized_files", Message: "No oversized (>1000 LOC) source files detected"})
 	}
 
-	// 6. Native AI agent hooks (repo + local + global) & PATH readiness
-	installedHooks, missingHooks, dupHooks, hasAbsoluteBin := inspectAgentHooks(repoRoot)
+	// 6. Native AI agent hooks (repo + local + global) & PATH readiness (per-agent binary check!)
+	installedHooks, missingHooks, dupHooks, agentsWithoutAbsBin := inspectAgentHooks(repoRoot)
 	_, onPathErr := exec.LookPath("loup")
 	if len(installedHooks) > 0 {
-		if onPathErr != nil && !hasAbsoluteBin {
+		if onPathErr != nil && len(agentsWithoutAbsBin) > 0 {
 			items = append(items, DoctorItem{
 				Status:  "RISK",
 				Check:   "agent_hooks",
-				Message: fmt.Sprintf("Loup hooks configured for [%s], but `loup` binary was not found on PATH (hooks will fail-open)", strings.Join(installedHooks, ", ")),
+				Message: fmt.Sprintf("Loup hooks configured for [%s], but `loup` binary was not found on PATH for [%s] (hooks will fail-open)", strings.Join(installedHooks, ", "), strings.Join(agentsWithoutAbsBin, ", ")),
 			})
 		} else {
 			items = append(items, DoctorItem{
@@ -375,7 +375,18 @@ func readLocalGitFSMonitor(repoRoot string) (enabled bool, found bool) {
 				if !filepath.IsAbs(dir) {
 					dir = filepath.Join(repoRoot, filepath.FromSlash(dir))
 				}
-				cfgPath = filepath.Join(dir, "config")
+				// Linked git worktrees store shared repo config in `commondir/config`!
+				if commRaw, cErr := os.ReadFile(filepath.Join(dir, "commondir")); cErr == nil {
+					if relC := strings.TrimSpace(string(commRaw)); relC != "" {
+						commonDir := relC
+						if !filepath.IsAbs(commonDir) {
+							commonDir = filepath.Join(dir, filepath.FromSlash(relC))
+						}
+						cfgPath = filepath.Join(filepath.Clean(commonDir), "config")
+					}
+				} else {
+					cfgPath = filepath.Join(dir, "config")
+				}
 			}
 		}
 	}
@@ -496,7 +507,7 @@ func DetectAgentDirs(repoRoot string) []string {
 	return found
 }
 
-func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string, hasAbsBin bool) {
+func inspectAgentHooks(repoRoot string) (installed, missing, duplicates, noAbsBin []string) {
 	home, _ := os.UserHomeDir()
 	checks := []struct {
 		agent  string
@@ -534,11 +545,12 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string
 	}
 	for _, c := range checks {
 		foundLocal := false
+		agentAbsOK := false
 		for _, f := range c.local {
 			if m, absOK := checkFile(c.agent, f); m {
 				foundLocal = true
 				if absOK {
-					hasAbsBin = true
+					agentAbsOK = true
 				}
 				break
 			}
@@ -548,12 +560,15 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string
 			if m, absOK := checkFile(c.agent, c.global); m {
 				foundGlobal = true
 				if absOK {
-					hasAbsBin = true
+					agentAbsOK = true
 				}
 			}
 		}
 		if foundLocal || foundGlobal {
 			installed = append(installed, c.agent)
+			if !agentAbsOK {
+				noAbsBin = append(noAbsBin, c.agent)
+			}
 			if foundLocal && foundGlobal {
 				duplicates = append(duplicates, c.agent)
 			}
@@ -565,7 +580,7 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates []string
 			}
 		}
 	}
-	return installed, missing, duplicates, hasAbsBin
+	return installed, missing, duplicates, noAbsBin
 }
 
 func hasValidAbsLoupBin(s string) bool {

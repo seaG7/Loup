@@ -50,33 +50,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	}
 
 	// 1. Policy tampering on RAW unfiltered changes (before ExcludePaths!).
-	rawPaths := make([]string, 0, len(changes)*2)
-	touchedLoupTOML := false
-	for _, ch := range changes {
-		if ch.Kind == gitrepo.ChangeModified && ch.OldPath == "" && repo != nil && IsPolicyFile(ch.Path) {
-			if baseB, bErr := repo.ShowFile(ctx, rep.BaseRef, ch.Path); bErr == nil && len(baseB) > 0 {
-				if headB, hErr := repo.ReadWorkingFile(ch.Path); hErr == nil && string(gitrepo.NormalizeLF(baseB)) == string(gitrepo.NormalizeLF(headB)) {
-					continue
-				}
-			}
-		}
-		rawPaths = append(rawPaths, ch.Path)
-		if strings.EqualFold(filepath.ToSlash(ch.Path), config.DefaultFileName) {
-			touchedLoupTOML = true
-		}
-		if ch.OldPath != "" {
-			rawPaths = append(rawPaths, ch.OldPath)
-			if strings.EqualFold(filepath.ToSlash(ch.OldPath), config.DefaultFileName) {
-				touchedLoupTOML = true
-			}
-		}
-	}
-	var baseTOML, headTOML []byte
-	if touchedLoupTOML && repo != nil {
-		baseTOML, _ = repo.ShowFile(ctx, rep.BaseRef, config.DefaultFileName)
-		headTOML, _ = repo.ReadWorkingFile(config.DefaultFileName)
-	}
-	rep.Findings = append(rep.Findings, CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, policyCfg.Verify.BaselinePath)...)
+	rep.Findings = append(rep.Findings, CheckRuleTamperingInRepo(ctx, repo, changes, rep.BaseRef, "", false, policyCfg.Verify.BaselinePath)...)
 
 	// 2. Filter by binary/asset skip + trusted Include/Exclude + lazy game-engine archetype excludes
 	// (only invokes DiscoverWorkspace/BatchShowFiles when at least one non-binary changed path matches
@@ -529,12 +503,18 @@ func loadStopBaseBlobsCached(ctx context.Context, repo *gitrepo.Repo, baseRef, h
 	}
 	if ctx.Err() == nil {
 		_ = os.MkdirAll(blobDir, 0o700)
-		// Immediately prune stale-SHA entries on miss so head-blobs/ stays bounded across commits within 24h!
+		// Bound inline stale-SHA pruning inside Stop to <= 8 deletes per turn so Windows Defender
+		// never stalls a Stop hook right after a commit!
 		keepPrefix := prefix + "-"
 		if entries, rErr := os.ReadDir(blobDir); rErr == nil {
+			pruned := 0
 			for _, e := range entries {
+				if pruned >= 8 {
+					break
+				}
 				if !e.IsDir() && !strings.HasPrefix(e.Name(), keepPrefix) {
 					_ = os.Remove(filepath.Join(blobDir, e.Name()))
+					pruned++
 				}
 			}
 		}

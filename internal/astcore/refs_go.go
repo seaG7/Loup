@@ -15,17 +15,17 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 	if file == nil || facts == nil {
 		return
 	}
-	// 1. Populate ImportSpec.Bindings for Go imports
+	// 1. Populate ImportSpec.Bindings for Go imports (handling v2+ major version suffixes like `pkg/v2` -> `pkg`!)
 	for i := range facts.Imports {
 		imp := &facts.Imports[i]
 		local := imp.Alias
 		if local == "" {
-			local = path.Base(imp.Target)
+			local = goDefaultImportPkgName(imp.Target)
 		}
 		if local != "" && local != "_" && local != "." {
 			imp.Bindings = []ImportBinding{{
 				LocalName:    local,
-				ImportedName: path.Base(imp.Target),
+				ImportedName: goDefaultImportPkgName(imp.Target),
 				IsNamespace:  true,
 			}}
 		}
@@ -60,6 +60,15 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 		}
 	}
 	structFields := collectGoStructFieldTypes(file)
+	if len(structFields) > 0 {
+		facts.StructFields = structFields
+	}
+	typeSymIdxByName := make(map[string]int16, len(facts.Symbols))
+	for i, s := range facts.Symbols {
+		if s.Kind == "struct" || s.Kind == "type" {
+			typeSymIdxByName[s.Name] = int16(i)
+		}
+	}
 
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
@@ -164,6 +173,25 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 						collectGoTypeRefs(fset, s.Type, symIdx, appendRef)
 					}
 				case *ast.ValueSpec:
+					if s.Type != nil {
+						collectGoTypeRefs(fset, s.Type, -1, appendRef)
+						// Capture compile-time interface assertions: `var _ Iface = (*Impl)(nil)` / `var _ Iface = Impl{}`
+						if len(s.Names) == 1 && s.Names[0].Name == "_" && len(s.Values) == 1 {
+							if ifaceQ, ifaceN := goExprQualName(s.Type); ifaceN != "" {
+								if implN := extractGoInterfaceAssertImpl(s.Values[0]); implN != "" {
+									if implSymIdx, ok := typeSymIdxByName[implN]; ok {
+										appendRef(SymbolRef{
+											Name:            ifaceN,
+											Qualifier:       ifaceQ,
+											Kind:            "implements",
+											EnclosingSymIdx: implSymIdx,
+											Line:            fset.Position(s.Pos()).Line,
+										})
+									}
+								}
+							}
+						}
+					}
 					for _, v := range s.Values {
 						collectGoBodyRefs(fset, v, -1, impLocals, structFields, nil, appendRef)
 					}
@@ -397,8 +425,54 @@ func resolveGoSelectorReceiver(expr ast.Expr, impLocals map[string]bool, structF
 				if fType := structFields[vt.typ][e.Sel.Name]; fType != "" {
 					return fType
 				}
+				// Defer cross-file same-package struct field resolution (`Server.store`) to graph builder!
+				if vt.typ != "" {
+					return vt.typ + "." + e.Sel.Name
+				}
 			}
 		}
+	}
+	return ""
+}
+
+func goDefaultImportPkgName(target string) string {
+	base := path.Base(target)
+	if len(base) >= 2 && base[0] == 'v' {
+		allDigits := true
+		for i := 1; i < len(base); i++ {
+			if base[i] < '0' || base[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			if parent := path.Base(path.Dir(target)); parent != "" && parent != "." && parent != "/" {
+				return parent
+			}
+		}
+	}
+	return base
+}
+
+func extractGoInterfaceAssertImpl(expr ast.Expr) string {
+	expr = unwrapParen(expr)
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		// `(*Impl)(nil)`
+		if _, n := goExprQualName(unwrapParen(e.Fun)); n != "" {
+			return n
+		}
+	case *ast.UnaryExpr:
+		// `&Impl{}`
+		if e.Op == token.AND {
+			if cl, ok := unwrapParen(e.X).(*ast.CompositeLit); ok {
+				_, n := goExprQualName(cl.Type)
+				return n
+			}
+		}
+	case *ast.CompositeLit:
+		_, n := goExprQualName(e.Type)
+		return n
 	}
 	return ""
 }

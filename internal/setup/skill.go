@@ -256,6 +256,6 @@ alwaysApply: false
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
 - Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path>`" + ` | ` + "`loup check --format agent`" + `
+` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `
 }

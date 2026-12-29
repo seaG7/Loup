@@ -213,6 +213,11 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 				}
 			}
 		}
+	} else if phase == "pre" {
+		// PreToolUse hot path (North Star §4): ZERO `git.exe` spawns and ZERO JSON writes on steady-state
+		// and cross-commit calls! Accepts 24h-fresh `head-config.json` from disk (refreshed in Stop/SessionStart).
+		repo, cfg, headSHA, preColdCfg = openRepoTrustedForPre(ctx)
+		ev.HeadSHA = headSHA
 	} else {
 		repo, cfg, headSHA, preColdCfg = openRepoTrustedFromHeadInfo(ctx)
 		ev.HeadSHA = headSHA
@@ -402,6 +407,32 @@ func resolveHookRepoRoot(ctx context.Context) (string, error) {
 func openRepoTrustedFromHead(ctx context.Context) (*gitrepo.Repo, config.Config, string) {
 	r, c, s, _ := openRepoTrustedFromHeadInfo(ctx)
 	return r, c, s
+}
+
+func openRepoTrustedForPre(ctx context.Context) (*gitrepo.Repo, config.Config, string, bool) {
+	cfg := config.Default()
+	config.NormalizeAndApplyEnv(&cfg)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, cfg, "", false
+	}
+	repo, headSHA, err := gitrepo.OpenFast(ctx, cwd)
+	if err != nil {
+		return nil, cfg, "", false
+	}
+	if cached, hit := hooks.TryLoadHeadConfigForPre(repo, headSHA); hit {
+		return repo, cached, headSHA, false
+	}
+	// If loup.toml exists in the repo on a fresh clone (cache cold), populate head-config.json once from HEAD
+	// so custom protected_paths / auto_wrap / auto_wrap_allow policies enforce on the very first PreToolUse!
+	if headSHA != "" {
+		if _, sErr := os.Stat(filepath.Join(repo.TopLevel, config.DefaultFileName)); sErr == nil {
+			return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA), headSHA, true
+		}
+	}
+	// No loup.toml in repo: 0 git.exe forks & 0 JSON writes in PreToolUse!
+	config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+	return repo, cfg, headSHA, true
 }
 
 func openRepoTrustedFromHeadInfo(ctx context.Context) (*gitrepo.Repo, config.Config, string, bool) {

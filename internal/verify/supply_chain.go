@@ -64,9 +64,10 @@ func isOfflineEnv() bool {
 }
 
 type lockEntry struct {
-	hashes   map[string]bool
-	resolved string
-	present  bool
+	hashes        map[string]bool
+	resolved      string
+	present       bool
+	aggregateOnly bool // true for package-level rollups (poetry.lock / uv.lock): only check total hash stripping (1a), never cross-wheel diffs!
 }
 
 // CheckLockfileIntegrity runs 100% OFFLINE deterministic supply-chain checks across ALL major lockfiles
@@ -114,6 +115,9 @@ func CheckLockfileIntegrity(path string, baseSrc, headSrc []byte) []model.Findin
 					FixHint:     "Restore the integrity hash from the official package manager lockfile.",
 				})
 				continue
+			}
+			if be.aggregateOnly || he.aggregateOnly {
+				continue // Per-artifact keys (`pkg@ver#wheel.whl`) handle exact hash/host tampering without cross-platform wheel FPs!
 			}
 
 			// 1b. Modified or injected extra hash for an existing (pkg, version) (catches go.sum duplicate-line injection too!)
@@ -196,7 +200,7 @@ func urlHost(raw string) string {
 
 func isLockfileName(lowerBase string) bool {
 	switch lowerBase {
-	case "package-lock.json", "npm-shrinkwrap.json", "go.sum", "cargo.lock", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock":
+	case "package-lock.json", "npm-shrinkwrap.json", "go.sum", "cargo.lock", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "bun.lock", "pdm.lock":
 		return true
 	}
 	return false
@@ -299,15 +303,19 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 					continue
 				}
 				baseKey := strings.ToLower(p.Name) + "@" + p.Version
+				addLockHash(out, baseKey, "", "")
+				out[baseKey].aggregateOnly = true
 				for _, f := range p.Files {
-					if f.Hash == "" {
-						continue
-					}
 					key := baseKey
 					if f.File != "" {
 						key = baseKey + "#" + f.File
+					} else {
+						out[baseKey].aggregateOnly = false
 					}
 					addLockHash(out, key, f.Hash, "")
+					if f.Hash != "" {
+						addLockHash(out, baseKey, f.Hash, "")
+					}
 				}
 			}
 		}
@@ -333,22 +341,26 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 					continue
 				}
 				baseKey := strings.ToLower(p.Name) + "@" + p.Version
-				if p.SDist.Hash != "" {
+				addLockHash(out, baseKey, "", "")
+				out[baseKey].aggregateOnly = true
+				if p.SDist.URL != "" || p.SDist.Hash != "" {
 					sKey := baseKey + "#sdist"
 					if p.SDist.URL != "" {
-						sKey = baseKey + "#" + filepath.Base(p.SDist.URL)
+						sKey = baseKey + "#" + path.Base(p.SDist.URL)
 					}
 					addLockHash(out, sKey, p.SDist.Hash, p.SDist.URL)
+					addLockHash(out, baseKey, p.SDist.Hash, "")
 				}
 				for _, w := range p.Wheels {
-					if w.Hash == "" {
+					if w.URL == "" && w.Hash == "" {
 						continue
 					}
-					wKey := baseKey
+					wKey := baseKey + "#wheel"
 					if w.URL != "" {
-						wKey = baseKey + "#" + filepath.Base(w.URL)
+						wKey = baseKey + "#" + path.Base(w.URL)
 					}
 					addLockHash(out, wKey, w.Hash, w.URL)
+					addLockHash(out, baseKey, w.Hash, "")
 				}
 			}
 		}
@@ -377,9 +389,14 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 			}
 			if curPkg != "" && strings.Contains(t, "integrity:") {
 				_, rhs, _ := strings.Cut(t, "integrity:")
-				hash := strings.Trim(strings.TrimSpace(strings.TrimSuffix(rhs, "}")), `"'`)
-				if hash != "" {
+				if hash := trimPNPMFieldVal(rhs); hash != "" {
 					addLockHash(out, curPkg, hash, "")
+				}
+			}
+			if curPkg != "" && strings.Contains(t, "tarball:") {
+				_, rhs, _ := strings.Cut(t, "tarball:")
+				if tarball := trimPNPMFieldVal(rhs); tarball != "" {
+					addLockHash(out, curPkg, "", tarball)
 				}
 			}
 		}
@@ -413,6 +430,17 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 		}
 	}
 	return out
+}
+
+func trimPNPMFieldVal(rhs string) string {
+	s := strings.TrimSpace(rhs)
+	cut := len(s)
+	for _, sep := range []string{",", "}", " #"} {
+		if idx := strings.Index(s, sep); idx >= 0 && idx < cut {
+			cut = idx
+		}
+	}
+	return strings.Trim(strings.TrimSpace(s[:cut]), `"'`)
 }
 
 func lockEntrySearchToken(key string) string {

@@ -22,6 +22,16 @@ func extractGoTableSubcases(body *ast.BlockStmt, tName string) (int, []string) {
 	var names []string
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.ValueSpec:
+			for i, id := range x.Names {
+				if rangedNames[id.Name] && i < len(x.Values) {
+					if cl, ok := x.Values[i].(*ast.CompositeLit); ok {
+						nSub, subNames := extractCompositeTableItems(cl)
+						count += nSub
+						names = append(names, subNames...)
+					}
+				}
+			}
 		case *ast.AssignStmt:
 			if len(x.Lhs) == 1 && len(x.Rhs) == 1 {
 				if id, ok := x.Lhs[0].(*ast.Ident); ok && rangedNames[id.Name] {
@@ -78,9 +88,20 @@ func compositeHasStructElements(elts []ast.Expr) bool {
 		switch v := e.(type) {
 		case *ast.CompositeLit:
 			return true
+		case *ast.UnaryExpr:
+			if v.Op == token.AND {
+				if _, ok := v.X.(*ast.CompositeLit); ok {
+					return true
+				}
+			}
 		case *ast.KeyValueExpr:
 			if _, ok := v.Value.(*ast.CompositeLit); ok {
 				return true
+			}
+			if u, ok := v.Value.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if _, ok2 := u.X.(*ast.CompositeLit); ok2 {
+					return true
+				}
 			}
 		}
 	}
@@ -455,21 +476,80 @@ func splitLastDot(callee string) (recv, meth string, ok bool) {
 	return callee[:idx], callee[idx+1:], true
 }
 
+func classifyGoIfPredicateStrength(cond ast.Expr) AssertStrength {
+	cond = unwrapParen(cond)
+	if be, ok := cond.(*ast.BinaryExpr); ok {
+		lhs := strings.TrimSpace(goExprSummary(be.X))
+		rhs := strings.TrimSpace(goExprSummary(be.Y))
+		if be.Op == token.EQL || be.Op == token.NEQ {
+			if lhs == "nil" || rhs == "nil" {
+				return StrengthL2
+			}
+			return StrengthL4
+		}
+		if be.Op == token.LSS || be.Op == token.GTR || be.Op == token.LEQ || be.Op == token.GEQ {
+			return StrengthL3
+		}
+		if be.Op == token.LAND || be.Op == token.LOR {
+			return max(classifyGoIfPredicateStrength(be.X), classifyGoIfPredicateStrength(be.Y))
+		}
+	}
+	if u, ok := cond.(*ast.UnaryExpr); ok && u.Op == token.NOT {
+		return classifyGoIfPredicateStrength(u.X)
+	}
+	s := goExprSummary(cond)
+	if strings.Contains(s, "DeepEqual") || strings.Contains(s, "Equal") || strings.Contains(s, "cmp.Diff") ||
+		strings.Contains(s, "errors.Is(") || strings.Contains(s, "errors.As(") {
+		return StrengthL4
+	}
+	if strings.Contains(s, "Contains") || strings.Contains(s, "HasPrefix") || strings.Contains(s, "HasSuffix") || strings.Contains(s, "Match") {
+		return StrengthL3
+	}
+	return StrengthL2
+}
+
+func matchGoTestifyStrength(meth string) (AssertStrength, bool) {
+	switch meth {
+	case "Equal", "EqualValues", "Exactly", "JSONEq", "YAMLEq",
+		"Error", "ErrorIs", "ErrorContains", "ErrorAs",
+		"NotEqual", "NotEqualValues", "Same", "NotSame",
+		"WithinDuration", "InDelta", "InEpsilon", "Fail", "FailNow":
+		return StrengthL4, true
+	case "Contains", "NotContains", "Len", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
+		"Regexp", "NotRegexp", "Subset", "NotSubset", "ElementsMatch", "True", "False",
+		"IsType", "Implements", "Panics", "PanicsWithValue", "PanicsWithError",
+		"Eventually", "EventuallyWithT", "Never", "Condition",
+		"FileExists", "DirExists", "NoFileExists", "NoDirExists":
+		return StrengthL3, true
+	case "NotNil", "Nil", "NotEmpty", "Empty", "Zero", "NotZero", "Positive", "Negative":
+		return StrengthL2, true
+	case "NoError", "NotPanics":
+		return StrengthL1, true
+	}
+	return StrengthL0, false
+}
+
 func classifyGoAssertCall(callee, tName string) (AssertStrength, bool, bool) {
 	if isGoTestingTCall(callee, tName) {
 		return StrengthL4, true, false
 	}
 	recv, meth, hasDot := splitLastDot(callee)
 	if hasDot && isAssertPkgOrVar(recv) {
-		switch meth {
-		case "Equal", "EqualValues", "Exactly", "JSONEq", "ErrorIs", "ErrorContains", "ErrorAs":
-			return StrengthL4, true, false
-		case "Contains", "Len", "Greater", "Less", "Regexp", "Subset", "ElementsMatch", "True", "False":
-			return StrengthL3, true, false
-		case "NotNil", "Nil", "NotEmpty", "Empty":
-			return StrengthL2, true, false
-		case "NoError", "NotPanics":
-			return StrengthL1, true, false
+		if meth == "New" {
+			return StrengthL0, false, false
+		}
+		if st, ok := matchGoTestifyStrength(meth); ok {
+			return st, true, false
+		}
+		// Formatted testify variants (`assert.Equalf`, `require.ErrorIsf`, `assert.NoErrorf`, etc.)
+		if len(meth) > 2 && strings.HasSuffix(meth, "f") {
+			if st, ok := matchGoTestifyStrength(strings.TrimSuffix(meth, "f")); ok {
+				return st, true, false
+			}
+		}
+		// Unknown custom assertion helper on assert/require/is (e.g. require.HTTPStatusCode) -> StrengthUnknown (not L0!)
+		if len(meth) > 0 && meth[0] >= 'A' && meth[0] <= 'Z' {
+			return StrengthUnknown, true, true
 		}
 	}
 	switch {

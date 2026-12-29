@@ -271,19 +271,20 @@ func AppendHookTraceWithReason(cacheDir, phase, agent, outcome, reason string, d
 	_ = f.Close()
 }
 
-// DefaultStopP95BudgetMs returns the platform- and scale-aware Stop hook p95 latency budget.
-// Windows git.exe process creation + Defender imposes a ~100-200ms baseline floor even on clean trees.
-func DefaultStopP95BudgetMs(goos string, largeRepo bool) int {
-	if goos == "windows" {
-		if largeRepo {
-			return 800
-		}
-		return 500
-	}
+// DefaultStopP95BudgetMs returns the scale-aware Stop hook p95 latency budget aligned with North Star §7
+// (<= 150ms standard, <= 300ms large repo across all platforms so Windows slowness is surfaced honestly).
+func DefaultStopP95BudgetMs(_ string, largeRepo bool) int {
 	if largeRepo {
 		return 300
 	}
 	return 150
+}
+
+func ceilUsToMs(us int) int {
+	if us <= 0 {
+		return 0
+	}
+	return (us + 999) / 1000
 }
 
 type hookPhaseAcc struct {
@@ -294,8 +295,8 @@ type hookPhaseAcc struct {
 func finalizeHookTraceSummary(sum HookTraceSummary, allDurs []int, byPhase map[string]*hookPhaseAcc, byAgent map[string]int) HookTraceSummary {
 	if len(allDurs) > 0 {
 		slices.Sort(allDurs)
-		sum.OverallP50 = allDurs[(len(allDurs)-1)*50/100] / 1000
-		sum.OverallP95 = allDurs[(len(allDurs)-1)*95/100] / 1000
+		sum.OverallP50 = ceilUsToMs(allDurs[(len(allDurs)-1)*50/100])
+		sum.OverallP95 = ceilUsToMs(allDurs[(len(allDurs)-1)*95/100])
 	}
 	if len(byAgent) > 0 {
 		sum.ByAgent = byAgent
@@ -308,8 +309,8 @@ func finalizeHookTraceSummary(sum HookTraceSummary, allDurs []int, byPhase map[s
 		p95Us := pa.durs[(len(pa.durs)-1)*95/100]
 		pa.st.P50Us = p50Us
 		pa.st.P95Us = p95Us
-		pa.st.P50Ms = p50Us / 1000
-		pa.st.P95Ms = p95Us / 1000
+		pa.st.P50Ms = ceilUsToMs(p50Us)
+		pa.st.P95Ms = ceilUsToMs(p95Us)
 		if pa.st.Phase == "pre" {
 			sum.PreCalls = pa.st.Calls
 			sum.PreP95Ms = pa.st.P95Ms
@@ -457,16 +458,13 @@ func LoadHookTraceRolling(cacheDir string, maxAgeDays, maxRecentPerPhase int) Ho
 	return finalizeHookTraceSummary(sum, allDurs, byPhase, byAgent)
 }
 
-// LoadHookTrace reads and aggregates `<cacheDir>/hook-trace.tsv` (filtered to `cutoff` when non-zero),
-// lazily trimming the file if it grew past 512 KiB (strictly off the hook hot path!).
+// LoadHookTrace reads and aggregates `<cacheDir>/hook-trace.tsv` (filtered to `cutoff` when non-zero).
+// Strictly 0-byte read-only (P0-D3 / North Star §7): NEVER mutates or trims files on disk during reads!
 func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 	if cacheDir == "" {
 		return HookTraceSummary{}
 	}
 	tracePath := filepath.Join(cacheDir, HookTraceFileName)
-	if info, err := os.Stat(tracePath); err == nil && info.Size() > maxHookTraceBytes {
-		trimHookTraceFile(cacheDir, tracePath, keepHookTraceLines)
-	}
 	f, err := os.Open(tracePath)
 	if err != nil {
 		return HookTraceSummary{}

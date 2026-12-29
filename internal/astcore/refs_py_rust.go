@@ -366,6 +366,12 @@ func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symI
 										out[scopedVarKey{enc: cIdx, name: attrKey}] = cName
 									}
 								}
+							} else if rhs != nil && rhs.Type(lang) == "identifier" {
+								// Propagate typed `__init__` parameter into `self.svc = svc`!
+								enc := symIdx.find(int(n.StartPoint().Row) + 1)
+								if pTy := out[scopedVarKey{enc: enc, name: strings.TrimSpace(rhs.Text(src))}]; pTy != "" {
+									out[scopedVarKey{enc: cIdx, name: attrKey}] = pTy
+								}
 							}
 						}
 					}
@@ -393,16 +399,96 @@ func collectPyLocalVarTypes(root *gts.Node, lang *gts.Language, src []byte, symI
 
 func extractPySimpleTypeName(raw string) string {
 	s := strings.TrimSpace(raw)
-	if idx := strings.IndexAny(s, "[| "); idx > 0 {
-		s = strings.TrimSpace(s[:idx])
+	if s == "" {
+		return ""
+	}
+	// Strip outer PEP-604 union with None (`Svc | None` or `None | Svc`) respecting bracket/paren depth!
+	if parts := splitPyTopLevel(s, '|'); len(parts) > 1 {
+		for _, part := range parts {
+			p := strings.TrimSpace(part)
+			if p == "" || p == "None" {
+				continue
+			}
+			if ty := extractPySimpleTypeName(p); ty != "" {
+				return ty
+			}
+		}
+		return ""
+	}
+	// Unwrap generic wrappers respecting nested brackets:
+	// - `Annotated[T, Depends(...)]` -> inspect ONLY arg 0 (actual type, NEVER metadata!)
+	// - `Optional[T]`, `Union[T, None]`, `list[T]`, `Sequence[T]`, `ClassVar[T]`, etc. -> inspect type args.
+	if open := strings.IndexByte(s, '['); open > 0 && strings.HasSuffix(s, "]") {
+		outer := strings.TrimSpace(s[:open])
+		if dot := strings.LastIndexByte(outer, '.'); dot >= 0 && dot+1 < len(outer) {
+			outer = outer[dot+1:]
+		}
+		inner := s[open+1 : len(s)-1]
+		switch strings.ToLower(outer) {
+		case "annotated":
+			args := splitPyTopLevel(inner, ',')
+			if len(args) > 0 {
+				return extractPySimpleTypeName(args[0])
+			}
+			return ""
+		case "optional", "union", "list", "sequence", "iterable", "iterator", "set", "frozenset", "classvar", "final", "awaitable", "coroutine":
+			for _, arg := range splitPyTopLevel(inner, ',') {
+				a := strings.TrimSpace(arg)
+				if a == "" || a == "None" {
+					continue
+				}
+				if ty := extractPySimpleTypeName(a); ty != "" {
+					return ty
+				}
+			}
+			return ""
+		case "dict", "mapping", "mutablemapping", "defaultdict", "callable", "tuple", "literal", "type", "generator", "asyncgenerator", "asynciterator":
+			return "" // Builtin generic container/callable — don't misclassify as a user class!
+		}
+		s = outer
+	}
+	// Reject call expressions / metadata (`Depends(fn)`, `Query(title="x")`) or non-identifiers!
+	if strings.ContainsAny(s, "()[] ,=:") {
+		return ""
 	}
 	if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
 		s = s[dot+1:]
 	}
-	if len(s) >= 2 && s[0] >= 'A' && s[0] <= 'Z' {
-		return s
+	if len(s) < 2 || s[0] < 'A' || s[0] > 'Z' {
+		return ""
 	}
-	return ""
+	switch s {
+	case "None", "Any", "Self", "Never", "NoReturn", "Optional", "Union", "Annotated",
+		"Callable", "Mapping", "MutableMapping", "Sequence", "Iterable", "Iterator",
+		"List", "Dict", "Set", "FrozenSet", "Tuple", "Type", "Literal", "Generic",
+		"Protocol", "TypedDict", "Final", "ClassVar", "Awaitable", "Coroutine",
+		"Generator", "AsyncGenerator", "AsyncIterator", "Object":
+		return ""
+	}
+	return s
+}
+
+func splitPyTopLevel(s string, sep byte) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[', '(', '{':
+			depth++
+		case ']', ')', '}':
+			if depth > 0 {
+				depth--
+			}
+		case sep:
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
 }
 
 func pyCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, name string) {

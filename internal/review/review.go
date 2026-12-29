@@ -1,8 +1,13 @@
 package review
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"path"
 	"slices"
 	"strings"
@@ -296,9 +301,110 @@ func isBreakingSurfaceDelta(d SurfaceDeltaItem) bool {
 	if d.Action != "changed" {
 		return false
 	}
-	// Exempt ONLY top-level struct declarations (`type Foo struct { ... }`); Go interfaces,
-	// defined/func types, functions using `chan struct{}`/`struct{}`, TS type aliases, and methods remain breaking!
-	return !isGoTopLevelStructSig(d.BeforeSig)
+	// Exempt ONLY additive Go top-level struct changes (`type Foo struct { ... }`) where all
+	// existing exported fields remain intact with the same type; deleting or retyping an exported
+	// struct field is breaking!
+	if isGoTopLevelStructSig(d.BeforeSig) && isGoTopLevelStructSig(d.AfterSig) {
+		return !isAdditiveGoStructChange(d.BeforeSig, d.AfterSig)
+	}
+	return true
+}
+
+func isAdditiveGoStructChange(beforeSig, afterSig string) bool {
+	lbB := strings.IndexByte(beforeSig, '{')
+	lbA := strings.IndexByte(afterSig, '{')
+	if lbB < 0 || lbA < 0 {
+		return false
+	}
+	// Require identical pre-`{` header (name + generic type parameters & constraints!).
+	if strings.TrimSpace(beforeSig[:lbB]) != strings.TrimSpace(afterSig[:lbA]) {
+		return false
+	}
+	// Truncated signatures (`+more`) cannot safely prove additive-only if `+more` disappears or changes.
+	bHasMore := strings.Contains(beforeSig, "+more")
+	aHasMore := strings.Contains(afterSig, "+more")
+	if bHasMore && !aHasMore {
+		return false
+	}
+	cleanStructBody := func(sig string, lb int) (string, bool) {
+		rb := strings.LastIndexByte(sig, '}')
+		if rb <= lb {
+			return "", false
+		}
+		body := strings.TrimSpace(sig[lb+1 : rb])
+		// Strip trailing `; +more` or `+more` synthetic summary marker before go/parser.ParseExpr.
+		body = strings.TrimSpace(strings.TrimSuffix(body, "+more"))
+		body = strings.TrimSpace(strings.TrimSuffix(body, ";"))
+		return "struct { " + body + " }", true
+	}
+	bExprSrc, okB := cleanStructBody(beforeSig, lbB)
+	aExprSrc, okA := cleanStructBody(afterSig, lbA)
+	if !okB || !okA {
+		return false
+	}
+	extractExportedFields := func(exprSrc string) (map[string]string, bool) {
+		fset := token.NewFileSet()
+		expr, err := parser.ParseExprFrom(fset, "", exprSrc, 0)
+		if err != nil {
+			return nil, false
+		}
+		st, ok := expr.(*ast.StructType)
+		if !ok || st.Fields == nil {
+			return nil, false
+		}
+		typeStr := func(e ast.Expr) string {
+			var buf bytes.Buffer
+			if format.Node(&buf, fset, e) == nil {
+				return buf.String()
+			}
+			return ""
+		}
+		embeddedBaseIdent := func(e ast.Expr) string {
+			for {
+				switch t := e.(type) {
+				case *ast.StarExpr:
+					e = t.X
+				case *ast.IndexExpr:
+					e = t.X
+				case *ast.IndexListExpr:
+					e = t.X
+				case *ast.SelectorExpr:
+					return t.Sel.Name
+				case *ast.Ident:
+					return t.Name
+				default:
+					return ""
+				}
+			}
+		}
+		out := make(map[string]string)
+		for _, fld := range st.Fields.List {
+			ts := typeStr(fld.Type)
+			if len(fld.Names) == 0 {
+				if base := embeddedBaseIdent(fld.Type); ast.IsExported(base) {
+					out["embedded:"+base] = ts
+				}
+				continue
+			}
+			for _, id := range fld.Names {
+				if ast.IsExported(id.Name) {
+					out[id.Name] = ts
+				}
+			}
+		}
+		return out, true
+	}
+	beforeF, okB := extractExportedFields(bExprSrc)
+	afterF, okA := extractExportedFields(aExprSrc)
+	if !okB || !okA {
+		return false
+	}
+	for k, v := range beforeF {
+		if av, ok := afterF[k]; !ok || av != v {
+			return false
+		}
+	}
+	return true
 }
 
 // computeUntouchedSymbolCallers resolves untouched callers at the SYMBOL level (via g.CallersOfSymbol)
@@ -637,10 +743,8 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 		if _, exists := headExp[k]; !exists {
 			qName := qualSymName(bs)
 			c := symCallerCount(qName)
-			if c == 0 && g != nil {
-				// Removed symbol no longer exists in HEAD graph: fall back to file-level 1-hop symbol blast radius.
-				c = len(g.SymbolBlastRadius([]string{ch.Path}, 1))
-			}
+			// Note: if the removed symbol is absent from HEAD's graph, do NOT inflate Callers with
+			// unrelated file-level importers; UntouchedCallers already performs identifier-verified lookup!
 			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "removed", Name: qName, File: ch.Path, BeforeSig: bs.Signature, Callers: c})
 		}
 	}

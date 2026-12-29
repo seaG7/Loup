@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -415,13 +416,27 @@ func cmdMap(ctx context.Context, args []string) int {
 	}
 	var studioHealth *mapgen.StudioHealth
 	events, _ := loadRepoRunEvents(repo)
+	runsDir := sharedRunsDir(repo)
+	var traceSince time.Time
+	if sw, ok := analytics.LoadStatsWindow(runsDir); ok && !sw.ResetAt.IsZero() {
+		traceSince = sw.ResetAt
+		filtered := make([]model.CommitRunEvent, 0, len(events))
+		for _, ev := range events {
+			if ev.Timestamp.IsZero() || !ev.Timestamp.Before(sw.ResetAt) {
+				filtered = append(filtered, ev)
+			}
+		}
+		events = filtered
+	}
 	customIDs := make([]string, 0, len(activeRules))
 	for _, r := range activeRules {
 		customIDs = append(customIDs, r.ID)
 	}
 	runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
-	trace := analytics.LoadHookTrace(sharedRunsDir(repo), time.Time{})
-	gain := analytics.BuildGainSummaryWithTrace(events, trace, 0)
+	trace := analytics.LoadHookTrace(runsDir, traceSince)
+	verdictTrace := analytics.LoadHookTraceRolling(runsDir, 14, 200)
+	stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, len(headFiles) > 50000 || isLargeGitIndex(repo))
+	gain := analytics.BuildGainSummaryWithVerdictTrace(events, trace, &verdictTrace, 0, stopBudgetMs)
 	fullRep := &analytics.FullReport{
 		RepoName:  filepath.Base(repo.TopLevel),
 		Survival:  surv,
@@ -511,12 +526,22 @@ func buildStudioHealth(fullRep *analytics.FullReport, events []model.CommitRunEv
 		gain = analytics.BuildGainSummary(events)
 	}
 	sh.TokensSaved = gain.TokensSaved
+	sh.TokensRecalled = gain.TokensRecalled
+	sh.WrapInflations = gain.WrapInflations
+	sh.JITTokensInjected = gain.JITTokensInjected
 	sh.TokensInjected = gain.TokensInjected
 	sh.NetTokenDelta = gain.NetTokenDelta
+	sh.ROIVerdict = gain.ROIVerdict
 	sh.HookSamples = gain.HookSamples
 	sh.HookP50Ms = gain.HookP50Ms
 	sh.HookP95Ms = gain.HookP95Ms
+	if gain.HookTrace != nil {
+		sh.PreP95Ms = gain.HookTrace.PreP95Ms
+		sh.StopP95Ms = gain.HookTrace.StopP95Ms
+		sh.StopTimeouts = gain.HookTrace.StopTimeouts
+	}
 	sh.AutofixesApplied = gain.AutofixesApplied
+	sh.PreCICatches = gain.PreCICatches
 	if fullRep != nil {
 		if runM := fullRep.Runs; runM != nil {
 			sh.FirstGreenRate = runM.FirstGreenRate

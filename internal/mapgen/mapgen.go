@@ -82,11 +82,18 @@ type StudioHealth struct {
 	AutofixesApplied     int                `json:"autofixes_applied,omitempty"`
 	PreCICatches         int                `json:"pre_ci_catches,omitempty"`
 	TokensSaved          int                `json:"tokens_saved,omitempty"`
+	TokensRecalled       int                `json:"tokens_recalled,omitempty"`
+	WrapInflations       int                `json:"wrap_inflations,omitempty"`
+	JITTokensInjected    int                `json:"jit_tokens_injected,omitempty"`
 	TokensInjected       int                `json:"tokens_injected,omitempty"`
 	NetTokenDelta        int                `json:"net_token_delta,omitempty"`
+	ROIVerdict           string             `json:"roi_verdict,omitempty"`
 	HookSamples          int                `json:"hook_samples,omitempty"`
 	HookP50Ms            int                `json:"hook_p50_ms,omitempty"`
 	HookP95Ms            int                `json:"hook_p95_ms,omitempty"`
+	PreP95Ms             int                `json:"pre_p95_ms,omitempty"`
+	StopP95Ms            int                `json:"stop_p95_ms,omitempty"`
+	StopTimeouts         int                `json:"stop_timeouts,omitempty"`
 	DigestRuns           int                `json:"digest_runs,omitempty"`
 	Digest1ShotRate      float64            `json:"digest_1shot_rate,omitempty"`
 	WeeklyTrend         []StudioWeekPoint  `json:"weekly_trend,omitempty"`

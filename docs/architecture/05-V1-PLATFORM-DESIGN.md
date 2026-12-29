@@ -32,7 +32,7 @@
 **Цель:** снизить расход токенов ИИ-агентов в реальном coding loop на 60–90% при **0 новых строках правил в `AGENTS.md`**, закрыть слепую зону `loup hook stop` и включить честный автоматический учёт ROI.
 
 ### 1.1 Полный граф и `RepoFiles` в `loup hook stop` (и быстрый кэш в `post`)
-- В `cmd/loup/cmd_hook.go` для `stop` вызываем `indexRepo(ctx, repo, loadTrustedHookParser(ctx, repo))` (строго парсер из `HEAD`, никогда working tree!) и передаём `Graph` + `RepoFiles` в `HandleStop` → `verify.Run`. Все правила `boundary_deny`, `DUPLICATE_HELPER_REUSE` и кросс-файловый `TEST_LITERAL_LEAKED_TO_PROD` теперь работают в `hook stop`.
+- В `cmd/loup/cmd_hook.go` для `stop` вызывается быстрый diff-only контур `HandleStopDiffOnly` → `verify.RunStopDiffOnly` (с парсером строго из `HEAD`), а полный графовый прогон (`boundary_deny`, клоны и кросс-файловые правила) выполняется в `loup check` / `loup ci`.
 - В `post` (бюджет < 20 мс): читаем `facts.cbor.zst` **только если размер файла ≤ 2 МБ** (иначе откладываем LSH-проверку клонов до `stop`, не нарушая 20-мс латентность на огромных монорепах!).
 - Переносим `FindPairedTests` и `InferTestCommand` из `internal/docs/ctx.go` в **Слой 3 `internal/graph/tests_pair.go`**.
 

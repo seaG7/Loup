@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"math"
 	"slices"
-	"strings"
-	"unicode"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -171,35 +169,12 @@ func sumWeights(tf map[string]float64) float64 {
 	return total
 }
 
-// tokenizeBM25 splits text into lowercased identifier-aware terms (handles CamelCase, snake_case, paths, Unicode).
+// tokenizeBM25 delegates to the unified acronym-aware, safely stemmed tokenizer (`tokenizeSplitStem`)
+// while applying prose KB stopwords (keeping technical nouns like `go`, `struct`, `interface`, `func`).
 func tokenizeBM25(s string) []string {
-	var out []string
-	var cur []rune
-	flush := func() {
-		if len(cur) >= 2 {
-			tok := strings.ToLower(string(cur))
-			if !bm25StopWords[tok] {
-				out = append(out, tok)
-			}
-		}
-		cur = cur[:0]
-	}
-	var prev rune
-	for _, r := range s {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			flush()
-			prev = 0
-			continue
-		}
-		// Split CamelCase boundaries (e.g., RotateRefreshToken -> rotate, refresh, token)
-		if prev != 0 && unicode.IsLower(prev) && unicode.IsUpper(r) {
-			flush()
-		}
-		cur = append(cur, r)
-		prev = r
-	}
-	flush()
-	return out
+	return tokenizeSplitStem(s, func(tok string) bool {
+		return bm25StopWords[tok]
+	})
 }
 
 var bm25StopWords = map[string]bool{

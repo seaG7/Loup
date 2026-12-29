@@ -256,30 +256,7 @@ func checkConfigParseTamperFallbackWithSinks(ctx context.Context, baseFlag strin
 		return 0, false
 	}
 	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, defCfg)
-	rawPaths := make([]string, 0, len(changes)*2)
-	var baseTOML, headTOML []byte
-	touchedConfig := false
-	for _, ch := range changes {
-		rawPaths = append(rawPaths, ch.Path)
-		if ch.OldPath != "" {
-			rawPaths = append(rawPaths, ch.OldPath)
-		}
-		if strings.EqualFold(filepath.ToSlash(ch.Path), "loup.toml") || strings.EqualFold(filepath.ToSlash(ch.OldPath), "loup.toml") {
-			touchedConfig = true
-			if diffBase != "" {
-				baseTOML, _ = repo.ShowFile(ctx, diffBase, "loup.toml")
-			}
-			if headRef != "" {
-				headTOML, _ = repo.ShowFile(ctx, headRef, "loup.toml")
-			} else {
-				headTOML, _ = repo.ReadWorkingFile("loup.toml")
-			}
-		}
-	}
-	if !touchedConfig {
-		return 0, false
-	}
-	tamperFindings := verify.CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, trustedCfg.Verify.BaselinePath)
+	tamperFindings := verify.CheckRuleTamperingInRepo(ctx, repo, changes, diffBase, headRef, false, trustedCfg.Verify.BaselinePath)
 	if len(tamperFindings) == 0 {
 		return 0, false
 	}

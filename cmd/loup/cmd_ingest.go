@@ -37,7 +37,8 @@ var knownIngestFormats = map[string]bool{
 	"trivy":      true,
 }
 
-// allowedAdapterBins enforces a strict bare-binary allowlist (zero interpreters, zero repo-local execution).
+// allowedAdapterBins enforces a strict bare-binary allowlist (zero interpreters, zero repo-local execution,
+// and only structured JSON/SARIF scanners — primary compilers `go`/`tsc`/`pyright`/`cargo` run via `loup wrap`!).
 var allowedAdapterBins = map[string]bool{
 	"squawk":        true,
 	"oasdiff":       true,
@@ -53,10 +54,6 @@ var allowedAdapterBins = map[string]bool{
 	"ast-grep":      true,
 	"zizmor":        true,
 	"osv-scanner":   true,
-	"go":            true,
-	"tsc":           true,
-	"pyright":       true,
-	"cargo":         true,
 }
 
 var bannedAdapterFlags = map[string]bool{
@@ -96,23 +93,34 @@ func parseIngestArg(raw string) (format, path string) {
 	return "auto", raw
 }
 
-// loadIngestedFindings reads and parses all `--ingest` files (capped at 32 MiB each) into normalized external Findings.
+// loadIngestedFindings reads and parses all `--ingest` files (or `-` for stdin, capped at 32 MiB each) into normalized external Findings.
 func loadIngestedFindings(specs []string, repoRoot string) ([]model.Finding, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
 	var all []model.Finding
+	stdinUsed := false
 	for _, spec := range specs {
 		format, filePath := parseIngestArg(spec)
 		if filePath == "" {
 			continue
 		}
-		f, err := os.Open(filePath)
-		if err != nil {
-			return nil, fmt.Errorf("ingest %s: %w", filePath, err)
+		var raw []byte
+		var rErr error
+		if filePath == "-" {
+			if stdinUsed {
+				return nil, fmt.Errorf("ingest -: stdin can only be consumed once")
+			}
+			stdinUsed = true
+			raw, rErr = io.ReadAll(io.LimitReader(os.Stdin, maxIngestBytes+1))
+		} else {
+			f, err := os.Open(filePath)
+			if err != nil {
+				return nil, fmt.Errorf("ingest %s: %w", filePath, err)
+			}
+			raw, rErr = io.ReadAll(io.LimitReader(f, maxIngestBytes+1))
+			_ = f.Close()
 		}
-		raw, rErr := io.ReadAll(io.LimitReader(f, maxIngestBytes+1))
-		_ = f.Close()
 		if rErr != nil {
 			return nil, fmt.Errorf("ingest read %s: %w", filePath, rErr)
 		}
@@ -142,22 +150,6 @@ func validateAdapterSpec(spec config.AdapterSpec, repoTop string) (string, error
 	lowBin := strings.ToLower(strings.TrimSuffix(bin, ".exe"))
 	if !allowedAdapterBins[lowBin] {
 		return "", fmt.Errorf("adapter %q rejected: binary %q is not in Loup's strict read-only adapter allowlist", spec.Name, bin)
-	}
-	// Strict subcommand allowlist for compiler/build-tool binaries (closes untrusted PR RCE via
-	// `go run`, `go generate`, `go vet -vettool=...`, `cargo clippy` [runs build.rs/proc-macros!], `cargo run`).
-	switch lowBin {
-	case "go":
-		if len(spec.Command) < 2 || strings.ToLower(strings.TrimSpace(spec.Command[1])) != "vet" {
-			return "", fmt.Errorf("adapter %q rejected: `go` adapter only permits `go vet` (forbids run/generate/test/tool)", spec.Name)
-		}
-	case "cargo":
-		sub := ""
-		if len(spec.Command) >= 2 {
-			sub = strings.ToLower(strings.TrimSpace(spec.Command[1]))
-		}
-		if sub != "audit" && sub != "deny" {
-			return "", fmt.Errorf("adapter %q rejected: `cargo` adapter only permits zero-compile `cargo audit` or `cargo deny` (run clippy in a separate CI step via --ingest sarif:...)", spec.Name)
-		}
 	}
 	for _, arg := range spec.Command[1:] {
 		al := strings.ToLower(strings.TrimSpace(arg))
@@ -196,12 +188,12 @@ func validateAdapterSpec(spec config.AdapterSpec, repoTop string) (string, error
 
 // runTrustedAdapters executes BaseRef-declared [[adapters]] ONLY when explicitly opted-in (`--adapters` or `LOUP_ALLOW_ADAPTERS=1`).
 // Runs tamper pre-checks BEFORE spawning any external binary and applies crash-safe Supersedes!
-func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, allowAdapters bool) ([]model.Finding, map[string][]string) {
+func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, allowAdapters bool) ([]model.Finding, map[string][]string, []string) {
 	if !allowAdapters && os.Getenv("LOUP_ALLOW_ADAPTERS") != "1" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if repo == nil || len(trustedCfg.Adapters) == 0 || len(changes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// SECURITY P0: Run rule & toolchain-config anti-tampering BEFORE spawning any external linter!
@@ -215,7 +207,7 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 			File:        tamp[0].File,
 			Line:        tamp[0].Line,
 			Message:     fmt.Sprintf("Refused to execute [[adapters]] because policy/toolchain config was tampered with (%s in %s)", tamp[0].RuleID, tamp[0].File),
-		}}, nil
+		}}, nil, nil
 	}
 
 	type adapterRunResult struct {
@@ -251,8 +243,12 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 	wg.Wait()
 
 	var allFindings []model.Finding
+	var ranNames []string
 	superseded := make(map[string][]string)
 	for _, res := range results {
+		if res.ran && res.name != "" {
+			ranNames = append(ranNames, res.name)
+		}
 		allFindings = append(allFindings, res.findings...)
 		for _, r := range res.supersedes {
 			if t := strings.ToUpper(strings.TrimSpace(r)); t != "" {
@@ -267,7 +263,7 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 			}
 		}
 	}
-	return allFindings, superseded
+	return allFindings, superseded, ranNames
 }
 
 func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec config.AdapterSpec, changes []gitrepo.FileChange) struct {
@@ -421,25 +417,9 @@ func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec c
 }
 
 func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string) []model.Finding {
-	rawPaths := make([]string, 0, len(changes)*2)
-	var baseTOML, headTOML []byte
 	baseRaw := make(map[string][]byte)
 	headRaw := make(map[string][]byte)
 	for _, ch := range changes {
-		rawPaths = append(rawPaths, ch.Path)
-		if ch.OldPath != "" {
-			rawPaths = append(rawPaths, ch.OldPath)
-		}
-		if strings.EqualFold(filepath.ToSlash(ch.Path), config.DefaultFileName) || strings.EqualFold(filepath.ToSlash(ch.OldPath), config.DefaultFileName) {
-			if baseRef != "" {
-				baseTOML, _ = repo.ShowFile(ctx, baseRef, config.DefaultFileName)
-			}
-			if headRef == "" {
-				headTOML, _ = repo.ReadWorkingFile(config.DefaultFileName)
-			} else {
-				headTOML, _ = repo.ShowFile(ctx, headRef, config.DefaultFileName)
-			}
-		}
 		if verify.IsToolchainConfigFile(ch.Path, trustedCfg.Verify.ProtectedConfigs) {
 			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && baseRef != "" {
 				if b, err := repo.ShowFile(ctx, baseRef, cmp.Or(ch.OldPath, ch.Path)); err == nil {
@@ -459,7 +439,7 @@ func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, tr
 			}
 		}
 	}
-	tamp := verify.CheckRuleTamperingWithTOML(rawPaths, baseTOML, headTOML, trustedCfg.Verify.BaselinePath)
+	tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, baseRef, headRef, false, trustedCfg.Verify.BaselinePath)
 	tamp = append(tamp, verify.CheckToolchainConfigTampering(changes, baseRaw, headRaw, trustedCfg)...)
 	return tamp
 }

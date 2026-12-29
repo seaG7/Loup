@@ -319,7 +319,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 	}()
 
-	err := cmd.Run()
+	err := gitrepo.RunCmdWithTreeKill(ctx, cmd)
 	close(doneCh)
 	elapsed := time.Since(start).Round(time.Millisecond)
 	raw := capBuf.Bytes()
@@ -382,7 +382,11 @@ func cmdWrap(ctx context.Context, args []string) int {
 				footer += "]\n"
 				rendered += footer
 			}
-			rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, true)
+			var fallback bool
+			rendered, fallback = applyZeroInflationPass(cleanRaw, cleanLines, rendered, true)
+			if fallback && logID != "" && cacheDir != "" {
+				digest.RemoveWrapLog(cacheDir, logID)
+			}
 		} else {
 			diagHint := summarizeWrapPassDiagnostics(raw)
 			// Short exit-0 output (<= 15 lines) containing warnings/skips/0-tests passes through verbatim
@@ -400,7 +404,11 @@ func cmdWrap(ctx context.Context, args []string) int {
 					recallHint = " | recall: loup wrap recall " + logID
 				}
 				rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", cmdStr, rawLines, elapsed, diagHint, recallHint)
-				rendered, _ = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
+				var fallback bool
+				rendered, fallback = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
+				if fallback && logID != "" && cacheDir != "" {
+					digest.RemoveWrapLog(cacheDir, logID)
+				}
 			}
 		}
 		if cacheDir != "" {
@@ -522,7 +530,13 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", logID, linesHint)
 	}
-	rendered, _ = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
+	var fellBackToRaw bool
+	rendered, fellBackToRaw = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
+	if fellBackToRaw && logID != "" && cacheDir != "" {
+		// Remove orphan `.log.zst` when Zero-Inflation fallback returns raw output!
+		_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".log.zst"))
+		_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".meta.json"))
+	}
 	if brief.RawLines < rawLines {
 		brief.RawLines = rawLines
 	}
@@ -544,14 +558,16 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("wrap recall", flag.ContinueOnError)
 	linesFlag := fs.String("lines", "", "Line range A:B (1-indexed inclusive)")
 	grepFlag := fs.String("grep", "", "Regex pattern to filter log lines")
+	ctxFlag := fs.Int("C", 0, "Context lines before and after each --grep match")
+	lastFlag := fs.Bool("last", false, "Recall the most recently saved wrap log")
 	tailFlag := fs.Int("tail", 80, "Show last N lines (default 80)")
 	budgetFlag := fs.Int("budget", 2500, "Max recalled output budget in tokens (~4 chars/token, default 2500)")
-	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "tail": true, "budget": true})
+	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "C": true, "tail": true, "budget": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id> [--lines A:B | --grep <pat> | --tail N] [--budget N]")
+	if !*lastFlag && fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id | --last> [--lines A:B | --grep <pat> [-C N] | --tail N] [--budget N]")
 		return model.ExitRuntimeError
 	}
 	cwd, err := os.Getwd()
@@ -563,6 +579,17 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	logID := ""
+	if *lastFlag {
+		latest, lErr := digest.LatestWrapLogID(repo.CacheDir())
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "loup wrap recall --last: %v\n", lErr)
+			return model.ExitRuntimeError
+		}
+		logID = latest
+	} else {
+		logID = fs.Arg(0)
 	}
 	startLine, endLine := 0, 0
 	if *linesFlag != "" {
@@ -580,7 +607,7 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 		}
 	}
 	maxChars := max(400, *budgetFlag*4)
-	out, err := digest.RecallWrapLogWithBudget(repo.CacheDir(), fs.Arg(0), startLine, endLine, *grepFlag, *tailFlag, maxChars)
+	out, err := digest.RecallWrapLogWithContext(repo.CacheDir(), logID, startLine, endLine, *grepFlag, *ctxFlag, *tailFlag, maxChars)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
@@ -593,7 +620,7 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 		config.NormalizeAndApplyEnv(&cfg)
 		if cfg.Analytics.Enabled {
 			recallOf := ""
-			if meta, ok := digest.LoadWrapLogMeta(repo.CacheDir(), fs.Arg(0)); ok {
+			if meta, ok := digest.LoadWrapLogMeta(repo.CacheDir(), logID); ok {
 				recallOf = meta.CmdClass
 			}
 			_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{

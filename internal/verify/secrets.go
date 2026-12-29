@@ -178,7 +178,7 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 
 		// 2c. Generic hardcoded secret assignment -> STRICTLY AdvisoryOnly: true (never blocks or promotes!)
 		if !dbMatched {
-			if advMsg, ok := scanLineGenericSecretAdvisory(line); ok {
+			if advMsg, ok := scanLineGenericSecretAdvisoryForPath(relPath, line); ok {
 				findings = append(findings, model.Finding{
 					RuleID:       "GENERIC_HARDCODED_SECRET",
 					Category:     "agent-sec",

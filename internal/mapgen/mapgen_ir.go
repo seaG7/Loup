@@ -348,6 +348,9 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 				if len(sl[i].Files[j].TopSymbols) > 4 {
 					sl[i].Files[j].TopSymbols = sl[i].Files[j].TopSymbols[:4]
 				}
+				if len(sl[i].Files[j].TopSymbolLines) > 4 {
+					sl[i].Files[j].TopSymbolLines = sl[i].Files[j].TopSymbolLines[:4]
+				}
 			}
 		}
 	}
@@ -361,6 +364,7 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			sl[i].InternalEdges = nil
 			for j := range sl[i].Files {
 				sl[i].Files[j].TopSymbols = nil
+				sl[i].Files[j].TopSymbolLines = nil
 				sl[i].Files[j].Routes = nil
 				sl[i].Files[j].Tables = nil
 			}
@@ -391,6 +395,9 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 		for i := range sl {
 			sl[i].TruncatedFiles += len(sl[i].Files)
 			sl[i].Files = nil
+			sl[i].ExtInEdges = nil
+			sl[i].ExtOutEdges = nil
+			sl[i].CollapsedDomains = nil
 			sl[i].KBNotes = nil
 			sl[i].SigDeltas = nil
 			sl[i].Rules = nil
@@ -401,10 +408,11 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 		return raw, nil
 	}
 
-	// Stage 5: drop transitive/non-primary edges from AllEdges & trim Health detail.
+	// Stage 5: drop transitive/non-primary edges from AllEdges, ChangedFiles & Health detail.
 	ir.AllEdges = slices.Clone(ir.Edges)
 	ir.DiffAddedEdges = nil
 	ir.DiffRemovedEdges = nil
+	ir.ChangedFiles = nil
 	ir.Health = nil
 	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
 		return raw, nil
@@ -529,7 +537,8 @@ func buildFlowsForMap(g *graph.Graph, res layout.Result, limit int) []FlowTrace 
 						tbls[g.Nodes[e.To].Name] = true
 					}
 				}
-				// Prefer real EdgeCalls file targets first, falling back to EdgeImports when no direct call edges exist.
+				// Prefer real EdgeCalls file targets first, falling back to EdgeImports when no unvisited call targets exist.
+				addedFromCalls := 0
 				if callTargets := callFileOut[u]; len(callTargets) > 0 {
 					type tgt struct {
 						id uint32
@@ -549,13 +558,16 @@ func buildFlowsForMap(g *graph.Graph, res layout.Result, limit int) []FlowTrace 
 						if !visited[t.id] {
 							visited[t.id] = true
 							next = append(next, t.id)
+							addedFromCalls++
 						}
 					}
 				}
-				for _, e := range g.OutEdges(u, model.EdgeImports) {
-					if g.Nodes[e.To].Kind == model.NodeFile && !visited[e.To] {
-						visited[e.To] = true
-						next = append(next, e.To)
+				if addedFromCalls == 0 {
+					for _, e := range g.OutEdges(u, model.EdgeImports) {
+						if g.Nodes[e.To].Kind == model.NodeFile && !visited[e.To] {
+							visited[e.To] = true
+							next = append(next, e.To)
+						}
 					}
 				}
 			}

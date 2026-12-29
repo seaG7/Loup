@@ -57,6 +57,18 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 			for _, u := range wf.Use {
 				addMod(u.Path)
 			}
+			for _, rep := range wf.Replace {
+				if rep == nil || rep.New.Version != "" || rep.Old.Path == "" || rep.New.Path == "" {
+					continue
+				}
+				targetDir := path.Clean(filepath.ToSlash(rep.New.Path))
+				if !strings.HasPrefix(targetDir, "..") {
+					if targetDir == "." {
+						targetDir = ""
+					}
+					out = append(out, goModuleEntry{modPath: rep.Old.Path, dir: targetDir})
+				}
+			}
 		}
 	}
 	// Also discover nested go.mod modules up to depth 6 (monorepo services/packages without go.work)!
@@ -168,11 +180,13 @@ func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) 
 
 func isManifestNoiseDir(name string, depth int) bool {
 	switch strings.ToLower(name) {
-	case "fixtures", "__tests__", "__mocks__", "assets", "resources", "testdata":
+	case "fixtures", "__tests__", "__mocks__", "testdata", "migrations", "styles", "public", "static":
 		return true
-	case "components", "docs":
-		// Keep top-level workspace packages like `packages/components` or `apps/docs` (depth <= 2),
-		// skipping deep nested `src/components` / `app/docs` subtrees at depth >= 3.
+	case "src":
+		return depth >= 2
+	case "app", "lib", "components", "docs", "test", "tests", "utils", "hooks", "pages", "assets", "resources":
+		// Keep top-level workspace packages like `packages/components`, `packages/app`, `packages/utils` (depth <= 2),
+		// skipping nested source subtrees (`apps/web/components`, `packages/foo/utils`) at depth >= 3!
 		return depth >= 3
 	}
 	return false

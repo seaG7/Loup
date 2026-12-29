@@ -113,13 +113,25 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 						if orig == "" {
 							continue
 						}
+						var origSym *SymbolDecl
+						hasPubSym := false
 						for i := range facts.Symbols {
+							if facts.Symbols[i].Name == pub {
+								hasPubSym = true
+							}
 							if facts.Symbols[i].Name == orig {
 								facts.Symbols[i].Exported = true
+								origSym = &facts.Symbols[i]
 								if pub == "default" {
 									facts.Symbols[i].IsDefaultExport = true
 								}
 							}
+						}
+						if pub != orig && pub != "default" && origSym != nil && !hasPubSym {
+							aliasSym := *origSym
+							aliasSym.Name = pub
+							aliasSym.Exported = true
+							facts.Symbols = append(facts.Symbols, aliasSym)
 						}
 						for i := range facts.Imports {
 							for _, b := range facts.Imports[i].Bindings {
@@ -252,7 +264,7 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			LineCount: max(1, endLine-line+1),
 		})
 
-	case "function_declaration", "method_definition", "class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration":
+	case "function_declaration", "method_definition", "class_declaration", "abstract_class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration":
 		nameNode := node.ChildByFieldName("name", lang)
 		symName := ""
 		if nameNode != nil {
@@ -278,6 +290,8 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 		switch normKind {
 		case "function":
 			normKind = "func"
+		case "abstract_class":
+			normKind = "class"
 		case "method_definition":
 			normKind = "method"
 		case "type_alias":
@@ -368,18 +382,26 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			}
 		}
 		if isTest {
-			// Handle curried `test.each([...])("name", fn)` AND `test.skipIf(cond)("name", fn)` / `test.runIf(cond)("name", fn)` on the OUTER call_expression!
+			// Handle curried `test.each([...])("name", fn)`, `test.for([...])("name", fn)`,
+			// tagged template `test.each\`...\``("name", fn)`, AND `test.skipIf(cond)("name", fn)` / `test.runIf(cond)("name", fn)`!
 			if fnNode.Type(lang) == "call_expression" {
 				if innerFn := fnNode.ChildByFieldName("function", lang); innerFn != nil {
 					innerCallee := innerFn.Text(src)
 					switch innerCallee {
-					case "test.each", "it.each", "describe.each":
+					case "test.each", "it.each", "describe.each", "test.for", "it.for", "describe.for":
 						facts.Tests = append(facts.Tests, analyzeTSJSTestEachAST(facts, node, fnNode, innerCallee, line, endLine, lang, src))
 					case "test.skipIf", "it.skipIf", "test.runIf", "it.runIf":
 						facts.Tests = append(facts.Tests, analyzeTSJSCondSkipAST(facts, node, fnNode, innerCallee, line, endLine, lang, src))
 					}
 				}
-			} else if isTSJSTestCall(callee) && !strings.HasSuffix(callee, ".each") &&
+			} else if fnNode.Type(lang) == "tagged_template_expression" {
+				if tagFn := fnNode.ChildByFieldName("function", lang); tagFn != nil {
+					tagCallee := tagFn.Text(src)
+					if tagCallee == "test.each" || tagCallee == "it.each" || tagCallee == "describe.each" {
+						facts.Tests = append(facts.Tests, analyzeTSJSTestTemplateEachAST(facts, node, fnNode, tagCallee, line, endLine, lang, src))
+					}
+				}
+			} else if isTSJSTestCall(callee) && !strings.HasSuffix(callee, ".each") && !strings.HasSuffix(callee, ".for") &&
 				!strings.HasSuffix(callee, ".skipIf") && !strings.HasSuffix(callee, ".runIf") &&
 				callee != "test.todo" && callee != "it.todo" {
 				facts.Tests = append(facts.Tests, analyzeTSJSTestAST(facts, node, callee, line, endLine, lang, src))
@@ -538,11 +560,26 @@ func isTSJSTestCall(callee string) bool {
 		"it.skipIf", "test.skipIf", "it.runIf", "test.runIf",
 		"it.concurrent", "test.concurrent", "it.concurrent.only", "test.concurrent.only",
 		"it.concurrent.skip", "test.concurrent.skip",
-		"it.only", "test.only", "describe.only", "fit", "fdescribe", "xit", "xtest",
-		"it.each", "test.each":
+		"it.only", "test.only", "describe.only", "fit", "fdescribe", "xit", "xtest", "xdescribe",
+		"it.each", "test.each", "it.for", "test.for":
 		return true
 	}
 	return false
+}
+
+func analyzeTSJSTestTemplateEachAST(facts *FileFacts, outerCall, tplNode *gts.Node, tagCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
+	tc := analyzeTSJSTestAST(facts, outerCall, tagCallee, startLine, endLine, lang, src)
+	// Count non-empty data rows in Jest/Vitest template table (`a | b\n 1 | 2\n 3 | 4` -> rows - 1 header).
+	rows := 0
+	for ln := range strings.SplitSeq(tplNode.Text(src), "\n") {
+		if strings.Contains(ln, "|") && strings.TrimSpace(ln) != "" {
+			rows++
+		}
+	}
+	if rows >= 2 {
+		tc.SubcaseCount = rows - 1
+	}
+	return tc
 }
 
 func analyzeTSJSTestEachAST(facts *FileFacts, outerCall, innerCall *gts.Node, innerCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
@@ -645,7 +682,22 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 
 	uncondSkip := callee == "it.skip" || callee == "test.skip" || callee == "describe.skip" ||
 		callee == "it.concurrent.skip" || callee == "test.concurrent.skip" ||
-		callee == "xit" || callee == "xtest"
+		callee == "xit" || callee == "xtest" || callee == "xdescribe"
+	hasOnly := callee == "it.only" || callee == "test.only" || callee == "describe.only" ||
+		callee == "it.concurrent.only" || callee == "test.concurrent.only" || callee == "fit" || callee == "fdescribe"
+	// Vitest / Node test runner options object: `test("name", { skip: true }, fn)`, `{ skip: "reason" }`, `{ only: true }`
+	if args := callNode.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() >= 2 {
+		opt := args.NamedChild(1)
+		if opt != nil && opt.Type(lang) == "object" {
+			optText := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(opt.Text(src))
+			if strings.Contains(optText, "skip:true") || strings.Contains(optText, `skip:"`) || strings.Contains(optText, "skip:'") {
+				uncondSkip = true
+			}
+			if strings.Contains(optText, "only:true") {
+				hasOnly = true
+			}
+		}
+	}
 	if callee == "it.skipIf" || callee == "test.skipIf" {
 		if args := callNode.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
 			if isTSConstantTrueExpr(args.NamedChild(0).Text(src)) {
@@ -664,7 +716,7 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 		Name:          name,
 		StartLine:     startLine,
 		EndLine:       endLine,
-		HasOnly:       callee == "it.only" || callee == "test.only" || callee == "describe.only" || callee == "it.concurrent.only" || callee == "test.concurrent.only" || callee == "fit" || callee == "fdescribe",
+		HasOnly:       hasOnly,
 		HasUncondSkip: uncondSkip,
 		Literals:      collectASTStringLiterals(callNode, lang, src),
 	}
@@ -726,6 +778,9 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 			return gts.WalkContinue
 		})
 	}
+	// Pre-collect any reassigned/mutated identifiers so single-assignment `tsAliases`
+	// NEVER false-positives on `let actual = initial; actual = compute(actual); expect(actual).toBe(initial)`.
+	tsMutated := collectTSMutatedIdents(callNode, lang, src)
 	gts.Walk(callNode, func(n *gts.Node, _ int) gts.WalkAction {
 		k := n.Type(lang)
 		if k == "comment" || k == "string" || k == "template_string" {
@@ -738,10 +793,25 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 			if nm != nil && val != nil && nm.Type(lang) == "identifier" {
 				lName := strings.TrimSpace(nm.Text(src))
 				if val.Type(lang) == "identifier" {
-					tsAliases[lName] = strings.TrimSpace(val.Text(src))
+					rName := strings.TrimSpace(val.Text(src))
+					if !tsMutated[lName] && !tsMutated[rName] {
+						tsAliases[lName] = rName
+					} else {
+						delete(tsAliases, lName)
+					}
 				} else {
 					delete(tsAliases, lName)
 				}
+			}
+		case "assignment_expression", "augmented_assignment_expression":
+			if lhs := n.ChildByFieldName("left", lang); lhs != nil {
+				for _, idName := range collectTSPatternIdents(lhs, lang, src) {
+					invalidateTSAlias(tsAliases, idName)
+				}
+			}
+		case "update_expression":
+			if arg := n.ChildByFieldName("argument", lang); arg != nil && arg.Type(lang) == "identifier" {
+				invalidateTSAlias(tsAliases, strings.TrimSpace(arg.Text(src)))
 			}
 		case "new_expression":
 			if ctor := n.ChildByFieldName("constructor", lang); ctor != nil {
@@ -818,24 +888,129 @@ func tsStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
 	return false
 }
 
+func collectTSMutatedIdents(root *gts.Node, lang *gts.Language, src []byte) map[string]bool {
+	mutated := make(map[string]bool)
+	declCount := make(map[string]int)
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		switch n.Type(lang) {
+		case "variable_declarator":
+			if nm := n.ChildByFieldName("name", lang); nm != nil && nm.Type(lang) == "identifier" {
+				name := strings.TrimSpace(nm.Text(src))
+				declCount[name]++
+				if declCount[name] > 1 {
+					mutated[name] = true
+				}
+			}
+		case "assignment_expression", "augmented_assignment_expression":
+			if lhs := n.ChildByFieldName("left", lang); lhs != nil {
+				for _, idName := range collectTSPatternIdents(lhs, lang, src) {
+					mutated[idName] = true
+				}
+			}
+		case "update_expression":
+			if arg := n.ChildByFieldName("argument", lang); arg != nil && arg.Type(lang) == "identifier" {
+				mutated[strings.TrimSpace(arg.Text(src))] = true
+			}
+		}
+		return gts.WalkContinue
+	})
+	return mutated
+}
+
+func collectTSPatternIdents(lhs *gts.Node, lang *gts.Language, src []byte) []string {
+	if lhs == nil {
+		return nil
+	}
+	if lhs.Type(lang) == "identifier" {
+		return []string{strings.TrimSpace(lhs.Text(src))}
+	}
+	if lhs.Type(lang) != "array_pattern" && lhs.Type(lang) != "object_pattern" {
+		return nil
+	}
+	var out []string
+	gts.Walk(lhs, func(n *gts.Node, _ int) gts.WalkAction {
+		k := n.Type(lang)
+		if k == "identifier" || k == "shorthand_property_identifier_pattern" {
+			if p := n.Parent(); p != nil && p.Type(lang) == "pair_pattern" && p.ChildByFieldName("key", lang) == n {
+				return gts.WalkContinue
+			}
+			if name := strings.TrimSpace(n.Text(src)); name != "" {
+				out = append(out, name)
+			}
+		}
+		return gts.WalkContinue
+	})
+	return out
+}
+
+func invalidateTSAlias(aliases map[string]string, name string) {
+	delete(aliases, name)
+	for k, v := range aliases {
+		if v == name {
+			delete(aliases, k)
+		}
+	}
+}
+
 func classifyTSCallAST(callee string) (AssertStrength, bool, bool) {
 	switch {
 	case strings.HasSuffix(callee, ".toMatchSnapshot") || strings.HasSuffix(callee, ".toMatchInlineSnapshot") ||
 		callee == "fc.assert" || strings.HasSuffix(callee, ".fc.assert"):
 		return StrengthUnknown, true, true
 	case strings.HasSuffix(callee, ".toEqual") || strings.HasSuffix(callee, ".toStrictEqual") || strings.HasSuffix(callee, ".toBe") ||
+		strings.HasSuffix(callee, ".toHaveTextContent") || strings.HasSuffix(callee, ".toHaveAttribute") ||
+		strings.HasSuffix(callee, ".toHaveValue") || strings.HasSuffix(callee, ".toHaveDisplayValue") ||
+		strings.HasSuffix(callee, ".toHaveURL") || strings.HasSuffix(callee, ".toHaveTitle") ||
+		strings.HasSuffix(callee, ".toHaveCount") || strings.HasSuffix(callee, ".toHaveProperty") ||
+		strings.HasSuffix(callee, ".toHaveAccessibleName") || strings.HasSuffix(callee, ".toHaveAccessibleDescription") ||
+		strings.HasSuffix(callee, ".toContainEqual") || strings.HasSuffix(callee, ".toBeCloseTo") ||
+		strings.HasSuffix(callee, ".toThrowError") || strings.HasSuffix(callee, ".toHaveReturnedWith") ||
+		strings.HasSuffix(callee, ".toHaveLastReturnedWith") || strings.HasSuffix(callee, ".toHaveNthReturnedWith") ||
+		strings.HasSuffix(callee, ".toHaveBeenLastCalledWith") || strings.HasSuffix(callee, ".toHaveBeenNthCalledWith") ||
 		callee == "assert.strictEqual" || callee == "assert.deepStrictEqual" || callee == "assert.equal" || callee == "assert.deepEqual":
 		return StrengthL4, true, false
 	case strings.HasSuffix(callee, ".toContain") || strings.HasSuffix(callee, ".toMatchObject") || strings.HasSuffix(callee, ".toHaveLength") ||
 		strings.HasSuffix(callee, ".toThrow") || strings.HasSuffix(callee, ".toMatch") ||
-		strings.HasSuffix(callee, ".toBeGreaterThan") || strings.HasSuffix(callee, ".toBeLessThan") ||
+		strings.HasSuffix(callee, ".toBeGreaterThan") || strings.HasSuffix(callee, ".toBeGreaterThanOrEqual") ||
+		strings.HasSuffix(callee, ".toBeLessThan") || strings.HasSuffix(callee, ".toBeLessThanOrEqual") ||
+		strings.HasSuffix(callee, ".toBeInstanceOf") || strings.HasSuffix(callee, ".toHaveClass") ||
+		strings.HasSuffix(callee, ".toHaveStyle") || strings.HasSuffix(callee, ".toContainText") ||
+		strings.HasSuffix(callee, ".toContainHTML") || strings.HasSuffix(callee, ".toSatisfy") ||
 		strings.HasSuffix(callee, ".toHaveBeenCalledWith") || strings.HasSuffix(callee, ".toHaveBeenCalledTimes") ||
-		callee == "assert.throws" || callee == "assert.rejects":
+		strings.HasSuffix(callee, ".toHaveReturned") || strings.HasSuffix(callee, ".toHaveReturnedTimes") ||
+		callee == "assert.throws" || callee == "assert.rejects" ||
+		callee == "assert.notStrictEqual" || callee == "assert.notDeepStrictEqual" || callee == "assert.notEqual" ||
+		callee == "assert.match" || callee == "assert.doesNotThrow" || callee == "assert.doesNotReject":
 		return StrengthL3, true, false
 	case strings.HasSuffix(callee, ".toBeDefined") || strings.HasSuffix(callee, ".toBeTruthy") || strings.HasSuffix(callee, ".toBeFalsy") ||
-		strings.HasSuffix(callee, ".toBeNull") || strings.HasSuffix(callee, ".toBeUndefined") || strings.HasSuffix(callee, ".toHaveBeenCalled") ||
+		strings.HasSuffix(callee, ".toBeNull") || strings.HasSuffix(callee, ".toBeUndefined") || strings.HasSuffix(callee, ".toBeNaN") ||
+		strings.HasSuffix(callee, ".toHaveBeenCalled") || strings.HasSuffix(callee, ".toBeInTheDocument") ||
+		strings.HasSuffix(callee, ".toBeVisible") || strings.HasSuffix(callee, ".toBeHidden") ||
+		strings.HasSuffix(callee, ".toBeEnabled") || strings.HasSuffix(callee, ".toBeDisabled") ||
+		strings.HasSuffix(callee, ".toBeChecked") || strings.HasSuffix(callee, ".toBeEmptyDOMElement") ||
+		strings.HasSuffix(callee, ".toBeRequired") || strings.HasSuffix(callee, ".toBeValid") ||
+		strings.HasSuffix(callee, ".toBeInvalid") || strings.HasSuffix(callee, ".toHaveFocus") ||
+		strings.HasSuffix(callee, ".toBeAttached") || strings.HasSuffix(callee, ".toBeEditable") ||
 		callee == "assert.ok":
 		return StrengthL2, true, false
+	case callee == "assert.ifError":
+		return StrengthL1, true, false
+	}
+	// Fallback: custom Jest/Vitest/Playwright/Chai matchers (`expect(...).toXxx`, `expect.soft(...).toXxx`,
+	// `expect.poll(...).toXxx`, `expect(...).to.equal`, `assert.xxx`) -> StrengthUnknown (not L0!)
+	if dot := strings.LastIndexByte(callee, '.'); dot > 0 && dot < len(callee)-1 {
+		prefix := callee[:dot]
+		meth := callee[dot+1:]
+		isExpect := strings.Contains(prefix, "expect(") || strings.HasPrefix(callee, "expect.")
+		if isExpect && len(meth) >= 3 && strings.HasPrefix(meth, "to") && meth[2] >= 'A' && meth[2] <= 'Z' {
+			return StrengthUnknown, true, true
+		}
+		if isExpect && (strings.Contains(prefix, ".to") || strings.HasSuffix(prefix, ".to")) {
+			return StrengthUnknown, true, true
+		}
+		if strings.HasPrefix(callee, "assert.") && len(meth) >= 2 {
+			return StrengthUnknown, true, true
+		}
 	}
 	return StrengthL0, false, false
 }

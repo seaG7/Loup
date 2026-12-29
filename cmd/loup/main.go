@@ -302,11 +302,14 @@ func invalidateRepoSnapshot() {
 }
 
 type indexOpts struct {
-	SkipSave      bool
-	SkipGraph     bool
-	SkipJITWarm   bool           // true on read-only commands (`ctx`, `review`, `test`, `map`, `stats`) to avoid blocking on PageRank/JIT warming!
-	TrustedConfig *config.Config // SECURITY P0: BaseRef-trusted config (prevents untrusted working-tree exclude_paths from blinding verify/CI!)
-	StagedOnly    bool           // SECURITY P0: overlay Git index `:0:<path>` blobs for all dirty paths & prune untracked/staged-deleted files!
+	SkipSave        bool
+	SkipGraph       bool
+	SkipJITWarm     bool                 // true on read-only commands (`ctx`, `review`, `test`, `map`, `stats`) to avoid blocking on PageRank/JIT warming!
+	TrustedConfig   *config.Config       // SECURITY P0: BaseRef-trusted config (prevents untrusted working-tree exclude_paths from blinding verify/CI!)
+	StagedOnly      bool                 // SECURITY P0: overlay Git index `:0:<path>` blobs for all dirty paths & prune untracked/staged-deleted files!
+	PreindexedFiles []*astcore.FileFacts // Optional reuse from an earlier SkipGraph pass in the same command (avoids double indexing!)
+	PreindexedPaths []string
+	PreindexedCache *graph.FactsCache
 }
 
 var (
@@ -383,6 +386,43 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 }
 
 func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string, *graph.FactsCache) {
+	if opts.PreindexedFiles != nil && !opts.SkipGraph {
+		var effectiveCfg config.Config
+		if opts.TrustedConfig != nil {
+			effectiveCfg = *opts.TrustedConfig
+		} else {
+			effectiveCfg, _ = config.Load(repo.TopLevel)
+		}
+		graphT0 := time.Now()
+		specHash := astcore.ParserSpecHash(parser)
+		fastHeadSHA := ""
+		if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
+			fastHeadSHA = sha
+		}
+		var snapOIDs map[string]string
+		var snapDirty map[string]bool
+		lastSnapMu.Lock()
+		if lastSnap != nil && lastSnap.repoRoot == repo.TopLevel && lastSnap.dirtyErr == nil {
+			snapOIDs = lastSnap.blobOIDs
+			snapDirty = lastSnap.dirtyMap
+		}
+		lastSnapMu.Unlock()
+		graphFP := graph.ComputeGraphFingerprintWithSnapshot(repo.TopLevel, specHash, fastHeadSHA, opts.PreindexedFiles, &effectiveCfg, opts.PreindexedPaths, snapOIDs, snapDirty)
+		g, graphCacheHit := graph.LoadGraphCache(repo.CacheDir(), graphFP, repo.TopLevel, opts.PreindexedFiles)
+		if !graphCacheHit || g == nil {
+			g = graph.Build(repo.TopLevel, opts.PreindexedFiles)
+			if !opts.SkipSave && ctx.Err() == nil {
+				_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
+			}
+		}
+		recordIndexPhaseMs("graph", int(time.Since(graphT0).Milliseconds()))
+		gHit, gMiss := 0, 1
+		if graphCacheHit {
+			gHit, gMiss = 1, 0
+		}
+		recordCacheKindStats("graph", gHit, gMiss)
+		return opts.PreindexedFiles, g, opts.PreindexedPaths, opts.PreindexedCache
+	}
 	resetIndexTelemetry()
 	// Single 2-command parallel round-trip (`ls-files --stage -z` + `status --porcelain=v1 -z`)
 	// returns working files, blob OIDs, and dirty map together (eliminates 5.5s `ls-files -d -o`!).

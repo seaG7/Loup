@@ -134,6 +134,7 @@ func newGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = gitNeutralLocaleEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
 		cmd.WaitDelay = 250 * time.Millisecond
 	}
@@ -225,5 +226,32 @@ func attachKillJob(ctx context.Context, cmd *exec.Cmd) (cleanup func()) {
 		if job != 0 {
 			_ = syscall.CloseHandle(job)
 		}
+	}
+}
+
+// RunCmdWithTreeKill starts cmd, attaches it to a Windows Job Object with KILL_ON_JOB_CLOSE so
+// cancelling ctx (or closing the job) terminates the entire child process tree (e.g. vitest/pytest/node),
+// and waits for cmd to exit cleanly.
+func RunCmdWithTreeKill(ctx context.Context, cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	job := bindProcessToKillJob(cmd)
+	defer func() {
+		if job != 0 {
+			_ = syscall.CloseHandle(job)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		terminateKillJob(job, cmd)
+		<-done
+		return ctx.Err()
 	}
 }

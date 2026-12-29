@@ -171,6 +171,13 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 	seen := make(map[string]bool)
 	var out []FileChange
 	var untrackedEntries []string
+	var submodulePaths map[string]bool
+	loadSubmodules := func() map[string]bool {
+		if submodulePaths == nil {
+			submodulePaths = r.loadSubmodulePaths(ctx)
+		}
+		return submodulePaths
+	}
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		if len(tok) < 4 || tok[2] != ' ' {
@@ -192,12 +199,26 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 		if seen[p] {
 			continue
 		}
-		// Staged-then-deleted (`AD`): file exists in neither HEAD nor working tree -> net diff vs HEAD is empty!
-		if x == 'A' && y == 'D' {
+		// Staged-then-deleted (`AD`) or copied-then-deleted (`CD`): path exists in neither HEAD nor working tree!
+		if (x == 'A' || x == 'C') && y == 'D' {
 			continue
 		}
 		if x == '?' && y == '?' {
 			untrackedEntries = append(untrackedEntries, p)
+			continue
+		}
+		// Renamed-then-deleted (`RD`): destination p no longer exists; check whether orig was recreated on disk!
+		if x == 'R' && y == 'D' && orig != "" {
+			if !seen[orig] && !loadSubmodules()[orig] {
+				info, lErr := os.Lstat(filepath.Join(r.TopLevel, filepath.FromSlash(orig)))
+				if lErr == nil && info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
+					seen[orig] = true
+					out = append(out, FileChange{Path: orig, Kind: ChangeModified})
+				} else if lErr != nil {
+					seen[orig] = true
+					out = append(out, FileChange{Path: orig, Kind: ChangeDeleted})
+				}
+			}
 			continue
 		}
 		kind := ChangeModified
@@ -211,6 +232,9 @@ func (r *Repo) DiffWorkingTreeFast(ctx context.Context) ([]FileChange, error) {
 			}
 		case x == 'A':
 			kind = ChangeAdded
+		}
+		if kind == ChangeDeleted && loadSubmodules()[p] {
+			continue
 		}
 		if kind != ChangeDeleted {
 			// Skip symlinks and directories (e.g. submodule commit-pointer changes) so downstream
@@ -366,6 +390,30 @@ func (r *Repo) expandUntrackedEntries(ctx context.Context, entries []string) ([]
 // isUnambiguousUntrackedCacheDir skips ONLY unambiguous dependency/VCS cache directories that
 // are never legitimate first-party source packages (leaving `build/`, `env/`, `library/`, `logs/`,
 // `out/`, `target/`, `temp/`, `bin/` to `.gitignore` via `--exclude-standard`).
+func (r *Repo) loadSubmodulePaths(ctx context.Context) map[string]bool {
+	out := make(map[string]bool)
+	parse := func(raw []byte) {
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			k, val, ok := strings.Cut(line, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "path") {
+				continue
+			}
+			p := strings.Trim(filepath.ToSlash(strings.TrimSpace(val)), "/\"")
+			if p != "" {
+				out[p] = true
+			}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(r.TopLevel, ".gitmodules")); err == nil && len(raw) > 0 {
+		parse(raw)
+	}
+	// Also inspect HEAD:.gitmodules so `git rm <submodule>` (which removes the entry from working-tree .gitmodules) is still recognized!
+	if headRaw, err := r.ShowFile(ctx, "HEAD", ".gitmodules"); err == nil && len(headRaw) > 0 {
+		parse(headRaw)
+	}
+	return out
+}
+
 func isUnambiguousUntrackedCacheDir(relDir string) bool {
 	for seg := range strings.SplitSeq(relDir, "/") {
 		switch strings.ToLower(seg) {

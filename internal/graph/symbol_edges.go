@@ -277,6 +277,27 @@ func buildSymbolEdges(
 		return symDefTarget{}, false
 	}
 
+	// Index cross-file same-package Go struct field types so `s.store.Save()` in `handler.go`
+	// resolves `Server.store -> Store` even when `type Server struct` lives in `server.go`!
+	goPkgStructFields := make(map[string]map[string]map[string]string)
+	for _, f := range sorted {
+		if f == nil || f.Lang != astcore.LangGo || len(f.StructFields) == 0 {
+			continue
+		}
+		dir := path.Dir(f.Path)
+		if goPkgStructFields[dir] == nil {
+			goPkgStructFields[dir] = make(map[string]map[string]string)
+		}
+		for stName, fm := range f.StructFields {
+			if goPkgStructFields[dir][stName] == nil {
+				goPkgStructFields[dir][stName] = make(map[string]string, len(fm))
+			}
+			for fieldName, fieldType := range fm {
+				goPkgStructFields[dir][stName][fieldName] = fieldType
+			}
+		}
+	}
+
 	// 3. Resolve every AST SymbolRef across all files
 	filePairCounts := make(map[[2]uint32]map[string]float64) // (fromFileID, toFileID) -> symName -> weighted count
 	testInSeen := make(map[uint32]map[uint32]bool)
@@ -416,6 +437,16 @@ func buildSymbolEdges(
 		}
 
 		for _, ref := range f.Refs {
+			// Resolve deferred cross-file same-package Go struct field qualifiers (`Server.store` -> `Store`).
+			if f.Lang == astcore.LangGo && strings.Contains(ref.Qualifier, ".") {
+				if stName, fieldName, ok := strings.Cut(ref.Qualifier, "."); ok {
+					if fType := goPkgStructFields[path.Dir(f.Path)][stName][fieldName]; fType != "" {
+						ref.Qualifier = fType
+					} else {
+						ref.Qualifier = ""
+					}
+				}
+			}
 			// NestJS DI binding `{ provide: TOKEN, useClass/useExisting: Impl }`:
 			// Link Impl -> TOKEN directly via EdgeExtends (never attaching TOKEN to the enclosing @Module class!).
 			if ref.Kind == "di_implements" {

@@ -320,6 +320,27 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 		return true
 	})
 
+	// Track Go stdlib `if <cond> { t.Errorf/Fatal(...) }` assertion strength from `<cond>`
+	// so weakening `if got != want` (L4) to `if err != nil` (L2) is accurately caught!
+	ifAssertStrength := make(map[*ast.CallExpr]AssertStrength)
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if ifs, ok := n.(*ast.IfStmt); ok && ifs.Body != nil && !isConstantFalseExpr(ifs.Cond) && !isSelfInequalityExpr(ifs.Cond) {
+			st := classifyGoIfPredicateStrength(ifs.Cond)
+			for _, stmt := range ifs.Body.List {
+				ast.Inspect(stmt, func(inner ast.Node) bool {
+					if _, nestedIf := inner.(*ast.IfStmt); nestedIf {
+						return false // Let inner IfStmt classify its own predicate!
+					}
+					if call, ok := inner.(*ast.CallExpr); ok && isGoTestingTCall(goCalleeName(call.Fun), tName) {
+						ifAssertStrength[call] = st
+					}
+					return true
+				})
+			}
+		}
+		return true
+	})
+
 	// Local copy-propagation alias & constant-folding map for EQUALITY_CHEAT (`a := got; assert.Equal(t, a, got)` / `x := 1; y := 1; assert.Equal(t, x, y)`).
 	aliases := collectGoLocalAliases(fn.Body)
 	nonStdlibImports := collectGoProdImportNames(facts)
@@ -398,6 +419,9 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			if !deadCalls[x] {
 				strength, isAssert, isUnknown := classifyGoAssertCall(callee, tName)
 				if isAssert {
+					if condSt, ok := ifAssertStrength[x]; ok {
+						strength = condSt
+					}
 					recordAssertStrength(&tc, strength, isUnknown)
 					if !isEqTest && isGoEqualityCheatWithAliases(callee, tName, x.Args, aliases) {
 						tc.HasEqualityCheat = true
