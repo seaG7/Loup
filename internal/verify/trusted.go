@@ -56,7 +56,6 @@ const headLangsCacheFile = "head-langs.json"
 type cachedHeadLangs struct {
 	HeadSHA string            `json:"head_sha"`
 	Toml    map[string][]byte `json:"toml,omitempty"`
-	Scm     map[string][]byte `json:"scm,omitempty"`
 }
 
 // BasePolicyBundle consolidates BaseRef `loup.toml`, `.loup/languages/*`, `.loup/rules/*`,
@@ -145,7 +144,7 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 		norm := filepath.ToSlash(rel)
 		low := strings.ToLower(norm)
 		switch {
-		case strings.HasPrefix(norm, langPrefix) && (strings.HasSuffix(low, ".toml") || strings.HasSuffix(low, ".scm")):
+		case strings.HasPrefix(norm, langPrefix) && strings.HasSuffix(low, ".toml"):
 			langFiles = append(langFiles, norm)
 			addSpec(norm)
 		case strings.HasPrefix(norm, rulesPrefix) && strings.HasSuffix(low, ".toml"):
@@ -181,7 +180,6 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 	}
 
 	tomlBlobs := make(map[string][]byte, len(langFiles))
-	scmBlobs := make(map[string][]byte, len(langFiles))
 	for _, rel := range langFiles {
 		raw := fetchBlob(rel)
 		if len(raw) == 0 {
@@ -189,11 +187,9 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 		}
 		if strings.HasSuffix(strings.ToLower(rel), ".toml") {
 			tomlBlobs[rel] = raw
-		} else {
-			scmBlobs[rel] = raw
 		}
 	}
-	parser := astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
+	parser := astcore.NewParserFromBlobs(tomlBlobs)
 
 	var customRules []model.RuleSpec
 	for _, rel := range ruleFiles {
@@ -227,7 +223,7 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 	}
 }
 
-// LoadTrustedParserCached loads `.loup/languages/*.{toml,scm}` strictly from HEAD with a
+// LoadTrustedParserCached loads `.loup/languages/*.toml` strictly from HEAD with a
 // single-file negative-cached `<cacheDir>/head-langs.json` keyed by headSHA (ZERO `git ls-tree`
 // spawns on steady-state Stop/PostToolUse/SubagentStop hooks!).
 func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA string, fallback astcore.Parser) astcore.Parser {
@@ -241,7 +237,7 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var c cachedHeadLangs
 			if json.Unmarshal(raw, &c) == nil && c.HeadSHA == headSHA {
-				return astcore.NewParserFromBlobs(c.Toml, c.Scm)
+				return astcore.NewParserFromBlobs(c.Toml)
 			}
 		}
 	}
@@ -250,12 +246,10 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 		return astcore.NewParser()
 	}
 	tomlBlobs := make(map[string][]byte)
-	scmBlobs := make(map[string][]byte)
 	if len(treeFiles) > 0 {
 		var specs []string
 		for _, rel := range treeFiles {
-			l := strings.ToLower(rel)
-			if strings.HasSuffix(l, ".toml") || strings.HasSuffix(l, ".scm") {
+			if strings.HasSuffix(strings.ToLower(rel), ".toml") {
 				specs = append(specs, "HEAD:"+rel)
 			}
 		}
@@ -264,8 +258,7 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 			return astcore.NewParser()
 		}
 		for _, rel := range treeFiles {
-			l := strings.ToLower(rel)
-			if !strings.HasSuffix(l, ".toml") && !strings.HasSuffix(l, ".scm") {
+			if !strings.HasSuffix(strings.ToLower(rel), ".toml") {
 				continue
 			}
 			var raw []byte
@@ -274,13 +267,8 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 			} else {
 				raw, _ = repo.ShowFile(ctx, "HEAD", rel)
 			}
-			if len(raw) == 0 {
-				continue
-			}
-			if strings.HasSuffix(l, ".toml") {
+			if len(raw) > 0 {
 				tomlBlobs[rel] = raw
-			} else {
-				scmBlobs[rel] = raw
 			}
 		}
 	}
@@ -289,15 +277,14 @@ func LoadTrustedParserCached(ctx context.Context, repo *gitrepo.Repo, headSHA st
 		if enc, mErr := json.Marshal(cachedHeadLangs{
 			HeadSHA: headSHA,
 			Toml:    tomlBlobs,
-			Scm:     scmBlobs,
 		}); mErr == nil {
 			_ = model.AtomicWriteFile(cachePath, enc, 0o600)
 		}
 	}
-	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobs(tomlBlobs)
 }
 
-// loadTrustedParser loads `.loup/languages/*.{toml,scm}` strictly from BaseRef so an AI commit
+// loadTrustedParser loads `.loup/languages/*.toml` strictly from BaseRef so an AI commit
 // cannot inject or modify a language spec to blind `verify.Run`!
 func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallback astcore.Parser) astcore.Parser {
 	if repo == nil || baseRef == "" {
@@ -305,21 +292,18 @@ func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, 
 	}
 	treeFiles, err := repo.ListTreeFiles(ctx, baseRef, astcore.CustomLangsDir)
 	if err != nil || len(treeFiles) == 0 {
-		return astcore.NewParserFromBlobs(nil, nil)
+		return astcore.NewParserFromBlobs(nil)
 	}
 	var specs []string
 	for _, rel := range treeFiles {
-		l := strings.ToLower(rel)
-		if strings.HasSuffix(l, ".toml") || strings.HasSuffix(l, ".scm") {
+		if strings.HasSuffix(strings.ToLower(rel), ".toml") {
 			specs = append(specs, baseRef+":"+rel)
 		}
 	}
 	blobs, bErr := repo.BatchShowFiles(ctx, specs)
 	tomlBlobs := make(map[string][]byte)
-	scmBlobs := make(map[string][]byte)
 	for _, rel := range treeFiles {
-		l := strings.ToLower(rel)
-		if !strings.HasSuffix(l, ".toml") && !strings.HasSuffix(l, ".scm") {
+		if !strings.HasSuffix(strings.ToLower(rel), ".toml") {
 			continue
 		}
 		var raw []byte
@@ -328,16 +312,11 @@ func loadTrustedParser(ctx context.Context, repo *gitrepo.Repo, baseRef string, 
 		} else {
 			raw, _ = repo.ShowFile(ctx, baseRef, rel)
 		}
-		if len(raw) == 0 {
-			continue
-		}
-		if strings.HasSuffix(l, ".toml") {
+		if len(raw) > 0 {
 			tomlBlobs[rel] = raw
-		} else {
-			scmBlobs[rel] = raw
 		}
 	}
-	return astcore.NewParserFromBlobs(tomlBlobs, scmBlobs)
+	return astcore.NewParserFromBlobs(tomlBlobs)
 }
 
 // loadTrustedAstGrepRules reads .loup/sg-rules/*.yml from BaseRef (never untrusted HEAD!).

@@ -1,14 +1,11 @@
 package graph
 
 import (
-	"encoding/binary"
 	"io"
 	"math"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -19,37 +16,16 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-const (
-	maxSCIPFileBytes   int64 = 64 * 1024 * 1024
-	maxSCIPDocuments         = 200_000
-	maxSCIPOccurrences       = 2_000_000
-	maxSCIPMultiFiles        = 16
-	scipRoleDefinition       = 0x1
-	scipRoleImport           = 0x2
-	scipRoleForwardDef       = 0x40
-)
-
-type scipDoc struct {
-	relPath     string
-	occurrences []scipOccurrence
-	implRels    []scipImplRel
-	symNames    map[string]string // scip symbol -> display_name from Document.symbols
-}
-
-type scipImplRel struct {
-	implSymbol  string
-	ifaceSymbol string
-}
-
-type scipOccurrence struct {
-	symbol      string
-	symbolRoles int32
-	startLine   int32
-	endLine     int32 // populated from SCIP Occurrence.enclosing_range (field 7) when present
+type scipUnitDoc struct {
+	doc          scipDoc
+	stale        bool
+	existsOnDisk bool
 }
 
 // overlaySCIP auto-detects `.loup/index.scip`, `index.scip`, and multi-unit `.loup/scip/*.scip`
-// (capped at 64 MiB each, confined via os.OpenRoot) and overlays compiler-precision edges (`ConfCompiler`).
+// (capped at 64 MiB each, confined via os.OpenRoot), merges ALL units into ONE unified `symDefs`
+// so cross-unit references (e.g. monorepo crates/services/packages) resolve cleanly, and overlays
+// compiler-precision edges (`ConfCompiler`) in a single pass.
 func (g *Graph) overlaySCIP(repoRoot string) int {
 	if g == nil || repoRoot == "" {
 		return 0
@@ -86,10 +62,38 @@ func (g *Graph) overlaySCIP(repoRoot string) int {
 		}
 		_ = scipDir.Close()
 	}
+	if len(candidates) == 0 {
+		return 0
+	}
 
-	totalAdded := 0
+	var merged []scipUnitDoc
+	loadedUnits := 0
 	headSHA := ""
 	headChecked := false
+	statCache := make(map[string]struct {
+		exists bool
+		mtime  time.Time
+	})
+	statFile := func(relPath string) (bool, time.Time) {
+		if st, ok := statCache[relPath]; ok {
+			return st.exists, st.mtime
+		}
+		if relPath != "" && filepath.IsLocal(filepath.FromSlash(relPath)) {
+			if fi, sErr := root.Lstat(filepath.FromSlash(relPath)); sErr == nil && !fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+				statCache[relPath] = struct {
+					exists bool
+					mtime  time.Time
+				}{exists: true, mtime: fi.ModTime()}
+				return true, fi.ModTime()
+			}
+		}
+		statCache[relPath] = struct {
+			exists bool
+			mtime  time.Time
+		}{}
+		return false, time.Time{}
+	}
+
 	for _, rel := range candidates {
 		info, lErr := root.Lstat(rel)
 		if lErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > maxSCIPFileBytes {
@@ -112,84 +116,96 @@ func (g *Graph) overlaySCIP(repoRoot string) int {
 					headSHA = readGitHeadSHAFast(repoRoot)
 					headChecked = true
 				}
-				if wantSHA != "" && headSHA != "" && !strings.EqualFold(wantSHA, headSHA) {
+				if wantSHA != "" && headSHA != "" && !scipSHAMatches(wantSHA, headSHA) {
 					shaMismatch = true
 				}
 			}
 			_ = sf.Close()
 		}
-		totalAdded += g.overlaySCIPBytesWithStaleness(raw, repoRoot, info.ModTime(), shaMismatch)
-	}
-	return totalAdded
-}
-
-// readGitHeadSHAFast resolves HEAD commit SHA in pure Go without spawning git.exe (Layer 3 isolation),
-// supporting linked worktrees (`commondir`), `packed-refs`, and strict ref-path validation!
-func readGitHeadSHAFast(repoRoot string) string {
-	gitDir := filepath.Join(repoRoot, ".git")
-	if info, err := os.Stat(gitDir); err == nil && !info.IsDir() {
-		if b, err := os.ReadFile(gitDir); err == nil {
-			line := strings.TrimSpace(string(b))
-			if strings.HasPrefix(line, "gitdir:") {
-				rel := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-				if filepath.IsAbs(rel) {
-					gitDir = filepath.Clean(rel)
-				} else {
-					gitDir = filepath.Clean(filepath.Join(repoRoot, rel))
+		docs, projectRootURI, ok := decodeSCIPIndexWithMeta(raw)
+		if !ok || len(docs) == 0 {
+			continue
+		}
+		loadedUnits++
+		prefix := scipProjectRootPrefix(projectRootURI, repoRoot)
+		scipMtime := info.ModTime()
+		for i := range docs {
+			if prefix != "" {
+				if _, exists := g.byFile[docs[i].relPath]; !exists {
+					prefixed := path.Clean(path.Join(prefix, docs[i].relPath))
+					if _, okPref := g.byFile[prefixed]; okPref {
+						docs[i].relPath = prefixed
+					} else if okDisk, _ := statFile(prefixed); okDisk {
+						docs[i].relPath = prefixed
+					}
 				}
 			}
+			ex, mt := statFile(docs[i].relPath)
+			stale := shaMismatch || (ex && !scipMtime.IsZero() && mt.After(scipMtime))
+			merged = append(merged, scipUnitDoc{doc: docs[i], stale: stale, existsOnDisk: ex})
 		}
 	}
-	commonDir := gitDir
-	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		if rel := strings.TrimSpace(string(rawCommon)); rel != "" {
-			if filepath.IsAbs(rel) {
-				commonDir = filepath.Clean(rel)
-			} else {
-				commonDir = filepath.Clean(filepath.Join(gitDir, rel))
-			}
+	if len(merged) == 0 {
+		return 0
+	}
+	staleByDoc := make(map[string]bool, len(merged))
+	for _, u := range merged {
+		if u.doc.relPath == "" {
+			continue
+		}
+		if u.stale {
+			staleByDoc[u.doc.relPath] = true
+		} else if _, seen := staleByDoc[u.doc.relPath]; !seen {
+			staleByDoc[u.doc.relPath] = false
 		}
 	}
-	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
-	if err != nil {
-		return ""
-	}
-	head := strings.TrimSpace(string(headRaw))
-	if !strings.HasPrefix(head, "ref:") {
-		return head
-	}
-	refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
-	if refName == "" || strings.HasPrefix(refName, "/") || strings.Contains(refName, "..") || strings.Contains(refName, `\`) {
-		return ""
-	}
-	for _, baseDir := range []string{gitDir, commonDir} {
-		if refRaw, err := os.ReadFile(filepath.Join(baseDir, filepath.FromSlash(refName))); err == nil {
-			if sha := strings.TrimSpace(string(refRaw)); sha != "" {
-				return sha
-			}
+	staleDocs := 0
+	for _, isStale := range staleByDoc {
+		if isStale {
+			staleDocs++
 		}
 	}
-	// Fallback to packed-refs in commonDir (standard after `git gc` or CI clones!)
-	if packedRaw, err := os.ReadFile(filepath.Join(commonDir, "packed-refs")); err == nil {
-		for line := range strings.SplitSeq(strings.ReplaceAll(string(packedRaw), "\r\n", "\n"), "\n") {
-			t := strings.TrimSpace(line)
-			if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "^") {
-				continue
-			}
-			sha, name, ok := strings.Cut(t, " ")
-			if ok && strings.TrimSpace(name) == refName {
-				return strings.TrimSpace(sha)
-			}
-		}
+	g.SCIPStats = SCIPStats{
+		LoadedUnits: loadedUnits,
+		TotalDocs:   len(staleByDoc),
+		StaleDocs:   staleDocs,
 	}
-	return ""
+	return g.overlaySCIPDocs(merged, true)
 }
 
 // OverlaySCIPBytes decodes a raw SCIP proto3 binary index and overlays compiler-precision (`ConfCompiler`)
 // cross-file AND symbol-level edges onto `g`, updating `symFileOut`, `symFileIn`, `EdgeCalls`, and `symCallers`
-// so SymbolBlastRadius, FileCentrality, PPR, Leiden, and `loup_symbol(refs|trace)` all benefit!
+// so SymbolBlastRadius, FileCentrality, PPR, Leiden, and `loup ctx --refs/--trace` all benefit!
 func (g *Graph) OverlaySCIPBytes(raw []byte) int {
 	return g.overlaySCIPBytesWithStaleness(raw, "", time.Time{}, false)
+}
+
+// OverlaySCIPMultiBytes overlays multiple raw SCIP proto3 unit payloads together with ONE unified
+// `symDefs` table so cross-unit symbol references resolve in-memory and in unit/eval tests!
+func (g *Graph) OverlaySCIPMultiBytes(raws [][]byte) int {
+	if g == nil || len(raws) == 0 {
+		return 0
+	}
+	var merged []scipUnitDoc
+	loadedUnits := 0
+	for _, raw := range raws {
+		if len(raw) == 0 || int64(len(raw)) > maxSCIPFileBytes {
+			continue
+		}
+		docs, _, ok := decodeSCIPIndexWithMeta(raw)
+		if !ok || len(docs) == 0 {
+			continue
+		}
+		loadedUnits++
+		for _, d := range docs {
+			merged = append(merged, scipUnitDoc{doc: d, existsOnDisk: true})
+		}
+	}
+	if len(merged) == 0 {
+		return 0
+	}
+	g.SCIPStats = SCIPStats{LoadedUnits: loadedUnits, TotalDocs: len(merged)}
+	return g.overlaySCIPDocs(merged, false)
 }
 
 func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipMtime time.Time, shaMismatch bool) int {
@@ -200,7 +216,6 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 	if !ok || len(docs) == 0 {
 		return 0
 	}
-	// Resolve sub-unit `project_root` (e.g. `.loup/scip/web.scip` with `file:///repo/apps/web`) into repo-relative doc paths!
 	var openRoot *os.Root
 	if repoRoot != "" {
 		if r, rErr := os.OpenRoot(repoRoot); rErr == nil {
@@ -208,8 +223,11 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 			defer openRoot.Close()
 		}
 	}
-	if prefix := scipProjectRootPrefix(projectRootURI, repoRoot); prefix != "" {
-		for i := range docs {
+	prefix := scipProjectRootPrefix(projectRootURI, repoRoot)
+	merged := make([]scipUnitDoc, 0, len(docs))
+	staleDocs := 0
+	for i := range docs {
+		if prefix != "" {
 			if _, exists := g.byFile[docs[i].relPath]; !exists {
 				prefixed := path.Clean(path.Join(prefix, docs[i].relPath))
 				if _, okPref := g.byFile[prefixed]; okPref {
@@ -221,24 +239,42 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 				}
 			}
 		}
-	}
-
-	// Single-stat staleness & existence cache so each SCIP doc path is stat'd at most ONCE!
-	// If a referenced file's mtime > index.scip mtime (or index.scip.sha mismatches HEAD), downgrade its edges to ConfAST.
-	staleFile := make(map[string]bool, len(docs))
-	existsOnDisk := make(map[string]bool, len(docs))
-	for _, d := range docs {
-		if _, checked := staleFile[d.relPath]; checked {
-			continue
-		}
-		if openRoot != nil && d.relPath != "" && filepath.IsLocal(filepath.FromSlash(d.relPath)) {
-			if st, sErr := openRoot.Lstat(filepath.FromSlash(d.relPath)); sErr == nil && !st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
-				existsOnDisk[d.relPath] = true
-				staleFile[d.relPath] = shaMismatch || (!scipMtime.IsZero() && st.ModTime().After(scipMtime))
-				continue
+		ex := openRoot == nil
+		stale := shaMismatch
+		if openRoot != nil && docs[i].relPath != "" && filepath.IsLocal(filepath.FromSlash(docs[i].relPath)) {
+			if st, sErr := openRoot.Lstat(filepath.FromSlash(docs[i].relPath)); sErr == nil && !st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+				ex = true
+				stale = shaMismatch || (!scipMtime.IsZero() && st.ModTime().After(scipMtime))
 			}
 		}
-		staleFile[d.relPath] = shaMismatch
+		if stale {
+			staleDocs++
+		}
+		merged = append(merged, scipUnitDoc{doc: docs[i], stale: stale, existsOnDisk: ex})
+	}
+	g.SCIPStats.LoadedUnits++
+	g.SCIPStats.TotalDocs += len(merged)
+	g.SCIPStats.StaleDocs += staleDocs
+	return g.overlaySCIPDocs(merged, openRoot != nil)
+}
+
+func (g *Graph) overlaySCIPDocs(unitDocs []scipUnitDoc, requireOnDisk bool) int {
+	if g == nil || len(unitDocs) == 0 {
+		return 0
+	}
+	docs := make([]scipDoc, len(unitDocs))
+	staleFile := make(map[string]bool, len(unitDocs))
+	existsOnDisk := make(map[string]bool, len(unitDocs))
+	for i, ud := range unitDocs {
+		docs[i] = ud.doc
+		if ud.stale {
+			staleFile[ud.doc.relPath] = true
+		} else if _, seen := staleFile[ud.doc.relPath]; !seen {
+			staleFile[ud.doc.relPath] = false
+		}
+		if ud.existsOnDisk {
+			existsOnDisk[ud.doc.relPath] = true
+		}
 	}
 
 	// Standalone SCIP synthesis (P0-A1): in slim Core-3 release binaries, non-Core-3 files (.rs, .cs, .java, .kt, .cpp, etc.)
@@ -249,6 +285,15 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 	}
 	if g.byCanonical == nil {
 		g.byCanonical = make(map[string]uint32)
+	}
+	domRes := g.ensureDomRes()
+	resolveDom := func(rel string) string {
+		if domRes != nil {
+			if d, ok := domRes.resolve(rel); ok && d != "" {
+				return d
+			}
+		}
+		return InferDomain(rel)
 	}
 	synthesizedAny := false
 	for _, d := range docs {
@@ -263,12 +308,12 @@ func (g *Graph) overlaySCIPBytesWithStaleness(raw []byte, repoRoot string, scipM
 		}
 		// When repoRoot is provided, require the file to actually exist on disk (no ghost nodes from stale SCIP);
 		// when repoRoot == "" (unit tests calling OverlaySCIPBytes directly), allow synthesizing in-memory!
-		if openRoot != nil && !existsOnDisk[d.relPath] {
+		if requireOnDisk && !existsOnDisk[d.relPath] {
 			continue
 		}
 		fid := uint32(len(g.Nodes))
 		canon := "file:" + d.relPath
-		dom := InferDomain(d.relPath)
+		dom := resolveDom(d.relPath)
 		g.Nodes = append(g.Nodes, model.Node{
 			ID:          fid,
 			Kind:        model.NodeFile,
@@ -718,437 +763,187 @@ func scipPathInEngineCache(rel string) bool {
 	return false
 }
 
-// scipShortSymbolName extracts a human-readable identifier from a SCIP symbol string
-// (e.g. `scip-go gomod pkg 1.0 pkg/Auth#Validate().` -> `Auth.Validate`, `...#Foo.` -> `Foo`).
-func scipShortSymbolName(sym string) string {
-	s := strings.TrimSpace(sym)
-	if s == "" {
-		return ""
+// SynthesizedFileFacts converts SCIP-synthesized file/symbol nodes (for non-Core-3 languages like
+// Rust, C#, Java, Kotlin, C++) that are absent from `existing` into lightweight `*astcore.FileFacts`
+// so `loup ctx`, `--refs`, `--trace`, `--impact`, and memory-anchor checks achieve full SCIP parity!
+func (g *Graph) SynthesizedFileFacts(existing map[string]*astcore.FileFacts) []*astcore.FileFacts {
+	if g == nil {
+		return nil
 	}
-	// SCIP format: `<scheme> <manager> <pkg> <ver> <descriptors>` (5 space-separated parts, descriptors last).
-	if idx := strings.LastIndexByte(s, ' '); idx >= 0 && idx+1 < len(s) {
-		s = s[idx+1:]
-	}
-	if slash := strings.LastIndexByte(s, '/'); slash >= 0 && slash+1 < len(s) {
-		s = s[slash+1:]
-	}
-	// Strip SCIP descriptor punctuation (`().`, `.`, `#`, `:`, `!`, `()`, `[T]`) while keeping `Type.Method`.
-	s = strings.TrimRight(s, ".#:!()")
-	s = strings.ReplaceAll(s, "().", ".")
-	s = strings.ReplaceAll(s, "()", "")
-	s = strings.ReplaceAll(s, "#", ".")
-	s = strings.Trim(s, ". ")
-	if s == "" || len(s) > 96 {
-		return ""
-	}
-	return s
-}
-
-// decodeSCIPIndex implements a strict, bounded pure-Go proto3 wire decoder for `scip.Index`.
-func decodeSCIPIndex(buf []byte) ([]scipDoc, bool) {
-	docs, _, ok := decodeSCIPIndexWithMeta(buf)
-	return docs, ok
-}
-
-func decodeSCIPIndexWithMeta(buf []byte) ([]scipDoc, string, bool) {
-	var docs []scipDoc
-	var projectRoot string
-	totalOcc := 0
-	pos := 0
-	for pos < len(buf) {
-		tag, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return nil, "", false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x7
-		if fieldNum == 1 && wireType == 2 {
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return nil, "", false
-			}
-			pos = nextPos
-			if pr, ok := decodeSCIPMetadataProjectRoot(sub); ok && pr != "" {
-				projectRoot = pr
-			}
+	byFile := make(map[string]*astcore.FileFacts)
+	for _, n := range g.Nodes {
+		if n.Kind != model.NodeFile || n.File == "" {
 			continue
 		}
-		if fieldNum == 2 && wireType == 2 {
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return nil, "", false
-			}
-			pos = nextPos
-			if len(docs) >= maxSCIPDocuments {
-				break
-			}
-			d, occCount, ok := decodeSCIPDocument(sub, maxSCIPOccurrences-totalOcc)
-			if !ok {
-				return nil, "", false
-			}
-			totalOcc += occCount
-			if d.relPath != "" {
-				docs = append(docs, d)
-			}
+		if existing != nil && existing[n.File] != nil {
 			continue
 		}
-		nextPos, ok := skipProtoField(buf, pos, wireType)
-		if !ok {
-			return nil, "", false
+		byFile[n.File] = &astcore.FileFacts{
+			SchemaVersion: model.CacheSchemaVersion,
+			Path:          n.File,
+			Lang:          inferLangFromExt(n.File),
 		}
-		pos = nextPos
 	}
-	return docs, projectRoot, true
+	if len(byFile) == 0 {
+		return nil
+	}
+	for _, n := range g.Nodes {
+		if (n.Kind != model.NodeExportedSymbol && n.Kind != model.NodeInternalSymbol) || n.File == "" {
+			continue
+		}
+		ff := byFile[n.File]
+		if ff == nil {
+			continue
+		}
+		sl := max(1, int(n.StartLine))
+		el := max(sl, int(n.EndLine))
+		symName := n.Name
+		parentSym := ""
+		if dot := strings.LastIndexByte(n.Name, '.'); dot > 0 && dot+1 < len(n.Name) {
+			parentSym = n.Name[:dot]
+			symName = n.Name[dot+1:]
+		}
+		ff.Symbols = append(ff.Symbols, astcore.SymbolDecl{
+			Name:      symName,
+			Kind:      "symbol",
+			ParentSym: parentSym,
+			Exported:  n.Kind == model.NodeExportedSymbol,
+			Signature: n.Name,
+			StartLine: sl,
+			EndLine:   el,
+			LineCount: el - sl + 1,
+		})
+	}
+	out := make([]*astcore.FileFacts, 0, len(byFile))
+	for _, ff := range byFile {
+		out = append(out, ff)
+	}
+	slices.SortFunc(out, func(a, b *astcore.FileFacts) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
 }
 
-func decodeSCIPMetadataProjectRoot(buf []byte) (string, bool) {
-	pos := 0
-	for pos < len(buf) {
-		tag, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return "", false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x7
-		if fieldNum == 3 && wireType == 2 {
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return "", false
-			}
-			pos = nextPos
-			return strings.TrimSpace(string(sub)), true
-		}
-		nextPos, ok := skipProtoField(buf, pos, wireType)
-		if !ok {
-			return "", false
-		}
-		pos = nextPos
-	}
-	return "", true
+// HasSCIPFiles reports whether repoRoot contains any `.loup/index.scip`, `index.scip`, or `.loup/scip/*.scip`.
+func HasSCIPFiles(repoRoot string) bool {
+	units, _ := InspectSCIPFreshness(repoRoot, "")
+	return units > 0
 }
 
-func scipProjectRootPrefix(projectRootURI, repoRoot string) string {
-	if projectRootURI == "" || repoRoot == "" {
-		return ""
+// InspectSCIPFreshness performs a strictly read-only check of SCIP index files and their optional `.sha` sidecars
+// against headSHA (used by `loup doctor` with zero SCIP protobuf decoding overhead).
+func InspectSCIPFreshness(repoRoot, headSHA string) (units int, staleUnits int) {
+	if repoRoot == "" {
+		return 0, 0
 	}
-	raw := strings.TrimSpace(projectRootURI)
-	if u, err := url.Parse(raw); err == nil && u.Scheme == "file" {
-		p := u.Path
-		// Handle Windows `file://C:/repo/sub` (Host == "C:") without turning it into UNC `//C:/...`!
-		if len(u.Host) == 2 && u.Host[1] == ':' {
-			p = u.Host + p
-		} else if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-			p = "//" + u.Host + p
-		}
-		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
-			p = p[1:]
-		}
-		raw = filepath.FromSlash(p)
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return 0, 0
 	}
-	cleanRepo := filepath.Clean(repoRoot)
-	cleanRaw := filepath.Clean(raw)
-	if rel, err := filepath.Rel(cleanRepo, cleanRaw); err == nil {
-		rel = filepath.ToSlash(rel)
-		if rel != "." && rel != "" && !strings.HasPrefix(rel, "..") && !strings.HasPrefix(rel, "/") {
-			return strings.TrimSuffix(rel, "/")
+	defer root.Close()
+	var cands []string
+	for _, rel := range []string{".loup/index.scip", "index.scip"} {
+		if info, lErr := root.Lstat(rel); lErr == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 && info.Size() > 0 && info.Size() <= maxSCIPFileBytes {
+			cands = append(cands, rel)
+			break
 		}
 	}
-	// Windows case-insensitive drive/folder mismatch fallback (`file:///d%3A/reps/loup/apps/web` vs `D:\Reps\Loup`)!
-	if runtime.GOOS == "windows" {
-		repoSlash := strings.TrimSuffix(filepath.ToSlash(cleanRepo), "/")
-		rawSlash := strings.TrimSuffix(filepath.ToSlash(cleanRaw), "/")
-		if len(rawSlash) > len(repoSlash)+1 && strings.EqualFold(rawSlash[:len(repoSlash)], repoSlash) && rawSlash[len(repoSlash)] == '/' {
-			rel := strings.TrimPrefix(rawSlash[len(repoSlash)+1:], "/")
-			if rel != "" && !strings.HasPrefix(rel, "..") {
-				return rel
-			}
-		}
-	}
-	return ""
-}
-
-func decodeSCIPDocument(buf []byte, occBudget int) (scipDoc, int, bool) {
-	var doc scipDoc
-	pos := 0
-	for pos < len(buf) {
-		tag, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return scipDoc{}, 0, false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x7
-		switch {
-		case fieldNum == 1 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return scipDoc{}, 0, false
-			}
-			pos = nextPos
-			rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(string(sub))), "./")
-			if !strings.Contains(rel, "..") && !strings.HasPrefix(rel, "/") {
-				doc.relPath = rel
-			}
-		case fieldNum == 2 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return scipDoc{}, 0, false
-			}
-			pos = nextPos
-			if len(doc.occurrences) >= occBudget {
-				continue
-			}
-			occ, ok := decodeSCIPOccurrence(sub)
-			if !ok {
-				return scipDoc{}, 0, false
-			}
-			if occ.symbol != "" {
-				doc.occurrences = append(doc.occurrences, occ)
-			}
-		case fieldNum == 3 && wireType == 2:
-			// SCIP Document.symbols (`repeated SymbolInformation`): decode `display_name` + `is_implementation` relationships!
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return scipDoc{}, 0, false
-			}
-			pos = nextPos
-			if symID, dispName, rels, ok := decodeSCIPSymbolInfo(sub); ok {
-				if symID != "" && dispName != "" {
-					if doc.symNames == nil {
-						doc.symNames = make(map[string]string)
-					}
-					doc.symNames[symID] = dispName
+	if scipDir, dErr := root.Open(".loup/scip"); dErr == nil {
+		if entries, rErr := scipDir.ReadDir(maxSCIPMultiFiles * 2); rErr == nil {
+			var multi []string
+			for _, e := range entries {
+				if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+					continue
 				}
-				if len(rels) > 0 {
-					doc.implRels = append(doc.implRels, rels...)
+				if strings.HasSuffix(strings.ToLower(e.Name()), ".scip") {
+					multi = append(multi, ".loup/scip/"+e.Name())
 				}
 			}
-		default:
-			nextPos, ok := skipProtoField(buf, pos, wireType)
-			if !ok {
-				return scipDoc{}, 0, false
+			slices.Sort(multi)
+			if len(multi) > maxSCIPMultiFiles {
+				multi = multi[:maxSCIPMultiFiles]
 			}
-			pos = nextPos
+			cands = append(cands, multi...)
+		}
+		_ = scipDir.Close()
+	}
+	units = len(cands)
+	if units == 0 || strings.TrimSpace(headSHA) == "" {
+		return units, 0
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	for _, rel := range cands {
+		if shaBytes, sErr := root.ReadFile(rel + ".sha"); sErr == nil {
+			recorded := strings.TrimSpace(string(shaBytes))
+			if recorded != "" && !scipSHAMatches(recorded, headSHA) {
+				staleUnits++
+			}
 		}
 	}
-	return doc, len(doc.occurrences), true
+	return units, staleUnits
 }
 
-func decodeSCIPOccurrence(buf []byte) (scipOccurrence, bool) {
-	var occ scipOccurrence
-	hasLine := false
-	pos := 0
-	for pos < len(buf) {
-		tag, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return scipOccurrence{}, false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x7
-		switch {
-		case fieldNum == 1 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return scipOccurrence{}, false
-			}
-			pos = nextPos
-			rPos := 0
-			for rPos < len(sub) {
-				v, rn := binary.Uvarint(sub[rPos:])
-				if rn <= 0 {
-					return scipOccurrence{}, false
-				}
-				rPos += rn
-				if !hasLine {
-					occ.startLine = int32(v) + 1
-					hasLine = true
-				}
-			}
-		case fieldNum == 1 && wireType == 0:
-			v, vn := binary.Uvarint(buf[pos:])
-			if vn <= 0 {
-				return scipOccurrence{}, false
-			}
-			pos += vn
-			if !hasLine {
-				occ.startLine = int32(v) + 1
-				hasLine = true
-			}
-		case fieldNum == 2 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return scipOccurrence{}, false
-			}
-			pos = nextPos
-			occ.symbol = string(sub)
-		case fieldNum == 3 && wireType == 0:
-			v, vn := binary.Uvarint(buf[pos:])
-			if vn <= 0 {
-				return scipOccurrence{}, false
-			}
-			pos += vn
-			occ.symbolRoles = int32(v)
-		case fieldNum == 7 && wireType == 2:
-			// SCIP Occurrence.enclosing_range (packed repeated int32): 3-elem [sLine, sChar, eChar] or 4-elem [sLine, sChar, eLine, eChar].
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return scipOccurrence{}, false
-			}
-			pos = nextPos
-			var vals []int32
-			for rPos := 0; rPos < len(sub); {
-				v, rn := binary.Uvarint(sub[rPos:])
-				if rn <= 0 {
-					return scipOccurrence{}, false
-				}
-				rPos += rn
-				vals = append(vals, int32(v))
-			}
-			if len(vals) == 4 {
-				occ.endLine = vals[2] + 1
-			} else if len(vals) == 3 {
-				occ.endLine = vals[0] + 1
-			}
-		default:
-			nextPos, ok := skipProtoField(buf, pos, wireType)
-			if !ok {
-				return scipOccurrence{}, false
-			}
-			pos = nextPos
-		}
+// scipSHAMatches checks case-insensitive exact or >=7-char prefix SHA parity between `.scip.sha` and HEAD.
+func scipSHAMatches(recorded, headSHA string) bool {
+	r := strings.ToLower(strings.TrimSpace(recorded))
+	h := strings.ToLower(strings.TrimSpace(headSHA))
+	if r == "" || h == "" {
+		return true
 	}
-	return occ, true
+	if r == h {
+		return true
+	}
+	if len(r) >= 7 && strings.HasPrefix(h, r) {
+		return true
+	}
+	if len(h) >= 7 && strings.HasPrefix(r, h) {
+		return true
+	}
+	return false
 }
 
-// decodeSCIPSymbolInfo extracts symbol ID, optional `display_name` (field 6), and `is_implementation`
-// relationships (field 4 = repeated Relationship{field 1 = symbol, field 3 = is_implementation}).
-func decodeSCIPSymbolInfo(buf []byte) (sym string, displayName string, impls []scipImplRel, ok bool) {
-	var targets []string
-	pos := 0
-	for pos < len(buf) {
-		tag, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return "", "", nil, false
+// FindSymbolNodes finds symbol nodes in g.Nodes matching `symName` (exact or `Parent.Leaf` suffix),
+// optionally filtered by `relFile`. Works uniformly across Core-3 AST and standalone SCIP nodes.
+func (g *Graph) FindSymbolNodes(relFile, symName string) []model.Node {
+	if g == nil || strings.TrimSpace(symName) == "" {
+		return nil
+	}
+	relFile = strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relFile)), "./")
+	var out []model.Node
+	for _, n := range g.Nodes {
+		if n.Kind != model.NodeExportedSymbol && n.Kind != model.NodeInternalSymbol {
+			continue
 		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x7
-		switch {
-		case fieldNum == 1 && wireType == 2:
-			sub, nextPos, rOK := readProtoBytes(buf, pos)
-			if !rOK {
-				return "", "", nil, false
-			}
-			pos = nextPos
-			sym = string(sub)
-		case fieldNum == 4 && wireType == 2:
-			sub, nextPos, rOK := readProtoBytes(buf, pos)
-			if !rOK {
-				return "", "", nil, false
-			}
-			pos = nextPos
-			if tgt, isImpl, rOK2 := decodeSCIPRelationship(sub); rOK2 && isImpl && tgt != "" {
-				targets = append(targets, tgt)
-			}
-		case fieldNum == 6 && wireType == 2:
-			sub, nextPos, rOK := readProtoBytes(buf, pos)
-			if !rOK {
-				return "", "", nil, false
-			}
-			pos = nextPos
-			displayName = strings.TrimSpace(string(sub))
-		default:
-			nextPos, rOK := skipProtoField(buf, pos, wireType)
-			if !rOK {
-				return "", "", nil, false
-			}
-			pos = nextPos
+		if relFile != "" && n.File != relFile {
+			continue
+		}
+		if n.Name == symName || strings.HasSuffix(n.Name, "."+symName) {
+			out = append(out, n)
 		}
 	}
-	if sym == "" || len(targets) == 0 {
-		return sym, displayName, nil, true
-	}
-	out := make([]scipImplRel, 0, len(targets))
-	for _, t := range targets {
-		out = append(out, scipImplRel{implSymbol: sym, ifaceSymbol: t})
-	}
-	return sym, displayName, out, true
+	return out
 }
 
-func decodeSCIPRelationship(buf []byte) (targetSym string, isImpl bool, ok bool) {
-	pos := 0
-	for pos < len(buf) {
-		tag, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return "", false, false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x7
-		switch {
-		case fieldNum == 1 && wireType == 2:
-			sub, nextPos, ok := readProtoBytes(buf, pos)
-			if !ok {
-				return "", false, false
-			}
-			pos = nextPos
-			targetSym = string(sub)
-		case fieldNum == 3 && wireType == 0:
-			v, vn := binary.Uvarint(buf[pos:])
-			if vn <= 0 {
-				return "", false, false
-			}
-			pos += vn
-			isImpl = v != 0
-		default:
-			nextPos, ok := skipProtoField(buf, pos, wireType)
-			if !ok {
-				return "", false, false
-			}
-			pos = nextPos
-		}
-	}
-	return targetSym, isImpl, true
-}
-
-func readProtoBytes(buf []byte, pos int) ([]byte, int, bool) {
-	length, n := binary.Uvarint(buf[pos:])
-	if n <= 0 {
-		return nil, pos, false
-	}
-	pos += n
-	if length > uint64(len(buf)-pos) {
-		return nil, pos, false
-	}
-	end := pos + int(length)
-	return buf[pos:end], end, true
-}
-
-func skipProtoField(buf []byte, pos int, wireType uint64) (int, bool) {
-	switch wireType {
-	case 0:
-		_, n := binary.Uvarint(buf[pos:])
-		if n <= 0 {
-			return pos, false
-		}
-		return pos + n, true
-	case 1:
-		if pos+8 > len(buf) {
-			return pos, false
-		}
-		return pos + 8, true
-	case 2:
-		_, nextPos, ok := readProtoBytes(buf, pos)
-		return nextPos, ok
-	case 5:
-		if pos+4 > len(buf) {
-			return pos, false
-		}
-		return pos + 4, true
+func inferLangFromExt(relPath string) astcore.Language {
+	switch strings.ToLower(path.Ext(relPath)) {
+	case ".rs":
+		return astcore.LangRust
+	case ".cs":
+		return "c_sharp"
+	case ".java":
+		return "java"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".cpp", ".cc", ".cxx", ".hpp", ".h", ".c":
+		return "cpp"
+	case ".rb":
+		return "ruby"
+	case ".php":
+		return "php"
+	case ".swift":
+		return "swift"
 	default:
-		return pos, false
+		return astcore.Language(strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), "."))
 	}
 }
+

@@ -9,6 +9,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -47,6 +48,28 @@ func CheckMemoryAnchorStalenessWithRaw(ctx context.Context, repo *gitrepo.Repo, 
 			filesByPath[p] = pair.Head
 		} else {
 			delete(filesByPath, p)
+		}
+	}
+	// Synthesize standalone SCIP FileFacts for any anchored non-Core-3 file (Rust/C#/Java/C++) when SCIP is present!
+	needSCIP := false
+	for _, rec := range records {
+		for _, a := range rec.Anchors {
+			if fp, _, ok := strings.Cut(a, "#"); ok {
+				norm := filepath.ToSlash(fp)
+				if changedSet[norm] && filesByPath[norm] == nil {
+					needSCIP = true
+					break
+				}
+			}
+		}
+		if needSCIP {
+			break
+		}
+	}
+	if needSCIP && graph.HasSCIPFiles(repo.TopLevel) {
+		g := graph.Build(repo.TopLevel, nil)
+		for _, sf := range g.SynthesizedFileFacts(filesByPath) {
+			filesByPath[filepath.ToSlash(sf.Path)] = sf
 		}
 	}
 	rawLookup := func(fp string) []byte {

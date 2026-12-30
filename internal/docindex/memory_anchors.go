@@ -457,7 +457,7 @@ func isBodyHashableSymbol(decl astcore.SymbolDecl) bool {
 		return true
 	}
 	switch strings.ToLower(decl.Kind) {
-	case "const", "var", "constant", "variable":
+	case "const", "var", "constant", "variable", "symbol":
 		return true
 	}
 	return false

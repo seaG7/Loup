@@ -524,21 +524,22 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 		}
 	}
 
-	scipCount := 0
-	if _, err := os.Stat(filepath.Join(repoRoot, "index.scip")); err == nil {
-		scipCount++
+	headSHA := ""
+	if repo, _, oErr := gitrepo.OpenFast(ctx, repoRoot); oErr == nil && repo != nil {
+		headSHA, _ = repo.HeadSHA(ctx)
 	}
-	if _, err := os.Stat(filepath.Join(repoRoot, ".loup", "index.scip")); err == nil {
-		scipCount++
-	}
-	if matches, err := filepath.Glob(filepath.Join(repoRoot, ".loup", "scip", "*.scip")); err == nil {
-		scipCount += len(matches)
-	}
+	scipCount, staleSCIPUnits := graph.InspectSCIPFreshness(repoRoot, headSHA)
 	if scipCount > 0 {
+		st := "PASS"
+		msg := fmt.Sprintf("%d SCIP compiler index file(s) active (upgrading graph edges to ConfCompiler)", scipCount)
+		if staleSCIPUnits > 0 {
+			st = "RISK"
+			msg = fmt.Sprintf("%d/%d SCIP index file(s) stale vs HEAD (.scip.sha mismatch) — re-run your SCIP indexer", staleSCIPUnits, scipCount)
+		}
 		out = append(out, setup.DoctorItem{
-			Status:  "PASS",
+			Status:  st,
 			Check:   "scip_index",
-			Message: fmt.Sprintf("%d SCIP compiler index file(s) active (upgrading graph edges to ConfCompiler)", scipCount),
+			Message: msg,
 		})
 	} else {
 		scipHint := "optional: add SCIP for compiler-exact edges"

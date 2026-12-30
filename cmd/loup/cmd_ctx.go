@@ -101,19 +101,22 @@ func cmdCtx(ctx context.Context, args []string) int {
 			if allHaveFile {
 				localFiles, preloaded := parseLocalFilesForSurgicalRead(repo.TopLevel, surgicalParserFor(relPaths), relPaths)
 				out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatchWithCache(repo.TopLevel, localFiles, preloaded, symTargets, *offsetFlag, *maxLinesFlag, true, false)
-				if sErr != nil {
-					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
-					return model.ExitRuntimeError
+				scipFallback := (sErr != nil || outLines == 0) && graph.HasSCIPFiles(repo.TopLevel)
+				if !scipFallback {
+					if sErr != nil {
+						fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
+						return model.ExitRuntimeError
+					}
+					fmt.Print(out)
+					if cfg.Analytics.Enabled {
+						headSHA, _ := repo.HeadSHA(ctx)
+						recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag, cmdTelemetryMeta{
+							DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
+							BudgetTokens: *budget,
+						})
+					}
+					return model.ExitOK
 				}
-				fmt.Print(out)
-				if cfg.Analytics.Enabled {
-					headSHA, _ := repo.HeadSHA(ctx)
-					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag, cmdTelemetryMeta{
-						DurationMs:   max(1, int(time.Since(cmdStart).Milliseconds())),
-						BudgetTokens: *budget,
-					})
-				}
-				return model.ExitOK
 			}
 		}
 		if len(posArgs) == 1 {
@@ -192,18 +195,23 @@ func cmdCtx(ctx context.Context, args []string) int {
 	var preCache *graph.FactsCache
 	if !*impactFlag && !*refsFlag && !*traceFlag && !*implsFlag && !*diffMode && !*explainFlag {
 		if symTargets, ok := allTargetsAreSymbols(repo.TopLevel, posArgs); ok {
-			filesOnly, _, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
+			filesOnly, _, pathsOnly, cacheOnly := indexRepoFull(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
 			out, rawBytes, rawLines, outLines, sErr := renderSymbolReadBatch(repo.TopLevel, filesOnly, symTargets, *offsetFlag, *maxLinesFlag, true, false)
-			if sErr != nil {
-				fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
-				return model.ExitRuntimeError
+			scipFallback := (sErr != nil || outLines == 0) && graph.HasSCIPFiles(repo.TopLevel)
+			if !scipFallback {
+				if sErr != nil {
+					fmt.Fprintf(os.Stderr, "loup ctx: %v\n", sErr)
+					return model.ExitRuntimeError
+				}
+				fmt.Print(out)
+				if cfg.Analytics.Enabled {
+					headSHA, _ := repo.HeadSHA(ctx)
+					recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
+				}
+				return model.ExitOK
 			}
-			fmt.Print(out)
-			if cfg.Analytics.Enabled {
-				headSHA, _ := repo.HeadSHA(ctx)
-				recordSymbolReadSavings(sharedRunsDir(repo), resolveTelemetryBranch(repo), headSHA, "ctx", "ctx_symbol", rawBytes, rawLines, out, outLines, *offsetFlag)
-			}
-			return model.ExitOK
+			// Reuse preindexed files and fall through to graph + SynthesizedFileFacts for SCIP symbols!
+			preFiles, prePaths, preCache = filesOnly, pathsOnly, cacheOnly
 		}
 		if len(posArgs) == 1 && isBareSymbolIdent(posArgs[0]) {
 			if _, statErr := os.Stat(filepath.Join(repo.TopLevel, posArgs[0])); statErr != nil {
@@ -231,6 +239,17 @@ func cmdCtx(ctx context.Context, args []string) int {
 		PreindexedPaths: prePaths,
 		PreindexedCache: preCache,
 	})
+	// SCIP parity (Wave 34.1): merge SCIP-synthesized file/symbol facts (Rust/C#/Java/Kotlin/C++)
+	// into `files` so `loup ctx file`, `file#Sym`, `--refs`, `--trace`, and `--impact` work seamlessly!
+	if g != nil {
+		if synth := g.SynthesizedFileFacts(buildFilesByPathMap(files)); len(synth) > 0 {
+			files = append(files, synth...)
+		}
+		if g.SCIPStats.StaleDocs > 0 {
+			fmt.Fprintf(os.Stderr, "[SCIP] notice: %d/%d SCIP docs are stale (edge confidence downgraded to AST) — re-run your SCIP indexer\n",
+				g.SCIPStats.StaleDocs, g.SCIPStats.TotalDocs)
+		}
+	}
 
 	// Surgical CLI symbol navigation folded directly into `loup ctx` (zero extra top-level commands!):
 	//   - `loup ctx <file>#<Symbol> [<file2>#<Symbol2> ...]` -> batch AST body read + compact imports

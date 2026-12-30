@@ -19,8 +19,10 @@ var (
 	envDestructureRe  = model.NewLazyRegexp(`\{([^}]+)\}\s*=\s*(?:process\.env|import\.meta\.env)\b`)
 
 	// Python FastAPI/Flask/Blueprint decorators: @app.get("/users"), @router.get(path="/users"), @app.route(...)
-	pyDecStartRe   = model.NewLazyRegexp(`(?m)^[ \t]*@\w+(?:\.\w+)*\.(get|post|put|patch|delete|options|head|route|api_route)\s*\(`)
-	pyDjangoPathRe = model.NewLazyRegexp(`\b(?:re_path|path)\s*\(\s*[rRbB]?["']([^"']*)["']`)
+	pyDecStartRe     = model.NewLazyRegexp(`(?m)^[ \t]*@(\w+(?:\.\w+)*)\.(get|post|put|patch|delete|options|head|route|api_route)\s*\(`)
+	pyRouterPrefixRe = model.NewLazyRegexp(`(?m)^[ \t]*(\w+)\s*=\s*(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:APIRouter|Blueprint)\s*\(`)
+	pyDefAfterDecRe  = model.NewLazyRegexp(`(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	pyDjangoPathRe   = model.NewLazyRegexp(`\b(?:re_path|path)\s*\(\s*[rRbB]?["']([^"']*)["'](?:\s*,\s*([A-Za-z_][A-Za-z0-9_.]*))?`)
 
 	// SQL CREATE/ALTER TABLE patterns (pure Go, zero SQL grammar needed)
 	sqlCreateTableRe = model.NewLazyRegexp(`(?i)\bCREATE\s+(?:(?:TEMP(?:ORARY)?|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([a-zA-Z0-9_.]+)["` + "`" + `\]]?`)
@@ -240,28 +242,53 @@ func compactGoExpr(src []byte, fset *token.FileSet, node ast.Node) string {
 	return raw
 }
 
-// extractPythonRoutes extracts FastAPI, Flask, Blueprint, and Django HTTP routes from production Python code.
+// extractPythonRoutes extracts FastAPI (including APIRouter(prefix=...)), Flask, Blueprint, and Django HTTP routes
+// with handler names from production Python code.
 func extractPythonRoutes(src []byte, facts *FileFacts) {
 	text := string(src)
 	seen := make(map[string]bool)
 	for _, r := range facts.Routes {
 		seen[r.Method+" "+r.Path] = true
 	}
-	addRoute := func(method, routePath string, offset int) {
+	// Collect `router = [fastapi.]APIRouter(..., prefix="/v1/users")` and `bp = [flask.]Blueprint("x", __name__, url_prefix="/v1")` prefixes
+	// using balanced-paren extraction so nested `dependencies=[Depends(auth)]` never truncates arguments!
+	routerPrefixes := make(map[string]string)
+	for _, pm := range pyRouterPrefixRe.FindAllStringSubmatchIndex(text, -1) {
+		varName := strings.TrimSpace(text[pm[2]:pm[3]])
+		openOff := pm[1] - 1
+		inner, ok := extractBalancedParens(text[openOff:])
+		if !ok {
+			continue
+		}
+		for _, arg := range splitTopLevelArgs(inner) {
+			at := strings.TrimSpace(arg)
+			if strings.HasPrefix(at, "prefix") || strings.HasPrefix(at, "url_prefix") {
+				if _, rhs, ok := strings.Cut(at, "="); ok {
+					if q, ok := unquotePyString(strings.TrimSpace(rhs)); ok && q != "" {
+						routerPrefixes[varName] = q
+					}
+				}
+			}
+		}
+	}
+
+	addRoute := func(method, routePath, handler string, offset int) {
 		if !strings.HasPrefix(routePath, "/") {
 			routePath = "/" + routePath
 		}
+		routePath = normalizeFrameworkRoutePath(routePath)
 		key := method + " " + routePath
 		if seen[key] {
 			return
 		}
 		seen[key] = true
 		line := strings.Count(text[:offset], "\n") + 1
-		facts.Routes = append(facts.Routes, RouteDecl{Method: method, Path: routePath, Line: line})
+		facts.Routes = append(facts.Routes, RouteDecl{Method: method, Path: routePath, Handler: strings.TrimSpace(handler), Line: line})
 	}
 
 	for _, m := range pyDecStartRe.FindAllStringSubmatchIndex(text, -1) {
-		verb := strings.ToUpper(text[m[2]:m[3]])
+		routerVar := strings.TrimSpace(text[m[2]:m[3]])
+		verb := strings.ToUpper(text[m[4]:m[5]])
 		openOff := m[1] - 1
 		inner, ok := extractBalancedParens(text[openOff:])
 		if !ok {
@@ -293,21 +320,33 @@ func extractPythonRoutes(src []byte, facts *FileFacts) {
 		if routePath == "" {
 			continue
 		}
+		if pref := routerPrefixes[routerVar]; pref != "" {
+			routePath = joinRoutePaths(pref, routePath)
+		}
+		// Locate the decorated `def <handler>` immediately following the decorator (within 512 bytes).
+		handler := ""
+		afterClose := openOff + len(inner) + 2
+		if afterClose < len(text) {
+			windowEnd := min(len(text), afterClose+512)
+			if dm := pyDefAfterDecRe.FindStringSubmatch(text[afterClose:windowEnd]); len(dm) >= 2 {
+				handler = dm[1]
+			}
+		}
 		if verb == "ROUTE" || verb == "API_ROUTE" {
 			found := false
 			upperInner := strings.ToUpper(inner)
 			for _, candidate := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 				if strings.Contains(upperInner, `"`+candidate+`"`) || strings.Contains(upperInner, `'`+candidate+`'`) {
-					addRoute(candidate, routePath, m[0])
+					addRoute(candidate, routePath, handler, m[0])
 					found = true
 				}
 			}
 			if !found {
-				addRoute("ANY", routePath, m[0])
+				addRoute("ANY", routePath, handler, m[0])
 			}
 			continue
 		}
-		addRoute(verb, routePath, m[0])
+		addRoute(verb, routePath, handler, m[0])
 	}
 
 	// Django urls.py `path("", views.home)` / `path("users/<int:id>/", ...)` (skipping # comments!)
@@ -319,7 +358,11 @@ func extractPythonRoutes(src []byte, facts *FileFacts) {
 				code = code[:len(code)-len(tail)]
 			}
 			for _, m := range pyDjangoPathRe.FindAllStringSubmatchIndex(code, -1) {
-				addRoute("ANY", code[m[2]:m[3]], lineStart+m[0])
+				handler := ""
+				if len(m) >= 6 && m[4] >= 0 && m[5] >= 0 {
+					handler = code[m[4]:m[5]]
+				}
+				addRoute("ANY", code[m[2]:m[3]], handler, lineStart+m[0])
 			}
 			lineStart += len(line) + 1
 		}

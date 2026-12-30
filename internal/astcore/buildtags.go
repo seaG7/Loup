@@ -13,7 +13,8 @@ func extractGoBuildTag(relPath string, src []byte) string {
 	var parts []string
 	// 1. Header comments before package clause (bounded to first 120 lines)
 	lines := strings.SplitN(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n", 121)
-	var goBuildExpr, plusBuildExpr string
+	var goBuildExpr string
+	var plusBuildExprs []string
 	for _, raw := range lines {
 		t := strings.TrimSpace(raw)
 		if strings.HasPrefix(t, "package ") {
@@ -23,16 +24,16 @@ func extractGoBuildTag(relPath string, src []byte) string {
 			if expr, err := constraint.Parse(t); err == nil {
 				goBuildExpr = expr.String()
 			}
-		} else if constraint.IsPlusBuild(t) && plusBuildExpr == "" {
+		} else if constraint.IsPlusBuild(t) {
 			if expr, err := constraint.Parse(t); err == nil {
-				plusBuildExpr = expr.String()
+				plusBuildExprs = append(plusBuildExprs, expr.String())
 			}
 		}
 	}
 	if goBuildExpr != "" {
 		parts = append(parts, goBuildExpr)
-	} else if plusBuildExpr != "" {
-		parts = append(parts, plusBuildExpr)
+	} else if len(plusBuildExprs) > 0 {
+		parts = append(parts, strings.Join(plusBuildExprs, " && "))
 	}
 
 	// 2. Filename GOOS/GOARCH suffixes (e.g. `foo_windows.go`, `foo_linux_amd64.go`, `foo_unix.go`)
@@ -57,7 +58,7 @@ func extractGoBuildTag(relPath string, src []byte) string {
 func isKnownGoOS(s string) bool {
 	switch s {
 	case "windows", "linux", "darwin", "unix", "freebsd", "openbsd", "netbsd", "dragonfly",
-		"solaris", "illumos", "aix", "plan9", "android", "ios", "js", "wasip1", "wasm", "other":
+		"solaris", "illumos", "aix", "plan9", "android", "ios", "js", "wasip1", "wasm":
 		return true
 	}
 	return false

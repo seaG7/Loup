@@ -18,7 +18,7 @@ var (
 	aspnetRouteRe      = model.NewLazyRegexp(`\[Route\s*\(\s*"([^"]*)"`)
 	aspnetVerbRe       = model.NewLazyRegexp(`\[Http(Get|Post|Put|Patch|Delete|Head|Options)(?:\s*\(\s*"([^"]*)"[^)]*\))?\s*\]`)
 	aspnetMinimalRe    = model.NewLazyRegexp(`\.\s*Map(Get|Post|Put|Patch|Delete|Methods)\s*\(\s*"(/[^"]*)"`)
-	nextAppRoutePathRe = model.NewLazyRegexp(`(?:^|/)app/(.+)/route\.(?:[cm]?[jt]sx?)$`)
+	nextAppRoutePathRe = model.NewLazyRegexp(`(?:^|/)app/(?:(.+)/)?route\.(?:[cm]?[jt]sx?)$`)
 )
 
 // extractFrameworkRoutes supplements built-in and universal AST parsers with modern web framework route
@@ -31,7 +31,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 	for _, r := range ff.Routes {
 		seen[strings.ToUpper(r.Method)+" "+r.Path] = true
 	}
-	addRoute := func(method, routePath string, line int) {
+	addRoute := func(method, routePath, handler string, line int) {
 		method = strings.ToUpper(strings.TrimSpace(method))
 		routePath = normalizeFrameworkRoutePath(routePath)
 		if routePath == "" || !strings.HasPrefix(routePath, "/") {
@@ -42,7 +42,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 			return
 		}
 		seen[key] = true
-		ff.Routes = append(ff.Routes, RouteDecl{Method: method, Path: routePath, Line: line})
+		ff.Routes = append(ff.Routes, RouteDecl{Method: method, Path: routePath, Handler: strings.TrimSpace(handler), Line: line})
 	}
 
 	normPath := strings.ReplaceAll(filepath.ToSlash(ff.Path), `\`, "/")
@@ -77,7 +77,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 
 	switch ff.Lang {
 	case LangTypeScript, LangTSX, LangJavaScript:
-		// 1. Next.js App Router (`app/api/**/route.{ts,js}`): strip route groups `(group)` and emit exported HTTP verbs
+		// 1. Next.js App Router (`app/route.{ts,js}` and `app/api/**/route.{ts,js}`): strip route groups `(group)`
 		if m := nextAppRoutePathRe.FindStringSubmatch(normPath); len(m) >= 2 {
 			routePath := stripNextJSRouteGroups("/" + strings.TrimPrefix(m[1], "/"))
 			for _, sym := range ff.Symbols {
@@ -86,7 +86,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				}
 				switch sym.Name {
 				case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
-					addRoute(sym.Name, routePath, sym.StartLine)
+					addRoute(sym.Name, routePath, sym.Name, sym.StartLine)
 				}
 			}
 		}
@@ -114,7 +114,18 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				if len(vm) >= 3 {
 					sub = vm[2]
 				}
-				addRoute(vm[1], joinRoutePaths(ctrlBase, sub), i+1)
+				handler := ""
+				for _, sym := range ff.Symbols {
+					if sym.Kind == "method" && sym.StartLine > i+1 && sym.StartLine <= i+6 {
+						if sym.ParentSym != "" {
+							handler = sym.ParentSym + "." + sym.Name
+						} else {
+							handler = sym.Name
+						}
+						break
+					}
+				}
+				addRoute(vm[1], joinRoutePaths(ctrlBase, sub), handler, i+1)
 			}
 			if !isJSX {
 				for _, hm := range honoRouteRe.FindAllStringSubmatch(code, -1) {
@@ -126,7 +137,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 					if !hasBackendRouterImport && strings.Contains(code, ", {") {
 						continue
 					}
-					addRoute(hm[1], hm[2], i+1)
+					addRoute(hm[1], hm[2], "", i+1)
 				}
 			}
 		}
@@ -139,7 +150,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				if base == "" {
 					base = bm[1]
 				} else {
-					addRoute("ANY", joinRoutePaths(base, bm[1]), i+1)
+					addRoute("ANY", joinRoutePaths(base, bm[1]), "", i+1)
 				}
 			}
 			if vm := springVerbRe.FindStringSubmatch(code); len(vm) >= 2 {
@@ -147,7 +158,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				if len(vm) >= 3 {
 					sub = vm[2]
 				}
-				addRoute(vm[1], joinRoutePaths(base, sub), i+1)
+				addRoute(vm[1], joinRoutePaths(base, sub), "", i+1)
 			}
 		}
 
@@ -164,7 +175,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 				if len(vm) >= 3 {
 					sub = replaceControllerToken(vm[2], controllerSlug)
 				}
-				addRoute(vm[1], joinRoutePaths(base, sub), i+1)
+				addRoute(vm[1], joinRoutePaths(base, sub), "", i+1)
 			}
 			for _, mm := range aspnetMinimalRe.FindAllStringSubmatch(code, -1) {
 				if len(mm) >= 3 {
@@ -172,7 +183,7 @@ func extractFrameworkRoutes(ff *FileFacts, src []byte) {
 					if strings.EqualFold(meth, "Methods") {
 						meth = "ANY"
 					}
-					addRoute(meth, mm[2], i+1)
+					addRoute(meth, mm[2], "", i+1)
 				}
 			}
 		}

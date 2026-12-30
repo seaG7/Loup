@@ -56,7 +56,11 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			ln := int(node.StartPoint().Row) + 1
 			q, name := pyCalleeQualName(fnNode, lang, src)
 			encIdx := symIdx.find(ln)
-			if strings.HasPrefix(q, "self.") {
+			if q == "self" || q == "cls" {
+				q = enclosingPyClass(node, lang, src)
+			} else if q == "super" {
+				q = enclosingPyClassFirstBase(node, lang, src)
+			} else if strings.HasPrefix(q, "self.") {
 				resolvedSelf := ""
 				if cls := enclosingPyClass(node, lang, src); cls != "" {
 					if cIdx, ok := classIdxByName[cls]; ok {
@@ -259,41 +263,139 @@ func isInsidePyTypeChecking(node *gts.Node, lang *gts.Language, src []byte) bool
 	return false
 }
 
-// markPyInitReExports marks `from ... import Sym` bindings inside `__init__.py` as package re-exports
-// (strictly respecting `__all__ = [...]` when defined!).
-func markPyInitReExports(root *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
-	if facts == nil || !strings.HasSuffix(strings.ToLower(facts.Path), "/__init__.py") && strings.ToLower(facts.Path) != "__init__.py" {
+// applyPyAllAndReExports enforces `__all__` (supporting `=`, `+=`, `.extend(...)`, `.append(...)`)
+// across ALL Python files (`facts.Symbols.Exported`), and marks `from ... import Sym` bindings inside
+// `__init__.py` as package re-exports!
+func applyPyAllAndReExports(root *gts.Node, lang *gts.Language, src []byte, facts *FileFacts) {
+	if facts == nil || root == nil {
 		return
 	}
 	var allNames map[string]bool
+	addAllStrings := func(n *gts.Node, allowEmptyLiteral bool) {
+		if n == nil {
+			return
+		}
+		lits := collectPyAllStringLiterals(n, lang, src)
+		if len(lits) == 0 {
+			// Only initialize an empty `__all__` for explicit empty literals (`[]` / `()`),
+			// NEVER for dynamic expressions like `__all__ = sub.__all__` or `__all__ = _build_all()`!
+			if allowEmptyLiteral && (n.Type(lang) == "list" || n.Type(lang) == "tuple") && n.NamedChildCount() == 0 {
+				if allNames == nil {
+					allNames = make(map[string]bool)
+				}
+			}
+			return
+		}
+		if allNames == nil {
+			allNames = make(map[string]bool)
+		}
+		for _, lit := range lits {
+			allNames[lit] = true
+		}
+	}
 	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.Type(lang) == "assignment" {
+		switch n.Type(lang) {
+		case "assignment", "augmented_assignment":
 			lhs := n.ChildByFieldName("left", lang)
 			rhs := n.ChildByFieldName("right", lang)
 			if lhs != nil && rhs != nil && strings.TrimSpace(lhs.Text(src)) == "__all__" {
-				allNames = make(map[string]bool)
-				for _, lit := range collectASTStringLiterals(rhs, lang, src) {
-					allNames[lit] = true
+				addAllStrings(rhs, n.Type(lang) == "assignment")
+			}
+		case "call":
+			fn := n.ChildByFieldName("function", lang)
+			if fn != nil {
+				ft := strings.TrimSpace(fn.Text(src))
+				if ft == "__all__.extend" || ft == "__all__.append" {
+					if args := n.ChildByFieldName("arguments", lang); args != nil {
+						addAllStrings(args, false)
+					}
 				}
-				return gts.WalkStop
 			}
 		}
 		return gts.WalkContinue
 	})
-	for i := range facts.Imports {
-		for j := range facts.Imports[i].Bindings {
-			b := &facts.Imports[i].Bindings[j]
-			if b.IsNamespace && b.ImportedName == "*" {
-				b.IsReExport = true
-				continue
-			}
-			if b.LocalName != "" && !strings.HasPrefix(b.LocalName, "_") {
-				if allNames == nil || allNames[b.LocalName] {
-					b.IsReExport = true
-				}
+
+	// Apply `__all__` export visibility to top-level symbols AND hide methods of `__all__`-excluded classes.
+	if allNames != nil {
+		for i := range facts.Symbols {
+			if facts.Symbols[i].ParentSym == "" {
+				facts.Symbols[i].Exported = allNames[facts.Symbols[i].Name]
+			} else if !allNames[facts.Symbols[i].ParentSym] {
+				facts.Symbols[i].Exported = false
 			}
 		}
 	}
+
+	isInit := strings.HasSuffix(strings.ToLower(facts.Path), "/__init__.py") || strings.ToLower(facts.Path) == "__init__.py"
+	for i := range facts.Imports {
+		for j := range facts.Imports[i].Bindings {
+			b := &facts.Imports[i].Bindings[j]
+			if isInit {
+				if b.IsNamespace && b.ImportedName == "*" {
+					b.IsReExport = true
+					continue
+				}
+				if b.LocalName != "" && !strings.HasPrefix(b.LocalName, "_") {
+					if allNames == nil || allNames[b.LocalName] {
+						b.IsReExport = true
+					}
+				}
+			} else if allNames != nil && b.LocalName != "" && allNames[b.LocalName] {
+				b.IsReExport = true
+			}
+		}
+	}
+}
+
+func collectPyAllStringLiterals(root *gts.Node, lang *gts.Language, src []byte) []string {
+	var out []string
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if n.Type(lang) == "comment" {
+			return gts.WalkSkipChildren
+		}
+		if n.Type(lang) == "string" {
+			val := strings.TrimSpace(strings.TrimLeft(n.Text(src), "rRuUbBfF"))
+			val = strings.Trim(val, `"'`)
+			if val != "" {
+				out = append(out, val)
+			}
+			return gts.WalkSkipChildren
+		}
+		return gts.WalkContinue
+	})
+	return out
+}
+
+func enclosingPyClassFirstBase(node *gts.Node, lang *gts.Language, src []byte) string {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) != "class_definition" {
+			continue
+		}
+		supers := cur.ChildByFieldName("superclasses", lang)
+		if supers == nil {
+			return ""
+		}
+		for i := range supers.NamedChildCount() {
+			ch := supers.NamedChild(i)
+			if ch == nil {
+				continue
+			}
+			if ch.Type(lang) == "subscript" {
+				ch = ch.ChildByFieldName("value", lang)
+				if ch == nil {
+					continue
+				}
+			}
+			if ch.Type(lang) == "identifier" || ch.Type(lang) == "attribute" {
+				_, nm := pyCalleeQualName(ch, lang, src)
+				if nm != "" && !isPyBuiltinSuperOrType(nm) {
+					return nm
+				}
+			}
+		}
+		return ""
+	}
+	return ""
 }
 
 // collectPyLocalVarTypes builds a function-scoped & class-attr-scoped bounded map of `svc = BillingService()`,
@@ -431,7 +533,7 @@ func extractPySimpleTypeName(raw string) string {
 				return extractPySimpleTypeName(args[0])
 			}
 			return ""
-		case "optional", "union", "list", "sequence", "iterable", "iterator", "set", "frozenset", "classvar", "final", "awaitable", "coroutine":
+		case "optional", "union", "classvar", "final", "awaitable", "coroutine":
 			for _, arg := range splitPyTopLevel(inner, ',') {
 				a := strings.TrimSpace(arg)
 				if a == "" || a == "None" {
@@ -442,8 +544,8 @@ func extractPySimpleTypeName(raw string) string {
 				}
 			}
 			return ""
-		case "dict", "mapping", "mutablemapping", "defaultdict", "callable", "tuple", "literal", "type", "generator", "asyncgenerator", "asynciterator":
-			return "" // Builtin generic container/callable — don't misclassify as a user class!
+		case "list", "sequence", "iterable", "iterator", "set", "frozenset", "dict", "mapping", "mutablemapping", "defaultdict", "callable", "tuple", "literal", "type", "generator", "asyncgenerator", "asynciterator":
+			return "" // Builtin generic container/callable — don't misclassify `orders.append()` as `Order.append`!
 		}
 		s = outer
 	}
@@ -501,6 +603,11 @@ func pyCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, n
 		if attr != nil {
 			q := ""
 			if obj != nil {
+				if obj.Type(lang) == "call" {
+					if fn := obj.ChildByFieldName("function", lang); fn != nil && strings.TrimSpace(fn.Text(src)) == "super" {
+						return "super", strings.TrimSpace(attr.Text(src))
+					}
+				}
 				if obj.Type(lang) == "attribute" {
 					innerObj := obj.ChildByFieldName("object", lang)
 					innerAttr := obj.ChildByFieldName("attribute", lang)
@@ -509,9 +616,6 @@ func pyCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, n
 					}
 				}
 				q = strings.TrimSpace(obj.Text(src))
-				if q == "self" || q == "cls" {
-					q = ""
-				}
 			}
 			return q, strings.TrimSpace(attr.Text(src))
 		}

@@ -449,17 +449,37 @@ func renderSymbolRefsDepth(g *graph.Graph, files []*astcore.FileFacts, filesByPa
 				}
 			}
 		}
+		if !matchedCanonical && g != nil {
+			for _, sn := range g.FindSymbolNodes(relFile, symName) {
+				targets = append(targets, refTarget{file: sn.File, sym: sn.Name})
+				matchedCanonical = true
+			}
+		}
 		if !matchedCanonical {
 			targets = append(targets, refTarget{file: relFile, sym: symName})
 		}
 	} else {
+		seenTgt := make(map[refTarget]bool)
 		for _, f := range files {
 			if f == nil {
 				continue
 			}
 			for _, s := range f.Symbols {
 				if matchesSym(s) {
-					targets = append(targets, refTarget{file: f.Path, sym: canonicalSymName(s)})
+					rt := refTarget{file: f.Path, sym: canonicalSymName(s)}
+					if !seenTgt[rt] {
+						seenTgt[rt] = true
+						targets = append(targets, rt)
+					}
+				}
+			}
+		}
+		if g != nil {
+			for _, sn := range g.FindSymbolNodes("", symName) {
+				rt := refTarget{file: sn.File, sym: sn.Name}
+				if !seenTgt[rt] {
+					seenTgt[rt] = true
+					targets = append(targets, rt)
 				}
 			}
 		}
@@ -546,7 +566,14 @@ func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symN
 				break
 			}
 		}
+		if startFile == "" && g != nil {
+			if sn := g.FindSymbolNodes("", startSym); len(sn) > 0 {
+				startFile = sn[0].File
+				startSym = sn[0].Name
+			}
+		}
 	} else {
+		matched := false
 		for _, f := range files {
 			if f == nil || f.Path != startFile {
 				continue
@@ -555,10 +582,16 @@ func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symN
 				qual := canonicalSymName(s)
 				if s.Name == startSym || qual == startSym || strings.HasSuffix(qual, "."+startSym) {
 					startSym = qual
+					matched = true
 					break
 				}
 			}
 			break
+		}
+		if !matched && g != nil {
+			if sn := g.FindSymbolNodes(startFile, startSym); len(sn) > 0 {
+				startSym = sn[0].Name
+			}
 		}
 	}
 	depth = min(max(cmp.Or(depth, 4), 1), 6)

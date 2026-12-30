@@ -5,18 +5,9 @@ import (
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
-	"github.com/seaG7/Loup/internal/model"
 )
 
 const maxCachedRefsPerFile = 512
-
-var (
-	tsNamedImportRe = model.NewLazyRegexp(`(?s)\{([^}]*)\}`)
-	tsStarAsRe      = model.NewLazyRegexp(`\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
-	tsDefaultImpRe  = model.NewLazyRegexp(`^import\s+(?:type\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,|from\b)`)
-	pyFromImportRe  = model.NewLazyRegexp(`^from\s+(?:\.+\s*|\S+\s+)import\s+(.+)$`)
-	pyDirectImpRe   = model.NewLazyRegexp(`^import\s+(.+)$`)
-)
 
 // extractTSASTRefs walks a TS/JS/TSX gotreesitter CST once to capture call/new/extends/implements refs,
 // callback value-refs (strictly for known imported/local names -> 0 noise), bounded intra-file varTypes,
@@ -70,7 +61,11 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 			ln := int(node.StartPoint().Row) + 1
 			q, name := tsCalleeQualName(fnNode, lang, src)
 			encIdx := symIdx.find(ln)
-			if strings.HasPrefix(q, "this.") {
+			if q == "this" {
+				q = findAncestorClass(node, lang, src)
+			} else if q == "super" {
+				q = findAncestorClassBase(node, lang, src)
+			} else if strings.HasPrefix(q, "this.") {
 				resolvedThis := ""
 				if encClass := findAncestorClass(node, lang, src); encClass != "" {
 					if cIdx, ok := classIdxByName[encClass]; ok {
@@ -151,11 +146,31 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 					})
 				}
 			}
+		case "nested_type_identifier":
+			txt := strings.TrimSpace(node.Text(src))
+			if dot := strings.LastIndexByte(txt, '.'); dot > 0 && dot+1 < len(txt) {
+				qual := strings.TrimSpace(txt[:dot])
+				if qdot := strings.LastIndexByte(qual, '.'); qdot >= 0 && qdot+1 < len(qual) {
+					qual = qual[qdot+1:]
+				}
+				name := strings.TrimSpace(txt[dot+1:])
+				if len(name) >= 2 && name[0] >= 'A' && name[0] <= 'Z' {
+					ln := int(node.StartPoint().Row) + 1
+					rawRefs = append(rawRefs, SymbolRef{
+						Name:            name,
+						Qualifier:       qual,
+						Kind:            "type",
+						EnclosingSymIdx: symIdx.find(ln),
+						Line:            ln,
+					})
+				}
+			}
+			return gts.WalkSkipChildren
 		case "type_identifier":
 			if name := strings.TrimSpace(node.Text(src)); len(name) >= 2 && name[0] >= 'A' && name[0] <= 'Z' {
 				if p := node.Parent(); p != nil {
 					pk := p.Type(lang)
-					if pk != "interface_declaration" && pk != "type_alias_declaration" && pk != "class_declaration" && pk != "abstract_class_declaration" && pk != "enum_declaration" {
+					if pk != "interface_declaration" && pk != "type_alias_declaration" && pk != "class_declaration" && pk != "abstract_class_declaration" && pk != "enum_declaration" && pk != "type_parameter" && pk != "nested_type_identifier" && !isTSDeclaredTypeParam(node, name, lang, src) {
 						ln := int(node.StartPoint().Row) + 1
 						rawRefs = append(rawRefs, SymbolRef{
 							Name:            name,
@@ -417,28 +432,107 @@ func collectNestJSModuleRefs(objNode *gts.Node, lang *gts.Language, src []byte, 
 	})
 }
 
+func isTSUtilityWrapperType(name string) bool {
+	switch name {
+	case "Promise", "Readonly", "Partial", "Required",
+		"Pick", "Omit", "Awaited", "RefObject", "MutableRefObject", "NonNullable":
+		return true
+	}
+	return false
+}
+
+func isTSContainerType(name string) bool {
+	switch name {
+	case "Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "WeakMap", "WeakSet", "Record":
+		return true
+	}
+	return false
+}
+
 func extractTSTypeAnnotationIdent(ann *gts.Node, lang *gts.Language, src []byte) string {
 	if ann == nil {
 		return ""
 	}
-	var found string
-	gts.Walk(ann, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.Type(lang) == "type_identifier" {
+	var walkType func(n *gts.Node) string
+	walkType = func(n *gts.Node) string {
+		if n == nil {
+			return ""
+		}
+		switch n.Type(lang) {
+		case "type_identifier":
 			t := strings.TrimSpace(n.Text(src))
-			if len(t) >= 2 && t[0] >= 'A' && t[0] <= 'Z' {
-				found = t
-				return gts.WalkStop
+			if len(t) >= 2 && t[0] >= 'A' && t[0] <= 'Z' && !isTSUtilityWrapperType(t) && !isTSContainerType(t) {
+				return t
+			}
+			return ""
+		case "nested_type_identifier":
+			txt := strings.TrimSpace(n.Text(src))
+			if dot := strings.LastIndexByte(txt, '.'); dot > 0 && dot+1 < len(txt) {
+				leaf := strings.TrimSpace(txt[dot+1:])
+				if len(leaf) >= 2 && leaf[0] >= 'A' && leaf[0] <= 'Z' {
+					return leaf
+				}
+			}
+			return ""
+		case "generic_type":
+			nm := n.ChildByFieldName("name", lang)
+			if nm == nil && n.NamedChildCount() > 0 {
+				nm = n.NamedChild(0)
+			}
+			if nm != nil {
+				outer := strings.TrimSpace(nm.Text(src))
+				if isTSContainerType(outer) {
+					return "" // Builtin collection container (`Array<Order>`) — never misclassify `orders.push()` as `Order.push`!
+				}
+				if isTSUtilityWrapperType(outer) {
+					if ta := n.ChildByFieldName("type_arguments", lang); ta != nil {
+						for i := range ta.NamedChildCount() {
+							if inner := walkType(ta.NamedChild(i)); inner != "" {
+								return inner
+							}
+						}
+					}
+					return ""
+				}
+				if got := walkType(nm); got != "" {
+					return got
+				}
+			}
+		case "array_type":
+			return "" // `Order[]` is an array receiver, not an `Order` instance!
+		}
+		for i := range n.NamedChildCount() {
+			if inner := walkType(n.NamedChild(i)); inner != "" {
+				return inner
 			}
 		}
-		return gts.WalkContinue
-	})
-	return found
+		return ""
+	}
+	return walkType(ann)
 }
 
 func tsCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, name string) {
 	switch fnNode.Type(lang) {
 	case "identifier":
 		return "", fnNode.Text(src)
+	case "nested_identifier":
+		// JSX compound components: `<Dialog.Content />` / `<Tabs.List />`
+		obj := fnNode.ChildByFieldName("object", lang)
+		prop := fnNode.ChildByFieldName("property", lang)
+		if obj == nil && fnNode.NamedChildCount() >= 2 {
+			obj = fnNode.NamedChild(0)
+			prop = fnNode.NamedChild(fnNode.NamedChildCount() - 1)
+		}
+		if prop != nil {
+			q := ""
+			if obj != nil {
+				q = strings.TrimSpace(obj.Text(src))
+				if dot := strings.LastIndexByte(q, '.'); dot >= 0 && dot+1 < len(q) {
+					q = q[dot+1:]
+				}
+			}
+			return q, strings.TrimSpace(prop.Text(src))
+		}
 	case "member_expression":
 		obj := fnNode.ChildByFieldName("object", lang)
 		prop := fnNode.ChildByFieldName("property", lang)
@@ -447,6 +541,10 @@ func tsCalleeQualName(fnNode *gts.Node, lang *gts.Language, src []byte) (qual, n
 				switch obj.Type(lang) {
 				case "identifier":
 					return obj.Text(src), prop.Text(src)
+				case "this":
+					return "this", strings.TrimSpace(prop.Text(src))
+				case "super":
+					return "super", strings.TrimSpace(prop.Text(src))
 				case "member_expression":
 					// Unwrap `this.<field>.method()` -> qual="this.<field>", name="method"
 					innerObj := obj.ChildByFieldName("object", lang)
@@ -478,6 +576,39 @@ func tsArgsInfo(argsNode *gts.Node, lang *gts.Language) (count int, hasSpread bo
 	return count, hasSpread
 }
 
+func isTSDeclaredTypeParam(node *gts.Node, name string, lang *gts.Language, src []byte) bool {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		switch cur.Type(lang) {
+		case "function_declaration", "method_definition", "arrow_function", "function_expression",
+			"method_signature", "function_signature", "call_signature",
+			"class_declaration", "abstract_class_declaration", "interface_declaration", "type_alias_declaration":
+			tp := cur.ChildByFieldName("type_parameters", lang)
+			if tp == nil {
+				for i := range cur.NamedChildCount() {
+					if ch := cur.NamedChild(i); ch != nil && ch.Type(lang) == "type_parameters" {
+						tp = ch
+						break
+					}
+				}
+			}
+			if tp != nil {
+				for i := range tp.NamedChildCount() {
+					p := tp.NamedChild(i)
+					if p != nil && p.Type(lang) == "type_parameter" {
+						if nm := p.ChildByFieldName("name", lang); nm != nil && strings.TrimSpace(nm.Text(src)) == name {
+							return true
+						}
+						if p.NamedChildCount() > 0 && strings.TrimSpace(p.NamedChild(0).Text(src)) == name {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func findAncestorClass(node *gts.Node, lang *gts.Language, src []byte) string {
 	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
 		k := cur.Type(lang)
@@ -491,92 +622,53 @@ func findAncestorClass(node *gts.Node, lang *gts.Language, src []byte) string {
 	return ""
 }
 
-// parseTSImportBindings extracts named, default, namespace, and re-export bindings from a TS/JS import/export statement.
-func parseTSImportBindings(stmt string) []ImportBinding {
-	t := strings.TrimSpace(stmt)
-	isReExport := strings.HasPrefix(t, "export ")
-	var out []ImportBinding
-	if m := tsStarAsRe.FindStringSubmatch(t); m != nil {
-		out = append(out, ImportBinding{LocalName: m[1], ImportedName: "*", IsNamespace: true, IsReExport: isReExport})
-	} else if isReExport && strings.HasPrefix(t, "export *") {
-		out = append(out, ImportBinding{ImportedName: "*", IsNamespace: true, IsReExport: true})
-	}
-	if !isReExport {
-		if m := tsDefaultImpRe.FindStringSubmatch(t); m != nil && m[1] != "type" {
-			out = append(out, ImportBinding{LocalName: m[1], ImportedName: "default", IsDefault: true})
+// findAncestorClassBase returns the first superclass identifier from the enclosing class's `extends` clause
+// so `super.method()` resolves to `BaseClass.method`.
+func findAncestorClassBase(node *gts.Node, lang *gts.Language, src []byte) string {
+	for cur := node.Parent(); cur != nil; cur = cur.Parent() {
+		k := cur.Type(lang)
+		if k != "class_declaration" && k != "abstract_class_declaration" && k != "class" {
+			continue
 		}
-	}
-	if m := tsNamedImportRe.FindStringSubmatch(t); m != nil {
-		for part := range strings.SplitSeq(m[1], ",") {
-			p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "type "))
-			if p == "" {
+		var base string
+		for i := range cur.NamedChildCount() {
+			ch := cur.NamedChild(i)
+			if ch == nil {
 				continue
 			}
-			if lhs, rhs, ok := strings.Cut(p, " as "); ok {
-				out = append(out, ImportBinding{
-					LocalName:    strings.TrimSpace(rhs),
-					ImportedName: strings.TrimSpace(lhs),
-					IsReExport:   isReExport,
+			if ch.Type(lang) == "class_heritage" || ch.Type(lang) == "extends_clause" {
+				gts.Walk(ch, func(n *gts.Node, _ int) gts.WalkAction {
+					if base != "" {
+						return gts.WalkStop
+					}
+					if n.Type(lang) == "extends_clause" {
+						for j := range n.NamedChildCount() {
+							ec := n.NamedChild(j)
+							if ec == nil {
+								continue
+							}
+							switch ec.Type(lang) {
+							case "identifier", "type_identifier":
+								base = strings.TrimSpace(ec.Text(src))
+								return gts.WalkStop
+							case "member_expression", "nested_type_identifier":
+								txt := strings.TrimSpace(ec.Text(src))
+								if dot := strings.LastIndexByte(txt, '.'); dot >= 0 && dot+1 < len(txt) {
+									base = strings.TrimSpace(txt[dot+1:])
+								} else {
+									base = txt
+								}
+								return gts.WalkStop
+							}
+						}
+					}
+					return gts.WalkContinue
 				})
-			} else {
-				out = append(out, ImportBinding{LocalName: p, ImportedName: p, IsReExport: isReExport})
 			}
 		}
+		return base
 	}
-	return out
-}
-
-// parsePyImportBindings parses `from mod import a as b, c` and `import mod as m`,
-// stripping inline `#` comments and backslash line continuations before collapsing newlines!
-func parsePyImportBindings(stmt string) []ImportBinding {
-	var cleanLines strings.Builder
-	for line := range strings.SplitSeq(stmt, "\n") {
-		if hash := strings.IndexByte(line, '#'); hash >= 0 {
-			line = line[:hash]
-		}
-		line = strings.TrimSuffix(strings.TrimRight(line, " \t\r"), `\`)
-		cleanLines.WriteString(line)
-		cleanLines.WriteByte(' ')
-	}
-	t := strings.TrimSpace(cleanLines.String())
-	var out []ImportBinding
-	if m := pyFromImportRe.FindStringSubmatch(t); m != nil {
-		rhs := strings.Trim(strings.TrimSpace(m[1]), "()")
-		for part := range strings.SplitSeq(rhs, ",") {
-			p := strings.TrimSpace(part)
-			if p == "" {
-				continue
-			}
-			if p == "*" {
-				out = append(out, ImportBinding{ImportedName: "*", IsNamespace: true})
-				continue
-			}
-			if orig, alias, ok := strings.Cut(p, " as "); ok {
-				out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig)})
-			} else {
-				out = append(out, ImportBinding{LocalName: p, ImportedName: p})
-			}
-		}
-		return out
-	}
-	if m := pyDirectImpRe.FindStringSubmatch(t); m != nil {
-		for part := range strings.SplitSeq(m[1], ",") {
-			p := strings.TrimSpace(part)
-			if p == "" {
-				continue
-			}
-			if orig, alias, ok := strings.Cut(p, " as "); ok {
-				out = append(out, ImportBinding{LocalName: strings.TrimSpace(alias), ImportedName: strings.TrimSpace(orig), IsNamespace: true})
-			} else {
-				// For `import core.crypto`, Python code invokes `core.crypto.sign_payload(...)`!
-				out = append(out, ImportBinding{LocalName: p, ImportedName: p, IsNamespace: true})
-				if dot := strings.LastIndexByte(p, '.'); dot >= 0 && dot+1 < len(p) {
-					out = append(out, ImportBinding{LocalName: p[dot+1:], ImportedName: p, IsNamespace: true})
-				}
-			}
-		}
-	}
-	return out
+	return ""
 }
 
 // enrichRefsAndMeta finalizes FileFacts for ALL languages:

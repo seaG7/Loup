@@ -159,7 +159,13 @@ func extractGoGenDecl(fset *token.FileSet, src []byte, d *ast.GenDecl, isTest, i
 			}
 			for i, name := range s.Names {
 				startLine := fset.Position(name.Pos()).Line
-				endLine := fset.Position(name.End()).Line
+				endLine := fset.Position(s.End()).Line
+				if i < len(s.Values) && s.Values[i] != nil {
+					endLine = max(endLine, fset.Position(s.Values[i].End()).Line)
+				}
+				if endLine < startLine {
+					endLine = startLine
+				}
 				facts.Symbols = append(facts.Symbols, SymbolDecl{
 					Name:      name.Name,
 					Kind:      kind,
@@ -597,66 +603,145 @@ func collectGoConditionLiterals(fset *token.FileSet, expr ast.Expr, facts *FileF
 }
 
 func extractGoRoutes(fset *token.FileSet, body *ast.BlockStmt, facts *FileFacts) {
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		// Real Go HTTP route registrations always take (pattern, handler...); 1-arg `r.Get("/k")` is a cache/Redis/map read!
-		if !ok || len(call.Args) < 2 {
-			return true
+	// Track router group variable prefixes (e.g. `v1 := r.Group("/v1")` for Gin/Echo, `r.Route("/api", func(r chi.Router) { ... })` for Chi)
+	// with per-closure cloned maps so sibling closures and shadowed param names NEVER leak prefixes!
+	clonePrefixes := func(src map[string]string) map[string]string {
+		dst := make(map[string]string, len(src)+1)
+		for k, v := range src {
+			dst[k] = v
 		}
-		callee := goCalleeName(call.Fun)
-		recv, meth, hasDot := strings.Cut(callee, ".")
-		if !hasDot {
-			return true
+		return dst
+	}
+	var walk func(n ast.Node, scopePrefix string, groupPrefixes map[string]string)
+	walk = func(n ast.Node, scopePrefix string, groupPrefixes map[string]string) {
+		if n == nil {
+			return
 		}
-		// Narrow receiver names so `cache.Get("/k")` / `map.Get(...)` is NOT mistaken for an HTTP route!
-		rl := strings.ToLower(recv)
-		isRouterRecv := rl == "http" || rl == "mux" || rl == "r" || rl == "router" || rl == "app" || rl == "e" || rl == "g" || strings.Contains(rl, "mux") || strings.Contains(rl, "router")
-		if !isRouterRecv {
-			return true
-		}
-		var method string
-		switch meth {
-		case "HandleFunc", "Handle":
-			method = "ANY"
-		case "GET", "Get":
-			method = "GET"
-		case "POST", "Post":
-			method = "POST"
-		case "PUT", "Put":
-			method = "PUT"
-		case "DELETE", "Delete":
-			method = "DELETE"
-		case "PATCH", "Patch":
-			method = "PATCH"
-		case "OPTIONS", "Options":
-			method = "OPTIONS"
-		case "HEAD", "Head":
-			method = "HEAD"
-		default:
-			return true
-		}
-		if bl, ok := call.Args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
-			if p, err := strconv.Unquote(bl.Value); err == nil && (strings.HasPrefix(p, "/") || strings.Contains(p, " /")) {
-				// Go 1.22+ ServeMux pattern: `"GET /users/{id}"` -> Method="GET", Path="/users/{id}"!
-				if method == "ANY" && strings.Contains(p, " /") {
-					if mPart, pathPart, ok := strings.Cut(strings.TrimSpace(p), " "); ok {
-						up := strings.ToUpper(strings.TrimSpace(mPart))
-						switch up {
-						case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
-							method = up
-							p = strings.TrimSpace(pathPart)
+		ast.Inspect(n, func(cur ast.Node) bool {
+			if assign, ok := cur.(*ast.AssignStmt); ok && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 {
+				if id, ok := assign.Lhs[0].(*ast.Ident); ok {
+					if call, ok := assign.Rhs[0].(*ast.CallExpr); ok && len(call.Args) >= 1 {
+						callee := goCalleeName(call.Fun)
+						recv, meth, hasDot := strings.Cut(callee, ".")
+						if hasDot && (meth == "Group" || meth == "PathPrefix" || meth == "Subrouter") {
+							if bl, ok := call.Args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
+								if p, err := strconv.Unquote(bl.Value); err == nil && strings.HasPrefix(p, "/") {
+									groupPrefixes[id.Name] = joinRoutePaths(groupPrefixes[recv], p)
+								}
+							}
 						}
 					}
 				}
-				facts.Routes = append(facts.Routes, RouteDecl{
-					Method: method,
-					Path:   p,
-					Line:   fset.Position(call.Pos()).Line,
-				})
 			}
-		}
-		return true
-	})
+			call, ok := cur.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			callee := goCalleeName(call.Fun)
+			recv, meth, hasDot := strings.Cut(callee, ".")
+			if !hasDot {
+				return true
+			}
+			// Chi `r.Group(func(g chi.Router) { ... })` & `r.Route("/v1", func(sub chi.Router) { ... })` scoped prefix recursion
+			if meth == "Group" && len(call.Args) == 1 {
+				if fl, ok := call.Args[0].(*ast.FuncLit); ok && fl.Body != nil {
+					childPrefixes := clonePrefixes(groupPrefixes)
+					nextPrefix := scopePrefix
+					if gp := groupPrefixes[recv]; gp != "" {
+						nextPrefix = joinRoutePaths(nextPrefix, gp)
+					}
+					if fl.Type != nil && fl.Type.Params != nil && len(fl.Type.Params.List) > 0 && len(fl.Type.Params.List[0].Names) > 0 {
+						pName := fl.Type.Params.List[0].Names[0].Name
+						childPrefixes[pName] = "" // Always reset shadowed param prefix inside closure!
+					}
+					walk(fl.Body, nextPrefix, childPrefixes)
+					return false
+				}
+			}
+			if meth == "Route" && len(call.Args) >= 2 {
+				if bl, ok := call.Args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
+					if fl, ok := call.Args[1].(*ast.FuncLit); ok && fl.Body != nil {
+						if p, err := strconv.Unquote(bl.Value); err == nil && strings.HasPrefix(p, "/") {
+							childPrefixes := clonePrefixes(groupPrefixes)
+							nextPrefix := joinRoutePaths(joinRoutePaths(scopePrefix, groupPrefixes[recv]), p)
+							if fl.Type != nil && fl.Type.Params != nil && len(fl.Type.Params.List) > 0 && len(fl.Type.Params.List[0].Names) > 0 {
+								pName := fl.Type.Params.List[0].Names[0].Name
+								childPrefixes[pName] = "" // Always reset shadowed param prefix inside closure!
+							}
+							walk(fl.Body, nextPrefix, childPrefixes)
+							return false
+						}
+					}
+				}
+			}
+			if len(call.Args) < 2 {
+				return true
+			}
+			// Narrow receiver names so `cache.Get("/k")` / `map.Get(...)` is NOT mistaken for an HTTP route!
+			rl := strings.ToLower(recv)
+			_, isGroupVar := groupPrefixes[recv]
+			isRouterRecv := isGroupVar || rl == "http" || rl == "mux" || rl == "r" || rl == "router" || rl == "app" || rl == "e" || rl == "g" || strings.Contains(rl, "mux") || strings.Contains(rl, "router")
+			if !isRouterRecv {
+				return true
+			}
+			var method string
+			switch meth {
+			case "HandleFunc", "Handle":
+				method = "ANY"
+			case "GET", "Get":
+				method = "GET"
+			case "POST", "Post":
+				method = "POST"
+			case "PUT", "Put":
+				method = "PUT"
+			case "DELETE", "Delete":
+				method = "DELETE"
+			case "PATCH", "Patch":
+				method = "PATCH"
+			case "OPTIONS", "Options":
+				method = "OPTIONS"
+			case "HEAD", "Head":
+				method = "HEAD"
+			default:
+				return true
+			}
+			if bl, ok := call.Args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
+				if p, err := strconv.Unquote(bl.Value); err == nil && (strings.HasPrefix(p, "/") || strings.Contains(p, " /")) {
+					// Go 1.22+ ServeMux pattern: `"GET /users/{id}"` -> Method="GET", Path="/users/{id}"!
+					if method == "ANY" && strings.Contains(p, " /") {
+						if mPart, pathPart, ok := strings.Cut(strings.TrimSpace(p), " "); ok {
+							up := strings.ToUpper(strings.TrimSpace(mPart))
+							switch up {
+							case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
+								method = up
+								p = strings.TrimSpace(pathPart)
+							}
+						}
+					}
+					prefix := scopePrefix
+					if gp := groupPrefixes[recv]; gp != "" {
+						prefix = joinRoutePaths(prefix, gp)
+					}
+					fullPath := p
+					if prefix != "" {
+						fullPath = joinRoutePaths(prefix, p)
+					}
+					handler := ""
+					if last := call.Args[len(call.Args)-1]; last != nil {
+						handler = goCalleeName(last)
+					}
+					facts.Routes = append(facts.Routes, RouteDecl{
+						Method:  method,
+						Path:    fullPath,
+						Handler: handler,
+						Line:    fset.Position(call.Pos()).Line,
+					})
+				}
+			}
+			return true
+		})
+	}
+	walk(body, "", make(map[string]string))
 }
 
 func isLocalIdent(body *ast.BlockStmt, name string) bool {

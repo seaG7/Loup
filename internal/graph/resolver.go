@@ -11,8 +11,10 @@ import (
 )
 
 type goModuleEntry struct {
-	modPath string
-	dir     string // POSIX relative directory of go.mod ("" for repo root)
+	modPath   string
+	dir       string // POSIX relative directory of go.mod ("" for repo root)
+	scopeDir  string // for go.mod replace directives: only applies to files under scopeDir ("" = repo-wide)
+	isReplace bool
 }
 
 type tsPathRule struct {
@@ -226,7 +228,7 @@ func (r *depResolver) resolve(fromFile string, lang astcore.Language, target str
 
 	switch lang {
 	case astcore.LangGo:
-		if ids, ok := r.resolveGo(target); ok {
+		if ids, ok := r.resolveGo(fromFile, target); ok {
 			return ids, model.ConfExact
 		}
 		return nil, model.ConfAST
@@ -283,9 +285,12 @@ func (r *depResolver) resolveGenericCustom(fromFile string, lang astcore.Languag
 	return nil, model.ConfAST
 }
 
-func (r *depResolver) resolveGo(target string) ([]uint32, bool) {
-	// goModules is sorted longest modPath first so nested go.mod modules take precedence over root!
+func (r *depResolver) resolveGo(fromFile, target string) ([]uint32, bool) {
+	// goModules is sorted scoped-replaces & longest modPath first so per-go.mod replaces stay isolated!
 	for _, m := range r.goModules {
+		if m.isReplace && m.scopeDir != "" && !strings.HasPrefix(fromFile, m.scopeDir+"/") {
+			continue
+		}
 		if target == m.modPath {
 			if ids := r.pkgByLang[langDirKey{family: "go", dir: m.dir}]; len(ids) > 0 {
 				return ids, true
@@ -338,7 +343,7 @@ func (r *depResolver) resolveTSJS(fromFile, target string) ([]uint32, bool) {
 		return nil, false
 	}
 
-	if strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") {
+	if target == "." || target == ".." || strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") {
 		return tryBase(path.Join(path.Dir(fromFile), target))
 	}
 	// Monorepo workspace packages (`@acme/auth`, `@acme/auth/tokens`): exact match first, then deterministic longest-prefix!
@@ -588,11 +593,11 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				out = append(out, id)
 				continue
 			}
-			if len(importedNames) > 0 {
-				if id, ok := r.byFile[path.Join(cand, "__init__.py")]; ok {
-					out = append(out, id)
-					continue
-				}
+			// Always prefer package `__init__.py` BEFORE `pyPkg(cand)` even when `len(importedNames) == 0`
+			// (fixes `from . import *` and `from .sub import *` fan-out!).
+			if id, ok := r.byFile[path.Join(cand, "__init__.py")]; ok {
+				out = append(out, id)
+				continue
 			}
 			if ids := pyPkg(cand); len(ids) > 0 {
 				out = append(out, ids...)
@@ -634,12 +639,10 @@ func (r *depResolver) resolvePython(fromFile, target string) ([]uint32, bool) {
 				out = append(out, id)
 				break
 			}
-			// Prefer package `__init__.py` for `from pkg import Sym` instead of linking every unrelated sibling file!
-			if len(importedNames) > 0 {
-				if id, ok := r.byFile[prefix+clean+"/__init__.py"]; ok {
-					out = append(out, id)
-					break
-				}
+			// Always prefer package `__init__.py` BEFORE `pyPkg` (fixes `import pkg.sub` & `from pkg import *` fan-out!).
+			if id, ok := r.byFile[prefix+clean+"/__init__.py"]; ok {
+				out = append(out, id)
+				break
 			}
 			if ids := pyPkg(prefix + clean); len(ids) > 0 {
 				out = append(out, ids...)

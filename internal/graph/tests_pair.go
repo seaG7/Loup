@@ -290,11 +290,18 @@ func FindPairedTestsTiered(g *Graph, files []*astcore.FileFacts, workingFiles []
 		for _, cf := range sortedCFs {
 			cfDir := path.Dir(cf)
 			cfFacts := conftestFiles[cf]
+			isDirectlyModifiedCF := directSet[cf]
 			var fixtures []string
 			if cfFacts != nil {
 				for _, s := range cfFacts.Symbols {
-					if (s.Kind == "func" || s.Kind == "function") && s.ParentSym == "" && len(s.Name) >= 4 && !strings.HasPrefix(s.Name, "_") && !isGenericPyFixtureName(s.Name) {
-						fixtures = append(fixtures, s.Name)
+					if (s.Kind == "func" || s.Kind == "function") && s.ParentSym == "" && !strings.HasPrefix(s.Name, "_") {
+						// When `conftest.py` itself is directly modified, allow ALL fixtures genuinely declared in it
+						// (including common names like `client`, `db`, `app`!) instead of suppressing them via generic blacklist!
+						if isDirectlyModifiedCF && len(s.Name) >= 2 {
+							fixtures = append(fixtures, s.Name)
+						} else if len(s.Name) >= 4 && !isGenericPyFixtureName(s.Name) {
+							fixtures = append(fixtures, s.Name)
+						}
 					}
 				}
 			}

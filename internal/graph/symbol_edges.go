@@ -63,6 +63,7 @@ func buildSymbolEdges(
 	byFileSym := make(map[string]map[string]symDefTarget, len(sorted))
 	byFileMethodLeaf := make(map[string]map[string][]symDefTarget, len(sorted))
 	byGoPkgSym := make(map[string]map[string][]symDefTarget)
+	byGoTestPkgSym := make(map[string]map[string][]symDefTarget)
 	byGoPkgMethodLeaf := make(map[string]map[string][]symDefTarget)
 	globalByLangName := make(map[langSymKey][]symDefTarget)
 	globalDefCount := make(map[string]int)
@@ -83,13 +84,18 @@ func buildSymbolEdges(
 			byFileSym[f.Path] = make(map[string]symDefTarget)
 		}
 		goDir := ""
-		if isSameDirNamespaceLang(f.Lang) && !astcore.IsTestFile(f.Path) {
-			goDir = string(f.Lang) + "\x00" + path.Dir(f.Path)
-			if byGoPkgSym[goDir] == nil {
-				byGoPkgSym[goDir] = make(map[string][]symDefTarget)
-			}
-			if byGoPkgMethodLeaf[goDir] == nil {
-				byGoPkgMethodLeaf[goDir] = make(map[string][]symDefTarget)
+		isTestFile := astcore.IsTestFile(f.Path)
+		if isSameDirNamespaceLang(f.Lang) {
+			goDir = goPkgKey(f.Lang, f.Path, f.Package)
+			if !isTestFile {
+				if byGoPkgSym[goDir] == nil {
+					byGoPkgSym[goDir] = make(map[string][]symDefTarget)
+				}
+				if byGoPkgMethodLeaf[goDir] == nil {
+					byGoPkgMethodLeaf[goDir] = make(map[string][]symDefTarget)
+				}
+			} else if byGoTestPkgSym[goDir] == nil {
+				byGoTestPkgSym[goDir] = make(map[string][]symDefTarget)
 			}
 		}
 		for _, sym := range f.Symbols {
@@ -131,10 +137,15 @@ func buildSymbolEdges(
 				byFileMethodLeaf[f.Path][methodLeaf] = append(byFileMethodLeaf[f.Path][methodLeaf], tgt)
 			}
 			if goDir != "" {
-				// Preserve all Go build-tag platform variants (`_windows.go` vs `_other.go` / `//go:build`) without overwriting!
-				byGoPkgSym[goDir][displayName] = append(byGoPkgSym[goDir][displayName], tgt)
-				if hasDot && methodLeaf != "" {
-					byGoPkgMethodLeaf[goDir][methodLeaf] = append(byGoPkgMethodLeaf[goDir][methodLeaf], tgt)
+				if !isTestFile {
+					// Preserve all Go build-tag platform variants (`_windows.go` vs `_other.go` / `//go:build`) without overwriting!
+					byGoPkgSym[goDir][displayName] = append(byGoPkgSym[goDir][displayName], tgt)
+					if hasDot && methodLeaf != "" {
+						byGoPkgMethodLeaf[goDir][methodLeaf] = append(byGoPkgMethodLeaf[goDir][methodLeaf], tgt)
+					}
+				} else {
+					// Test-only package helpers (`*_test.go`) stay isolated from prod and visible ONLY to sibling `*_test.go` in the same `(dir, pkgName)`!
+					byGoTestPkgSym[goDir][displayName] = append(byGoTestPkgSym[goDir][displayName], tgt)
 				}
 			}
 			if sym.Exported && !astcore.IsTestFile(f.Path) {
@@ -146,6 +157,98 @@ func buildSymbolEdges(
 					globalDefCount[methodLeaf]++
 				}
 			}
+		}
+	}
+
+	// 1b. Promote Go embedded struct methods (`type Sub struct { Base }`) and Go type-alias methods (`type Alias = Concrete`)
+	// (up to 3 hops) deterministically: collect each hop's promotions before mutating maps, and NEVER hijack
+	// shadowed methods already declared anywhere in the package (`len(byGoPkgSym[goDir][dstKey]) > 0`)!
+	type promoItem struct {
+		filePath string
+		goDir    string
+		dstKey   string
+		tgt      symDefTarget
+	}
+	for range 3 {
+		var pending []promoItem
+		for _, f := range sorted {
+			if f == nil || f.Lang != astcore.LangGo || astcore.IsTestFile(f.Path) {
+				continue
+			}
+			goDir := goPkgKey(f.Lang, f.Path, f.Package)
+			for _, ref := range f.Refs {
+				if ref.Kind != "extends" || ref.EnclosingSymIdx < 0 || int(ref.EnclosingSymIdx) >= len(f.Symbols) {
+					continue
+				}
+				enc := f.Symbols[ref.EnclosingSymIdx]
+				if enc.Kind != "struct" && enc.Kind != "type" {
+					continue
+				}
+				srcPrefix := ref.Name + "."
+				var srcMaps []map[string][]symDefTarget
+				if ref.Qualifier == "" {
+					if m := byGoPkgSym[goDir]; m != nil {
+						srcMaps = append(srcMaps, m)
+					}
+				} else if resolver != nil {
+					for _, imp := range f.Imports {
+						local := imp.Alias
+						if local == "" {
+							local = goImportDefaultLocalName(imp.Target)
+						}
+						if local == ref.Qualifier {
+							if tIDs, _ := resolver.resolve(f.Path, f.Lang, imp.Target); len(tIDs) > 0 {
+								tf := g.Nodes[tIDs[0]].File
+								if tfFacts := fileByID[tIDs[0]]; tfFacts != nil {
+									if m := byGoPkgSym[goPkgKey(astcore.LangGo, tf, tfFacts.Package)]; m != nil {
+										srcMaps = append(srcMaps, m)
+									}
+								}
+							}
+							break
+						}
+					}
+				}
+				for _, sm := range srcMaps {
+					keys := make([]string, 0, len(sm))
+					for k := range sm {
+						if strings.HasPrefix(k, srcPrefix) {
+							keys = append(keys, k)
+						}
+					}
+					slices.Sort(keys)
+					for _, k := range keys {
+						tgts := sm[k]
+						meth, ok := strings.CutPrefix(k, srcPrefix)
+						if !ok || meth == "" || len(tgts) == 0 {
+							continue
+						}
+						if ref.Qualifier != "" && (meth[0] < 'A' || meth[0] > 'Z') {
+							continue
+						}
+						dstKey := enc.Name + "." + meth
+						// Never overwrite a method already defined on `enc` anywhere in the package (shadowing)!
+						if len(byGoPkgSym[goDir][dstKey]) > 0 {
+							continue
+						}
+						pending = append(pending, promoItem{filePath: f.Path, goDir: goDir, dstKey: dstKey, tgt: tgts[0]})
+					}
+				}
+			}
+		}
+		promoted := false
+		for _, item := range pending {
+			if len(byGoPkgSym[item.goDir][item.dstKey]) == 0 {
+				byGoPkgSym[item.goDir][item.dstKey] = append(byGoPkgSym[item.goDir][item.dstKey], item.tgt)
+				promoted = true
+			}
+			if _, has := byFileSym[item.filePath][item.dstKey]; !has {
+				byFileSym[item.filePath][item.dstKey] = item.tgt
+				promoted = true
+			}
+		}
+		if !promoted {
+			break
 		}
 	}
 
@@ -251,8 +354,8 @@ func buildSymbolEdges(
 		if hasLocal {
 			return localTgt, true
 		}
-		if rm == nil {
-			return symDefTarget{}, false
+		if rm == nil || symName == "default" {
+			return symDefTarget{}, false // Per ESM spec, `export * from './x'` NEVER re-exports `default`!
 		}
 		for _, re := range rm["*"] {
 			if tgt, ok := resolveThroughBarrel(re.targetFile, symName, depth+1, visited); ok {
@@ -383,10 +486,6 @@ func buildSymbolEdges(
 			delete(externalPkgQuals, localName)
 		}
 
-		sameDirPath := ""
-		if isSameDirNamespaceLang(f.Lang) {
-			sameDirPath = path.Dir(f.Path)
-		}
 		importedHasBarrel := false
 		for _, tf := range importedFiles {
 			if tid, ok := g.byFile[tf]; ok && g.barrelFiles[tid] {
@@ -437,15 +536,48 @@ func buildSymbolEdges(
 		}
 
 		for _, ref := range f.Refs {
-			// Resolve deferred cross-file same-package Go struct field qualifiers (`Server.store` -> `Store`).
+			// Resolve deferred cross-file same-package Go struct field qualifiers (`Server.store` -> `Store`),
+			// preserving package-qualified receiver types (`pkg.Type`) when `stName` is an imported package!
 			if f.Lang == astcore.LangGo && strings.Contains(ref.Qualifier, ".") {
 				if stName, fieldName, ok := strings.Cut(ref.Qualifier, "."); ok {
 					if fType := goPkgStructFields[path.Dir(f.Path)][stName][fieldName]; fType != "" {
 						ref.Qualifier = fType
-					} else {
+					} else if _, isPkg := bindsByLocal[stName]; !isPkg && !externalPkgQuals[stName] {
 						ref.Qualifier = ""
 					}
 				}
+			}
+			// Cross-file Go compile-time interface assertion: `var _ Iface = (*Impl)(nil)` where Impl lives in another file of same pkg.
+			if ref.Kind == "go_implements" && f.Lang == astcore.LangGo {
+				nsKey := goPkgKey(f.Lang, f.Path, f.Package)
+				var implTgt symDefTarget
+				okImpl := false
+				if cands := byGoPkgSym[nsKey][ref.Qualifier]; len(cands) > 0 {
+					implTgt, okImpl = cands[0], true
+				}
+				var ifaceTgt symDefTarget
+				okIface := false
+				if iq, iname, hasDot := strings.Cut(ref.Name, "."); hasDot {
+					if binds, ok := bindsByLocal[iq]; ok {
+						for _, rb := range binds {
+							for _, tf := range rb.files {
+								if t, ok := byFileSym[tf][iname]; ok {
+									ifaceTgt, okIface = t, true
+									break
+								}
+							}
+							if okIface {
+								break
+							}
+						}
+					}
+				} else if cands := byGoPkgSym[nsKey][ref.Name]; len(cands) > 0 {
+					ifaceTgt, okIface = cands[0], true
+				}
+				if okImpl && okIface && implTgt.symID != ifaceTgt.symID {
+					addUniqueEdge(implTgt.symID, ifaceTgt.symID, model.EdgeExtends, model.ConfExact)
+				}
+				continue
 			}
 			// NestJS DI binding `{ provide: TOKEN, useClass/useExisting: Impl }`:
 			// Link Impl -> TOKEN directly via EdgeExtends (never attaching TOKEN to the enclosing @Module class!).
@@ -504,6 +636,7 @@ func buildSymbolEdges(
 			}
 
 			// Priority 2: Explicit named/default import binding (`verifyToken(...)` via `import { verifyToken } from ...`)
+			// plus Go dot-imports (`import . "pkg"`).
 			if !found && ref.Qualifier == "" {
 				if binds, ok := bindsByLocal[ref.Name]; ok {
 					for _, rb := range binds {
@@ -534,39 +667,85 @@ func buildSymbolEdges(
 						}
 					}
 				}
-			}
-
-			// Priority 1b: Receiver method calls (`svc.Charge(...)` / typed `BillingService.charge_card(...)`) against imported files
-			if !found && ref.Qualifier != "" && ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
-				// First try exact `Type.Method` resolved via intra-file `varTypes` across imported files (including through barrels!)
-				qualSym := ref.Qualifier + "." + ref.Name
-				if useInvertedImportLookup {
-					bestRank := 0
-					for _, cand := range allSymsByName[qualSym] {
-						if cand.file == f.Path {
-							continue
-						}
-						if rank := importedFileRank[cand.file]; rank > 0 && (bestRank == 0 || rank < bestRank) {
-							bestRank = rank
-							target = cand
-							conf = model.ConfAST
-							found = true
-						}
-					}
-				} else {
-					for _, tf := range importedFiles {
-						if tf == f.Path {
-							continue
-						}
-						if tgt, ok := resolveThroughBarrel(tf, qualSym, 0, make(map[string]bool)); ok {
-							target = tgt
-							conf = model.ConfAST
-							found = true
-							break
+				if !found {
+					if dotBinds, ok := bindsByLocal["."]; ok {
+						// In Go, `import . "pkg"` ONLY imports exported (uppercase) identifiers!
+						allowDot := f.Lang != astcore.LangGo || (len(ref.Name) > 0 && ref.Name[0] >= 'A' && ref.Name[0] <= 'Z')
+						if allowDot {
+							for _, rb := range dotBinds {
+								for _, tf := range rb.files {
+									if tgt, ok := resolveThroughBarrel(tf, ref.Name, 0, make(map[string]bool)); ok {
+										target = tgt
+										conf = model.ConfExact
+										found = true
+										break
+									}
+								}
+								if found {
+									break
+								}
+							}
 						}
 					}
 				}
-				if !found && !isGenericStdlibMethodName(ref.Name) {
+			}
+
+			// Priority 1b: Receiver method calls (`svc.Charge(...)` / typed `pkg.Type.Method` / `BillingService.charge_card(...)`) against imported files
+			if !found && ref.Qualifier != "" && ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
+				// Package-qualified receiver (`pkg.Type` -> resolve `Type.Method` strictly inside `bindsByLocal[pkg]`)!
+				if pkgPart, typePart, hasDot := strings.Cut(ref.Qualifier, "."); hasDot {
+					if externalPkgQuals[pkgPart] {
+						// Known external/stdlib package type (`os.File`, `http.Request`) — never fall through to unrelated repo methods!
+						continue
+					}
+					if binds, ok := bindsByLocal[pkgPart]; ok {
+						qualSym := typePart + "." + ref.Name
+						for _, rb := range binds {
+							for _, tf := range rb.files {
+								if tgt, ok := resolveThroughBarrel(tf, qualSym, 0, make(map[string]bool)); ok {
+									target = tgt
+									conf = model.ConfExact
+									found = true
+									break
+								}
+							}
+							if found {
+								break
+							}
+						}
+					}
+				}
+				// Try exact `Type.Method` resolved via intra-file `varTypes` across imported files (including through barrels!)
+				if !found && !strings.Contains(ref.Qualifier, ".") {
+					qualSym := ref.Qualifier + "." + ref.Name
+					if useInvertedImportLookup {
+						bestRank := 0
+						for _, cand := range allSymsByName[qualSym] {
+							if cand.file == f.Path {
+								continue
+							}
+							if rank := importedFileRank[cand.file]; rank > 0 && (bestRank == 0 || rank < bestRank) {
+								bestRank = rank
+								target = cand
+								conf = model.ConfAST
+								found = true
+							}
+						}
+					} else {
+						for _, tf := range importedFiles {
+							if tf == f.Path {
+								continue
+							}
+							if tgt, ok := resolveThroughBarrel(tf, qualSym, 0, make(map[string]bool)); ok {
+								target = tgt
+								conf = model.ConfAST
+								found = true
+								break
+							}
+						}
+					}
+				}
+				if !found && !strings.Contains(ref.Qualifier, ".") && !isGenericStdlibMethodName(ref.Name) {
 					var cands []symDefTarget
 					if useInvertedImportLookup {
 						for _, cand := range allMethodLeafByName[ref.Name] {
@@ -596,45 +775,51 @@ func buildSymbolEdges(
 				}
 			}
 
-			// Priority 3: Same-package/same-directory unqualified call/type ref (Go)
+			// Priority 3: Same-package/same-directory unqualified call/type ref (Go, keyed by (lang, dir, pkgName)!)
 			if !found && isSameDirNamespaceLang(f.Lang) {
-				nsDir := string(f.Lang) + "\x00" + sameDirPath
-				if ref.Qualifier == "" {
-					if pkgMap := byGoPkgSym[nsDir]; pkgMap != nil {
-						if cands := pkgMap[ref.Name]; len(cands) > 0 {
-							var otherFiles []symDefTarget
-							for _, c := range cands {
-								if c.file != f.Path {
-									otherFiles = append(otherFiles, c)
-								}
-							}
-							if len(otherFiles) == 1 {
-								target = otherFiles[0]
-								conf = model.ConfExact
-								found = true
-							} else if len(otherFiles) > 1 {
-								matchedTag := false
-								if f.BuildTag != "" {
-									for _, c := range otherFiles {
-										if c.buildTag == f.BuildTag || c.buildTag == "" {
-											target = c
-											conf = model.ConfExact
-											found = true
-											matchedTag = true
-											break
-										}
-									}
-								}
-								if !matchedTag {
-									target = otherFiles[0]
-									extraTargets = otherFiles[1:]
+				nsDir := goPkgKey(f.Lang, f.Path, f.Package)
+				resolvePkgCands := func(pkgMap map[string][]symDefTarget, symKey string) bool {
+					if pkgMap == nil {
+						return false
+					}
+					cands := pkgMap[symKey]
+					if len(cands) == 0 {
+						return false
+					}
+					var otherFiles []symDefTarget
+					for _, c := range cands {
+						if c.file != f.Path {
+							otherFiles = append(otherFiles, c)
+						}
+					}
+					if len(otherFiles) == 1 {
+						target = otherFiles[0]
+						conf = model.ConfExact
+						return true
+					}
+					if len(otherFiles) > 1 {
+						if f.BuildTag != "" {
+							for _, c := range otherFiles {
+								if c.buildTag == f.BuildTag || c.buildTag == "" {
+									target = c
 									conf = model.ConfExact
-									found = true
+									return true
 								}
 							}
 						}
+						target = otherFiles[0]
+						extraTargets = otherFiles[1:]
+						conf = model.ConfExact
+						return true
 					}
-				} else if ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] {
+					return false
+				}
+				if ref.Qualifier == "" {
+					found = resolvePkgCands(byGoPkgSym[nsDir], ref.Name)
+					if !found && astcore.IsTestFile(f.Path) {
+						found = resolvePkgCands(byGoTestPkgSym[nsDir], ref.Name)
+					}
+				} else if ref.Kind == "call" && !externalPkgQuals[ref.Qualifier] && !strings.Contains(ref.Qualifier, ".") {
 					if pkgMap := byGoPkgSym[nsDir]; pkgMap != nil {
 						for _, c := range pkgMap[ref.Qualifier+"."+ref.Name] {
 							if c.file != f.Path {
@@ -642,6 +827,18 @@ func buildSymbolEdges(
 								conf = model.ConfAST
 								found = true
 								break
+							}
+						}
+					}
+					if !found && astcore.IsTestFile(f.Path) {
+						if tPkgMap := byGoTestPkgSym[nsDir]; tPkgMap != nil {
+							for _, c := range tPkgMap[ref.Qualifier+"."+ref.Name] {
+								if c.file != f.Path {
+									target = c
+									conf = model.ConfAST
+									found = true
+									break
+								}
 							}
 						}
 					}
@@ -716,17 +913,16 @@ func buildSymbolEdges(
 			callerSymName := ""
 			if ref.EnclosingSymIdx >= 0 && int(ref.EnclosingSymIdx) < len(f.Symbols) {
 				enc := f.Symbols[ref.EnclosingSymIdx]
-				callerSymName = enc.Name
+				qName := enc.Name
+				if enc.ParentSym != "" && !strings.Contains(enc.Name, ".") {
+					qName = enc.ParentSym + "." + enc.Name
+				}
+				callerSymName = qName
 				if enc.Exported {
-					if sid, ok := g.byCanonical["sym:"+f.Path+"#"+enc.Name]; ok {
+					if sid, ok := g.byCanonical["sym:"+f.Path+"#"+qName]; ok {
 						callerNodeID = sid
 					}
 				} else {
-					qName := enc.Name
-					if enc.ParentSym != "" && !strings.Contains(enc.Name, ".") {
-						qName = enc.ParentSym + "." + enc.Name
-					}
-					callerSymName = qName
 					if sid, ok := g.byCanonical["int:"+f.Path+"#"+qName+"@"+strconv.Itoa(enc.StartLine)]; ok {
 						callerNodeID = sid
 					}
@@ -844,4 +1040,8 @@ func buildSymbolEdges(
 			return cmp.Compare(a.Line, b.Line)
 		})
 	}
+}
+
+func goPkgKey(lang astcore.Language, filePath, pkgName string) string {
+	return string(lang) + "\x00" + path.Dir(filePath) + "\x00" + pkgName
 }

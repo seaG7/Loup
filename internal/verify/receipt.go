@@ -43,7 +43,7 @@ func ComputePolicyTreeSHA256(ctx context.Context, repo *gitrepo.Repo, baseRef st
 	}{
 		{rules.RulesDir, []string{".toml"}},
 		{rules.AstGrepDir, []string{".yml", ".yaml"}},
-		{astcore.CustomLangsDir, []string{".toml", ".scm"}},
+		{astcore.CustomLangsDir, []string{".toml"}},
 	} {
 		if treeFiles, err := repo.ListTreeFiles(ctx, baseRef, dirSpec.dir); err == nil {
 			for _, rel := range treeFiles {

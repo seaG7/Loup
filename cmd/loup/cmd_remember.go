@@ -11,6 +11,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -465,16 +466,33 @@ func parseAnchorFiles(repoRoot string, anchors []string) []*astcore.FileFacts {
 	}
 	defer root.Close()
 	seen := make(map[string]bool)
+	parsedByPath := make(map[string]*astcore.FileFacts)
 	var out []*astcore.FileFacts
+	needSCIP := false
 	for _, a := range anchors {
 		fp, _, ok := strings.Cut(a, "#")
-		if !ok || seen[fp] || !filepath.IsLocal(filepath.FromSlash(fp)) {
+		if !ok {
+			continue
+		}
+		fp = filepath.ToSlash(strings.TrimSpace(fp))
+		if seen[fp] || !filepath.IsLocal(filepath.FromSlash(fp)) {
 			continue
 		}
 		seen[fp] = true
 		if raw, rErr := root.ReadFile(fp); rErr == nil && len(raw) > 0 {
 			if ff, pErr := parser.ParseFile(fp, gitrepo.NormalizeLF(raw)); pErr == nil && ff != nil {
 				out = append(out, ff)
+				parsedByPath[filepath.ToSlash(ff.Path)] = ff
+				continue
+			}
+			needSCIP = true
+		}
+	}
+	if needSCIP && graph.HasSCIPFiles(repoRoot) {
+		g := graph.Build(repoRoot, out)
+		for _, sf := range g.SynthesizedFileFacts(parsedByPath) {
+			if seen[sf.Path] {
+				out = append(out, sf)
 			}
 		}
 	}

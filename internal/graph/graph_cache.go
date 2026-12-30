@@ -43,6 +43,7 @@ type graphCachePayload struct {
 	SymTestFileIn     map[uint32][]uint32         `cbor:"10,keyasint,omitempty"`
 	IsNamespaceFanout map[uint32]bool             `cbor:"11,keyasint,omitempty"`
 	BarrelFiles       map[uint32]bool             `cbor:"12,keyasint,omitempty"`
+	SCIPStats         SCIPStats                   `cbor:"13,keyasint,omitempty"`
 }
 
 // ComputeGraphFingerprint computes a deterministic, fail-closed fingerprint over EVERY input
@@ -439,6 +440,7 @@ func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.Fil
 		ModulePath:        payload.ModulePath,
 		Nodes:             payload.Nodes,
 		Edges:             payload.Edges,
+		SCIPStats:         payload.SCIPStats,
 		byCanonical:       make(map[string]uint32, len(payload.Nodes)),
 		byFile:            make(map[string]uint32, len(files)),
 		symCallers:        payload.SymCallers,
@@ -531,6 +533,7 @@ func SaveGraphCache(cacheDir, fingerprint string, g *Graph) error {
 		SymTestFileIn:     g.symTestFileIn,
 		IsNamespaceFanout: g.isNamespaceFanout,
 		BarrelFiles:       g.barrelFiles,
+		SCIPStats:         g.SCIPStats,
 	}
 	return withGraphLock(cacheDir, func() error {
 		plain, err := cbor.Marshal(&payload)

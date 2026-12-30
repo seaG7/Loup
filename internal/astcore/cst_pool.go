@@ -28,16 +28,38 @@ func (c *ParsedCST) Release() {
 }
 
 // ParseCST parses `src` once using astcore's per-language pooled gotreesitter parser.
+// Supports Core-3 files plus `.vue`/`.svelte` single-file components (via `<script>` extraction).
 // Returns nil if no grammar supports `relPath` or parsing fails.
 func ParseCST(relPath string, src []byte) *ParsedCST {
 	if len(src) == 0 {
 		return nil
 	}
-	langKey, tsLang, tokenFactory := resolveCSTGrammar(relPath)
+	ext := strings.ToLower(filepath.Ext(relPath))
+	parseSrc := src
+	var langKey string
+	var tsLang *gts.Language
+	var tokenFactory func([]byte, *gts.Language) gts.TokenSource
+	if ext == ".vue" || ext == ".svelte" {
+		scriptSrc, scriptLang := extractSFCScriptBlock(src)
+		if len(scriptSrc) == 0 {
+			return nil
+		}
+		parseSrc = scriptSrc
+		switch scriptLang {
+		case LangTypeScript:
+			langKey, tsLang = "typescript", grammars.TypescriptLanguage()
+		case LangTSX:
+			langKey, tsLang = "tsx", grammars.TsxLanguage()
+		default:
+			langKey, tsLang = "tsx", grammars.TsxLanguage()
+		}
+	} else {
+		langKey, tsLang, tokenFactory = resolveCSTGrammar(relPath)
+	}
 	if tsLang == nil {
 		return nil
 	}
-	tree, err := parsePooled(langKey, tsLang, tokenFactory, src)
+	tree, err := parsePooled(langKey, tsLang, tokenFactory, parseSrc)
 	if err != nil || tree == nil || tree.RootNode() == nil {
 		if tree != nil {
 			tree.Release()
@@ -49,7 +71,7 @@ func ParseCST(relPath string, src []byte) *ParsedCST {
 		LangKey: langKey,
 		Lang:    tsLang,
 		Tree:    tree,
-		Src:     src,
+		Src:     parseSrc,
 	}
 }
 

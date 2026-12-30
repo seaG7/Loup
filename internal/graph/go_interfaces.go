@@ -10,6 +10,25 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
+func goImportDefaultLocalName(target string) string {
+	base := path.Base(target)
+	if len(base) >= 2 && base[0] == 'v' {
+		allDigits := true
+		for i := 1; i < len(base); i++ {
+			if base[i] < '0' || base[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			if parent := path.Base(path.Dir(target)); parent != "" && parent != "." && parent != "/" {
+				return parent
+			}
+		}
+	}
+	return base
+}
+
 func isCommonGoSingleMethod(m string) bool {
 	if isGenericSymName(m) {
 		return true
@@ -337,8 +356,8 @@ func matchGoStructuralInterfaces(
 	}
 	ifaces := make(map[string]*goTypeMethods)
 	concretes := make(map[string]*goTypeMethods)
-	resolveType := func(dir, name string) symDefTarget {
-		if list := byGoPkgSym["go\x00"+dir][name]; len(list) > 0 {
+	resolveType := func(filePath, pkgName, name string) symDefTarget {
+		if list := byGoPkgSym[goPkgKey(astcore.LangGo, filePath, pkgName)][name]; len(list) > 0 {
 			return list[0]
 		}
 		return symDefTarget{}
@@ -352,14 +371,14 @@ func matchGoStructuralInterfaces(
 			if s.Kind == "interface" {
 				k := dir + "\x00" + s.Name
 				if ifaces[k] == nil {
-					ifaces[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(dir, s.Name), methods: make(map[string]goMethodMeta)}
+					ifaces[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(f.Path, f.Package, s.Name), methods: make(map[string]goMethodMeta)}
 				}
 			} else if s.Kind == "struct" {
 				// Seed concrete structs upfront so structs with 0 own methods that embed another struct
 				// inherit promoted methods and match interfaces!
 				k := dir + "\x00" + s.Name
 				if concretes[k] == nil {
-					concretes[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(dir, s.Name), methods: make(map[string]goMethodMeta)}
+					concretes[k] = &goTypeMethods{dir: dir, name: s.Name, typeTgt: resolveType(f.Path, f.Package, s.Name), methods: make(map[string]goMethodMeta)}
 				}
 			}
 		}
@@ -393,7 +412,7 @@ func matchGoStructuralInterfaces(
 			} else {
 				ct := concretes[k]
 				if ct == nil {
-					ct = &goTypeMethods{dir: dir, name: s.ParentSym, typeTgt: resolveType(dir, s.ParentSym), methods: make(map[string]goMethodMeta)}
+					ct = &goTypeMethods{dir: dir, name: s.ParentSym, typeTgt: resolveType(f.Path, f.Package, s.ParentSym), methods: make(map[string]goMethodMeta)}
 					concretes[k] = ct
 				}
 				ct.methods[leaf] = goMethodMeta{tgt: tgt, paramCount: s.ParamCount}
@@ -423,7 +442,7 @@ func matchGoStructuralInterfaces(
 				for _, imp := range f.Imports {
 					local := imp.Alias
 					if local == "" {
-						local = path.Base(imp.Target)
+						local = goImportDefaultLocalName(imp.Target)
 					}
 					if local == "" || local == "_" || local == "." || resolver == nil {
 						continue

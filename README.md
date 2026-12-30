@@ -145,7 +145,7 @@ Loup ships a single pure-Go slim binary (`CGO_ENABLED=0`, `<= 25 MB`, 5 Core-3 g
 
 1. **Universal Control Plane (Any Git Repository, Zero Framework Hacks):**
    - `loup wrap` (zero-inflation test/build log compression), `loup hook` (minimal Tier-1 hooks), `loup kb` (scoped memory & knowledge base), `loup doctor --context`, `loup stats --gain`, `loup review`, `loup check --worktrees`, secret scanning, policy/toolchain/lockfile anti-tampering, `@generated` guard, pure-Go SQL migration safety, external linter/SAST orchestration (`[[adapters]]` / `--ingest`), and silent engine/cache exclusions (`WorkspaceTopology` for Unity/Godot/Unreal/monorepos).
-   - **Compiler-exact graph for any other language (`C#`, `Rust`, `Java`, `Kotlin`, `C++`, etc.):** drop in an `index.scip` / `.loup/scip/*.scip` file (from `scip-dotnet`, `rust-analyzer`, `scip-java`, `scip-clang`, etc.) or add a declarative `.loup/languages/<lang>.{toml,scm}` overlay (loaded from `BaseRef`, zero recompilation).
+   - **Compiler-exact graph for any other language (`C#`, `Rust`, `Java`, `Kotlin`, `C++`, etc.):** drop in an `index.scip` / `.loup/scip/*.scip` file (from `scip-dotnet`, `rust-analyzer`, `scip-java`, `scip-clang`, etc.) or add a declarative `.loup/languages/<lang>.toml` overlay (loaded from `BaseRef`, zero recompilation).
 2. **Core-3 Native Deep AST, Call Graph & Test Anti-Cheat (Built-in, Zero External Indexer Needed):**
    - **Go**, **TypeScript / TSX / JavaScript** (including monorepo workspaces, tsconfig references, barrels, CJS, NestJS DI, and zero-grammar `.vue`/`.svelte` `<script>` extraction), and **Python** (including `pyproject.toml`/`uv`/`poetry` roots, `self.<attr>`, `__all__`, PEP 420, `TYPE_CHECKING`, and FastAPI `Depends`), plus pure-Go `CREATE/ALTER TABLE` extraction for `.sql` migrations.
    - Native language-specific style/bug linting is intentionally delegated to best-in-class native tools (`golangci-lint`, `ruff`, `mypy`, `eslint`, `biome`) via `[[adapters]]` / `--ingest`.
@@ -257,7 +257,7 @@ jobs:
 
 ## Security & Zero-Bypass Model
 
-- **BaseRef Policy & Wrapper Trust:** `loup.toml`, `.loup/rules/*.toml`, `.loup/sg-rules/*.yml`, and `.loup/languages/*.{toml,scm}` are loaded from `BaseRef` / `HEAD` so a commit cannot weaken or disable its own verification gate; `loup test` verifies local wrappers (`./gradlew`, `./mvnw`) against `BaseRef` before execution.
+- **BaseRef Policy & Wrapper Trust:** `loup.toml`, `.loup/rules/*.toml`, `.loup/sg-rules/*.yml`, and `.loup/languages/*.toml` are loaded from `BaseRef` / `HEAD` so a commit cannot weaken or disable its own verification gate; `loup test` verifies local wrappers (`./gradlew`, `./mvnw`) against `BaseRef` before execution.
 - **Unbypassable `HardBlocker`s:** Test deletion, assertion weakening, unconditional skips, `RULE_TAMPERING_IN_CODE_COMMIT`, `RULES_FILE_BACKDOOR`, and `LOCKFILE_HASH_TAMPERING` reject inline `// loup:allow`, `disabled_rules`, and `exclude_paths`.
 - **Fail-Closed Offline Mode & Scrubbed Local Telemetry:** `LOUP_OFFLINE=1` or `offline = true` blocks all optional network calls (`--from-gh`, `phantom_package_check`). Local telemetry (`runs.jsonl`, `hook-trace.tsv`, and `loup stats --export`) automatically scrubs home paths, Bearer tokens, URI credentials, CLI secret flags, and API key prefixes.
 - **Kernel-Confined File Reads & Staged Index Fidelity:** Source snippets, `--fix` edits, and `.loup/` writes use Go's `os.OpenRoot` (immune to symlink escape), and `loup check --staged` reads exact `:0:<path>` Git index blobs rather than the disk working tree.

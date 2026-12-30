@@ -25,6 +25,7 @@ type Graph struct {
 	ModulePath    string // Go module path from go.mod if present
 	Nodes         []model.Node
 	Edges         []model.Edge
+	SCIPStats     SCIPStats
 
 	// CSR edge-index slices (indices into g.Edges, preserving EdgeKind & Confidence!)
 	outOffsets []int
@@ -299,10 +300,64 @@ func Build(repoRoot string, files []*astcore.FileFacts) *Graph {
 		}
 	}
 
+	// Emit pytest `test_*.py -> conftest.py` edges for ancestor conftest files whose declared fixtures are used!
+	addPyConftestEdges(sorted, g.byFile, addUniqueEdge)
+
 	buildSymbolEdges(g, sorted, resolver, addUniqueEdge)
 	g.overlaySCIP(repoRoot)
 	g.buildCSR()
 	return g
+}
+
+func addPyConftestEdges(files []*astcore.FileFacts, byFile map[string]uint32, addEdge func(from, to uint32, kind model.EdgeKind, conf model.EdgeConfidence)) {
+	type cfEntry struct {
+		id       uint32
+		dir      string
+		fixtures []string
+	}
+	var conftests []cfEntry
+	for _, f := range files {
+		if f == nil || f.Lang != astcore.LangPython || strings.ToLower(path.Base(f.Path)) != "conftest.py" {
+			continue
+		}
+		id, ok := byFile[f.Path]
+		if !ok {
+			continue
+		}
+		var fixtures []string
+		for _, s := range f.Symbols {
+			if (s.Kind == "func" || s.Kind == "function") && s.ParentSym == "" && !strings.HasPrefix(s.Name, "_") && len(s.Name) >= 2 {
+				fixtures = append(fixtures, s.Name)
+			}
+		}
+		if len(fixtures) > 0 {
+			conftests = append(conftests, cfEntry{id: id, dir: path.Dir(f.Path), fixtures: fixtures})
+		}
+	}
+	if len(conftests) == 0 {
+		return
+	}
+	for _, f := range files {
+		if f == nil || f.Lang != astcore.LangPython || !astcore.IsTestFile(f.Path) {
+			continue
+		}
+		if strings.ToLower(path.Base(f.Path)) == "conftest.py" {
+			continue
+		}
+		fromID, ok := byFile[f.Path]
+		if !ok {
+			continue
+		}
+		fDir := path.Dir(f.Path)
+		for _, cf := range conftests {
+			if cf.dir != "." && fDir != cf.dir && !strings.HasPrefix(fDir, cf.dir+"/") {
+				continue
+			}
+			if pyTestUsesAnyFixture(f, cf.fixtures) {
+				addEdge(fromID, cf.id, model.EdgeImports, model.ConfAST)
+			}
+		}
+	}
 }
 
 func (g *Graph) addNode(n model.Node) uint32 {
@@ -565,21 +620,8 @@ func (g *Graph) DomainEdges() (domains []string, edges map[[2]string]int) {
 		seenFileToDom[fk] = struct{}{}
 		edges[[2]string{fromD, toD}]++
 	}
-	useSymOut := make(map[uint32]bool)
-	for fromID, targets := range g.symFileOut {
-		if len(targets) == 0 || int(fromID) >= len(g.Nodes) {
-			continue
-		}
-		fp := g.Nodes[fromID].File
-		if isNamespaceDirImportFile(fp) && !strings.HasSuffix(strings.ToLower(fp), ".go") {
-			useSymOut[fromID] = true
-			for toID := range targets {
-				addDomEdge(fromID, toID)
-			}
-		}
-	}
 	for _, e := range g.Edges {
-		if !isImportEdgeKind(e.Kind) || useSymOut[e.From] {
+		if !isImportEdgeKind(e.Kind) {
 			continue
 		}
 		addDomEdge(e.From, e.To)

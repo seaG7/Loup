@@ -8,7 +8,6 @@ import (
 
 var (
 	parserPools sync.Map // map[string]*sync.Pool -> *gts.Parser
-	taggerPools sync.Map // map[string]*sync.Pool -> *gts.Tagger
 )
 
 func getParserPool(key string, lang *gts.Language) *sync.Pool {
@@ -38,33 +37,4 @@ func parsePooled(langKey string, tsLang *gts.Language, tokenFactory func([]byte,
 		}
 	}
 	return p.Parse(src)
-}
-
-func tagTreePooled(langKey string, tsLang *gts.Language, tagsQuery string, tree *gts.Tree) []gts.Tag {
-	if tagsQuery == "" || tree == nil {
-		return nil
-	}
-	var pool *sync.Pool
-	if p, ok := taggerPools.Load(langKey); ok {
-		pool = p.(*sync.Pool)
-	} else {
-		newPool := &sync.Pool{
-			New: func() any {
-				tg, err := gts.NewTagger(tsLang, tagsQuery)
-				if err != nil {
-					return nil
-				}
-				return tg
-			},
-		}
-		actual, _ := taggerPools.LoadOrStore(langKey, newPool)
-		pool = actual.(*sync.Pool)
-	}
-	raw := pool.Get()
-	if raw == nil {
-		return nil
-	}
-	tg := raw.(*gts.Tagger)
-	defer pool.Put(tg)
-	return tg.TagTree(tree)
 }

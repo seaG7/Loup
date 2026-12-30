@@ -13,13 +13,12 @@ import (
 // DefaultParser is Loup's unified parser:
 //   - Core-3 native AST/graph/anti-cheat: Go (go/parser), TypeScript/JavaScript/TSX (+ zero-grammar .vue/.svelte), Python
 //   - Pure-Go SQL migration table extractor (zero tree-sitter SQL grammar)
-//   - Declarative `.loup/languages/*.toml` & `.loup/languages/*.scm` user extensions
+//   - Declarative `.loup/languages/*.toml` user extensions
 //
 // SECURITY: Core built-in extensions ALWAYS take precedence over custom `.loup/languages/*.toml`
 // so a custom TOML file can NEVER shadow or blind built-in security/anti-cheat parsers!
 type DefaultParser struct {
 	customByExt map[string]*compiledCustomLang
-	scmByLang   map[string]string
 	specHash    string
 }
 
@@ -29,28 +28,26 @@ func NewParser() Parser {
 }
 
 // NewParserWithRepo returns the parser with optional repo-local
-// `.loup/languages/*.toml` and `.loup/languages/*.scm` extensions loaded.
+// `.loup/languages/*.toml` extensions loaded.
 func NewParserWithRepo(repoRoot string) Parser {
-	customByExt, scmByLang, hash := loadRepoLanguageExtensions(repoRoot)
+	customByExt, hash := loadRepoLanguageExtensions(repoRoot)
 	return &DefaultParser{
 		customByExt: customByExt,
-		scmByLang:   scmByLang,
 		specHash:    hash,
 	}
 }
 
-// NewParserFromBlobs builds a trusted parser strictly from BaseRef-loaded `.loup/languages/*` blobs
+// NewParserFromBlobs builds a trusted parser strictly from BaseRef-loaded `.loup/languages/*.toml` blobs
 // so an AI commit cannot tamper with custom language specs to blind `verify.Run`!
-func NewParserFromBlobs(tomlBlobs, scmBlobs map[string][]byte) Parser {
-	customByExt, scmByLang, hash := compileLanguageBlobs(tomlBlobs, scmBlobs)
+func NewParserFromBlobs(tomlBlobs map[string][]byte) Parser {
+	customByExt, hash := compileLanguageBlobs(tomlBlobs)
 	return &DefaultParser{
 		customByExt: customByExt,
-		scmByLang:   scmByLang,
 		specHash:    hash,
 	}
 }
 
-// SpecFingerprint returns a deterministic hash of loaded `.loup/languages/*` specs for cache invalidation.
+// SpecFingerprint returns a deterministic hash of loaded `.loup/languages/*.toml` specs for cache invalidation.
 func (p *DefaultParser) SpecFingerprint() string {
 	return p.specHash
 }
@@ -63,25 +60,21 @@ func ParserSpecHash(p Parser) string {
 	return ""
 }
 
-func computeSpecHash(tomlBlobs, scmBlobs map[string][]byte) string {
-	if len(tomlBlobs) == 0 && len(scmBlobs) == 0 {
+func computeSpecHash(tomlBlobs map[string][]byte) string {
+	if len(tomlBlobs) == 0 {
 		return ""
 	}
 	h := sha256.New()
-	writeMap := func(tag string, m map[string][]byte) {
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			_, _ = h.Write([]byte(tag + ":" + k + "\x00"))
-			_, _ = h.Write(m[k])
-			_, _ = h.Write([]byte{0})
-		}
+	keys := make([]string, 0, len(tomlBlobs))
+	for k := range tomlBlobs {
+		keys = append(keys, k)
 	}
-	writeMap("toml", tomlBlobs)
-	writeMap("scm", scmBlobs)
+	slices.Sort(keys)
+	for _, k := range keys {
+		_, _ = h.Write([]byte("toml:" + k + "\x00"))
+		_, _ = h.Write(tomlBlobs[k])
+		_, _ = h.Write([]byte{0})
+	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
@@ -152,6 +145,9 @@ func (p *DefaultParser) Supports(path string) (Language, bool) {
 	if ext == ".vue" || ext == ".svelte" {
 		return LangTypeScript, true
 	}
+	if ext == ".prisma" {
+		return LangSQL, true
+	}
 	if cl, ok := p.customByExt[ext]; ok {
 		return Language(strings.ToLower(cl.spec.Name)), true
 	}
@@ -216,6 +212,7 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 		if ff != nil {
 			ff.LineCount = strings.Count(string(src), "\n") + 1
 			if !light {
+				extractSFCTemplateComponentRefs(src, ext == ".vue", ff)
 				enrichSymbolMetrics(ff, scriptSrc)
 				enrichRefsAndMeta(ff, scriptSrc)
 				extractCodeInvariants(src, ff)
@@ -223,6 +220,9 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 			}
 		}
 		return ff, err
+	}
+	if ext == ".prisma" {
+		return parsePrismaFile(path, src)
 	}
 	if cl, ok := p.customByExt[ext]; ok {
 		ff, err = parseCustomLanguageFile(path, cl, src)
@@ -360,6 +360,218 @@ func extractSFCScriptBlock(src []byte) ([]byte, Language) {
 		return nil, lang
 	}
 	return []byte(out.String()), lang
+}
+
+// extractSFCTemplateComponentRefs scans `<template>` in `.vue` (or markup outside `<script>`/`<style>` in `.svelte`)
+// for `<PascalCase>` and `<kebab-case>` tags matching imported local bindings, emitting zero-noise `call` SymbolRefs.
+func extractSFCTemplateComponentRefs(src []byte, isVue bool, facts *FileFacts) {
+	if facts == nil || len(facts.Imports) == 0 || len(src) == 0 {
+		return
+	}
+	importedByLower := make(map[string]string, len(facts.Imports)*2)
+	for _, imp := range facts.Imports {
+		for _, b := range imp.Bindings {
+			if !b.IsReExport && b.LocalName != "" {
+				importedByLower[strings.ToLower(b.LocalName)] = b.LocalName
+			}
+		}
+	}
+	if len(importedByLower) == 0 {
+		return
+	}
+	s := string(src)
+	low := asciiLowerString(s)
+	var regions [][2]int
+	if isVue {
+		pos := 0
+		for pos < len(s) {
+			rel := strings.Index(low[pos:], "<template")
+			if rel < 0 {
+				break
+			}
+			start := pos + rel
+			gt := findHTMLTagClose(s, start+len("<template"))
+			if gt < 0 {
+				break
+			}
+			endRel := strings.LastIndex(low[gt+1:], "</template")
+			if endRel < 0 {
+				break
+			}
+			regions = append(regions, [2]int{gt + 1, gt + 1 + endRel})
+			break
+		}
+	} else {
+		// Svelte: markup is anywhere outside `<script>...</script>` and `<style>...</style>`.
+		regions = append(regions, [2]int{0, len(s)})
+	}
+	if len(regions) == 0 {
+		return
+	}
+	seenRef := make(map[string]bool)
+	for _, reg := range regions {
+		pos := reg[0]
+		end := reg[1]
+		for pos < end {
+			lt := strings.IndexByte(s[pos:end], '<')
+			if lt < 0 {
+				break
+			}
+			idx := pos + lt
+			if strings.HasPrefix(low[idx:end], "<!--") {
+				if cEnd := strings.Index(low[idx+4:end], "-->"); cEnd >= 0 {
+					pos = idx + 4 + cEnd + 3
+					continue
+				}
+				break
+			}
+			if !isVue {
+				if strings.HasPrefix(low[idx:end], "<script") {
+					if cEnd := strings.Index(low[idx:end], "</script"); cEnd >= 0 {
+						if gt := findHTMLTagClose(s, idx+cEnd+len("</script")); gt >= 0 {
+							pos = gt + 1
+							continue
+						}
+					}
+				} else if strings.HasPrefix(low[idx:end], "<style") {
+					if cEnd := strings.Index(low[idx:end], "</style"); cEnd >= 0 {
+						if gt := findHTMLTagClose(s, idx+cEnd+len("</style")); gt >= 0 {
+							pos = gt + 1
+							continue
+						}
+					}
+				}
+			}
+			j := idx + 1
+			if j >= end || s[j] == '/' || s[j] == '!' {
+				pos = j + 1
+				continue
+			}
+			tagStart := j
+			for j < end {
+				c := s[j]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+					j++
+				} else {
+					break
+				}
+			}
+			tag := s[tagStart:j]
+			pos = j
+			if tag == "" {
+				continue
+			}
+			qual := ""
+			lookup := tag
+			if dot := strings.IndexByte(tag, '.'); dot > 0 && dot+1 < len(tag) {
+				qual = tag[:dot]
+				lookup = tag[dot+1:]
+				if localQ, ok := importedByLower[strings.ToLower(qual)]; ok {
+					key := localQ + "." + lookup
+					if !seenRef[key] {
+						seenRef[key] = true
+						ln := strings.Count(s[:idx], "\n") + 1
+						facts.Refs = append(facts.Refs, SymbolRef{
+							Name:            lookup,
+							Qualifier:       localQ,
+							Kind:            "call",
+							EnclosingSymIdx: -1,
+							Line:            ln,
+						})
+					}
+				}
+				continue
+			}
+			// Match either `<PascalCase>` or `<kebab-case>` -> normalized lowercase without `-`
+			normTag := strings.ToLower(strings.ReplaceAll(lookup, "-", ""))
+			if localName, ok := importedByLower[normTag]; ok && (tag[0] >= 'A' && tag[0] <= 'Z' || strings.ContainsRune(tag, '-')) {
+				if !seenRef[localName] {
+					seenRef[localName] = true
+					ln := strings.Count(s[:idx], "\n") + 1
+					facts.Refs = append(facts.Refs, SymbolRef{
+						Name:            localName,
+						Kind:            "call",
+						EnclosingSymIdx: -1,
+						Line:            ln,
+					})
+				}
+			}
+		}
+	}
+}
+
+// parsePrismaFile extracts `model X { ... @@map("table_name") }` tables and columns from `schema.prisma`
+// in pure Go without any extra tree-sitter grammar.
+func parsePrismaFile(path string, src []byte) (*FileFacts, error) {
+	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	facts := &FileFacts{
+		SchemaVersion: model.CacheSchemaVersion,
+		Path:          filepath.ToSlash(path),
+		Lang:          LangSQL,
+		LineCount:     strings.Count(text, "\n") + 1,
+		DeclaredConst: make(map[string]bool),
+	}
+	extractLineDirectives(text, facts)
+	lines := strings.Split(text, "\n")
+	var curModel *TableDecl
+	braceDepth := 0
+	for i, raw := range lines {
+		line := raw
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if curModel == nil {
+			if strings.HasPrefix(trimmed, "model ") {
+				fields := strings.Fields(trimmed)
+				if len(fields) >= 2 {
+					name := strings.TrimSuffix(fields[1], "{")
+					if name != "" {
+						curModel = &TableDecl{Name: strings.ToLower(name), Line: i + 1}
+						braceDepth = strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
+						if braceDepth <= 0 && strings.Contains(trimmed, "}") {
+							facts.Tables = append(facts.Tables, *curModel)
+							curModel = nil
+						}
+					}
+				}
+			}
+			continue
+		}
+		braceDepth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
+		if strings.HasPrefix(trimmed, "@@map(") {
+			if inner, ok := extractBalancedParens(trimmed[len("@@map"):]); ok {
+				s := strings.TrimSpace(inner)
+				if after, hasName := strings.CutPrefix(s, "name:"); hasName {
+					s = strings.TrimSpace(after)
+				}
+				mapped := strings.ToLower(strings.Trim(s, `"'`))
+				if mapped != "" {
+					curModel.Name = mapped
+				}
+			}
+		} else if !strings.HasPrefix(trimmed, "@@") && !strings.HasPrefix(trimmed, "}") {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				colName := fields[0]
+				colType := fields[1]
+				if len(colName) > 0 && ((colName[0] >= 'a' && colName[0] <= 'z') || (colName[0] >= 'A' && colName[0] <= 'Z')) {
+					curModel.Columns = append(curModel.Columns, colName+" "+colType)
+				}
+			}
+		}
+		if braceDepth <= 0 {
+			facts.Tables = append(facts.Tables, *curModel)
+			curModel = nil
+		}
+	}
+	if curModel != nil {
+		facts.Tables = append(facts.Tables, *curModel)
+	}
+	return facts, nil
 }
 
 // extractLineDirectives extracts `loup:allow` directives strictly from language-appropriate comments

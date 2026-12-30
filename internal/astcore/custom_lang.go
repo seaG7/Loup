@@ -65,46 +65,38 @@ type compiledTestRule struct {
 	assert *regexp.Regexp
 }
 
-// loadRepoLanguageExtensions loads optional `.loup/languages/*.toml` and `.loup/languages/*.scm`.
-func loadRepoLanguageExtensions(repoRoot string) (map[string]*compiledCustomLang, map[string]string, string) {
+// loadRepoLanguageExtensions loads optional `.loup/languages/*.toml` declarative language specs.
+func loadRepoLanguageExtensions(repoRoot string) (map[string]*compiledCustomLang, string) {
 	if repoRoot == "" {
-		return nil, nil, ""
+		return nil, ""
 	}
 	dir := filepath.Join(repoRoot, filepath.FromSlash(CustomLangsDir))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil, ""
+		return nil, ""
 	}
 
 	tomlBlobs := make(map[string][]byte)
-	scmBlobs := make(map[string][]byte)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
 		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".toml") {
+			continue
+		}
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
-		if strings.HasSuffix(lower, ".scm") {
-			scmBlobs[name] = raw
-		} else if strings.HasSuffix(lower, ".toml") {
-			tomlBlobs[name] = raw
-		}
+		tomlBlobs[name] = raw
 	}
-	return compileLanguageBlobs(tomlBlobs, scmBlobs)
+	return compileLanguageBlobs(tomlBlobs)
 }
 
-func compileLanguageBlobs(tomlBlobs, scmBlobs map[string][]byte) (map[string]*compiledCustomLang, map[string]string, string) {
+func compileLanguageBlobs(tomlBlobs map[string][]byte) (map[string]*compiledCustomLang, string) {
 	byExt := make(map[string]*compiledCustomLang)
-	scmByLang := make(map[string]string)
-
-	for name, raw := range scmBlobs {
-		langKey := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".scm")
-		scmByLang[langKey] = string(raw)
-	}
 	for _, raw := range tomlBlobs {
 		var spec CustomLanguageSpec
 		if err := toml.Unmarshal(raw, &spec); err != nil || spec.Name == "" || len(spec.Extensions) == 0 {
@@ -121,7 +113,7 @@ func compileLanguageBlobs(tomlBlobs, scmBlobs map[string][]byte) (map[string]*co
 			}
 		}
 	}
-	return byExt, scmByLang, computeSpecHash(tomlBlobs, scmBlobs)
+	return byExt, computeSpecHash(tomlBlobs)
 }
 
 func compileCustomLang(spec CustomLanguageSpec) *compiledCustomLang {

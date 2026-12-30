@@ -35,8 +35,9 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 			seen[dir] = true
 			out = append(out, goModuleEntry{modPath: mp, dir: dir})
 		}
-		// Parse local `replace old/mod => ./local/path` directives so local monorepo replaces resolve cleanly!
-		if mf, pErr := modfile.ParseLax(p, raw, nil); pErr == nil && mf != nil {
+		// Parse local `replace old/mod => ./local/path` directives scoped strictly to this go.mod's subtree!
+		// NOTE: modfile.ParseLax intentionally ignores `replace` directives; use modfile.Parse with a passthrough VersionFixer!
+		if mf, pErr := modfile.Parse(p, raw, func(_, v string) (string, error) { return v, nil }); pErr == nil && mf != nil {
 			for _, rep := range mf.Replace {
 				if rep == nil || rep.New.Version != "" || rep.Old.Path == "" || rep.New.Path == "" {
 					continue
@@ -46,7 +47,7 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 					if targetDir == "." {
 						targetDir = ""
 					}
-					out = append(out, goModuleEntry{modPath: rep.Old.Path, dir: targetDir})
+					out = append(out, goModuleEntry{modPath: rep.Old.Path, dir: targetDir, scopeDir: dir, isReplace: true})
 				}
 			}
 		}
@@ -75,8 +76,17 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 	walkManifestDirs(repoRoot, 6, func(relDir string) {
 		addMod(relDir)
 	})
-	// Longest module path first so nested modules win over root module prefix!
+	// Most specific scopeDir & longest module path first so scoped replaces / nested modules win!
 	slices.SortFunc(out, func(a, b goModuleEntry) int {
+		if a.isReplace != b.isReplace {
+			if a.isReplace {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(len(b.scopeDir), len(a.scopeDir)); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(len(b.modPath), len(a.modPath)); c != 0 {
 			return c
 		}
@@ -88,12 +98,13 @@ func discoverGoModules(repoRoot string) []goModuleEntry {
 func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (string, map[string]string, []tsPathRule) {
 	visited := make(map[string]bool)
 	subBaseURLs := make(map[string]string)
-	baseURL, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, visited, subBaseURLs, 0)
+	baseURL, baseResolveDir, rules := readSingleTSConfig(repoRoot, "", "tsconfig.json", "", workspaces, visited, subBaseURLs, 0)
+	resolvedRootBase := joinTSBaseDir(baseResolveDir, baseURL)
 	for _, fallbackName := range []string{"tsconfig.base.json", "tsconfig.src.json", "jsconfig.json"} {
-		if baseURL == "" || len(rules) == 0 {
-			if b2, r2 := readSingleTSConfig(repoRoot, "", fallbackName, "", workspaces, visited, subBaseURLs, 0); b2 != "" || len(r2) > 0 {
-				if baseURL == "" {
-					baseURL = b2
+		if resolvedRootBase == "" || len(rules) == 0 {
+			if b2, b2Dir, r2 := readSingleTSConfig(repoRoot, "", fallbackName, "", workspaces, visited, subBaseURLs, 0); b2 != "" || len(r2) > 0 {
+				if resolvedRootBase == "" {
+					resolvedRootBase = joinTSBaseDir(b2Dir, b2)
 				}
 				rules = append(rules, r2...)
 			}
@@ -108,9 +119,10 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 		}
 		for _, name := range []string{"tsconfig.json", "tsconfig.app.json", "tsconfig.src.json", "tsconfig.base.json", "jsconfig.json"} {
 			if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(relDir), name)); err == nil {
-				subBase, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, visited, subBaseURLs, 0)
+				subBase, subBaseDir, subRules := readSingleTSConfig(repoRoot, relDir, name, relDir, workspaces, visited, subBaseURLs, 0)
 				if subBase != "" && subBaseURLs[relDir] == "" {
-					subBaseURLs[relDir] = path.Clean(path.Join(relDir, subBase))
+					// Preserve defining parent tsconfig directory for inherited `baseUrl`!
+					subBaseURLs[relDir] = joinTSBaseDir(subBaseDir, subBase)
 				}
 				rules = append(rules, subRules...)
 			}
@@ -129,10 +141,25 @@ func readTSConfigPaths(repoRoot string, workspaces map[string]tsWorkspacePkg) (s
 		}
 		return cmp.Compare(len(b.prefix), len(a.prefix))
 	})
-	return baseURL, subBaseURLs, rules
+	return resolvedRootBase, subBaseURLs, rules
 }
 
-// walkManifestDirs traverses repository directories using bounded BFS (maxDirs = 512) so an early
+func joinTSBaseDir(resolveDir, baseURL string) string {
+	b := strings.TrimSpace(baseURL)
+	if b == "" {
+		return ""
+	}
+	if resolveDir == "" || resolveDir == "." {
+		c := path.Clean(b)
+		if c == "." {
+			return "."
+		}
+		return c
+	}
+	return path.Clean(path.Join(resolveDir, b))
+}
+
+// walkManifestDirs traverses repository directories using bounded BFS (maxDirs = 2048) so an early
 // deep alphabetical subtree cannot starve sibling monorepo workspace roots (`packages/`, `services/`).
 func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) {
 	type item struct {
@@ -141,7 +168,7 @@ func walkManifestDirs(repoRoot string, maxDepth int, visit func(relDir string)) 
 	}
 	queue := []item{{rel: "", depth: 0}}
 	visited := 0
-	const maxDirs = 512
+	const maxDirs = 2048
 	for len(queue) > 0 && visited < maxDirs {
 		cur := queue[0]
 		queue = queue[1:]
@@ -192,9 +219,9 @@ func isManifestNoiseDir(name string, depth int) bool {
 	return false
 }
 
-func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, visited map[string]bool, subBaseURLs map[string]string, depth int) (string, []tsPathRule) {
+func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces map[string]tsWorkspacePkg, visited map[string]bool, subBaseURLs map[string]string, depth int) (string, string, []tsPathRule) {
 	if depth > 4 {
-		return "", nil
+		return "", "", nil
 	}
 	if relDir == "." {
 		relDir = ""
@@ -205,14 +232,18 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 	visitKey := path.Join(relDir, fileName) + "\x00" + scopeDir
 	if visited != nil {
 		if visited[visitKey] {
-			return "", nil
+			return "", "", nil
 		}
 		visited[visitKey] = true
 	}
-	fullPath := filepath.Join(repoRoot, filepath.FromSlash(relDir), filepath.FromSlash(fileName))
+	relJoin := path.Clean(path.Join(relDir, filepath.ToSlash(fileName)))
+	if !filepath.IsLocal(filepath.FromSlash(relJoin)) {
+		return "", "", nil
+	}
+	fullPath := filepath.Join(repoRoot, filepath.FromSlash(relJoin))
 	raw, err := os.ReadFile(fullPath)
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	clean := stripJSONCToValidJSON(string(raw))
 	var cfg struct {
@@ -226,15 +257,26 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 		} `json:"references"`
 	}
 	if err := json.Unmarshal([]byte(clean), &cfg); err != nil {
-		return "", nil
+		return "", "", nil
 	}
 
-	ownBaseURL := strings.TrimPrefix(filepath.ToSlash(cfg.CompilerOptions.BaseURL), "./")
+	// TS 5.5 `${configDir}` expands to the extending tsconfig's directory (`scopeDir`), NOT the parent config's dir!
+	ownBaseRaw := filepath.ToSlash(strings.TrimSpace(cfg.CompilerOptions.BaseURL))
+	ownBaseResolveDir := relDir
+	if strings.Contains(ownBaseRaw, "${configDir}") {
+		ownBaseRaw = strings.TrimPrefix(strings.ReplaceAll(ownBaseRaw, "${configDir}", "."), "./")
+		ownBaseResolveDir = scopeDir
+	}
+	ownBaseURL := strings.TrimPrefix(ownBaseRaw, "./")
 	resolveDir := relDir
 	if ownBaseURL != "" && ownBaseURL != "." {
-		resolveDir = path.Clean(path.Join(relDir, ownBaseURL))
-	} else if ownBaseURL == "." && resolveDir == "" {
-		resolveDir = "."
+		resolveDir = path.Clean(path.Join(ownBaseResolveDir, ownBaseURL))
+	} else if ownBaseURL == "." {
+		if ownBaseResolveDir == "" {
+			resolveDir = "."
+		} else {
+			resolveDir = ownBaseResolveDir
+		}
 	}
 
 	// Deterministic longest-prefix-first ordering for child rules (child overrides parent!)
@@ -259,18 +301,36 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 			prefix = k
 			exact = true
 		}
-		targets := make([]string, 0, len(vals))
+		var relTargets, cfgDirTargets []string
 		for _, v := range vals {
-			t := strings.TrimPrefix(filepath.ToSlash(v), "./")
+			t := filepath.ToSlash(strings.TrimSpace(v))
+			isCfgDir := strings.Contains(t, "${configDir}")
+			if isCfgDir {
+				t = strings.ReplaceAll(t, "${configDir}", ".")
+			}
+			t = strings.TrimPrefix(t, "./")
 			if suffix == "" {
 				t = strings.TrimSuffix(t, "*")
 			}
-			targets = append(targets, t)
+			if isCfgDir {
+				cfgDirTargets = append(cfgDirTargets, t)
+			} else {
+				relTargets = append(relTargets, t)
+			}
 		}
-		rules = append(rules, tsPathRule{prefix: prefix, suffix: suffix, exact: exact, scopeDir: scopeDir, resolveDir: resolveDir, targets: targets})
+		if len(cfgDirTargets) > 0 {
+			cfgResolveDir := scopeDir
+			if cfgResolveDir == "" {
+				cfgResolveDir = "."
+			}
+			rules = append(rules, tsPathRule{prefix: prefix, suffix: suffix, exact: exact, scopeDir: scopeDir, resolveDir: cfgResolveDir, targets: cfgDirTargets})
+		}
+		if len(relTargets) > 0 {
+			rules = append(rules, tsPathRule{prefix: prefix, suffix: suffix, exact: exact, scopeDir: scopeDir, resolveDir: resolveDir, targets: relTargets})
+		}
 	}
 
-	var parentBase string
+	var parentBase, parentBaseDir string
 	var extList []string
 	if len(cfg.Extends) > 0 {
 		var single string
@@ -293,17 +353,20 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 		if !ok {
 			continue
 		}
-		pBase, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, visited, subBaseURLs, depth+1)
-		if parentBase == "" {
+		pBase, pBaseDir, pRules := readSingleTSConfig(repoRoot, extDir, extFile, scopeDir, workspaces, visited, subBaseURLs, depth+1)
+		if parentBase == "" && pBase != "" {
 			parentBase = pBase
+			parentBaseDir = pBaseDir
 		}
-		// Keep parent rules' own resolveDir (relative to defining parent tsconfig!), ONLY scoping to scopeDir!
+		// Keep parent rules' own resolveDir (relative to defining parent tsconfig, or scopeDir for ${configDir}!).
 		rules = append(rules, pRules...)
 	}
 
 	baseURL := ownBaseURL
+	baseResolveDir := ownBaseResolveDir
 	if baseURL == "" {
 		baseURL = parentBase
+		baseResolveDir = parentBaseDir
 	}
 	// Follow TS project references (`"references": [{"path": "./packages/core"}]`) so referenced project paths resolve!
 	if depth < 3 {
@@ -313,7 +376,7 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 				continue
 			}
 			refRel := path.Clean(path.Join(relDir, filepath.ToSlash(refPath)))
-			if strings.HasPrefix(refRel, "..") {
+			if !filepath.IsLocal(filepath.FromSlash(refRel)) {
 				continue
 			}
 			refDir, refFile := refRel, "tsconfig.json"
@@ -327,18 +390,19 @@ func readSingleTSConfig(repoRoot, relDir, fileName, scopeDir string, workspaces 
 			if refDir == "." {
 				refDir = ""
 			}
-			refBase, refRules := readSingleTSConfig(repoRoot, refDir, refFile, refDir, workspaces, visited, subBaseURLs, depth+1)
+			refBase, refBaseDir, refRules := readSingleTSConfig(repoRoot, refDir, refFile, refDir, workspaces, visited, subBaseURLs, depth+1)
 			if refBase != "" {
 				if refDir == "" && baseURL == "" {
 					baseURL = refBase
+					baseResolveDir = refBaseDir
 				} else if subBaseURLs != nil && refDir != "" && subBaseURLs[refDir] == "" {
-					subBaseURLs[refDir] = path.Clean(path.Join(refDir, refBase))
+					subBaseURLs[refDir] = joinTSBaseDir(refBaseDir, refBase)
 				}
 			}
 			rules = append(rules, refRules...)
 		}
 	}
-	return baseURL, rules
+	return baseURL, baseResolveDir, rules
 }
 
 func resolveTSConfigExtends(relDir, ext string, workspaces map[string]tsWorkspacePkg) (extDir, extFile string, ok bool) {
@@ -351,7 +415,7 @@ func resolveTSConfigExtends(relDir, ext string, workspaces map[string]tsWorkspac
 			ext += ".json"
 		}
 		extRel := path.Clean(path.Join(relDir, filepath.ToSlash(ext)))
-		if strings.HasPrefix(extRel, "..") {
+		if !filepath.IsLocal(filepath.FromSlash(extRel)) {
 			return "", "", false
 		}
 		d := path.Dir(extRel)
@@ -360,17 +424,38 @@ func resolveTSConfigExtends(relDir, ext string, workspaces map[string]tsWorkspac
 		}
 		return d, path.Base(extRel), true
 	}
-	// Workspace package extends (e.g. `@acme/tsconfig/nextjs.json` or `@acme/tsconfig/base`)
+	// Workspace package extends (e.g. `@acme/tsconfig/nextjs.json`, `@acme/tsconfig/base`, or package.json `"exports"`!)
 	for pkgName, ws := range workspaces {
 		if ext == pkgName {
+			if exp := ws.exports["."]; exp != "" {
+				extRel := path.Clean(path.Join(ws.dir, filepath.ToSlash(exp)))
+				if filepath.IsLocal(filepath.FromSlash(extRel)) {
+					d := path.Dir(extRel)
+					if d == "." {
+						d = ""
+					}
+					return d, path.Base(extRel), true
+				}
+			}
 			return ws.dir, "tsconfig.json", true
 		}
 		if sub, match := strings.CutPrefix(ext, pkgName+"/"); match && sub != "" {
-			if !strings.HasSuffix(sub, ".json") {
-				sub += ".json"
+			subWithJSON := sub
+			if !strings.HasSuffix(subWithJSON, ".json") {
+				subWithJSON += ".json"
 			}
-			extRel := path.Clean(path.Join(ws.dir, filepath.ToSlash(sub)))
-			if strings.HasPrefix(extRel, "..") {
+			if exp := cmp.Or(ws.exports["./"+sub], ws.exports["./"+subWithJSON], ws.exports["./"+strings.TrimSuffix(sub, ".json")]); exp != "" {
+				extRel := path.Clean(path.Join(ws.dir, filepath.ToSlash(exp)))
+				if filepath.IsLocal(filepath.FromSlash(extRel)) {
+					d := path.Dir(extRel)
+					if d == "." {
+						d = ""
+					}
+					return d, path.Base(extRel), true
+				}
+			}
+			extRel := path.Clean(path.Join(ws.dir, filepath.ToSlash(subWithJSON)))
+			if !filepath.IsLocal(filepath.FromSlash(extRel)) {
 				return "", "", false
 			}
 			d := path.Dir(extRel)
@@ -664,9 +749,27 @@ func discoverJSWorkspaces(repoRoot string) map[string]tsWorkspacePkg {
 			if t == "" {
 				continue
 			}
-			if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && strings.HasSuffix(t, ":") {
-				inPackages = t == "packages:"
-				continue
+			if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+				if strings.HasPrefix(t, "packages:") {
+					rest := strings.TrimSpace(strings.TrimPrefix(t, "packages:"))
+					if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+						// Support inline YAML arrays: `packages: ['apps/*', 'packages/*']`
+						for item := range strings.SplitSeq(rest[1:len(rest)-1], ",") {
+							p := strings.Trim(strings.TrimSpace(item), `"'`)
+							if p != "" && !strings.HasPrefix(p, "!") {
+								patterns = append(patterns, p)
+							}
+						}
+						inPackages = false
+						continue
+					}
+					inPackages = rest == ""
+					continue
+				}
+				if strings.HasSuffix(t, ":") {
+					inPackages = false
+					continue
+				}
 			}
 			if inPackages && strings.HasPrefix(t, "- ") {
 				p := strings.Trim(strings.TrimSpace(strings.TrimPrefix(t, "- ")), `"'`)

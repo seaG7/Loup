@@ -22,7 +22,13 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 		if local == "" {
 			local = goDefaultImportPkgName(imp.Target)
 		}
-		if local != "" && local != "_" && local != "." {
+		if local == "." {
+			imp.Bindings = []ImportBinding{{
+				LocalName:    ".",
+				ImportedName: "*",
+				IsNamespace:  true,
+			}}
+		} else if local != "" && local != "_" {
 			imp.Bindings = []ImportBinding{{
 				LocalName:    local,
 				ImportedName: goDefaultImportPkgName(imp.Target),
@@ -93,9 +99,30 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 					facts.Symbols[idx].BranchCount = countGoBranches(d.Body)
 				}
 			}
-			// Extract signature type refs (params, results & generic type-param constraints)
+			// Extract signature type refs (params, results & generic type-param constraints),
+			// skipping generic type parameter identifiers (`T`, `Item`, `Key`) so they never emit false refs!
 			if d.Type != nil {
-				collectGoTypeRefs(fset, d.Type, symIdx, appendRef)
+				var typeParamNames map[string]bool
+				if d.Type.TypeParams != nil {
+					typeParamNames = make(map[string]bool, len(d.Type.TypeParams.List))
+					// Collect ALL type param names first so `[S ~[]Elem, Elem any]` skips forward-referenced params too!
+					for _, tp := range d.Type.TypeParams.List {
+						for _, nm := range tp.Names {
+							typeParamNames[nm.Name] = true
+						}
+					}
+					for _, tp := range d.Type.TypeParams.List {
+						if tp.Type != nil {
+							collectGoTypeRefsSkipping(fset, tp.Type, symIdx, typeParamNames, appendRef)
+						}
+					}
+				}
+				if d.Type.Params != nil {
+					collectGoTypeRefsSkipping(fset, d.Type.Params, symIdx, typeParamNames, appendRef)
+				}
+				if d.Type.Results != nil {
+					collectGoTypeRefsSkipping(fset, d.Type.Results, symIdx, typeParamNames, appendRef)
+				}
 			}
 			if d.Body != nil {
 				varTypes := collectGoFuncVarTypes(d)
@@ -128,11 +155,17 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 						}
 					}
 					// Generic type-parameter constraints on types (`type Repo[T store.Entity] struct`)
-					// Walk ONLY `tp.Type` (not `tp.Names`) so capitalized type params like `Key`/`Item` don't emit false refs!
+					var typeSpecParams map[string]bool
 					if s.TypeParams != nil {
+						typeSpecParams = make(map[string]bool, len(s.TypeParams.List))
+						for _, tp := range s.TypeParams.List {
+							for _, nm := range tp.Names {
+								typeSpecParams[nm.Name] = true
+							}
+						}
 						for _, tp := range s.TypeParams.List {
 							if tp.Type != nil {
-								collectGoTypeRefs(fset, tp.Type, symIdx, appendRef)
+								collectGoTypeRefsSkipping(fset, tp.Type, symIdx, typeSpecParams, appendRef)
 							}
 						}
 					}
@@ -143,12 +176,12 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 							for _, fld := range t.Fields.List {
 								if len(fld.Names) == 0 {
 									q, n := goExprQualName(fld.Type)
-									if n != "" {
+									if n != "" && !typeSpecParams[n] {
 										appendRef(SymbolRef{Name: n, Qualifier: q, Kind: "extends", EnclosingSymIdx: symIdx, Line: fset.Position(fld.Pos()).Line})
 									}
 									collectGoGenericTypeArgs(fset, fld.Type, symIdx, appendRef)
 								} else {
-									collectGoTypeRefs(fset, fld.Type, symIdx, appendRef)
+									collectGoTypeRefsSkipping(fset, fld.Type, symIdx, typeSpecParams, appendRef)
 								}
 							}
 						}
@@ -157,25 +190,34 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 							for _, m := range t.Methods.List {
 								if len(m.Names) == 0 {
 									q, n := goExprQualName(m.Type)
-									if n != "" {
+									if n != "" && !typeSpecParams[n] {
 										appendRef(SymbolRef{Name: n, Qualifier: q, Kind: "extends", EnclosingSymIdx: symIdx, Line: fset.Position(m.Pos()).Line})
 										collectGoGenericTypeArgs(fset, m.Type, symIdx, appendRef)
 									} else {
 										// Type-set union constraints like `~model.Order | model.Invoice`
-										collectGoTypeRefs(fset, m.Type, symIdx, appendRef)
+										collectGoTypeRefsSkipping(fset, m.Type, symIdx, typeSpecParams, appendRef)
 									}
 								} else {
-									collectGoTypeRefs(fset, m.Type, symIdx, appendRef)
+									collectGoTypeRefsSkipping(fset, m.Type, symIdx, typeSpecParams, appendRef)
 								}
 							}
 						}
 					default:
-						collectGoTypeRefs(fset, s.Type, symIdx, appendRef)
+						if s.Assign.IsValid() {
+							// Go type alias (`type Alias = Concrete` / `type Alias = pkg.Concrete`) -> emit `extends` so method resolution follows alias!
+							if aq, an := goExprQualName(s.Type); an != "" {
+								appendRef(SymbolRef{Name: an, Qualifier: aq, Kind: "extends", EnclosingSymIdx: symIdx, Line: fset.Position(s.Pos()).Line})
+							}
+							collectGoGenericTypeArgs(fset, s.Type, symIdx, appendRef)
+						} else {
+							collectGoTypeRefs(fset, s.Type, symIdx, appendRef)
+						}
 					}
 				case *ast.ValueSpec:
 					if s.Type != nil {
 						collectGoTypeRefs(fset, s.Type, -1, appendRef)
 						// Capture compile-time interface assertions: `var _ Iface = (*Impl)(nil)` / `var _ Iface = Impl{}`
+						// including cross-file same-package `Impl` declarations via `go_implements`!
 						if len(s.Names) == 1 && s.Names[0].Name == "_" && len(s.Values) == 1 {
 							if ifaceQ, ifaceN := goExprQualName(s.Type); ifaceN != "" {
 								if implN := extractGoInterfaceAssertImpl(s.Values[0]); implN != "" {
@@ -185,6 +227,18 @@ func extractGoASTRefsAndMeta(fset *token.FileSet, file *ast.File, facts *FileFac
 											Qualifier:       ifaceQ,
 											Kind:            "implements",
 											EnclosingSymIdx: implSymIdx,
+											Line:            fset.Position(s.Pos()).Line,
+										})
+									} else {
+										targetName := ifaceN
+										if ifaceQ != "" {
+											targetName = ifaceQ + "." + ifaceN
+										}
+										appendRef(SymbolRef{
+											Name:            targetName,
+											Qualifier:       implN,
+											Kind:            "go_implements",
+											EnclosingSymIdx: -1,
 											Line:            fset.Position(s.Pos()).Line,
 										})
 									}
@@ -217,6 +271,10 @@ func collectGoGenericTypeArgs(fset *token.FileSet, expr ast.Expr, symIdx int16, 
 }
 
 func collectGoTypeRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit func(SymbolRef)) {
+	collectGoTypeRefsSkipping(fset, node, symIdx, nil, emit)
+}
+
+func collectGoTypeRefsSkipping(fset *token.FileSet, node ast.Node, symIdx int16, skipNames map[string]bool, emit func(SymbolRef)) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
@@ -225,6 +283,9 @@ func collectGoTypeRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit fu
 				return false
 			}
 		case *ast.Ident:
+			if skipNames[x.Name] {
+				return true
+			}
 			if len(x.Name) >= 2 && x.Name[0] >= 'A' && x.Name[0] <= 'Z' {
 				emit(SymbolRef{Name: x.Name, Kind: "type", EnclosingSymIdx: symIdx, Line: fset.Position(x.Pos()).Line})
 			}
@@ -233,9 +294,42 @@ func collectGoTypeRefs(fset *token.FileSet, node ast.Node, symIdx int16, emit fu
 	})
 }
 
-type goVarType struct {
-	typ     string
-	declEnd token.Pos
+type goVarScope struct {
+	typ      string
+	declEnd  token.Pos
+	scopeEnd token.Pos
+}
+
+func goQualTypeName(q, tn string) string {
+	if tn == "" {
+		return ""
+	}
+	if q != "" {
+		return q + "." + tn
+	}
+	return tn
+}
+
+func lookupGoVarType(varTypes map[string][]goVarScope, name string, pos token.Pos) (string, bool) {
+	scopes := varTypes[name]
+	best := ""
+	bestSpan := token.Pos(0)
+	found := false
+	for _, sc := range scopes {
+		if pos <= sc.declEnd {
+			continue
+		}
+		if sc.scopeEnd.IsValid() && pos > sc.scopeEnd {
+			continue
+		}
+		span := sc.scopeEnd - sc.declEnd
+		if !found || (sc.scopeEnd.IsValid() && (!bestSpan.IsValid() || span < bestSpan)) {
+			best = sc.typ
+			bestSpan = span
+			found = true
+		}
+	}
+	return best, found
 }
 
 func collectGoBodyRefs(
@@ -244,7 +338,7 @@ func collectGoBodyRefs(
 	symIdx int16,
 	impLocals map[string]bool,
 	structFields map[string]map[string]string,
-	varTypes map[string]goVarType,
+	varTypes map[string][]goVarScope,
 	emit func(SymbolRef),
 ) {
 	ast.Inspect(node, func(n ast.Node) bool {
@@ -278,16 +372,22 @@ func collectGoBodyRefs(
 					collectGoTypeRefs(fset, idx, symIdx, emit)
 				}
 			}
-			// Also capture callback function values passed as arguments (e.g. `router.Get("/x", myHandler)`)!
+			// Capture callback function values passed as arguments (e.g. `http.HandleFunc("/x", handleLogin)`
+			// including unexported same-package handlers when not shadowed by a local variable!).
 			for _, arg := range x.Args {
 				switch a := arg.(type) {
 				case *ast.SelectorExpr:
-					if id, ok := a.X.(*ast.Ident); ok && a.Sel != nil && ast.IsExported(a.Sel.Name) {
-						emit(SymbolRef{Name: a.Sel.Name, Qualifier: id.Name, Kind: "value", EnclosingSymIdx: symIdx, Line: fset.Position(a.Pos()).Line})
+					if _, ok := a.X.(*ast.Ident); ok && a.Sel != nil {
+						if ast.IsExported(a.Sel.Name) {
+							q := resolveGoSelectorReceiver(a.X, impLocals, structFields, varTypes)
+							emit(SymbolRef{Name: a.Sel.Name, Qualifier: q, Kind: "value", EnclosingSymIdx: symIdx, Line: fset.Position(a.Pos()).Line})
+						}
 					}
 				case *ast.Ident:
-					if len(a.Name) >= 3 && ast.IsExported(a.Name) {
-						emit(SymbolRef{Name: a.Name, Kind: "value", EnclosingSymIdx: symIdx, Line: fset.Position(a.Pos()).Line})
+					if len(a.Name) >= 3 && !isGoBuiltinOrTrivial(a.Name) {
+						if _, isLocal := lookupGoVarType(varTypes, a.Name, a.Pos()); !isLocal {
+							emit(SymbolRef{Name: a.Name, Kind: "value", EnclosingSymIdx: symIdx, Line: fset.Position(a.Pos()).Line})
+						}
 					}
 				}
 			}
@@ -322,15 +422,16 @@ func collectGoStructFieldTypes(file *ast.File) map[string]map[string]string {
 			}
 			fm := make(map[string]string)
 			for _, fld := range st.Fields.List {
-				_, tn := goExprQualName(fld.Type)
-				if tn == "" {
+				q, tn := goExprQualName(fld.Type)
+				qt := goQualTypeName(q, tn)
+				if qt == "" {
 					continue
 				}
 				if len(fld.Names) == 0 {
-					fm[tn] = tn
+					fm[tn] = qt
 				} else {
 					for _, nm := range fld.Names {
-						fm[nm.Name] = tn
+						fm[nm.Name] = qt
 					}
 				}
 			}
@@ -342,16 +443,27 @@ func collectGoStructFieldTypes(file *ast.File) map[string]map[string]string {
 	return out
 }
 
-func collectGoFuncVarTypes(fn *ast.FuncDecl) map[string]goVarType {
-	out := make(map[string]goVarType)
+func collectGoFuncVarTypes(fn *ast.FuncDecl) map[string][]goVarScope {
+	out := make(map[string][]goVarScope)
+	fnEnd := token.NoPos
+	if fn.Body != nil {
+		fnEnd = fn.Body.End()
+	}
+	addBinding := func(name, typ string, declEnd, scopeEnd token.Pos) {
+		if name == "" || name == "_" || typ == "" || len(out) >= 64 {
+			return
+		}
+		out[name] = append(out[name], goVarScope{typ: typ, declEnd: declEnd, scopeEnd: scopeEnd})
+	}
 	addList := func(fl *ast.FieldList) {
 		if fl == nil {
 			return
 		}
 		for _, f := range fl.List {
-			if _, tn := goExprQualName(f.Type); tn != "" {
+			if q, tn := goExprQualName(f.Type); tn != "" {
+				qt := goQualTypeName(q, tn)
 				for _, nm := range f.Names {
-					out[nm.Name] = goVarType{typ: tn}
+					addBinding(nm.Name, qt, token.NoPos, fnEnd)
 				}
 			}
 		}
@@ -361,18 +473,126 @@ func collectGoFuncVarTypes(fn *ast.FuncDecl) map[string]goVarType {
 		addList(fn.Type.Params)
 	}
 	if fn.Body != nil {
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if len(out) >= 48 {
-				return false
+		// Block-scoped walk so inner `if`/`for`/`switch`/`select`/closure variables stay tightly scoped!
+		var walkBlock func(n ast.Node, scopeEnd token.Pos)
+		walkExprFuncLits := func(expr ast.Expr) {
+			if expr == nil || len(out) >= 64 {
+				return
+			}
+			ast.Inspect(expr, func(n ast.Node) bool {
+				if len(out) >= 64 {
+					return false
+				}
+				if fl, ok := n.(*ast.FuncLit); ok && fl.Body != nil {
+					if fl.Type != nil && fl.Type.Params != nil {
+						for _, f := range fl.Type.Params.List {
+							if q, tn := goExprQualName(f.Type); tn != "" {
+								qt := goQualTypeName(q, tn)
+								for _, nm := range f.Names {
+									addBinding(nm.Name, qt, fl.Body.Pos(), fl.Body.End())
+								}
+							}
+						}
+					}
+					walkBlock(fl.Body, fl.Body.End())
+					return false // walkBlock handles nested FuncLits inside fl.Body
+				}
+				return true
+			})
+		}
+		walkBlock = func(n ast.Node, scopeEnd token.Pos) {
+			if n == nil || len(out) >= 64 {
+				return
 			}
 			switch s := n.(type) {
-			case *ast.ValueSpec:
-				if _, tn := goExprQualName(s.Type); tn != "" {
-					for _, nm := range s.Names {
-						out[nm.Name] = goVarType{typ: tn, declEnd: s.End()}
+			case *ast.BlockStmt:
+				for _, st := range s.List {
+					walkBlock(st, s.End())
+				}
+			case *ast.LabeledStmt:
+				walkBlock(s.Stmt, scopeEnd)
+			case *ast.IfStmt:
+				if s.Init != nil {
+					walkBlock(s.Init, s.End())
+				}
+				walkExprFuncLits(s.Cond)
+				walkBlock(s.Body, s.Body.End())
+				if s.Else != nil {
+					walkBlock(s.Else, s.End())
+				}
+			case *ast.ForStmt:
+				if s.Init != nil {
+					walkBlock(s.Init, s.End())
+				}
+				walkBlock(s.Body, s.Body.End())
+			case *ast.RangeStmt:
+				walkExprFuncLits(s.X)
+				walkBlock(s.Body, s.Body.End())
+			case *ast.SwitchStmt:
+				if s.Init != nil {
+					walkBlock(s.Init, s.End())
+				}
+				if s.Body != nil {
+					for _, st := range s.Body.List {
+						walkBlock(st, st.End())
+					}
+				}
+			case *ast.TypeSwitchStmt:
+				if s.Init != nil {
+					walkBlock(s.Init, s.End())
+				}
+				if s.Body != nil {
+					for _, st := range s.Body.List {
+						walkBlock(st, st.End())
+					}
+				}
+			case *ast.SelectStmt:
+				if s.Body != nil {
+					for _, st := range s.Body.List {
+						walkBlock(st, st.End())
+					}
+				}
+			case *ast.CaseClause:
+				for _, st := range s.Body {
+					walkBlock(st, s.End())
+				}
+			case *ast.CommClause:
+				if s.Comm != nil {
+					walkBlock(s.Comm, s.End())
+				}
+				for _, st := range s.Body {
+					walkBlock(st, s.End())
+				}
+			case *ast.ExprStmt:
+				walkExprFuncLits(s.X)
+			case *ast.GoStmt:
+				walkExprFuncLits(s.Call)
+			case *ast.DeferStmt:
+				walkExprFuncLits(s.Call)
+			case *ast.ReturnStmt:
+				for _, r := range s.Results {
+					walkExprFuncLits(r)
+				}
+			case *ast.DeclStmt:
+				if gd, ok := s.Decl.(*ast.GenDecl); ok {
+					for _, sp := range gd.Specs {
+						if vs, ok := sp.(*ast.ValueSpec); ok {
+							if q, tn := goExprQualName(vs.Type); tn != "" {
+								qt := goQualTypeName(q, tn)
+								for _, nm := range vs.Names {
+									addBinding(nm.Name, qt, vs.End(), scopeEnd)
+								}
+							}
+							for _, val := range vs.Values {
+								walkExprFuncLits(val)
+							}
+						}
 					}
 				}
 			case *ast.AssignStmt:
+				for _, rhs := range s.Rhs {
+					walkExprFuncLits(rhs)
+				}
 				for i, lhs := range s.Lhs {
 					if i >= len(s.Rhs) {
 						break
@@ -384,36 +604,34 @@ func collectGoFuncVarTypes(fn *ast.FuncDecl) map[string]goVarType {
 						}
 						switch rv := rhs.(type) {
 						case *ast.CompositeLit:
-							if _, tn := goExprQualName(rv.Type); tn != "" {
-								out[id.Name] = goVarType{typ: tn, declEnd: s.End()}
+							if q, tn := goExprQualName(rv.Type); tn != "" {
+								addBinding(id.Name, goQualTypeName(q, tn), s.End(), scopeEnd)
 							}
 						case *ast.TypeAssertExpr:
-							// `x, ok := v.(*Service)` / `x := v.(Service)`
 							if rv.Type != nil {
-								if _, tn := goExprQualName(rv.Type); tn != "" {
-									out[id.Name] = goVarType{typ: tn, declEnd: s.End()}
+								if q, tn := goExprQualName(rv.Type); tn != "" {
+									addBinding(id.Name, goQualTypeName(q, tn), s.End(), scopeEnd)
 								}
 							}
 						case *ast.CallExpr:
-							// Idiomatic Go constructor `svc := NewService(...)` / `svc, err := pkg.NewService(...)`
-							if _, fnName := goExprQualName(rv.Fun); strings.HasPrefix(fnName, "New") && len(fnName) >= 5 && fnName[3] >= 'A' && fnName[3] <= 'Z' {
-								out[id.Name] = goVarType{typ: fnName[3:], declEnd: s.End()}
+							if q, fnName := goExprQualName(rv.Fun); strings.HasPrefix(fnName, "New") && len(fnName) >= 5 && fnName[3] >= 'A' && fnName[3] <= 'Z' {
+								addBinding(id.Name, goQualTypeName(q, fnName[3:]), s.End(), scopeEnd)
 							}
 						}
 					}
 				}
 			}
-			return true
-		})
+		}
+		walkBlock(fn.Body, fn.Body.End())
 	}
 	return out
 }
 
-func resolveGoSelectorReceiver(expr ast.Expr, impLocals map[string]bool, structFields map[string]map[string]string, varTypes map[string]goVarType) string {
+func resolveGoSelectorReceiver(expr ast.Expr, impLocals map[string]bool, structFields map[string]map[string]string, varTypes map[string][]goVarScope) string {
 	switch e := expr.(type) {
 	case *ast.Ident:
-		if vt, ok := varTypes[e.Name]; ok && e.Pos() > vt.declEnd {
-			return vt.typ
+		if vt, ok := lookupGoVarType(varTypes, e.Name, e.Pos()); ok {
+			return vt
 		}
 		if impLocals[e.Name] {
 			return e.Name
@@ -421,13 +639,13 @@ func resolveGoSelectorReceiver(expr ast.Expr, impLocals map[string]bool, structF
 		return e.Name
 	case *ast.SelectorExpr:
 		if id, ok := e.X.(*ast.Ident); ok && e.Sel != nil {
-			if vt, ok := varTypes[id.Name]; ok && id.Pos() > vt.declEnd {
-				if fType := structFields[vt.typ][e.Sel.Name]; fType != "" {
+			if vt, ok := lookupGoVarType(varTypes, id.Name, id.Pos()); ok {
+				if fType := structFields[vt][e.Sel.Name]; fType != "" {
 					return fType
 				}
 				// Defer cross-file same-package struct field resolution (`Server.store`) to graph builder!
-				if vt.typ != "" {
-					return vt.typ + "." + e.Sel.Name
+				if vt != "" && !strings.Contains(vt, ".") {
+					return vt + "." + e.Sel.Name
 				}
 			}
 		}
