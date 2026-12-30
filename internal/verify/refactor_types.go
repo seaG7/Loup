@@ -312,6 +312,91 @@ func checkDeletedExportedTypes(ctx context.Context, repo *gitrepo.Repo, repoRoot
 						})
 					}
 				}
+
+			case dt.lang == astcore.LangPython:
+				// Check both `from pkg.mod import DeletedClass` bindings AND `import pkg.mod as m; m.DeletedClass` references!
+				for _, imp := range caller.Imports {
+					resolvesToTarget := false
+					if headGraph != nil {
+						for _, res := range headGraph.ResolveImportFiles(callerNorm, caller.Lang, imp.Target) {
+							if filepath.ToSlash(res) == dt.srcFile {
+								resolvesToTarget = true
+								break
+							}
+						}
+					}
+					if !resolvesToTarget {
+						// Fallback when target file was deleted from headGraph: match module dotted suffix or relative path
+						tgtNoExt := strings.TrimSuffix(strings.TrimSuffix(dt.srcFile, ".py"), "/__init__")
+						tgtDotted := strings.ReplaceAll(tgtNoExt, "/", ".")
+						impClean := strings.TrimLeft(strings.TrimSpace(imp.Target), ".")
+						if impClean != "" && (impClean == tgtDotted || strings.HasSuffix(tgtDotted, "."+impClean)) {
+							resolvesToTarget = true
+						}
+					}
+					if !resolvesToTarget {
+						continue
+					}
+					foundBinding := false
+					for _, b := range imp.Bindings {
+						if b.ImportedName == dt.name {
+							foundBinding = true
+							ln := imp.Line
+							if ln <= 0 {
+								ln = 1
+							}
+							k := fmt.Sprintf("type:%s:%d:%s", callerNorm, ln, dt.name)
+							if !seen[k] {
+								seen[k] = true
+								findings = append(findings, model.Finding{
+									RuleID:       "PARTIAL_REFACTOR_BROKEN_TYPE",
+									Category:     "prod-integrity",
+									Severity:     model.SevAdvisory,
+									AdvisoryOnly: true,
+									File:         caller.Path,
+									Line:         ln,
+									Message:      fmt.Sprintf("Import references deleted Python class/type `%s` (removed from %s)", dt.name, dt.srcFile),
+									FixHint:      "Update or remove this stale Python type import.",
+								})
+							}
+							break
+						}
+					}
+					if foundBinding {
+						break
+					}
+					// Namespace/module import (`import pkg.mod` or `import pkg.mod as m`) -> look for `qual.DeletedClass`
+					qual := imp.Alias
+					if qual == "" && len(imp.Bindings) == 0 {
+						parts := strings.Split(strings.TrimLeft(imp.Target, "."), ".")
+						if len(parts) > 0 {
+							qual = parts[len(parts)-1]
+						}
+					}
+					if qual != "" {
+						masked := loadMaskedLinesCached(ctx, repo, repoRoot, headRef, callerNorm, rawCache)
+						needle := qual + "." + dt.name
+						for i, line := range masked {
+							if containsWholeWord(line, needle) {
+								k := fmt.Sprintf("type:%s:%d:%s", callerNorm, i+1, needle)
+								if !seen[k] {
+									seen[k] = true
+									findings = append(findings, model.Finding{
+										RuleID:       "PARTIAL_REFACTOR_BROKEN_TYPE",
+										Category:     "prod-integrity",
+										Severity:     model.SevAdvisory,
+										AdvisoryOnly: true,
+										File:         caller.Path,
+										Line:         i + 1,
+										Message:      fmt.Sprintf("File references deleted Python class/type `%s` (removed from %s)", needle, dt.srcFile),
+										FixHint:      "Update or remove stale references to this deleted Python type.",
+									})
+								}
+								break
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -469,7 +554,13 @@ func checkDeletedTypeMethods(pairs []FilePair, headFiles []*astcore.FileFacts, h
 	if headGraph == nil {
 		return nil
 	}
-	// Count surviving method leaves across the repo so we only flag UNAMBIGUOUS method leaves (0% FP on generic `.Close()`/`.Run()`!)
+	// Count surviving method leaves across the repo (handling BOTH Go `Type.Method` and TS/Python `ParentSym + "." + Name`!)
+	symQualName := func(s astcore.SymbolDecl) string {
+		if s.ParentSym != "" && !strings.ContainsRune(s.Name, '.') {
+			return s.ParentSym + "." + s.Name
+		}
+		return s.Name
+	}
 	liveMethodLeafCount := make(map[string]int)
 	for _, f := range headFiles {
 		if f == nil || astcore.IsTestFile(f.Path) {
@@ -479,7 +570,8 @@ func checkDeletedTypeMethods(pairs []FilePair, headFiles []*astcore.FileFacts, h
 			if !s.Exported {
 				continue
 			}
-			if _, leaf, ok := strings.Cut(s.Name, "."); ok && leaf != "" {
+			qn := symQualName(s)
+			if _, leaf, ok := strings.Cut(qn, "."); ok && leaf != "" {
 				liveMethodLeafCount[leaf]++
 			}
 		}
@@ -494,15 +586,16 @@ func checkDeletedTypeMethods(pairs []FilePair, headFiles []*astcore.FileFacts, h
 		if p.Head != nil {
 			for _, s := range p.Head.Symbols {
 				if s.Exported {
-					headSyms[s.Name] = true
+					headSyms[symQualName(s)] = true
 				}
 			}
 		}
 		for _, bs := range p.Base.Symbols {
-			if !bs.Exported || headSyms[bs.Name] {
+			qn := symQualName(bs)
+			if !bs.Exported || headSyms[qn] {
 				continue
 			}
-			recvType, leaf, isMethod := strings.Cut(bs.Name, ".")
+			recvType, leaf, isMethod := strings.Cut(qn, ".")
 			if !isMethod || recvType == "" || len(leaf) < 4 || liveMethodLeafCount[leaf] > 0 {
 				continue
 			}
@@ -526,7 +619,7 @@ func checkDeletedTypeMethods(pairs []FilePair, headFiles []*astcore.FileFacts, h
 							AdvisoryOnly: true,
 							File:         hf.Path,
 							Line:         max(1, ref.Line),
-							Message:      fmt.Sprintf("Caller invokes deleted method `%s` (removed from %s)", bs.Name, p.Path),
+							Message:      fmt.Sprintf("Caller invokes deleted method `%s` (removed from %s)", qn, p.Path),
 							FixHint:      "Update this caller to match the refactored method or restore the deleted method.",
 						})
 						break

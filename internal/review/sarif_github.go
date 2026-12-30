@@ -1,10 +1,12 @@
 package review
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +19,11 @@ import (
 //   - stable line-independent `partialFingerprints` (`primaryLocationLineHash`)
 //   - structured `fixes[]` (`artifactChanges`) whenever a finding carries a deterministic `model.TextEdit`!
 func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any {
+	return BuildSARIF210WithRaw(findings, toolVersion, nil)
+}
+
+// BuildSARIF210WithRaw builds SARIF 2.1.0 with CRLF byte-offset remapping for `fixes[]` when raw disk bytes are supplied.
+func BuildSARIF210WithRaw(findings []model.Finding, toolVersion string, headRawByPath map[string][]byte) map[string]any {
 	if toolVersion == "" {
 		toolVersion = "0.3.0-dev"
 	}
@@ -46,17 +53,24 @@ func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any 
 		if f.OverriddenBy != "" {
 			continue
 		}
-		if !ruleSeen[f.RuleID] {
-			ruleSeen[f.RuleID] = true
-			sarifRules = append(sarifRules, map[string]any{
-				"id":               f.RuleID,
-				"shortDescription": map[string]any{"text": f.RuleID},
-				"properties":       map[string]any{"category": f.Category},
-			})
-		}
 		level := "warning"
 		if f.Severity == model.SevBlocker {
 			level = "error"
+		}
+		if !ruleSeen[f.RuleID] {
+			ruleSeen[f.RuleID] = true
+			helpText := cmp.Or(strings.TrimSpace(f.FixHint), strings.TrimSpace(f.Message), f.RuleID)
+			shortText := cmp.Or(strings.TrimSpace(f.Message), f.RuleID)
+			if r := []rune(shortText); len(r) > 160 {
+				shortText = string(r[:157]) + "..."
+			}
+			sarifRules = append(sarifRules, map[string]any{
+				"id":                   f.RuleID,
+				"shortDescription":     map[string]any{"text": shortText},
+				"help":                 map[string]any{"text": helpText},
+				"defaultConfiguration": map[string]any{"level": level},
+				"properties":           map[string]any{"category": f.Category},
+			})
 		}
 		line := max(1, f.Line)
 		region := map[string]any{"startLine": line}
@@ -79,23 +93,35 @@ func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any 
 			},
 			"locations": []map[string]any{{
 				"physicalLocation": map[string]any{
-					"artifactLocation": map[string]any{"uri": filepath.ToSlash(f.File)},
+					"artifactLocation": map[string]any{"uri": encodeSARIFURI(f.File)},
 					"region":           region,
 				},
 			}},
 		}
 		if f.Fix != nil && f.Fix.StartByte >= 0 && f.Fix.EndByte >= f.Fix.StartByte && (f.Fix.EndByte > f.Fix.StartByte || f.Fix.Replacement != "") {
+			fixStart := f.Fix.StartByte
+			fixEnd := f.Fix.EndByte
+			fixRep := f.Fix.Replacement
+			fixFile := filepath.ToSlash(cmp.Or(f.Fix.File, f.File))
+			if raw := headRawByPath[fixFile]; len(raw) > 0 && bytes.Contains(raw, []byte("\r\n")) {
+				if rs, re, ok := remapLFSpanToRaw(raw, fixStart, fixEnd); ok {
+					fixStart, fixEnd = rs, re
+					if strings.Contains(fixRep, "\n") && !strings.Contains(fixRep, "\r\n") {
+						fixRep = strings.ReplaceAll(fixRep, "\n", "\r\n")
+					}
+				}
+			}
 			res["fixes"] = []map[string]any{{
 				"description": map[string]any{"text": fmt.Sprintf("Apply deterministic autofix for %s", f.RuleID)},
 				"artifactChanges": []map[string]any{{
-					"artifactLocation": map[string]any{"uri": filepath.ToSlash(f.Fix.File)},
+					"artifactLocation": map[string]any{"uri": encodeSARIFURI(fixFile)},
 					"replacements": []map[string]any{{
 						"deletedRegion": map[string]any{
-							"byteOffset": f.Fix.StartByte,
-							"byteLength": f.Fix.EndByte - f.Fix.StartByte,
+							"byteOffset": fixStart,
+							"byteLength": fixEnd - fixStart,
 						},
 						"insertedContent": map[string]any{
-							"text": f.Fix.Replacement,
+							"text": fixRep,
 						},
 					}},
 				}},
@@ -119,6 +145,32 @@ func BuildSARIF210(findings []model.Finding, toolVersion string) map[string]any 
 			"results": results,
 		}},
 	}
+}
+
+func encodeSARIFURI(p string) string {
+	sl := filepath.ToSlash(p)
+	parts := strings.Split(sl, "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+func remapLFSpanToRaw(raw []byte, lfStart, lfEnd int) (int, int, bool) {
+	m := make([]int, 0, len(raw)+1)
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' && i+1 < len(raw) && raw[i+1] == '\n' {
+			m = append(m, i)
+			i++
+			continue
+		}
+		m = append(m, i)
+	}
+	m = append(m, len(raw))
+	if lfStart < 0 || lfEnd < lfStart || lfEnd >= len(m) {
+		return 0, 0, false
+	}
+	return m[lfStart], m[lfEnd], true
 }
 
 // GitHubReviewComment is one inline PR review comment compatible with

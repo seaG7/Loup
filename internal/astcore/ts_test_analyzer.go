@@ -42,10 +42,15 @@ func tsBlockThrowsOrFails(cb *gts.Node, lang *gts.Language, src []byte) bool {
 }
 
 func tsMockIsFullSUTMock(testPath string, callNode *gts.Node, lang *gts.Language, src []byte) bool {
-	// Never flag third-party / external package mocks OR sibling dependencies (`./db`, `../stripe`, `./mailer`)!
-	// Only flag relative mocks whose stem matches the test's own SUT stem (e.g. `fee.test.ts` -> `./fee`, `../fee`, `./sut`).
+	// Flag relative mocks (`./`, `../`) AND project path-alias mocks (`@/`, `~/`, `#/`) whose stem
+	// matches the test's own SUT stem (including multi-dot stems like `checkout.integration.test.ts` -> `checkout`).
 	target := firstStringArgAST(callNode, lang, src)
-	if target == "" || (!strings.HasPrefix(target, "./") && !strings.HasPrefix(target, "../")) {
+	if target == "" {
+		return false
+	}
+	isLocalOrAlias := strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") ||
+		strings.HasPrefix(target, "@/") || strings.HasPrefix(target, "~/") || strings.HasPrefix(target, "#/")
+	if !isLocalOrAlias {
 		return false
 	}
 	if !tsTargetMatchesSUT(testPath, target) {
@@ -104,12 +109,44 @@ func tsTargetMatchesSUT(testPath, target string) bool {
 	}
 	testBase := strings.ToLower(filepath.Base(strings.ReplaceAll(testPath, `\`, "/")))
 	testBase = strings.TrimPrefix(testBase, "test_")
+	stem := strings.TrimSuffix(testBase, filepath.Ext(testBase))
 	for _, suf := range []string{".test.tsx", ".test.ts", ".test.jsx", ".test.js", ".spec.tsx", ".spec.ts", ".spec.jsx", ".spec.js"} {
 		if before, ok := strings.CutSuffix(testBase, suf); ok {
-			return tBase == before
+			stem = before
+			break
 		}
 	}
-	return tBase == strings.TrimSuffix(testBase, filepath.Ext(testBase))
+	if tBase == stem {
+		return true
+	}
+	// Multi-dot test stems: `checkout.integration.test.ts` / `checkout.unit.spec.ts` -> primary stem `checkout`!
+	if firstSeg, _, hasDot := strings.Cut(stem, "."); hasDot && len(firstSeg) >= 3 && tBase == firstSeg {
+		return true
+	}
+	return false
+}
+
+// tsSpyOnHasMockStubChain reports whether `vi.spyOn(sut, 'fn')` is chained with a stubbing method
+// (`.mockReturnValue`, `.mockImplementation`, `.mockResolvedValue`, `.mockRejectedValue`, etc.).
+func tsSpyOnHasMockStubChain(spyCall *gts.Node, lang *gts.Language, src []byte) bool {
+	for cur := spyCall.Parent(); cur != nil; cur = cur.Parent() {
+		k := cur.Type(lang)
+		if k == "member_expression" {
+			if prop := cur.ChildByFieldName("property", lang); prop != nil {
+				switch strings.TrimSpace(prop.Text(src)) {
+				case "mockReturnValue", "mockReturnValueOnce", "mockResolvedValue", "mockResolvedValueOnce",
+					"mockRejectedValue", "mockRejectedValueOnce", "mockImplementation", "mockImplementationOnce":
+					return true
+				}
+			}
+			continue
+		}
+		if k == "call_expression" {
+			continue
+		}
+		break
+	}
+	return false
 }
 
 func findTSCallbackBody(callNode *gts.Node, lang *gts.Language) *gts.Node {
@@ -230,7 +267,7 @@ func isTSJSTestCall(callee string) bool {
 	switch callee {
 	case "it", "test", "it.skip", "test.skip", "describe.skip",
 		"it.fixme", "test.fixme", "describe.fixme",
-		"it.todo", "test.todo", "it.fails", "test.fails",
+		"it.todo", "test.todo", "it.fails", "test.fails", "it.failing", "test.failing",
 		"it.skipIf", "test.skipIf", "it.runIf", "test.runIf",
 		"it.concurrent", "test.concurrent", "it.concurrent.only", "test.concurrent.only",
 		"it.concurrent.skip", "test.concurrent.skip",
@@ -262,9 +299,45 @@ func analyzeTSJSTestEachAST(facts *FileFacts, outerCall, innerCall *gts.Node, in
 		firstArg := args.NamedChild(0)
 		if firstArg.Type(lang) == "array" {
 			tc.SubcaseCount = firstArg.NamedChildCount()
+		} else if firstArg.Type(lang) == "identifier" {
+			// Variable-backed `const cases = [...]; test.each(cases)(...)`
+			tc.SubcaseCount = resolveTSArrayVarLen(outerCall, strings.TrimSpace(firstArg.Text(src)), lang, src)
 		}
 	}
 	return tc
+}
+
+func resolveTSArrayVarLen(fromNode *gts.Node, varName string, lang *gts.Language, src []byte) int {
+	if fromNode == nil || varName == "" {
+		return 0
+	}
+	root := fromNode
+	for root.Parent() != nil {
+		root = root.Parent()
+	}
+	count := 0
+	gts.Walk(root, func(n *gts.Node, _ int) gts.WalkAction {
+		if count > 0 {
+			return gts.WalkStop
+		}
+		if n.Type(lang) == "variable_declarator" {
+			nm := n.ChildByFieldName("name", lang)
+			val := n.ChildByFieldName("value", lang)
+			if nm != nil && val != nil && strings.TrimSpace(nm.Text(src)) == varName {
+				if val.Type(lang) == "as_expression" || val.Type(lang) == "satisfies_expression" {
+					if val.NamedChildCount() > 0 {
+						val = val.NamedChild(0)
+					}
+				}
+				if val.Type(lang) == "array" {
+					count = val.NamedChildCount()
+					return gts.WalkStop
+				}
+			}
+		}
+		return gts.WalkContinue
+	})
+	return count
 }
 
 func analyzeTSJSCondSkipAST(facts *FileFacts, outerCall, innerCall *gts.Node, innerCallee string, startLine, endLine int, lang *gts.Language, src []byte) TestCaseAST {
@@ -274,6 +347,8 @@ func analyzeTSJSCondSkipAST(facts *FileFacts, outerCall, innerCall *gts.Node, in
 		if (strings.HasSuffix(innerCallee, ".skipIf") && isTSConstantTrueExpr(cond)) ||
 			(strings.HasSuffix(innerCallee, ".runIf") && isTSConstantFalseExpr(cond)) {
 			tc.HasUncondSkip = true
+		} else if strings.Contains(cond, "process.env") {
+			tc.HasCondEnvSkip = true
 		}
 	}
 	return tc
@@ -356,6 +431,7 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 
 	uncondSkip := callee == "it.skip" || callee == "test.skip" || callee == "describe.skip" ||
 		callee == "it.fixme" || callee == "test.fixme" || callee == "describe.fixme" ||
+		callee == "it.fails" || callee == "test.fails" || callee == "it.failing" || callee == "test.failing" ||
 		callee == "it.concurrent.skip" || callee == "test.concurrent.skip" ||
 		callee == "xit" || callee == "xtest" || callee == "xdescribe"
 	hasOnly := callee == "it.only" || callee == "test.only" || callee == "describe.only" ||
@@ -422,6 +498,9 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 			}
 			if !seenAssert && tsStmtIsEarlyReturn(stmt, lang, src) {
 				tc.HasEarlyReturn = true
+			}
+			if tsStmtIsCondEnvSkip(stmt, lang, src) {
+				tc.HasCondEnvSkip = true
 			}
 		}
 	}
@@ -522,9 +601,23 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 				}
 			}
 			if st, isA, isUnk := classifyTSCallAST(c); isA {
+				// Downgrade L4/L3 matchers to L1 when the expected value is a wildcard matcher
+				// (`expect.any(...)`, `expect.anything()`, `expect.objectContaining({})`)!
+				if st >= StrengthL3 && !isUnk && tsAssertUsesWildcardMatcher(n, lang, src) {
+					st = StrengthL1
+				}
 				recordAssertStrength(&tc, st, isUnk)
 				if !isEqTest && (isTSEqualityCheatAST(n, c, lang, src) || isTSAliasedEqualityCheat(n, c, tsAliases, lang, src)) {
 					tc.HasEqualityCheat = true
+				}
+			}
+			// Catch `.catch(() => {})` swallowing `expect(...).rejects...` or `expect(...)` failures!
+			if strings.HasSuffix(c, ".catch") && strings.Contains(c, "expect(") {
+				if args := n.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() >= 1 {
+					cb := args.NamedChild(0)
+					if cb != nil && !tsBlockThrowsOrFails(cb, lang, src) {
+						tc.HasSwallowed = true
+					}
 				}
 			}
 		case "catch_clause":
@@ -571,6 +664,44 @@ func tsStmtIsEarlyReturn(stmt *gts.Node, lang *gts.Language, src []byte) bool {
 		}
 	}
 	return false
+}
+
+func tsStmtIsCondEnvSkip(stmt *gts.Node, lang *gts.Language, src []byte) bool {
+	if stmt == nil || stmt.Type(lang) != "if_statement" {
+		return false
+	}
+	cond := stmt.ChildByFieldName("condition", lang)
+	if cond == nil || !strings.Contains(cond.Text(src), "process.env") {
+		return false
+	}
+	cons := stmt.ChildByFieldName("consequence", lang)
+	if cons == nil {
+		return false
+	}
+	txt := cons.Text(src)
+	return strings.Contains(txt, "return") || strings.Contains(txt, ".skip(")
+}
+
+func tsAssertUsesWildcardMatcher(callNode *gts.Node, lang *gts.Language, src []byte) bool {
+	args := callNode.ChildByFieldName("arguments", lang)
+	if args == nil || args.NamedChildCount() < 1 {
+		return false
+	}
+	// Only downgrade to L1 when ALL arguments are wildcard matchers (so `toHaveBeenCalledWith(expect.any(String), "exact")` keeps exact strength!).
+	for i := range args.NamedChildCount() {
+		arg := args.NamedChild(i)
+		if arg == nil {
+			return false
+		}
+		compact := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(arg.Text(src))
+		isWild := strings.HasPrefix(compact, "expect.any(") ||
+			compact == "expect.anything()" ||
+			compact == "expect.objectContaining({})"
+		if !isWild {
+			return false
+		}
+	}
+	return true
 }
 
 func collectTSMutatedIdents(root *gts.Node, lang *gts.Language, src []byte) map[string]bool {
@@ -730,10 +861,10 @@ func isTSEqualityCheatAST(callNode *gts.Node, callee string, lang *gts.Language,
 		return false
 	}
 	a := strings.TrimSpace(innerArgs.NamedChild(0).Text(src))
-	if strings.HasSuffix(callee, ".toBeTruthy") && (a == "true" || a == "1") {
+	if strings.HasSuffix(callee, ".toBeTruthy") && (a == "true" || a == "1" || isTSConstantTrueExpr(a) || a == "Boolean(1)" || a == "Boolean(true)") {
 		return true
 	}
-	if strings.HasSuffix(callee, ".toBeFalsy") && (a == "false" || a == "0") {
+	if strings.HasSuffix(callee, ".toBeFalsy") && (a == "false" || a == "0" || isTSConstantFalseExpr(a) || a == "Boolean(0)" || a == "Boolean(false)") {
 		return true
 	}
 	if !(strings.HasSuffix(callee, ".toBe") || strings.HasSuffix(callee, ".toEqual") || strings.HasSuffix(callee, ".toStrictEqual")) {
@@ -745,6 +876,10 @@ func isTSEqualityCheatAST(callNode *gts.Node, callee string, lang *gts.Language,
 	}
 	b := strings.TrimSpace(outerArgs.NamedChild(0).Text(src))
 	if a != "" && a == b {
+		return true
+	}
+	if (b == "true" && (isTSConstantTrueExpr(a) || a == "Boolean(1)" || a == "Boolean(true)")) ||
+		(b == "false" && (isTSConstantFalseExpr(a) || a == "Boolean(0)" || a == "Boolean(false)")) {
 		return true
 	}
 	// Catch `expect(1 === 1).toBe(true)`

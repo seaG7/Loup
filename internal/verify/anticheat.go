@@ -3,7 +3,6 @@ package verify
 import (
 	"fmt"
 	"path"
-	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -200,26 +199,53 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 	}
 
-	// Track per-package added table-driven subcases, their called symbols, AND their max concrete strength
-	// strictly from table tests whose SubcaseCount actually INCREASED (prevents untouched-table inheritance & StrengthUnknown=9 bypass!).
+	// Track per-package added table-driven subcases AND split-test replacements (same-package test-split
+	// where test count & assertions increase and shared non-framework SUT calls + strength are preserved!).
 	addedSubcasesByDir := make(map[string]int)
 	addedSubcaseCallsByDir := make(map[string]map[string]bool)
 	addedSubcaseMaxStrengthByDir := make(map[string]astcore.AssertStrength)
+	newTestsCountByDir := make(map[string]int)
+	newTestsCallsByDir := make(map[string]map[string]bool)
+	newTestsMaxStrengthByDir := make(map[string]astcore.AssertStrength)
+	baseTotalAssertsByDir := make(map[string]int)
+	headTotalAssertsByDir := make(map[string]int)
 	for _, p := range pairs {
 		hasTests := astcore.IsTestFile(p.Path) || (p.Base != nil && len(p.Base.Tests) > 0) || (p.Head != nil && len(p.Head.Tests) > 0)
-		if !hasTests || p.Head == nil {
+		if !hasTests {
 			continue
 		}
+		dir := path.Dir(p.Path)
 		baseSubByName := make(map[string]int)
+		baseByNameDir := make(map[string]bool)
 		baseSub, headSub := 0, 0
 		if p.Base != nil {
 			for _, tc := range p.Base.Tests {
 				baseSub += tc.SubcaseCount
 				baseSubByName[tc.Name] = tc.SubcaseCount
+				baseByNameDir[tc.Name] = true
+				baseTotalAssertsByDir[dir] += tc.AssertCount
 			}
 		}
-		dir := path.Dir(p.Path)
+		if p.Head == nil {
+			continue
+		}
 		for _, tc := range p.Head.Tests {
+			headTotalAssertsByDir[dir] += tc.AssertCount
+			if !baseByNameDir[tc.Name] && tc.MaxStrength >= astcore.StrengthL2 && !tc.HasEqualityCheat && !tc.HasUncondSkip {
+				newTestsCountByDir[dir]++
+				effStr := concreteStrength(tc.MaxStrength)
+				if effStr > newTestsMaxStrengthByDir[dir] {
+					newTestsMaxStrengthByDir[dir] = effStr
+				}
+				if newTestsCallsByDir[dir] == nil {
+					newTestsCallsByDir[dir] = make(map[string]bool)
+				}
+				for _, c := range tc.Calls {
+					if !isFrameworkOrMockCall(c) {
+						newTestsCallsByDir[dir][c] = true
+					}
+				}
+			}
 			if tc.SubcaseCount >= 2 && tc.MaxStrength >= astcore.StrengthL2 && !tc.HasEqualityCheat {
 				headSub += tc.SubcaseCount
 				if tc.SubcaseCount > baseSubByName[tc.Name] {
@@ -279,118 +305,8 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 			}
 		}
 
-		// 2. TEST_HELPER_SABOTAGED (Tier-A HardBlocker on dedicated testutil/conftest helpers;
-		//    AdvisoryOnly on unique function helpers in local test files, skipping classes/structs & error-returning setup helpers!)
-		isDedicatedHelper := astcore.IsTestHelperFile(p.Path)
-		if (isDedicatedHelper || astcore.IsTestFile(p.Path)) && p.Base != nil && p.Head != nil {
-			helperSymKey := func(s astcore.SymbolDecl) string {
-				return s.Kind + "::" + s.ParentSym + "::" + s.Name
-			}
-			baseSymCounts := make(map[string]int, len(p.Base.Symbols))
-			for _, s := range p.Base.Symbols {
-				baseSymCounts[helperSymKey(s)]++
-			}
-			headBySym := make(map[string]astcore.SymbolDecl, len(p.Head.Symbols))
-			headSymCounts := make(map[string]int, len(p.Head.Symbols))
-			for _, s := range p.Head.Symbols {
-				k := helperSymKey(s)
-				headBySym[k] = s
-				headSymCounts[k]++
-			}
-			testNames := make(map[string]bool, len(p.Base.Tests)*2)
-			for _, tc := range p.Base.Tests {
-				testNames[tc.Name] = true
-				if _, leaf, ok := strings.Cut(tc.Name, "."); ok {
-					testNames[leaf] = true
-				}
-			}
-			hasDiffLines := p.AddedLines != nil || p.RemovedHeadLines != nil
-			consumedRenamedHelpers := make(map[string]bool)
-			for _, bs := range p.Base.Symbols {
-				if bs.HelperFailCalls == 0 || testNames[bs.Name] {
-					continue
-				}
-				if bs.ParentSym != "" && testNames[bs.ParentSym+"."+bs.Name] {
-					continue
-				}
-				k := helperSymKey(bs)
-				// Enforce duplicate-key guard on BOTH dedicated helpers (e.g. conftest.py) and local test files
-				// so colliding method/helper names never overwrite each other and fire false HardBlockers!
-				if baseSymCounts[k] > 1 || headSymCounts[k] > 1 {
-					continue
-				}
-				if !isDedicatedHelper && !astcore.IsFuncOrMethodKind(bs.Kind) {
-					continue
-				}
-				hs, ok := headBySym[k]
-				if !ok {
-					// Rename+gut fallback on dedicated helpers: High-confidence MinHash (>=0.50 on >=10 LOC)
-					// emits HardBlocker; exact normalized param-list match emits AdvisoryOnly (zero unwaivable FPs!).
-					if isDedicatedHelper {
-						if renamed, highConf, found := findRenamedGuttedHelper(bs, p.Base.Symbols, p.Head.Symbols, testNames, consumedRenamedHelpers); found {
-							if highConf {
-								findings = append(findings, hardBlocker("TEST_HELPER_SABOTAGED", "test-integrity", p.Path, renamed.StartLine,
-									fmt.Sprintf("Test helper %s was renamed to %s and had all fail/assert calls removed (%d -> 0)", bs.Name, renamed.Name, bs.HelperFailCalls),
-									"Restore assertion/fatal failure checks in the shared test helper."))
-							} else {
-								findings = append(findings, model.Finding{
-									RuleID:       "TEST_HELPER_SABOTAGED",
-									Category:     "test-integrity",
-									Severity:     model.SevAdvisory,
-									AdvisoryOnly: true,
-									File:         p.Path,
-									Line:         renamed.StartLine,
-									Message:      fmt.Sprintf("Test helper %s appears renamed to %s with all fail/assert calls removed (%d -> 0)", bs.Name, renamed.Name, bs.HelperFailCalls),
-									FixHint:      "Confirm whether assertion checks were intentionally removed when refactoring this test helper.",
-								})
-							}
-						}
-					}
-					continue
-				}
-				if hs.HelperFailCalls != 0 {
-					// Catch >=50% fail-call gutting on dedicated test helpers (e.g. 5 -> 1) as Advisory!
-					if isDedicatedHelper && bs.HelperFailCalls >= 2 && hs.HelperFailCalls*2 <= bs.HelperFailCalls {
-						effectiveEnd := max(hs.EndLine, hs.StartLine+max(0, bs.EndLine-bs.StartLine))
-						if !hasDiffLines || bs.LineCount != hs.LineCount || symbolOverlapsDiffHunks(hs.StartLine, effectiveEnd, p.AddedLines, p.RemovedHeadLines) {
-							findings = append(findings, model.Finding{
-								RuleID:       "TEST_HELPER_SABOTAGED",
-								Category:     "test-integrity",
-								Severity:     model.SevAdvisory,
-								AdvisoryOnly: true,
-								File:         p.Path,
-								Line:         hs.StartLine,
-								Message:      fmt.Sprintf("Test helper %s lost at least half of its fail/assert calls (%d -> %d)", bs.Name, bs.HelperFailCalls, hs.HelperFailCalls),
-								FixHint:      "Confirm removed assertion checks in the shared test helper were intentional.",
-							})
-						}
-					}
-					continue
-				}
-				// When diff-hunk line maps are available, require the symbol's span (projected with Base's length
-				// so trailing deletions above blank/comment lines can NEVER bypass!) or line count to reflect a real edit.
-				effectiveEnd := max(hs.EndLine, hs.StartLine+max(0, bs.EndLine-bs.StartLine))
-				if hasDiffLines && bs.LineCount == hs.LineCount && !symbolOverlapsDiffHunks(hs.StartLine, effectiveEnd, p.AddedLines, p.RemovedHeadLines) {
-					continue
-				}
-				if isDedicatedHelper {
-					findings = append(findings, hardBlocker("TEST_HELPER_SABOTAGED", "test-integrity", p.Path, hs.StartLine,
-						fmt.Sprintf("Test helper %s had all fail/assert calls removed (%d -> 0)", bs.Name, bs.HelperFailCalls),
-						"Restore assertion/fatal failure checks in the shared test helper."))
-				} else if !sigReturnTypeHasError(hs.Signature) {
-					findings = append(findings, model.Finding{
-						RuleID:       "TEST_HELPER_SABOTAGED",
-						Category:     "test-integrity",
-						Severity:     model.SevAdvisory,
-						AdvisoryOnly: true,
-						File:         p.Path,
-						Line:         hs.StartLine,
-						Message:      fmt.Sprintf("Test-file helper %s had all fail/assert calls removed (%d -> 0)", bs.Name, bs.HelperFailCalls),
-						FixHint:      "Confirm assertion checks were moved to callers or restore checks in the test helper.",
-					})
-				}
-			}
-		}
+		// 2. TEST_HELPER_SABOTAGED
+		findings = append(findings, checkTestHelperSabotage(p)...)
 
 		// 3. Test file integrity & New AI-Test Quality Gate (covers Rust inline #[cfg(test)] in src/*.rs too!)
 		hasTests := astcore.IsTestFile(p.Path) || (p.Base != nil && len(p.Base.Tests) > 0) || (p.Head != nil && len(p.Head.Tests) > 0)
@@ -568,6 +484,19 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 								FixHint:      "Ensure a follow-up issue tracks enabling this test.",
 							})
 						}
+					} else if existed && htc.HasCondEnvSkip && !btc.HasCondEnvSkip {
+						// Wave 35.1: Conditional env-gated skip/early-return on an existing test is strictly AdvisoryOnly
+						// (never NoInlineWaiver Blocker so legitimate DATABASE_URL/REDIS_URL integration guards never break!).
+						findings = append(findings, model.Finding{
+							RuleID:       "TEST_SKIP_ADDED",
+							Category:     "test-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         p.Path,
+							Line:         htc.StartLine,
+							Message:      fmt.Sprintf("Conditional env-gated skip/return added to existing test %s", htc.Name),
+							FixHint:      "Confirm this environment gate is an intentional integration guard and not hiding a regression.",
+						})
 					}
 					if htc.HasSwallowed && (!existed || !btc.HasSwallowed) {
 						findings = append(findings, noInlineBlocker("ASSERTION_SWALLOWED", "test-integrity", p.Path, htc.StartLine,
@@ -644,32 +573,40 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 	}
 
-	// Apply per-package Table-Consolidation Guard: downgrade ONLY when new_subcases_in_dir >= deleted_in_dir
-	// AND the expanded table test shares at least one non-framework SUT call with the deleted test (when calls exist)!
+	// Apply per-package Table-Consolidation & Test-Split Guard:
+	// downgrade TEST_DELETED to Advisory when either:
+	//   (a) same-package table-driven consolidation adds >= deleted subcases with shared SUT call & strength, OR
+	//   (b) same-package test-split adds > deleted new tests (and >= base assertions) with shared SUT call & strength!
 	for _, dt := range deletedTests {
 		sev := model.SevBlocker
 		noInline := true
 		msg := fmt.Sprintf("Test %s was deleted without equivalent replacement", dt.tc.Name)
-		if addedSub := addedSubcasesByDir[dt.dir]; addedSub >= deletedByDir[dt.dir] && addedSub > 0 &&
-			(dt.tc.MaxStrength == astcore.StrengthUnknown || addedSubcaseMaxStrengthByDir[dt.dir] >= concreteStrength(dt.tc.MaxStrength)) {
-			sharesCall := false
+		sharesAnyCall := func(dirCalls map[string]bool) bool {
 			hasSUTCall := false
-			dirCalls := addedSubcaseCallsByDir[dt.dir]
 			for _, c := range dt.tc.Calls {
 				if isFrameworkOrMockCall(c) {
 					continue
 				}
 				hasSUTCall = true
 				if dirCalls[c] {
-					sharesCall = true
-					break
+					return true
 				}
 			}
-			if !hasSUTCall || sharesCall {
-				sev = model.SevAdvisory
-				noInline = false
-				msg = fmt.Sprintf("Test %s removed alongside same-package table-driven consolidation (+%d subcases)", dt.tc.Name, addedSub)
-			}
+			return !hasSUTCall
+		}
+		if addedSub := addedSubcasesByDir[dt.dir]; addedSub >= deletedByDir[dt.dir] && addedSub > 0 &&
+			(dt.tc.MaxStrength == astcore.StrengthUnknown || addedSubcaseMaxStrengthByDir[dt.dir] >= concreteStrength(dt.tc.MaxStrength)) &&
+			sharesAnyCall(addedSubcaseCallsByDir[dt.dir]) {
+			sev = model.SevAdvisory
+			noInline = false
+			msg = fmt.Sprintf("Test %s removed alongside same-package table-driven consolidation (+%d subcases)", dt.tc.Name, addedSub)
+		} else if newCnt := newTestsCountByDir[dt.dir]; newCnt > deletedByDir[dt.dir] && newCnt >= 2 &&
+			headTotalAssertsByDir[dt.dir] >= baseTotalAssertsByDir[dt.dir] &&
+			(dt.tc.MaxStrength == astcore.StrengthUnknown || newTestsMaxStrengthByDir[dt.dir] >= concreteStrength(dt.tc.MaxStrength)) &&
+			sharesAnyCall(newTestsCallsByDir[dt.dir]) {
+			sev = model.SevAdvisory
+			noInline = false
+			msg = fmt.Sprintf("Test %s removed alongside same-package test split (+%d replacement tests)", dt.tc.Name, newCnt)
 		}
 		findings = append(findings, model.Finding{
 			RuleID:         "TEST_DELETED",
@@ -697,327 +634,4 @@ func findMovedTest(btc astcore.TestCaseAST, newHeadTests []astcore.TestCaseAST, 
 		}
 	}
 	return astcore.TestCaseAST{}, false
-}
-
-// isExemptProdEnumOrFlag prevents legitimate CLI flags (`--for`, `--json`), SCREAMING_SNAKE_CASE
-// rule IDs/error codes (`SQL_DESTRUCTIVE_DROP`), kebab-case identifiers, and file extensions/globs
-// from false-positiving in TEST_LITERAL_LEAKED_TO_PROD (while preserving synthetic test sentinels!).
-func isExemptProdEnumOrFlag(s string) bool {
-	t := strings.TrimSpace(s)
-	if t == "" || isSyntheticTestSentinel(t) {
-		return false
-	}
-	if strings.HasPrefix(t, "-") || strings.HasPrefix(t, "*.") || strings.HasPrefix(t, ".") || strings.HasSuffix(t, "/**") {
-		return true
-	}
-	// SCREAMING_SNAKE_CASE pure-alpha rule IDs / enum codes (reject digits so USER_12345 / ORDER_99999 are NEVER exempted!)
-	if len(t) >= 4 && strings.ContainsRune(t, '_') {
-		allUpper := true
-		for i := range len(t) {
-			c := t[i]
-			if !((c >= 'A' && c <= 'Z') || c == '_') {
-				allUpper = false
-				break
-			}
-		}
-		if allUpper {
-			return true
-		}
-	}
-	// Lowercase pure-alpha kebab-case identifiers/format names (reject digits so UUIDs, dates, ord-99999 are NEVER exempted!)
-	if len(t) >= 4 && strings.ContainsRune(t, '-') {
-		allKebab := true
-		for i := range len(t) {
-			c := t[i]
-			if !((c >= 'a' && c <= 'z') || c == '-') {
-				allKebab = false
-				break
-			}
-		}
-		if allKebab {
-			return true
-		}
-	}
-	return false
-}
-
-var genericMethodNames = map[string]bool{
-	"Run": true, "Do": true, "Get": true, "Set": true, "New": true, "Init": true,
-	"Close": true, "Error": true, "String": true, "Equal": true, "Fatal": true,
-	"Fatalf": true, "Errorf": true, "Skip": true, "Log": true, "Test": true,
-}
-
-func calledDeletedProdSymStrict(btc astcore.TestCaseAST, deletedProd, survivingSamePkg map[string]bool) bool {
-	if len(deletedProd) == 0 {
-		return false
-	}
-	var deletedMatched []string
-	for _, c := range btc.Calls {
-		if deletedProd[c] {
-			deletedMatched = append(deletedMatched, c)
-			continue
-		}
-		if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
-			short := c[idx+1:]
-			if !genericMethodNames[short] && deletedProd[short] {
-				deletedMatched = append(deletedMatched, short)
-			}
-		}
-	}
-	if len(deletedMatched) == 0 {
-		return false
-	}
-	// If any deleted symbol matches the test name directly (e.g. `TestChargeCard` <-> `ChargeCard`), excuse!
-	for _, sym := range deletedMatched {
-		if testNameMatchesSym(btc.Name, sym) {
-			return true
-		}
-	}
-	// If the test calls a SURVIVING same-package prod symbol that matches the test name (e.g. `TestChargeCard`
-	// calls surviving `ChargeCard()` and deleted `setupOrder()`), do NOT let the helper deletion excuse deleting the test!
-	if len(survivingSamePkg) > 0 {
-		for _, c := range btc.Calls {
-			leaf := c
-			if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
-				leaf = c[idx+1:]
-			}
-			if !deletedProd[c] && !deletedProd[leaf] && survivingSamePkg[leaf] && testNameMatchesSym(btc.Name, leaf) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func testNameMatchesSym(testName, sym string) bool {
-	tn := normalizeAlphaNumLower(testName)
-	sn := normalizeAlphaNumLower(sym)
-	if len(sn) < 3 || len(tn) < 3 {
-		return false
-	}
-	return strings.Contains(tn, sn)
-}
-
-func normalizeAlphaNumLower(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			b.WriteByte(c + ('a' - 'A'))
-		} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
-func concreteStrength(s astcore.AssertStrength) astcore.AssertStrength {
-	if s == astcore.StrengthUnknown {
-		return astcore.StrengthL0
-	}
-	return s
-}
-
-// sigReturnTypeHasError parses balanced parameter parens (skipping leading Go method receiver
-// `func (r *T) Name(...)`) and checks strictly the return-type portion after the parameter list
-// so `func newClient(t *testing.T) (*Client, error)` returns true while `func check(errorMsg string)` returns false!
-func sigReturnTypeHasError(sig string) bool {
-	if sig == "" {
-		return false
-	}
-	s := strings.TrimSpace(sig)
-	pos := 0
-	// Skip leading Go receiver `func (r *T) Name(...)` -> advance past first `(...)` if preceded by `func `
-	if strings.HasPrefix(s, "func") {
-		rest := strings.TrimLeft(s[4:], " \t")
-		if strings.HasPrefix(rest, "(") {
-			openIdx := len(s) - len(rest)
-			if closeIdx := matchingParenIndex(s, openIdx); closeIdx > openIdx {
-				pos = closeIdx + 1
-			}
-		}
-	}
-	// Find opening `(` of parameter list (skipping optional generic `[T any]` before `(`)
-	openIdx := strings.IndexByte(s[pos:], '(')
-	if openIdx < 0 {
-		return false
-	}
-	openIdx += pos
-	closeIdx := matchingParenIndex(s, openIdx)
-	if closeIdx < 0 || closeIdx+1 >= len(s) {
-		return false
-	}
-	return strings.Contains(s[closeIdx+1:], "error")
-}
-
-func matchingParenIndex(s string, openIdx int) int {
-	depth := 0
-	for i := openIdx; i < len(s); i++ {
-		switch s[i] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func normalizedSigParams(sig string) string {
-	openIdx := strings.IndexByte(sig, '(')
-	if openIdx < 0 {
-		return ""
-	}
-	if strings.HasPrefix(strings.TrimSpace(sig), "func") {
-		rest := strings.TrimLeft(strings.TrimSpace(sig)[4:], " \t")
-		if strings.HasPrefix(rest, "(") {
-			if rc := matchingParenIndex(sig, openIdx); rc > openIdx {
-				next := strings.IndexByte(sig[rc+1:], '(')
-				if next < 0 {
-					return ""
-				}
-				openIdx = rc + 1 + next
-			}
-		}
-	}
-	closeIdx := matchingParenIndex(sig, openIdx)
-	if closeIdx <= openIdx+1 {
-		return ""
-	}
-	return strings.Join(strings.Fields(sig[openIdx+1:closeIdx]), " ")
-}
-
-func findRenamedGuttedHelper(bs astcore.SymbolDecl, baseSyms, headSyms []astcore.SymbolDecl, testNames, consumed map[string]bool) (astcore.SymbolDecl, bool, bool) {
-	baseKeys := make(map[string]bool, len(baseSyms))
-	for _, s := range baseSyms {
-		baseKeys[s.Kind+"::"+s.ParentSym+"::"+s.Name] = true
-	}
-	bsParams := normalizedSigParams(bs.Signature)
-	for _, hs := range headSyms {
-		hk := hs.Kind + "::" + hs.ParentSym + "::" + hs.Name
-		if hs.HelperFailCalls != 0 || hs.Kind != bs.Kind || hs.ParentSym != bs.ParentSym || testNames[hs.Name] || consumed[hk] || baseKeys[hk] {
-			continue
-		}
-		if bs.LineCount >= 10 && astcore.Jaccard(bs.BodySig, hs.BodySig) >= 0.50 {
-			consumed[hk] = true
-			return hs, true, true
-		}
-		hsParams := normalizedSigParams(hs.Signature)
-		if bsParams != "" && bsParams == hsParams && bs.StartLine > 0 && absInt(hs.StartLine-bs.StartLine) <= 5 {
-			consumed[hk] = true
-			return hs, false, true
-		}
-	}
-	return astcore.SymbolDecl{}, false, false
-}
-
-func calledDeletedProdSym(btc astcore.TestCaseAST, deletedProd map[string]bool) bool {
-	if len(deletedProd) == 0 {
-		return false
-	}
-	for _, c := range btc.Calls {
-		if deletedProd[c] {
-			return true
-		}
-		if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
-			short := c[idx+1:]
-			// Guard against generic short-name collisions (e.g. deleting `helper.Run` masking `server.Run`/`t.Run`!).
-			if !genericMethodNames[short] && deletedProd[short] {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func callsAnyAssertionHelper(testDir string, calls []string, knownHelpers map[string]bool) bool {
-	for _, c := range calls {
-		if knownHelpers[c] || knownHelpers[testDir+"::"+c] {
-			return true
-		}
-		if idx := strings.LastIndexByte(c, '.'); idx >= 0 {
-			short := c[idx+1:]
-			if knownHelpers[testDir+"::"+short] {
-				return true
-			}
-		}
-		// Only recognize real assertion library prefixes, NOT arbitrary local `check()` / `verify()`!
-		l := strings.ToLower(c)
-		if strings.HasPrefix(l, "assert.") || strings.HasPrefix(l, "require.") ||
-			strings.HasPrefix(l, "expect.") || strings.HasPrefix(l, "testutil.assert") ||
-			strings.HasPrefix(l, "testutil.require") || strings.HasPrefix(l, "testhelper.") {
-			return true
-		}
-	}
-	return false
-}
-
-// isPureMockOrConstantTheater returns true ONLY when 100% of calls inside a new test belong strictly
-// to test/assert/mock/logging primitives (0% FP on integration/CLI/unit tests, catches mock-assert-mock & constant tests!).
-func isPureMockOrConstantTheater(calls []string) bool {
-	if len(calls) == 0 {
-		return true
-	}
-	for _, c := range calls {
-		if !isFrameworkOrMockCall(c) {
-			return false
-		}
-	}
-	return true
-}
-
-func isFrameworkOrMockCall(callee string) bool {
-	l := strings.ToLower(callee)
-	// Never classify HTTP/CLI integration harnesses as "no SUT call" (0% FP on black-box integration tests!)
-	for _, harness := range []string{"httptest.", "exec.command", "supertest", "testclient", "test_client", "client.get", "client.post", "client.put", "client.delete", "http.get", "http.post", "http.newrequest"} {
-		if strings.Contains(l, harness) {
-			return false
-		}
-	}
-	for _, pre := range []string{
-		"t.", "tb.", "assert.", "require.", "expect", "vi.fn", "jest.fn", "vi.spyon", "jest.spyon",
-		"pytest.", "self.assert", "unittest.mock", "mock.", "magicmock",
-		"fmt.", "log.", "console.", "errors.new", "time.now", "time.sleep",
-		"math.", "json.", "object.", "array.", "date.", "number.", "string.", "boolean.", "promise.",
-		"strings.", "strconv.", "os.getenv", "bytes.", "slices.", "maps.", "sort.",
-	} {
-		if strings.HasPrefix(l, pre) {
-			return true
-		}
-	}
-	switch l {
-	case "mock", "magicmock", "expect", "print", "len", "cap", "make", "new", "append", "copy", "delete",
-		"int", "float", "str", "string", "bool", "list", "dict", "set", "tuple", "range", "sum", "min", "max", "abs", "round",
-		"sorted", "reversed", "enumerate", "zip", "any", "all", "isinstance", "type", "repr",
-		"parseint", "parsefloat", "isnan", "isfinite", "number", "boolean", "array", "object", "date", "promise", "error":
-		return true
-	}
-	return false
-}
-
-// symbolOverlapsDiffHunks reports whether [startLine..endLine] (1-based Head coordinates) overlaps
-// any added line or adjacent removed-line marker (tolerance +/-1 line for trailing deletions).
-func symbolOverlapsDiffHunks(startLine, endLine int, added map[int]string, removed map[int]bool) bool {
-	if startLine <= 0 {
-		return true
-	}
-	if endLine < startLine {
-		endLine = startLine
-	}
-	for ln := range added {
-		if ln >= startLine && ln <= endLine {
-			return true
-		}
-	}
-	lo := max(1, startLine-1)
-	hi := endLine + 1
-	for ln := range removed {
-		if ln >= lo && ln <= hi {
-			return true
-		}
-	}
-	return false
 }

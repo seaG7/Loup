@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -97,6 +98,12 @@ func CheckConflictsWithExports(ctx context.Context, currentRepo *gitrepo.Repo, d
 				otherDirtySet[dc.Path] = true
 			}
 		}
+		// Ignore sibling worktrees with clean working trees whose branch HEAD is already merged into defaultBranch!
+		if len(otherDirtySet) == 0 && defaultBranch != "" && defaultBranch != "HEAD" {
+			if otherHead, hErr := otherRepo.HeadSHA(ctx); hErr == nil && otherHead != "" && otherBase == otherHead {
+				continue
+			}
+		}
 
 		otherFiles := make([]string, 0, len(otherChanges))
 		otherSet := make(map[string]bool, len(otherChanges))
@@ -141,7 +148,14 @@ func CheckConflictsWithExports(ctx context.Context, currentRepo *gitrepo.Repo, d
 
 		// 2. Bidirectional Semantic Contract-Consumer Collision (Git merges cleanly, code breaks!)
 		if g != nil {
-			otherBlast := blastWithBarrels(g, otherFiles)
+			otherProviders := otherFiles
+			if changedExports != nil {
+				otherProviders = computeOtherExportChangedFiles(ctx, otherRepo, otherBase, otherChanges)
+			}
+			var otherBlast map[string]bool
+			if len(otherProviders) > 0 {
+				otherBlast = blastWithBarrels(g, otherProviders)
+			}
 			var forwardHits []string
 			for _, of := range otherFiles {
 				if !curSet[of] && curBlast[of] {
@@ -219,6 +233,68 @@ func resolveOtherWorktreeBase(ctx context.Context, otherRepo *gitrepo.Repo, defa
 		return mb
 	}
 	return "HEAD"
+}
+
+// computeOtherExportChangedFiles mirrors `changedExports` filtering symmetrically on the sibling worktree
+// so reverse `contract_consumer_collision` only fires when the sibling actually modified exported signatures.
+func computeOtherExportChangedFiles(ctx context.Context, otherRepo *gitrepo.Repo, otherBase string, otherChanges []gitrepo.FileChange) []string {
+	if otherRepo == nil || len(otherChanges) == 0 {
+		return nil
+	}
+	parser := astcore.NewParserWithRepo(otherRepo.TopLevel)
+	var out []string
+	for _, ch := range otherChanges {
+		if _, ok := parser.Supports(ch.Path); !ok {
+			continue
+		}
+		var baseFacts, headFacts *astcore.FileFacts
+		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && otherBase != "" {
+			refPath := ch.Path
+			if ch.OldPath != "" {
+				refPath = ch.OldPath
+			}
+			if raw, err := otherRepo.ShowFile(ctx, otherBase, refPath); err == nil && len(raw) > 0 {
+				baseFacts, _ = parser.ParseFile(refPath, raw)
+			}
+		}
+		if ch.Kind != gitrepo.ChangeDeleted {
+			if raw, err := otherRepo.ReadWorkingFile(ch.Path); err == nil && len(raw) > 0 {
+				headFacts, _ = parser.ParseFile(ch.Path, raw)
+			}
+		}
+		if worktreeExportsChanged(baseFacts, headFacts) {
+			out = append(out, ch.Path)
+		}
+	}
+	return out
+}
+
+func worktreeExportsChanged(bf, hf *astcore.FileFacts) bool {
+	if bf == nil && hf == nil {
+		return false
+	}
+	collect := func(ff *astcore.FileFacts) map[string]string {
+		m := make(map[string]string)
+		if ff == nil {
+			return m
+		}
+		for _, s := range ff.Symbols {
+			if s.Exported {
+				m[s.Kind+":"+s.ParentSym+":"+s.Name] = s.Signature
+			}
+		}
+		return m
+	}
+	bm, hm := collect(bf), collect(hf)
+	if len(bm) != len(hm) {
+		return true
+	}
+	for k, v := range bm {
+		if hm[k] != v {
+			return true
+		}
+	}
+	return false
 }
 
 func sameDir(a, b string) bool {

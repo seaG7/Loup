@@ -8,12 +8,12 @@ import (
 	gts "github.com/odvcencio/gotreesitter"
 )
 
-// cstBlockIsEmpty returns true when a catch/block has zero executable statements.
+// cstBlockIsEmpty returns true when a catch/block has zero executable statements (ignoring comments and `;`).
 func cstBlockIsEmpty(block *gts.Node, lang *gts.Language) bool {
 	for i := range block.NamedChildCount() {
 		ch := block.NamedChild(i)
 		ck := ch.Type(lang)
-		if ck == "comment" || ck == "line_comment" || ck == "block_comment" {
+		if ck == "comment" || ck == "line_comment" || ck == "block_comment" || ck == "empty_statement" {
 			continue
 		}
 		return false

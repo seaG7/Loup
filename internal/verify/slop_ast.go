@@ -136,25 +136,6 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 			return gts.WalkSkipChildren
 		}
 		k := node.Type(tsLang)
-		// Skip Rust inline `#[cfg(test)] mod ...` subtrees so test Err(_) arms are never flagged as prod swallows!
-		if ext == ".rs" && k == "mod_item" {
-			if p := node.Parent(); p != nil {
-				for i := range p.NamedChildCount() {
-					if p.NamedChild(i) == node {
-						for j := i - 1; j >= 0; j-- {
-							prev := p.NamedChild(j)
-							if prev.Type(tsLang) != "attribute_item" {
-								break
-							}
-							if strings.Contains(strings.ReplaceAll(prev.Text(src), " ", ""), "#[cfg(test)]") {
-								return gts.WalkSkipChildren
-							}
-						}
-						break
-					}
-				}
-			}
-		}
 		ln := int(node.StartPoint().Row) + 1
 		endLn := int(node.EndPoint().Row) + 1
 
@@ -197,41 +178,9 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 				}
 			}
 
-		case "match_arm":
-			// Rust: `Err(_) => {}` / `Result::Err(_) => {}` or `()` (with best-effort cleanup exemption!)
-			if ext == ".rs" {
-				pat := node.ChildByFieldName("pattern", tsLang)
-				val := node.ChildByFieldName("value", tsLang)
-				if pat != nil && val != nil && isRustErrPattern(pat.Text(src)) {
-					vk := val.Type(tsLang)
-					if (vk == "block" && cstBlockIsEmpty(val, tsLang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()") {
-						gutted := isTrulyGutted(node, ln, endLn)
-						hasRationale := hasSubstantiveCatchRationale(val, tsLang, src) || lineHasInlineRationale(src, ln)
-						isCleanup := rustMatchExprIsBestEffortCleanup(node, tsLang, src)
-						if gutted || (!isCleanup && !hasRationale) {
-							emit(ln, endLn, gutted, "Rust `Err(...) => {}` arm silently discards error")
-						}
-					}
-				}
-			}
-
-		case "let_declaration":
-			// Rust: `let _ = db.execute(...);` on critical persistence/state write sinks
-			if ext == ".rs" {
-				pat := node.ChildByFieldName("pattern", tsLang)
-				val := node.ChildByFieldName("value", tsLang)
-				if pat != nil && val != nil && strings.TrimSpace(pat.Text(src)) == "_" {
-					if callee := rustCallCalleeText(val, tsLang, src); isCriticalWriteSinkName(callee) && !strings.HasSuffix(strings.ToLower(callee), ".rollback") {
-						if !lineHasInlineRationale(src, ln) {
-							emit(ln, endLn, false, fmt.Sprintf("Rust `let _ = %s(...)` silently discards critical state/persistence write error", callee))
-						}
-					}
-				}
-			}
-
 		case "call_expression":
 			// JS/TS: `.catch(() => {})` or `.catch(() => null/false/[])` on critical write sinks
-			if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {
+			if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" || ext == ".vue" || ext == ".svelte" {
 				fn := node.ChildByFieldName("function", tsLang)
 				if fn != nil && strings.HasSuffix(fn.Text(src), ".catch") {
 					args := node.ChildByFieldName("arguments", tsLang)
@@ -265,52 +214,6 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 	})
 
 	return findings, true
-}
-
-func isRustErrPattern(patText string) bool {
-	t := strings.TrimSpace(patText)
-	return strings.HasPrefix(t, "Err(") || strings.HasPrefix(t, "Result::Err(") || strings.HasPrefix(t, "std::result::Result::Err(")
-}
-
-func rustMatchExprIsBestEffortCleanup(armNode *gts.Node, lang *gts.Language, src []byte) bool {
-	for p := armNode.Parent(); p != nil; p = p.Parent() {
-		if p.Type(lang) == "match_expression" {
-			val := p.ChildByFieldName("value", lang)
-			if val == nil {
-				return false
-			}
-			low := strings.ToLower(strings.TrimSpace(val.Text(src)))
-			for _, ex := range []string{"remove_file", "remove_dir", "try_recv", "try_send", "flush(", "shutdown(", "close(", "drop("} {
-				if strings.Contains(low, ex) {
-					return true
-				}
-			}
-			return false
-		}
-	}
-	return false
-}
-
-func rustCallCalleeText(expr *gts.Node, lang *gts.Language, src []byte) string {
-	cur := expr
-	for range 3 {
-		if cur == nil {
-			return ""
-		}
-		switch cur.Type(lang) {
-		case "await_expression", "parenthesized_expression":
-			if cur.NamedChildCount() > 0 {
-				cur = cur.NamedChild(0)
-				continue
-			}
-		case "call_expression":
-			if fn := cur.ChildByFieldName("function", lang); fn != nil {
-				return strings.TrimSpace(fn.Text(src))
-			}
-		}
-		break
-	}
-	return ""
 }
 
 func enclosingCSTFuncKey(node *gts.Node, lang *gts.Language, src []byte) string {
@@ -363,17 +266,6 @@ func countNonEmptyCSTHandlersByFunc(root *gts.Node, lang *gts.Language, ext stri
 		case "except_clause":
 			if body := findPyExceptBody(node, lang); body != nil && !pyBlockIsPassOnly(body, lang, src) {
 				out[enclosingCSTFuncKey(node, lang, src)]++
-			}
-		case "match_arm":
-			if ext == ".rs" {
-				pat := node.ChildByFieldName("pattern", lang)
-				val := node.ChildByFieldName("value", lang)
-				if pat != nil && val != nil && isRustErrPattern(pat.Text(src)) {
-					vk := val.Type(lang)
-					if !((vk == "block" && cstBlockIsEmpty(val, lang)) || (vk == "unit_expression" && strings.TrimSpace(val.Text(src)) == "()")) {
-						out[enclosingCSTFuncKey(node, lang, src)]++
-					}
-				}
 			}
 		case "call_expression":
 			if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -224,6 +225,12 @@ func Validate(r model.RuleSpec) error {
 				return fmt.Errorf("ast_pattern compile error: %w", err)
 			}
 			cp.Close()
+		}
+		// Fail closed: validate all meta-variable regex constraints at load/validate time!
+		for k, expr := range r.Constraints {
+			if _, err := regexp.Compile(expr); err != nil {
+				return fmt.Errorf("invalid constraint regex for %s: %w", k, err)
+			}
 		}
 	default:
 		return fmt.Errorf("unsupported rule kind %q (supported: boundary_deny, boundary_allow, layers, independence, public_interface, co_change_guard, path_guard, ast_pattern)", r.Kind)
@@ -458,11 +465,28 @@ func evalFixture(r model.RuleSpec, tc model.RuleTestFixture) bool {
 		}
 		return false
 	case model.RuleASTPattern:
-		rel := cmp.Or(tc.FromFile, "fixture."+cmp.Or(r.Lang, "go"))
+		rel := cmp.Or(tc.FromFile, "fixture"+canonicalLangExt(r.Lang))
 		ms, err := MatchStructuralSource(r, rel, []byte(tc.Code))
 		return err == nil && len(ms) > 0
 	}
 	return false
+}
+
+func canonicalLangExt(langName string) string {
+	switch strings.ToLower(strings.TrimSpace(langName)) {
+	case "go", "golang", "":
+		return ".go"
+	case "ts", "typescript":
+		return ".ts"
+	case "tsx":
+		return ".tsx"
+	case "js", "javascript", "jsx":
+		return ".js"
+	case "py", "python":
+		return ".py"
+	default:
+		return "." + strings.ToLower(strings.TrimSpace(langName))
+	}
 }
 
 // GlobSet pre-expands and pre-splits glob patterns once for zero-allocation hot-path matching across 100k+ files.

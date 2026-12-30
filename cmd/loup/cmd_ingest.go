@@ -187,17 +187,19 @@ func validateAdapterSpec(spec config.AdapterSpec, repoTop string) (string, error
 }
 
 // runTrustedAdapters executes BaseRef-declared [[adapters]] ONLY when explicitly opted-in (`--adapters` or `LOUP_ALLOW_ADAPTERS=1`).
-// Runs tamper pre-checks BEFORE spawning any external binary and applies crash-safe Supersedes!
-func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, allowAdapters bool) ([]model.Finding, map[string][]string, []string) {
+// Runs tamper pre-checks BEFORE spawning any external binary, isolates staged/commit-range snapshots
+// so working-tree edits never leak into `--staged` / `loup ci A..B`, and applies crash-safe Supersedes!
+func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, allowAdapters bool, stagedOnly ...bool) ([]model.Finding, map[string][]string, []string) {
 	if !allowAdapters && os.Getenv("LOUP_ALLOW_ADAPTERS") != "1" {
 		return nil, nil, nil
 	}
 	if repo == nil || len(trustedCfg.Adapters) == 0 || len(changes) == 0 {
 		return nil, nil, nil
 	}
+	isStaged := len(stagedOnly) > 0 && stagedOnly[0]
 
 	// SECURITY P0: Run rule & toolchain-config anti-tampering BEFORE spawning any external linter!
-	if tamp := precheckTamperingBeforeAdapters(ctx, repo, trustedCfg, changes, baseRef, headRef); len(tamp) > 0 {
+	if tamp := precheckTamperingBeforeAdapters(ctx, repo, trustedCfg, changes, baseRef, headRef, isStaged); len(tamp) > 0 {
 		return []model.Finding{{
 			RuleID:      "ADAPTER_EXECUTION_FAILED",
 			Category:    "agent-sec",
@@ -210,12 +212,34 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 		}}, nil, nil
 	}
 
+	// Snapshot isolation for `--staged` or explicit `A..B` commit ranges (fail closed if snapshot fails!).
+	execWorkDir := repo.TopLevel
+	if isStaged || headRef != "" {
+		snapDir, cleanupSnap, sErr := materializeAdapterSnapshot(ctx, repo, changes, headRef, isStaged)
+		if sErr != nil {
+			return []model.Finding{{
+				RuleID:      "ADAPTER_EXECUTION_FAILED",
+				Category:    "agent-sec",
+				Severity:    model.SevBlocker,
+				HardBlocker: true,
+				External:    true,
+				File:        "loup.toml",
+				Line:        1,
+				Message:     fmt.Sprintf("Refused to execute [[adapters]]: failed to materialize isolated snapshot (%v)", sErr),
+			}}, nil, nil
+		}
+		if snapDir != "" {
+			defer cleanupSnap()
+			execWorkDir = snapDir
+		}
+	}
+
 	type adapterRunResult struct {
-		name       string
-		ran        bool
-		findings   []model.Finding
-		supersedes []string
-		scope      []string
+		name         string
+		ran          bool
+		findings     []model.Finding
+		supersedes   []string
+		scannedFiles []string
 	}
 	results := make([]adapterRunResult, len(trustedCfg.Adapters))
 	workers := min(4, max(1, runtime.NumCPU()))
@@ -235,7 +259,7 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 			defer wg.Done()
 			for idx := range jobs {
 				spec := trustedCfg.Adapters[idx]
-				res := executeSingleTrustedAdapter(ctx, repo, spec, changes)
+				res := executeSingleTrustedAdapter(ctx, repo, execWorkDir, spec, changes)
 				results[idx] = res
 			}
 		}()
@@ -250,41 +274,82 @@ func runTrustedAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg conf
 			ranNames = append(ranNames, res.name)
 		}
 		allFindings = append(allFindings, res.findings...)
+		if !res.ran || len(res.scannedFiles) == 0 {
+			continue
+		}
 		for _, r := range res.supersedes {
 			if t := strings.ToUpper(strings.TrimSpace(r)); t != "" {
-				if existing, ok := superseded[t]; ok && len(existing) == 0 {
-					continue // already repo-wide superseded
-				}
-				if len(res.scope) == 0 {
-					superseded[t] = nil // repo-wide
-				} else {
-					superseded[t] = append(superseded[t], res.scope...)
-				}
+				superseded[t] = append(superseded[t], res.scannedFiles...)
 			}
 		}
 	}
 	return allFindings, superseded, ranNames
 }
 
-func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec config.AdapterSpec, changes []gitrepo.FileChange) struct {
-	name       string
-	ran        bool
-	findings   []model.Finding
-	supersedes []string
-	scope      []string
+func materializeAdapterSnapshot(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo.FileChange, headRef string, stagedOnly bool) (string, func(), error) {
+	snapDir, err := os.MkdirTemp("", "loup-adapter-snap-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(snapDir) }
+	var specs []string
+	var paths []string
+	for _, ch := range changes {
+		if ch.Kind == gitrepo.ChangeDeleted {
+			continue
+		}
+		rel := filepath.ToSlash(ch.Path)
+		if !filepath.IsLocal(filepath.FromSlash(rel)) {
+			continue
+		}
+		paths = append(paths, rel)
+		if stagedOnly {
+			specs = append(specs, ":0:"+rel)
+		} else {
+			specs = append(specs, headRef+":"+rel)
+		}
+	}
+	if len(paths) == 0 {
+		cleanup()
+		return "", nil, nil
+	}
+	blobs, _ := repo.BatchShowFiles(ctx, specs)
+	for i, rel := range paths {
+		var raw []byte
+		if blobs != nil {
+			raw = blobs[specs[i]]
+		} else if stagedOnly {
+			raw, _ = repo.ShowStagedFile(ctx, rel)
+		} else {
+			raw, _ = repo.ShowFile(ctx, headRef, rel)
+		}
+		dst := filepath.Join(snapDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			continue
+		}
+		_ = os.WriteFile(dst, raw, 0o644)
+	}
+	return snapDir, cleanup, nil
+}
+
+func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, workDir string, spec config.AdapterSpec, changes []gitrepo.FileChange) struct {
+	name         string
+	ran          bool
+	findings     []model.Finding
+	supersedes   []string
+	scannedFiles []string
 } {
 	var out struct {
-		name       string
-		ran        bool
-		findings   []model.Finding
-		supersedes []string
-		scope      []string
+		name         string
+		ran          bool
+		findings     []model.Finding
+		supersedes   []string
+		scannedFiles []string
 	}
 	name := cmp.Or(strings.TrimSpace(spec.Name), "adapter")
 	out.name = name
-	out.scope = spec.Scope
 	matchedFiles := filterAdapterChangedFiles(changes, spec.Scope)
-	if len(spec.Scope) > 0 && len(matchedFiles) == 0 {
+	if len(matchedFiles) == 0 {
 		return out
 	}
 
@@ -361,7 +426,7 @@ func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec c
 
 	timeoutSec := cmp.Or(spec.TimeoutSec, 30)
 	timeoutSec = min(max(timeoutSec, 1), 300)
-	stdout, exitCode, runErr := runCommandWithTreeKill(ctx, time.Duration(timeoutSec)*time.Second, repo.TopLevel, resolvedBin, rawArgs, maxIngestBytes)
+	stdout, exitCode, runErr := runCommandWithTreeKill(ctx, time.Duration(timeoutSec)*time.Second, workDir, resolvedBin, rawArgs, maxIngestBytes)
 	if runErr != nil {
 		out.findings = append(out.findings, adapterFailFinding(name, spec.Optional, fmt.Sprintf("adapter %q execution failed: %v", name, runErr)))
 		return out
@@ -378,7 +443,7 @@ func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec c
 			payload = nil
 		}
 	}
-	parsed, pErr := digest.DetectAndParseExternal(cmp.Or(spec.Format, "auto"), payload, repo.TopLevel)
+	parsed, pErr := digest.DetectAndParseExternal(cmp.Or(spec.Format, "auto"), payload, workDir)
 	if pErr != nil || (exitCode > 1 && len(parsed) == 0 && len(payload) > 0) {
 		msg := fmt.Sprintf("adapter %q exited %d with unparseable output", name, exitCode)
 		if pErr != nil {
@@ -389,6 +454,7 @@ func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec c
 	}
 
 	out.ran = true
+	out.scannedFiles = slices.Clone(matchedFiles)
 	for i := range parsed {
 		if spec.Domain != "" {
 			parsed[i].DedupDomain = strings.ToLower(strings.TrimSpace(spec.Domain))
@@ -402,7 +468,7 @@ func executeSingleTrustedAdapter(ctx context.Context, repo *gitrepo.Repo, spec c
 	return out
 }
 
-func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string) []model.Finding {
+func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, trustedCfg config.Config, changes []gitrepo.FileChange, baseRef, headRef string, stagedOnly bool) []model.Finding {
 	baseRaw := make(map[string][]byte)
 	headRaw := make(map[string][]byte)
 	for _, ch := range changes {
@@ -414,7 +480,9 @@ func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, tr
 			}
 			if ch.Kind != gitrepo.ChangeDeleted {
 				var hb []byte
-				if headRef == "" {
+				if stagedOnly {
+					hb, _ = repo.ShowStagedFile(ctx, ch.Path)
+				} else if headRef == "" {
 					hb, _ = repo.ReadWorkingFile(ch.Path)
 				} else {
 					hb, _ = repo.ShowFile(ctx, headRef, ch.Path)
@@ -425,7 +493,7 @@ func precheckTamperingBeforeAdapters(ctx context.Context, repo *gitrepo.Repo, tr
 			}
 		}
 	}
-	tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, baseRef, headRef, false, trustedCfg.Verify.BaselinePath)
+	tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, baseRef, headRef, stagedOnly, trustedCfg.Verify.BaselinePath)
 	tamp = append(tamp, verify.CheckToolchainConfigTampering(changes, baseRaw, headRaw, trustedCfg)...)
 	return tamp
 }

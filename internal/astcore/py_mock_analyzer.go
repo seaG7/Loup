@@ -194,6 +194,24 @@ func pyMonkeypatchMocksSUTItself(callNode *gts.Node, lang *gts.Language, src []b
 		case "call":
 			if fn := n.ChildByFieldName("function", lang); fn != nil {
 				ct := strings.TrimSpace(fn.Text(src))
+				// Never treat reflection builtins (`getattr(sut, "fn")(...)`) as calling another real SUT method!
+				if ct == "getattr" || ct == "hasattr" || ct == "setattr" || ct == "delattr" {
+					if ct == "getattr" && attrName != "" {
+						if args := n.ChildByFieldName("arguments", lang); args != nil {
+							posArgs := collectPyPositionalArgs(args, lang, src)
+							if len(posArgs) >= 2 && (posArgs[0] == target || posArgs[0] == rootObj) && posArgs[1] == attrName {
+								calledPatched = true
+							}
+						}
+					}
+					return
+				}
+				if strings.HasPrefix(ct, "getattr(") {
+					if attrName != "" && strings.Contains(ct, attrName) {
+						calledPatched = true
+					}
+					return
+				}
 				if strings.Contains(ct, "monkeypatch.setattr") {
 					if args := n.ChildByFieldName("arguments", lang); args != nil {
 						posArgs := collectPyPositionalArgs(args, lang, src)

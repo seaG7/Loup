@@ -236,7 +236,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", ingErr)
 		return model.ExitRuntimeError
 	}
-	adapterFindings, supersededRules, _ := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag)
+	adapterFindings, supersededRules, _ := runTrustedAdapters(ctx, repo, trustedCheckCfg, changes, diffBase, headRef, *adaptersFlag, *stagedFlag)
 	extFindings := append(slices.Clone(ingestedFindings), adapterFindings...)
 	verifyStart := time.Now()
 	rep, err := verify.Run(ctx, repo, parser, changes, verify.Options{
@@ -316,9 +316,14 @@ func cmdCheck(ctx context.Context, args []string) int {
 					Message:  c.Message,
 				})
 			}
+			wtFindings = verify.ApplyStageAndRiskPolicy(wtFindings, rep.Stage, cmp.Or(*modeFlag, trustedCheckCfg.Verify.Mode), rep.Profile, rep.Risk)
+			if baseBL, blErr := verify.LoadBaselineFromRef(ctx, repo, diffBase, trustedCheckCfg.Verify.BaselinePath); blErr == nil && baseBL != nil {
+				wtFindings, _ = verify.ApplyBaselineWithFacts(wtFindings, rep.HeadRawByPath, nil, baseBL, nil)
+			}
 			finalWT := verify.FinalizeFindings(wtFindings, rep.ASTPairs, verify.Options{
 				Config:          trustedCheckCfg,
 				CI:              *ciFlag,
+				Stage:           string(rep.Stage),
 				CurrentSHA:      headSHA,
 				SkipUnusedAllow: true,
 			})

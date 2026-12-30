@@ -46,12 +46,13 @@ func emitCISinks(rep *verify.Report, pkt *review.Packet, sinks ciArtifactSinks, 
 		_ = writeFileAtomicCI(sinks.reviewOut, []byte(mdSummary+"\n"))
 	}
 	if sinks.sarifOut != "" && rep != nil {
-		if raw, err := json.MarshalIndent(review.BuildSARIF210(rep.Findings, version), "", "  "); err == nil {
+		if raw, err := json.MarshalIndent(review.BuildSARIF210WithRaw(rep.Findings, version, rep.HeadRawByPath), "", "  "); err == nil {
 			_ = writeFileAtomicCI(sinks.sarifOut, append(raw, '\n'))
 		}
 	}
 	if sinks.fixPacketOut != "" && rep != nil {
-		fixPkt := verify.BuildAgentFixPacket(rep, "loup check --format agent")
+		reproCmd := buildCIReproCmd(rep)
+		fixPkt := verify.BuildAgentFixPacket(rep, reproCmd)
 		if raw, err := json.MarshalIndent(fixPkt, "", "  "); err == nil {
 			_ = writeFileAtomicCI(sinks.fixPacketOut, append(raw, '\n'))
 		}
@@ -173,10 +174,20 @@ func writeFileAtomicCI(dst string, data []byte) error {
 	return nil
 }
 
-func renderCIReport(rep *verify.Report, format string) error {
-	if format == "agent" {
-		return writeJSON(verify.BuildAgentFixPacket(rep, "loup check --format agent"))
+func buildCIReproCmd(rep *verify.Report) string {
+	if rep == nil {
+		return "loup ci --format agent"
 	}
+	if rep.BaseRef != "" && rep.HeadRef != "" && rep.HeadRef != "HEAD" && rep.HeadRef != "WORKING_TREE" && rep.HeadRef != "STAGED_INDEX" {
+		return fmt.Sprintf("loup ci %s..%s --format agent", rep.BaseRef, rep.HeadRef)
+	}
+	if rep.BaseRef != "" {
+		return fmt.Sprintf("loup ci --base %s --format agent", rep.BaseRef)
+	}
+	return "loup ci --format agent"
+}
+
+func renderCIReport(rep *verify.Report, format string) error {
 	return renderReport(rep, format)
 }
 

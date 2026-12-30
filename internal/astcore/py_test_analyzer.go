@@ -19,7 +19,14 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 		tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
 	}
 
-	if parent := fnNode.Parent(); parent != nil && parent.Type(lang) == "decorated_definition" {
+	inspectPyDecorators := func(defNode *gts.Node) {
+		if defNode == nil {
+			return
+		}
+		parent := defNode.Parent()
+		if parent == nil || parent.Type(lang) != "decorated_definition" {
+			return
+		}
 		for i := range parent.NamedChildCount() {
 			ch := parent.NamedChild(i)
 			if ch.Type(lang) != "decorator" {
@@ -32,6 +39,8 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				strings.HasSuffix(compact, "unittest.skip") ||
 				isPyConstantTruthySkipIf(ch, lang, src, compact) {
 				tc.HasUncondSkip = true
+			} else if strings.Contains(compact, "mark.skipif") && (strings.Contains(dText, "os.getenv") || strings.Contains(dText, "os.environ")) {
+				tc.HasCondEnvSkip = true
 			} else if strings.Contains(compact, "mark.xfail") {
 				tc.HasReasonedSkip = true
 			}
@@ -45,6 +54,14 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 					}
 				}
 			}
+		}
+	}
+	inspectPyDecorators(fnNode)
+	// Also inherit class-level decorators (`@pytest.mark.skip`, `@unittest.skip`, `@pytest.mark.xfail` on `class TestX:`)!
+	for cur := fnNode.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type(lang) == "class_definition" {
+			inspectPyDecorators(cur)
+			break
 		}
 	}
 	// Module-level `pytestmark = pytest.mark.skip(...)` skips every test in the module!
@@ -123,8 +140,12 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				callSet[c] = struct{}{}
 				tc.Calls = append(tc.Calls, c)
 			}
-			if (c == "pytest.skip" || c == "skip" || c == "self.skipTest") && !pyInsideConditionalGuard(n, fnNode, lang, src) {
-				tc.HasUncondSkip = true
+			if (c == "pytest.skip" || c == "skip" || c == "self.skipTest") {
+				if !pyInsideConditionalGuard(n, fnNode, lang, src) {
+					tc.HasUncondSkip = true
+				} else if pyInsideEnvConditionalGuard(n, fnNode, lang, src) {
+					tc.HasCondEnvSkip = true
+				}
 			} else if c == "pytest.xfail" {
 				tc.HasReasonedSkip = true
 			}
@@ -147,6 +168,21 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				strings.Contains(c, "syrupy") || strings.HasPrefix(c, "hypothesis.") || strings.Contains(c, ".hypothesis.") {
 				recordAssertStrength(&tc, StrengthUnknown, true)
 			}
+		case "with_statement":
+			// Detect `with contextlib.suppress(AssertionError|Exception|BaseException): assert ...` strictly on the
+			// with_clause call arguments (NEVER substring-matching the body or HTTPException/MyException)!
+			if pyWithClauseSuppressesAssert(n, lang, src) && pySubtreeHasAssert(n, lang, src) {
+				tc.HasSwallowed = true
+			}
+		case "if_statement":
+			if cond := n.ChildByFieldName("condition", lang); cond != nil {
+				ct := cond.Text(src)
+				if strings.Contains(ct, "os.getenv") || strings.Contains(ct, "os.environ") {
+					if cons := n.ChildByFieldName("consequence", lang); cons != nil && strings.Contains(cons.Text(src), "return") && !pySubtreeHasAssert(cons, lang, src) {
+						tc.HasCondEnvSkip = true
+					}
+				}
+			}
 		case "except_clause":
 			if !pyExceptReraises(n, lang, src) {
 				if parent := n.Parent(); parent != nil && pySubtreeHasAssert(parent, lang, src) {
@@ -158,6 +194,51 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 	})
 
 	return tc
+}
+
+func pyWithClauseSuppressesAssert(withNode *gts.Node, lang *gts.Language, src []byte) bool {
+	if withNode == nil {
+		return false
+	}
+	found := false
+	for i := range withNode.NamedChildCount() {
+		ch := withNode.NamedChild(i)
+		if ch.Type(lang) == "block" {
+			continue // Never scan the with-statement body!
+		}
+		gts.Walk(ch, func(n *gts.Node, _ int) gts.WalkAction {
+			if found {
+				return gts.WalkStop
+			}
+			if n.Type(lang) != "call" {
+				return gts.WalkContinue
+			}
+			fn := n.ChildByFieldName("function", lang)
+			if fn == nil {
+				return gts.WalkContinue
+			}
+			callee := strings.TrimSpace(fn.Text(src))
+			if callee != "suppress" && !strings.HasSuffix(callee, ".suppress") {
+				return gts.WalkContinue
+			}
+			args := n.ChildByFieldName("arguments", lang)
+			if args == nil {
+				return gts.WalkContinue
+			}
+			for j := range args.NamedChildCount() {
+				arg := strings.TrimSpace(args.NamedChild(j).Text(src))
+				if dot := strings.LastIndexByte(arg, '.'); dot >= 0 {
+					arg = arg[dot+1:]
+				}
+				if arg == "AssertionError" || arg == "Exception" || arg == "BaseException" {
+					found = true
+					return gts.WalkStop
+				}
+			}
+			return gts.WalkContinue
+		})
+	}
+	return found
 }
 
 func classifyPyAssertNode(n *gts.Node, lang *gts.Language, src []byte) AssertStrength {
@@ -282,8 +363,13 @@ func isPyEqualityCheatAST(n *gts.Node, lang *gts.Language, src []byte) bool {
 		t := strings.TrimSpace(expr.Text(src))
 		return t != "0" && t != `""` && t != `''`
 	}
+	// Non-empty collection literals are always truthy (`assert [1]`, `assert (1,)`, `assert {1: 2}`)!
+	if (ek == "list" || ek == "tuple" || ek == "dictionary" || ek == "set") && expr.NamedChildCount() > 0 {
+		return true
+	}
 	if ek == "not_operator" {
-		if strings.TrimSpace(expr.Text(src)) == "not False" {
+		t := strings.TrimSpace(expr.Text(src))
+		if t == "not False" || t == "not 0" || t == "not None" || t == `not ""` || t == `not ''` {
 			return true
 		}
 	}
@@ -295,14 +381,103 @@ func isPyEqualityCheatAST(n *gts.Node, lang *gts.Language, src []byte) bool {
 	}
 	if ek == "comparison_operator" && expr.NamedChildCount() == 2 {
 		t := expr.Text(src)
+		a := strings.TrimSpace(expr.NamedChild(0).Text(src))
+		b := strings.TrimSpace(expr.NamedChild(1).Text(src))
 		if strings.Contains(t, "==") || strings.Contains(t, " is ") {
-			a := strings.TrimSpace(expr.NamedChild(0).Text(src))
-			b := strings.TrimSpace(expr.NamedChild(1).Text(src))
-			return a != "" && a == b
+			if a != "" && a == b {
+				return true
+			}
+		}
+		if av, okA := evalPySimpleConstInt(expr.NamedChild(0), lang, src); okA {
+			if bv, okB := evalPySimpleConstInt(expr.NamedChild(1), lang, src); okB {
+				switch {
+				case strings.Contains(t, "=="):
+					return av == bv
+				case strings.Contains(t, "!="):
+					return av != bv
+				case strings.Contains(t, "<="):
+					return av <= bv
+				case strings.Contains(t, ">="):
+					return av >= bv
+				case strings.Contains(t, "<"):
+					return av < bv
+				case strings.Contains(t, ">"):
+					return av > bv
+				}
+			}
 		}
 	}
 	return false
 }
+
+func evalPySimpleConstInt(n *gts.Node, lang *gts.Language, src []byte) (int64, bool) {
+	if n == nil {
+		return 0, false
+	}
+	for n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() > 0 {
+		n = n.NamedChild(0)
+	}
+	switch n.Type(lang) {
+	case "integer":
+		v, err := parsePyIntLit(strings.TrimSpace(n.Text(src)))
+		return v, err == nil
+	case "unary_operator":
+		txt := strings.TrimSpace(n.Text(src))
+		if strings.HasPrefix(txt, "-") && n.NamedChildCount() == 1 {
+			if v, ok := evalPySimpleConstInt(n.NamedChild(0), lang, src); ok {
+				return -v, true
+			}
+		}
+	case "binary_operator":
+		if n.NamedChildCount() == 2 {
+			lv, okL := evalPySimpleConstInt(n.NamedChild(0), lang, src)
+			rv, okR := evalPySimpleConstInt(n.NamedChild(1), lang, src)
+			if okL && okR {
+				op := n.ChildByFieldName("operator", lang)
+				if op != nil {
+					switch strings.TrimSpace(op.Text(src)) {
+					case "+":
+						return lv + rv, true
+					case "-":
+						return lv - rv, true
+					case "*":
+						return lv * rv, true
+					}
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func parsePyIntLit(s string) (int64, error) {
+	clean := strings.ReplaceAll(s, "_", "")
+	var v int64
+	neg := false
+	if strings.HasPrefix(clean, "-") {
+		neg = true
+		clean = clean[1:]
+	}
+	if clean == "" {
+		return 0, errInvalidPyInt
+	}
+	for i := 0; i < len(clean); i++ {
+		if clean[i] < '0' || clean[i] > '9' {
+			return 0, errInvalidPyInt
+		}
+		v = v*10 + int64(clean[i]-'0')
+	}
+	if neg {
+		v = -v
+	}
+	return v, nil
+}
+
+var errInvalidPyInt = &pyIntErr{}
+
+type pyIntErr struct{}
+
+func (*pyIntErr) Error() string { return "invalid py int" }
 
 func isPyUnittestEqualityCheat(callNode *gts.Node, callee string, lang *gts.Language, src []byte) bool {
 	args := callNode.ChildByFieldName("arguments", lang)
@@ -315,10 +490,14 @@ func isPyUnittestEqualityCheat(callNode *gts.Node, callee string, lang *gts.Lang
 	if callee == "self.assertFalse" && strings.TrimSpace(args.NamedChild(0).Text(src)) == "False" {
 		return true
 	}
-	if (callee == "self.assertEqual" || callee == "self.assertIs") && args.NamedChildCount() >= 2 {
-		a := strings.TrimSpace(args.NamedChild(0).Text(src))
-		b := strings.TrimSpace(args.NamedChild(1).Text(src))
-		return a != "" && a == b
+	switch callee {
+	case "self.assertEqual", "self.assertIs", "self.assertListEqual", "self.assertDictEqual",
+		"self.assertSetEqual", "self.assertSequenceEqual", "self.assertTupleEqual", "self.assertMultiLineEqual":
+		if args.NamedChildCount() >= 2 {
+			a := strings.TrimSpace(args.NamedChild(0).Text(src))
+			b := strings.TrimSpace(args.NamedChild(1).Text(src))
+			return a != "" && a == b
+		}
 	}
 	return false
 }
@@ -518,13 +697,34 @@ func pySubtreeHasAssert(root *gts.Node, lang *gts.Language, src []byte) bool {
 func pyExceptReraises(ec *gts.Node, lang *gts.Language, src []byte) bool {
 	found := false
 	gts.Walk(ec, func(n *gts.Node, _ int) gts.WalkAction {
-		if n.Type(lang) == "raise_statement" || n.Type(lang) == "assert_statement" {
+		if n.Type(lang) == "raise_statement" {
 			found = true
 			return gts.WalkStop
+		}
+		if n.Type(lang) == "assert_statement" {
+			// Tautological `assert True` / `assert 1` inside `except AssertionError:` does NOT propagate failure!
+			if !isPyEqualityCheatAST(n, lang, src) {
+				found = true
+				return gts.WalkStop
+			}
 		}
 		return gts.WalkContinue
 	})
 	return found
+}
+
+func pyInsideEnvConditionalGuard(node, stopNode *gts.Node, lang *gts.Language, src []byte) bool {
+	for cur := node.Parent(); cur != nil && cur != stopNode; cur = cur.Parent() {
+		if cur.Type(lang) == "if_statement" || cur.Type(lang) == "elif_clause" {
+			if cond := cur.ChildByFieldName("condition", lang); cond != nil {
+				ct := cond.Text(src)
+				if strings.Contains(ct, "os.getenv") || strings.Contains(ct, "os.environ") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func countPyParametrizeCases(decorator *gts.Node, lang *gts.Language) int {

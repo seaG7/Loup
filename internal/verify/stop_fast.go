@@ -263,6 +263,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		}
 	}
 
+	repoHasPostgres := detectRepoPostgres(opts.RepoFiles) || detectRepoPostgresFromRoot(repo)
 	if len(items) > 0 && ctx.Err() == nil {
 		type stopWorkOut struct {
 			findings []model.Finding
@@ -296,7 +297,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 						added, removed = diffAddedAndRemovedLines(baseNorm, headNorm)
 					}
 					if it.isTextHead {
-						o.findings, o.supp = checkStopTextFastWithAdded(it.ch.Path, it.baseBytes, it.headBytes, headNorm, added, policyCfg.Verify.SQLDialect)
+						o.findings, o.supp = checkStopTextFastWithAdded(it.ch.Path, it.baseBytes, it.headBytes, headNorm, added, policyCfg.Verify.SQLDialect, repoHasPostgres)
 						if f := CheckGeneratedHandEdit(it.ch.Path, it.baseBytes, it.headBytes, changedPaths); f != nil {
 							o.findings = append(o.findings, *f)
 						}
@@ -401,18 +402,55 @@ func checkStopTextFast(relPath string, baseBytes, headBytes []byte, sqlDialect s
 	headNorm := strings.ReplaceAll(string(headBytes), "\r\n", "\n")
 	baseNorm := strings.ReplaceAll(string(baseBytes), "\r\n", "\n")
 	added := diffAddedLines(baseNorm, headNorm)
-	return checkStopTextFastWithAdded(relPath, baseBytes, headBytes, headNorm, added, sqlDialect)
+	return checkStopTextFastWithAdded(relPath, baseBytes, headBytes, headNorm, added, sqlDialect, false)
 }
 
-func checkStopTextFastWithAdded(relPath string, baseBytes, headBytes []byte, headNorm string, added map[int]string, sqlDialect string) ([]model.Finding, map[string]int) {
+func checkStopTextFastWithAdded(relPath string, baseBytes, headBytes []byte, headNorm string, added map[int]string, sqlDialect string, repoHasPostgres bool) ([]model.Finding, map[string]int) {
 	findings, supp := checkTextFileWithAdded(relPath, headNorm, added)
 	if isLockfileName(strings.ToLower(filepath.Base(relPath))) {
 		findings = append(findings, CheckLockfileIntegrity(relPath, baseBytes, headBytes)...)
 	}
 	findings = append(findings, CheckChatbotResidue(relPath, added)...)
 	findings = append(findings, checkSecretsInternalWithAdded(relPath, headNorm, added, true)...)
-	findings = append(findings, checkSQLMigrationSafetyWithAdded(relPath, headNorm, added, sqlDialect, false)...)
+	findings = append(findings, CheckGitHubActionsSecurityWithAdded(relPath, headNorm, added)...)
+	findings = append(findings, checkSQLMigrationSafetyWithAdded(relPath, headNorm, added, sqlDialect, repoHasPostgres)...)
 	return findings, supp
+}
+
+// detectRepoPostgresFromRoot performs a fast bounded (<1ms, zero git forks) check of root manifests
+// so RunStopDiffOnly knows whether Postgres-specific SQL migration rules apply even without a full graph.
+func detectRepoPostgresFromRoot(repo *gitrepo.Repo) bool {
+	if repo == nil || repo.TopLevel == "" {
+		return false
+	}
+	checkFile := func(rel string, needles []string) bool {
+		b, err := repo.ReadWorkingFile(rel)
+		if err != nil || len(b) == 0 {
+			return false
+		}
+		if len(b) > 32*1024 {
+			b = b[:32*1024]
+		}
+		low := strings.ToLower(string(b))
+		for _, n := range needles {
+			if strings.Contains(low, n) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkFile("go.mod", []string{"github.com/jackc/pgx", "github.com/lib/pq", "gorm.io/driver/postgres"}) {
+		return true
+	}
+	if checkFile("package.json", []string{`"pg"`, `"postgres"`, `"@neondatabase/serverless"`, `"@vercel/postgres"`, `"pg-promise"`}) {
+		return true
+	}
+	if checkFile("pyproject.toml", []string{"psycopg", "asyncpg", "postgresql"}) ||
+		checkFile("requirements.txt", []string{"psycopg", "asyncpg"}) ||
+		checkFile("prisma/schema.prisma", []string{`"postgresql"`, `"postgres"`}) {
+		return true
+	}
+	return false
 }
 
 const (

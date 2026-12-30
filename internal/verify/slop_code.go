@@ -580,6 +580,13 @@ func isSafeSingleLineDebugRemoval(relPath string, lines []string, lineNum int, c
 	if strings.HasSuffix(strings.ToLower(relPath), ".py") && isSolePythonBlockBody(lines, lineNum) {
 		return false
 	}
+	// Go safety: never delete `fmt.Print*` debug calls if no non-debug `fmt.` reference survives in the file
+	// (avoids breaking `go build` with an unused `import "fmt"`, even when >= 2 debug prints exist!).
+	if strings.HasSuffix(strings.ToLower(relPath), ".go") && strings.HasPrefix(trimmed, "fmt.Print") {
+		if goRemovalLeavesUnusedFmtImport(lines, lineNum) {
+			return false
+		}
+	}
 	// If CST is present, double-check no syntax error around this line
 	if cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil {
 		if cst.Tree.RootNode().HasError() {
@@ -587,6 +594,34 @@ func isSafeSingleLineDebugRemoval(relPath string, lines []string, lineNum int, c
 		}
 	}
 	return true
+}
+
+func goRemovalLeavesUnusedFmtImport(lines []string, removeLine int) bool {
+	importsFmt := false
+	otherFmtUse := false
+	for i, raw := range lines {
+		ln := i + 1
+		if ln == removeLine {
+			continue
+		}
+		tr := strings.TrimSpace(raw)
+		if tr == "" || strings.HasPrefix(tr, "//") {
+			continue
+		}
+		if strings.Contains(tr, `"fmt"`) {
+			importsFmt = true
+			continue
+		}
+		// Skip standalone `fmt.Print*` debug lines that may ALSO be removed in the same --fix pass!
+		if strings.HasPrefix(tr, "fmt.Print") && strings.Count(tr, "(") == strings.Count(tr, ")") && !hasTrailingCodeAfterCall(tr) {
+			continue
+		}
+		code := stripLineCommentsPreservingStrings(tr, false, false)
+		if strings.Contains(code, "fmt.") {
+			otherFmtUse = true
+		}
+	}
+	return importsFmt && !otherFmtUse
 }
 
 func buildRemoveLineEdit(relPath, norm string, lineNum int, ruleID string) *model.TextEdit {

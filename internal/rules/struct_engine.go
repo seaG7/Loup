@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"path/filepath"
@@ -268,6 +269,9 @@ func MatchStructuralSource(r model.RuleSpec, relPath string, src []byte) ([]Stru
 	if len(src) == 0 {
 		return nil, nil
 	}
+	if bytes.Contains(src, []byte("\r\n")) {
+		src = bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+	}
 	langName := cmp.Or(r.Lang, inferLangNameFromExt(relPath))
 	if langName == "" {
 		return nil, nil
@@ -352,8 +356,15 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 		}
 	}
 	if !hasVariadic {
-		pAnon := significantAnonTokens(patNode, cp.TSLang, cp.PatternSrc)
-		cAnon := significantAnonTokens(cand, lang, src)
+		pAnon := significantAnonTokens(patNode, cp.TSLang, cp.PatternSrc, false)
+		cAnon := significantAnonTokens(cand, lang, src, false)
+		if !slices.Equal(pAnon, cAnon) {
+			return false
+		}
+	} else {
+		// Even with variadic `$$$`, still enforce operator/keyword anonymous tokens (ignoring delimiters/commas)!
+		pAnon := significantAnonTokens(patNode, cp.TSLang, cp.PatternSrc, true)
+		cAnon := significantAnonTokens(cand, lang, src, true)
 		if !slices.Equal(pAnon, cAnon) {
 			return false
 		}
@@ -366,9 +377,10 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 	return matchNamedChildren(cp, pKids, cKids, lang, src, binds, budget)
 }
 
-func significantAnonTokens(node *gts.Node, lang *gts.Language, src []byte) []string {
+func significantAnonTokens(node *gts.Node, lang *gts.Language, src []byte, variadicMode bool) []string {
 	var toks []string
-	for i := range node.ChildCount() {
+	n := node.ChildCount()
+	for i := range n {
 		ch := node.Child(i)
 		if ch.IsNamed() {
 			continue
@@ -378,9 +390,45 @@ func significantAnonTokens(node *gts.Node, lang *gts.Language, src []byte) []str
 			continue
 		}
 		t := strings.TrimSpace(ch.Text(src))
-		if t != "" {
-			toks = append(toks, t)
+		if t == "" {
+			continue
 		}
+		// Normalize single/double quote tokens in string literals (`'a'` == `"a"`).
+		if t == "'" || t == `"` {
+			t = `"`
+		}
+		// Ignore trailing comma immediately before closing `)` / `]` / `}`!
+		if t == "," {
+			if variadicMode {
+				continue
+			}
+			isTrailing := false
+			for j := i + 1; j < n; j++ {
+				nxt := node.Child(j)
+				nk := nxt.Type(lang)
+				if nk == "comment" || nk == "line_comment" || nk == "block_comment" {
+					continue
+				}
+				if !nxt.IsNamed() {
+					nt := strings.TrimSpace(nxt.Text(src))
+					if nt == ")" || nt == "]" || nt == "}" {
+						isTrailing = true
+					}
+				}
+				break
+			}
+			if isTrailing {
+				continue
+			}
+		}
+		if variadicMode {
+			// In variadic mode, keep operators & keywords while skipping list/block delimiters whose counts vary.
+			switch t {
+			case ",", ";", "(", ")", "[", "]", "{", "}":
+				continue
+			}
+		}
+		toks = append(toks, t)
 	}
 	return toks
 }

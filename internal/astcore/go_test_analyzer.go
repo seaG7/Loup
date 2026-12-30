@@ -21,6 +21,9 @@ func extractGoTableSubcases(body *ast.BlockStmt, tName string) (int, []string) {
 	var count int
 	var names []string
 	ast.Inspect(body, func(n ast.Node) bool {
+		if ifs, ok := n.(*ast.IfStmt); ok && (isConstantFalseExpr(ifs.Cond) || isSelfInequalityExpr(ifs.Cond)) {
+			return false // Never count dead `if false { t.Run(...) }` subcases!
+		}
 		switch x := n.(type) {
 		case *ast.ValueSpec:
 			for i, id := range x.Names {
@@ -440,6 +443,9 @@ func isSelfInequalityExpr(expr ast.Expr) bool {
 func countGoFailCalls(b *ast.BlockStmt) int {
 	n := 0
 	ast.Inspect(b, func(node ast.Node) bool {
+		if ifs, ok := node.(*ast.IfStmt); ok && (isConstantFalseExpr(ifs.Cond) || isSelfInequalityExpr(ifs.Cond)) {
+			return false // Never count dead `if false { t.Fatal(...) }` calls as live assertions!
+		}
 		if call, ok := node.(*ast.CallExpr); ok {
 			c := goCalleeName(call.Fun)
 			if isGoTestingTCall(c, "t") || strings.HasPrefix(c, "require.") || strings.HasPrefix(c, "assert.") {
@@ -658,6 +664,13 @@ func resolveGoExprAlias(expr ast.Expr, aliases map[string]string) string {
 	return cur
 }
 
+func isAssertPkgOrSuiteRecv(recv, tName string) bool {
+	if isAssertPkgOrVar(recv) {
+		return true
+	}
+	return tName != "" && (recv == tName || recv == tName+".Require" || recv == tName+".Assert")
+}
+
 func isGoEqualityCheatWithAliases(callee, tName string, args []ast.Expr, aliases map[string]string) bool {
 	if isGoEqualityCheat(callee, tName, args) {
 		return true
@@ -666,8 +679,9 @@ func isGoEqualityCheatWithAliases(callee, tName string, args []ast.Expr, aliases
 		return false
 	}
 	recv, meth, hasDot := splitLastDot(callee)
-	if hasDot && isAssertPkgOrVar(recv) {
-		switch meth {
+	baseMeth := strings.TrimSuffix(meth, "f")
+	if hasDot && isAssertPkgOrSuiteRecv(recv, tName) {
+		switch baseMeth {
 		case "Equal", "EqualValues", "Exactly", "JSONEq", "Same":
 			var e1, e2 ast.Expr
 			if len(args) >= 3 && isTestingTArg(args[0], tName) {
@@ -692,8 +706,9 @@ func isGoEqualityCheatWithAliases(callee, tName string, args []ast.Expr, aliases
 
 func isGoEqualityCheat(callee, tName string, args []ast.Expr) bool {
 	recv, meth, hasDot := splitLastDot(callee)
-	if hasDot && isAssertPkgOrVar(recv) {
-		switch meth {
+	baseMeth := strings.TrimSuffix(meth, "f")
+	if hasDot && isAssertPkgOrSuiteRecv(recv, tName) {
+		switch baseMeth {
 		case "True":
 			valIdx := 0
 			if len(args) >= 2 && isTestingTArg(args[0], tName) {
@@ -711,7 +726,7 @@ func isGoEqualityCheat(callee, tName string, args []ast.Expr) bool {
 				return true
 			}
 		case "Equal", "EqualValues", "Exactly", "JSONEq", "Same":
-			// Testify signature: assert.Equal(t, expected, actual, msgAndArgs...)
+			// Testify signature: assert.Equal(t, expected, actual, msgAndArgs...) or s.Equal(expected, actual, ...)
 			if len(args) >= 3 && isTestingTArg(args[0], tName) {
 				a := goExprSummary(args[1])
 				b := goExprSummary(args[2])

@@ -16,7 +16,8 @@ import (
 const maxFrontendRouteScanFiles = 400
 
 var (
-	clientAPICallRe  = model.NewLazyRegexp(`\b(?:fetch|\$fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|api(?:\.(?:get|post|put|patch|delete|request))?|http(?:Client)?\.(?:get|post|put|patch|delete)|ky\.(?:get|post|put|patch|delete)|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*["'\x60]([^"'\x60]{2,200})["'\x60]`)
+	clientAPICallRe = model.NewLazyRegexp(`\b(?:fetch|\$fetch|(?:axios|api|apiClient|http|httpClient|ky)(?:\.(get|post|put|patch|delete|request))?|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*)?["'\x60]([^"'\x60]{2,200})["'\x60](\s*\+\s*[A-Za-z_][A-Za-z0-9_.]*)?`)
+	trpcCallRe      = model.NewLazyRegexp(`\btrpc\.([A-Za-z_][A-Za-z0-9_.]*)\.(?:useQuery|useMutation|query|mutate)\s*\(`)
 	routeParamSegRe  = model.NewLazyRegexp(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\]|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
 	leadingBaseVarRe = model.NewLazyRegexp(`^\$\{[^}]+\}(/.*)$`)
 )
@@ -55,15 +56,22 @@ func CheckFullStackRouteDriftWithStaged(
 		return nil
 	}
 
-	// Build complete surviving route set (all unchanged RepoFiles + all Head ASTPairs) using canonicalized
-	// parameter segments (`:id`/`:postId`/`{id}`/`[id]` -> `:*`) so param renames yield 0 FP!
+	// Build complete surviving route sets (both path-level AND `(METHOD, canonicalPath)`-level)
+	// so deleting `DELETE /api/orders` while keeping `GET /api/orders` still catches `apiClient.delete("/api/orders")`!
 	changedSet := make(map[string]bool, len(astPairs))
 	surviving := make(map[string]bool)
+	survivingMethodPath := make(map[string]bool)
 	for _, p := range astPairs {
 		changedSet[filepath.ToSlash(p.Path)] = true
 		if p.Head != nil {
 			for _, rt := range p.Head.Routes {
-				surviving[canonicalizeRoutePath(rt.Path)] = true
+				canon := canonicalizeRoutePath(rt.Path)
+				surviving[canon] = true
+				meth := strings.ToUpper(strings.TrimSpace(rt.Method))
+				if meth == "" {
+					meth = "ANY"
+				}
+				survivingMethodPath[meth+" "+canon] = true
 			}
 		}
 	}
@@ -72,26 +80,77 @@ func CheckFullStackRouteDriftWithStaged(
 			continue
 		}
 		for _, rt := range f.Routes {
-			surviving[canonicalizeRoutePath(rt.Path)] = true
+			canon := canonicalizeRoutePath(rt.Path)
+			surviving[canon] = true
+			meth := strings.ToUpper(strings.TrimSpace(rt.Method))
+			if meth == "" {
+				meth = "ANY"
+			}
+			survivingMethodPath[meth+" "+canon] = true
+		}
+	}
+
+	deletedMethodsByCanon := make(map[string]map[string]bool)
+	deletedRawByCanon := make(map[string]string)
+	for _, p := range astPairs {
+		if p.Base != nil {
+			for _, rt := range p.Base.Routes {
+				canon := canonicalizeRoutePath(rt.Path)
+				meth := strings.ToUpper(strings.TrimSpace(rt.Method))
+				if meth == "" {
+					meth = "ANY"
+				}
+				if !survivingMethodPath[meth+" "+canon] && !survivingMethodPath["ANY "+canon] {
+					if deletedMethodsByCanon[canon] == nil {
+						deletedMethodsByCanon[canon] = make(map[string]bool)
+					}
+					deletedMethodsByCanon[canon][meth] = true
+					if deletedRawByCanon[canon] == "" {
+						deletedRawByCanon[canon] = strings.ToLower(rt.Path)
+					}
+				}
+			}
 		}
 	}
 
 	type deletedRouteSpec struct {
-		raw      string
-		norm     string
-		segments []string
+		raw           string
+		norm          string
+		canon         string
+		segments      []string
+		pathSurviving bool // true when another HTTP method still serves this path
 	}
 	var targets []deletedRouteSpec
-	for rawRt := range deletedRoutes {
+	targetCanonSeen := make(map[string]bool)
+	addTarget := func(rawRt string) {
 		norm := normalizeFullStackRoutePath(rawRt)
-		if surviving[canonicalizeRoutePath(rawRt)] || !isEligibleFullStackRoute(norm) {
-			continue
+		if !isEligibleFullStackRoute(norm) {
+			return
 		}
+		canon := canonicalizeRoutePath(rawRt)
+		if targetCanonSeen[canon] {
+			return
+		}
+		pathSurv := surviving[canon]
+		if pathSurv && len(deletedMethodsByCanon[canon]) == 0 {
+			return
+		}
+		targetCanonSeen[canon] = true
 		targets = append(targets, deletedRouteSpec{
-			raw:      rawRt,
-			norm:     norm,
-			segments: splitRouteSegments(norm),
+			raw:           rawRt,
+			norm:          norm,
+			canon:         canon,
+			segments:      splitRouteSegments(norm),
+			pathSurviving: pathSurv,
 		})
+	}
+	for rawRt := range deletedRoutes {
+		addTarget(rawRt)
+	}
+	for canon, rawRt := range deletedRawByCanon {
+		if len(deletedMethodsByCanon[canon]) > 0 {
+			addTarget(rawRt)
+		}
 	}
 	if len(targets) == 0 {
 		return nil
@@ -125,7 +184,8 @@ func CheckFullStackRouteDriftWithStaged(
 		}
 	}
 	feFiles := append(highPri, lowPri...)
-	if len(feFiles) > maxFrontendRouteScanFiles {
+	scanTruncated := len(feFiles) > maxFrontendRouteScanFiles
+	if scanTruncated {
 		feFiles = feFiles[:maxFrontendRouteScanFiles]
 	}
 	if len(feFiles) == 0 {
@@ -182,10 +242,12 @@ func CheckFullStackRouteDriftWithStaged(
 				continue
 			}
 			for _, m := range clientAPICallRe.FindAllStringSubmatch(line, -1) {
-				if len(m) < 2 {
+				if len(m) < 3 {
 					continue
 				}
-				urlLit := strings.TrimSpace(m[1])
+				callMethod := strings.ToUpper(strings.TrimSpace(m[1]))
+				urlLit := strings.TrimSpace(m[2])
+				hasConcatTail := len(m) >= 4 && strings.TrimSpace(m[3]) != ""
 				// Ignore external non-local URLs (`https://...`, `http://...`)!
 				if strings.HasPrefix(strings.ToLower(urlLit), "http://") || strings.HasPrefix(strings.ToLower(urlLit), "https://") {
 					continue
@@ -193,12 +255,31 @@ func CheckFullStackRouteDriftWithStaged(
 				if q := strings.IndexAny(urlLit, "?#"); q >= 0 {
 					urlLit = urlLit[:q]
 				}
-				callSegs := splitRouteSegments(normalizeFullStackRoutePath(urlLit))
+				normURL := normalizeFullStackRoutePath(urlLit)
+				callSegs := splitRouteSegments(normURL)
+				// Handle string concatenation tail `"/api/orders/" + id` ONLY when `+ ident` is actually present!
+				if hasConcatTail && strings.HasSuffix(urlLit, "/") && len(callSegs) > 0 {
+					callSegs = append(callSegs, ":*")
+				}
 				if len(callSegs) == 0 {
 					continue
 				}
 				for _, t := range targets {
 					if routeSegmentsMatch(t.segments, callSegs) {
+						if t.pathSurviving {
+							// Another HTTP method still serves this path: require an explicit matching deleted method!
+							if callMethod == "" || callMethod == "REQUEST" {
+								continue
+							}
+							dms := deletedMethodsByCanon[t.canon]
+							if len(dms) == 0 || (!dms["ANY"] && !dms[callMethod]) {
+								continue
+							}
+						} else if callMethod != "" && callMethod != "REQUEST" {
+							if dms := deletedMethodsByCanon[t.canon]; len(dms) > 0 && !dms["ANY"] && !dms[callMethod] {
+								continue
+							}
+						}
 						hitKey := fmt.Sprintf("%s:%d:%s", p, i+1, t.norm)
 						if seenHit[hitKey] {
 							continue
@@ -216,7 +297,44 @@ func CheckFullStackRouteDriftWithStaged(
 					}
 				}
 			}
+			// tRPC client calls: `trpc.orders.getById.useQuery(...)` -> `/trpc/orders.getById` or `/orders/getById`
+			for _, tm := range trpcCallRe.FindAllStringSubmatch(line, -1) {
+				if len(tm) < 2 {
+					continue
+				}
+				procPath := "/trpc/" + strings.ToLower(strings.TrimSpace(tm[1]))
+				callSegs := splitRouteSegments(procPath)
+				for _, t := range targets {
+					if routeSegmentsMatch(t.segments, callSegs) {
+						hitKey := fmt.Sprintf("%s:%d:%s", p, i+1, t.norm)
+						if !seenHit[hitKey] {
+							seenHit[hitKey] = true
+							findings = append(findings, model.Finding{
+								RuleID:   "FRONTEND_BROKEN_API_ROUTE",
+								Category: "prod-integrity",
+								Severity: sev,
+								File:     p,
+								Line:     i + 1,
+								Message:  fmt.Sprintf("Frontend tRPC call `trpc.%s` targets deleted procedure `%s`", tm[1], t.raw),
+								FixHint:  fmt.Sprintf("Update `%s:%d` to call the replacement tRPC procedure.", p, i+1),
+							})
+						}
+					}
+				}
+			}
 		}
+	}
+	if scanTruncated {
+		findings = append(findings, model.Finding{
+			RuleID:       "FRONTEND_ROUTE_SCAN_TRUNCATED",
+			Category:     "prod-integrity",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			File:         feFiles[0],
+			Line:         1,
+			Message:      fmt.Sprintf("Frontend route drift scan capped at %d files (repository has more client files)", maxFrontendRouteScanFiles),
+			FixHint:      "Verify remaining frontend directories for references to deleted backend routes.",
+		})
 	}
 	return findings
 }

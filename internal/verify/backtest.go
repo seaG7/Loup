@@ -19,6 +19,7 @@ import (
 type BacktestResult struct {
 	RuleID         string   `json:"rule_id"`
 	CommitsChecked int      `json:"commits_checked"`
+	CommitsSkipped int      `json:"commits_skipped,omitempty"`
 	Hits           int      `json:"hits"`
 	HitCommits     []string `json:"hit_commits,omitzero"`
 }
@@ -234,6 +235,9 @@ func BacktestRules(ctx context.Context, repo *gitrepo.Repo, g *graph.Graph, rule
 	}
 	for _, oc := range outcomes {
 		if !oc.checked {
+			for i := range ruleSpecs {
+				results[i].CommitsSkipped++
+			}
 			continue
 		}
 		for i := range ruleSpecs {
@@ -299,24 +303,12 @@ func matchesAnyBacktestScope(specs []model.RuleSpec, relPath string) bool {
 }
 
 func computeSimpleAddedLineNums(base, head []byte) map[int]bool {
-	hLines := strings.Split(strings.ReplaceAll(string(head), "\r\n", "\n"), "\n")
-	added := make(map[int]bool, len(hLines))
-	if len(base) == 0 {
-		for i := range hLines {
-			added[i+1] = true
-		}
-		return added
-	}
-	baseCounts := make(map[string]int)
-	for _, bl := range strings.Split(strings.ReplaceAll(string(base), "\r\n", "\n"), "\n") {
-		baseCounts[bl]++
-	}
-	for i, hl := range hLines {
-		if baseCounts[hl] > 0 {
-			baseCounts[hl]--
-			continue
-		}
-		added[i+1] = true
+	headNorm := strings.ReplaceAll(string(head), "\r\n", "\n")
+	baseNorm := strings.ReplaceAll(string(base), "\r\n", "\n")
+	addedMap := diffAddedLines(baseNorm, headNorm)
+	added := make(map[int]bool, len(addedMap))
+	for ln := range addedMap {
+		added[ln] = true
 	}
 	return added
 }

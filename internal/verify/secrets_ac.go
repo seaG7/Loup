@@ -116,15 +116,19 @@ var (
 	// Generic hardcoded secret assignment -> STRICTLY AdvisoryOnly: true (len >= 20, entropy >= 4.3, mixed classes, non-UUID/path)
 	genericSecretAssignRe    = model.NewLazyRegexp(`(?i)\b[a-z0-9_]*(?:api_?key|secret_?key|auth_?token|access_?token|private_?key|client_?secret|signing_?key|webhook_?secret|db_?password)[a-z0-9_]*\s*(?::=|=|:)\s*["']([A-Za-z0-9_+=/.-]{20,})["']`)
 	genericSecretEnvUnquotRe = model.NewLazyRegexp(`(?i)^\s*(?:export\s+)?[A-Z0-9_]*(?:API_?KEY|SECRET_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|PRIVATE_?KEY|CLIENT_?SECRET|SIGNING_?KEY|WEBHOOK_?SECRET|DB_?PASSWORD)[A-Z0-9_]*\s*=\s*([A-Za-z0-9_+=/.-]{20,})\s*(?:#.*)?$`)
+	genericSecretYAMLKVRe    = model.NewLazyRegexp(`^\s*[A-Za-z0-9_.-]+\s*:\s*["']?([A-Za-z0-9_+=/.-]{16,})["']?\s*(?:#.*)?$`)
+	genericSecretTFDefaultRe = model.NewLazyRegexp(`(?i)^\s*default\s*=\s*"([A-Za-z0-9_+=/.-]{16,})"`)
+	jwtTokenRe               = model.NewLazyRegexp(`\b(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{20,})\b`)
 	uuidLiteralRe            = model.NewLazyRegexp(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	b64PEMProbeRe         = model.NewLazyRegexp(`\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]{24,}`)
+	b64PEMProbeRe            = model.NewLazyRegexp(`\bLS0tLS1CRUdJTi[A-Za-z0-9+/=]{24,}`)
 )
 
 func initSecretRulesAC() {
 	secretACOnce.Do(func() {
 		vendorSecretRules = []vendorSecretRule{
 			// AI & LLM Providers
-			{"OpenAI API key", []string{"sk-proj-", "sk-svcacct-"}, model.NewLazyRegexp(`\b(sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}[A-Za-z0-9])\b`), 1, 3.6},
+			{"OpenAI API key", []string{"sk-proj-", "sk-svcacct-", "sk-admin-"}, model.NewLazyRegexp(`\b(sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}[A-Za-z0-9])\b`), 1, 3.6},
+			{"OpenRouter API key", []string{"sk-or-v1-"}, model.NewLazyRegexp(`\b(sk-or-v1-[A-Za-z0-9_-]{20,})\b`), 1, 3.6},
 			{"Anthropic API key", []string{"sk-ant-"}, model.NewLazyRegexp(`\b(sk-ant-[A-Za-z0-9_-]{20,}[A-Za-z0-9])\b`), 1, 3.6},
 			{"Legacy sk-* API key", []string{"sk-"}, model.NewLazyRegexp(`\b(sk-[A-Za-z0-9]{32,})\b`), 1, 3.8},
 			{"HuggingFace token", []string{"hf_"}, model.NewLazyRegexp(`\b(hf_[A-Za-z0-9]{30,})\b`), 1, 3.6},
@@ -325,4 +329,57 @@ func padB64(s string) string {
 		s += strings.Repeat("=", 4-rem)
 	}
 	return s
+}
+
+// scanLineSignedJWT detects hardcoded signed JWTs (`eyJ<hdr>.eyJ<payload>.<sig>`) ONLY in production code
+// (caller strictly excludes tests, fixtures, docs, and examples). Verifies base64url header JSON contains
+// `"alg"` (not `"none"`) and signature has high Shannon entropy + mixed classes.
+func scanLineSignedJWT(line string) bool {
+	if !strings.Contains(line, "eyJ") {
+		return false
+	}
+	for _, m := range jwtTokenRe.FindAllStringSubmatch(line, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		tok := m[1]
+		parts := strings.Split(tok, ".")
+		if len(parts) != 3 {
+			continue
+		}
+		hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+		if err != nil || len(hdrBytes) < 6 {
+			continue
+		}
+		hdr := strings.ToLower(string(hdrBytes))
+		if !strings.HasPrefix(strings.TrimSpace(hdr), "{") || !strings.Contains(hdr, `"alg"`) || strings.Contains(hdr, `"none"`) {
+			continue
+		}
+		sig := parts[2]
+		if isPlaceholderSecret(sig) {
+			continue
+		}
+		if shannonEntropy(sig) >= 3.6 && hasMixedCharClasses(sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// scanHighEntropyValue validates a candidate secret literal from K8s `stringData:` or Terraform `default =`.
+func scanHighEntropyValue(val string) (float64, bool) {
+	if len(val) < 16 || isPlaceholderSecret(val) || uuidLiteralRe.MatchString(val) {
+		return 0, false
+	}
+	if strings.Contains(val, "/") && !strings.ContainsAny(val, "+=") {
+		return 0, false
+	}
+	if strings.HasPrefix(val, "${") || strings.HasPrefix(val, "{{") {
+		return 0, false
+	}
+	h := shannonEntropy(val)
+	if h >= 3.9 && hasMixedCharClasses(val) {
+		return h, true
+	}
+	return 0, false
 }

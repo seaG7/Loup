@@ -107,7 +107,7 @@ func checkGoSilentErrAST(relPath string, baseSrc, src []byte, added map[int]stri
 				if ifs.Cond != nil {
 					walkEmbeddedClosures(ctx.key, ifs.Cond)
 				}
-				condErrVar := goCondErrNotNilVar(ifs.Cond)
+				condErrVar := goCondErrNotNilVarWithContext(ifs, prevWriteSinkErrVar)
 				isWriteSink := goIfInitIsCriticalWriteSink(ifs) ||
 					(ifs.Init == nil && condErrVar != "" && condErrVar == prevWriteSinkErrVar)
 
@@ -129,7 +129,7 @@ func checkGoSilentErrAST(relPath string, baseSrc, src []byte, added map[int]stri
 						}
 					}
 					if touched && !seen[ln] {
-						if isGoEmptyOrDiscardErrBody(ifs.Body) {
+						if isGoEmptyOrDiscardErrBodyForVar(ifs.Body, condErrVar) {
 							gutted := hasRemoved && checkGoGutted(ctx.key)
 							if gutted || isWriteSink || (!goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) && !goIfInitIsBestEffortCleanup(ifs)) {
 								seen[ln] = true
@@ -331,7 +331,10 @@ func goCondErrNotNilVar(expr ast.Expr) string {
 	}
 	errIdentName := func(e ast.Expr) string {
 		id, ok := e.(*ast.Ident)
-		if ok && (id.Name == "err" || strings.HasSuffix(id.Name, "Err")) {
+		if !ok {
+			return ""
+		}
+		if id.Name == "err" || id.Name == "e" || strings.HasSuffix(id.Name, "Err") || strings.HasPrefix(id.Name, "err") {
 			return id.Name
 		}
 		return ""
@@ -349,7 +352,47 @@ func goCondErrNotNilVar(expr ast.Expr) string {
 	return ""
 }
 
+// goCondErrNotNilVarWithContext also recognizes arbitrary error variable names bound in `if e := fn(); e != nil {}`
+// or assigned on the immediately preceding write-sink call (`prevErrVar`).
+func goCondErrNotNilVarWithContext(ifs *ast.IfStmt, prevErrVar string) string {
+	if nm := goCondErrNotNilVar(ifs.Cond); nm != "" {
+		return nm
+	}
+	bin, ok := ifs.Cond.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.NEQ {
+		return ""
+	}
+	var cand string
+	if id, ok := bin.X.(*ast.Ident); ok {
+		if rid, ok2 := bin.Y.(*ast.Ident); ok2 && rid.Name == "nil" {
+			cand = id.Name
+		}
+	} else if id, ok := bin.Y.(*ast.Ident); ok {
+		if lid, ok2 := bin.X.(*ast.Ident); ok2 && lid.Name == "nil" {
+			cand = id.Name
+		}
+	}
+	if cand == "" {
+		return ""
+	}
+	if cand == prevErrVar {
+		return cand
+	}
+	if as, ok := ifs.Init.(*ast.AssignStmt); ok && len(as.Lhs) >= 1 && len(as.Rhs) == 1 {
+		if _, isCall := as.Rhs[0].(*ast.CallExpr); isCall {
+			if lastID, ok := as.Lhs[len(as.Lhs)-1].(*ast.Ident); ok && lastID.Name == cand {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
 func isGoEmptyOrDiscardErrBody(body *ast.BlockStmt) bool {
+	return isGoEmptyOrDiscardErrBodyForVar(body, "")
+}
+
+func isGoEmptyOrDiscardErrBodyForVar(body *ast.BlockStmt, errVar string) bool {
 	if body == nil || len(body.List) == 0 {
 		return true
 	}
@@ -362,7 +405,7 @@ func isGoEmptyOrDiscardErrBody(body *ast.BlockStmt) bool {
 	}
 	lhs, ok1 := as.Lhs[0].(*ast.Ident)
 	rhs, ok2 := as.Rhs[0].(*ast.Ident)
-	return ok1 && ok2 && lhs.Name == "_" && (rhs.Name == "err" || strings.HasSuffix(rhs.Name, "Err"))
+	return ok1 && ok2 && lhs.Name == "_" && (rhs.Name == "err" || rhs.Name == errVar || strings.HasSuffix(rhs.Name, "Err"))
 }
 
 // isGoSilentFallbackBody detects single-statement `{ return nil }` / `{ return }` / `{ continue }`

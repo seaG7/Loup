@@ -15,12 +15,21 @@ var (
 	sqlDownSectionRe   = model.NewLazyRegexp(`(?i)^\s*--\s*(?:\+goose\s+down\b|migrate:down\b|dbmate:down\b|tern:down\b|sqitch:revert\b|(?:down|revert)\s+migration\b)`)
 	sqlUndoMigrationRe = model.NewLazyRegexp(`(?i)^u\d+__.*\.sql$`)
 	sqlCreateTableRe   = model.NewLazyRegexp(`(?i)\bcreate\s+(?:(?:temp(?:orary)?|unlogged)\s+)?table\s+(?:if\s+not\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
-	sqlDropTableRe     = model.NewLazyRegexp(`(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlDropTableRe     = model.NewLazyRegexp(`(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `,\s]+?)(?:\s+(?:cascade|restrict)\b|$)`)
 	sqlDropSchemaRe    = model.NewLazyRegexp(`(?i)\bdrop\s+(schema|database)\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
-	codeMigDropSQLRe   = model.NewLazyRegexp(`(?i)\b(?:drop\s+(?:table|schema|database)\b|truncate\s+table\b)`)
+	sqlRenameTableRe   = model.NewLazyRegexp(`(?i)^\s*rename\s+table\s+([a-zA-Z0-9_."` + "`" + `]+)\s+to\s+([a-zA-Z0-9_."` + "`" + `]+)`)
+	sqlMySQLChangeRe   = model.NewLazyRegexp(`(?i)^change\s+(?:column\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+([a-zA-Z0-9_."` + "`" + `]+)\b`)
+	sqlMySQLModifyRe   = model.NewLazyRegexp(`(?i)^modify\s+(?:column\s+)?([a-zA-Z0-9_."` + "`" + `]+)\b`)
+	codeMigDropSQLRe   = model.NewLazyRegexp(`(?i)\b(?:drop\s+(?:table|schema|database)\b|truncate\s+table\b|alter\s+table\b[\s\S]*\bdrop\s+column\b)`)
 	codeMigDropAPIRe   = model.NewLazyRegexp(`(?:\.\s*(?:dropTable|dropTableIfExists|dropColumn|dropColumns|drop_table|drop_column|DropTable|DropColumn)\s*\(|op\.drop_(?:table|column)\s*\()`)
 	codeMigUpStartRe   = model.NewLazyRegexp(`(?i)^\s*(?:(?:public|protected|override|async|export|static)\s+(?:(?:public|protected|override|async|export|static|void|Task|function|const|let|var)\s+)*(?:up|upgrade)\s*(?:\(|=)|(?:def|function)\s+(?:up|upgrade)\b|exports\.up\s*=|module\.exports\.up\s*=)`)
 	codeMigDownStartRe = model.NewLazyRegexp(`(?i)^\s*(?:(?:public|protected|override|async|export|static)\s+(?:(?:public|protected|override|async|export|static|void|Task|function|const|let|var)\s+)*(?:down|downgrade)\s*(?:\(|=)|(?:def|function)\s+(?:down|downgrade)\b|exports\.down\s*=|module\.exports\.down\s*=)`)
+	pyTopDefRe         = model.NewLazyRegexp(`^(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(`)
+	alembicRenameRe    = model.NewLazyRegexp(`\bop\.rename_table\s*\(|\bop\.alter_column\s*\([^)]*\bnew_column_name\s*=`)
+	alembicAddColNNRe  = model.NewLazyRegexp(`\bop\.add_column\s*\([\s\S]*?\bnullable\s*=\s*False\b`)
+	alembicCreateIdxRe = model.NewLazyRegexp(`\bop\.create_index\s*\(`)
+	sqlWordDeleteRe    = model.NewLazyRegexp(`(?i)\bdelete\b`)
+	sqlWordUpdateRe    = model.NewLazyRegexp(`(?i)\bupdate\b`)
 	sqlAlterTableRe    = model.NewLazyRegexp(`(?i)\balter\s+table\s+(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+([\s\S]+)`)
 	sqlDropColActionRe = model.NewLazyRegexp(`(?i)^drop\s+(?:column\s+)?(?:if\s+exists\s+)?([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlSafeDropObjRe   = model.NewLazyRegexp(`(?i)^drop\s+(?:constraint|index|default|not\s+null|primary\s+key|foreign\s+key|check|key|trigger|rule|policy|identity|expression)\b`)
@@ -75,7 +84,7 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 		return nil
 	}
 	if !strings.HasSuffix(l, ".sql") {
-		return checkCodeMigrationSafetyWithAdded(relPath, l, headNorm, added)
+		return checkCodeMigrationSafetyWithAdded(relPath, l, headNorm, added, sqlDialect, repoHasPostgres)
 	}
 	if isRollbackSQLPath(l) {
 		return nil
@@ -129,11 +138,13 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 			continue
 		}
 
-		// 1. SQL_DESTRUCTIVE_DROP & 2. SQL_UNSAFE_NOT_NULL (per-action ALTER TABLE evaluation so safe DROP NOT NULL/CONSTRAINT
-		//    never false-triggers AND multi-action `ADD COLUMN a DEFAULT 0, ADD COLUMN b NOT NULL` is still caught!)
+		// 1. SQL_DESTRUCTIVE_DROP & 2. SQL_UNSAFE_NOT_NULL (per-action ALTER TABLE & multi-table DROP TABLE a, b!)
 		if m := sqlDropTableRe.FindStringSubmatch(st.text); len(m) >= 2 {
-			tbl := cleanSQLIdent(m[1])
-			if !createdTables[tbl] {
+			for rawTbl := range strings.SplitSeq(m[1], ",") {
+				tbl := cleanSQLIdent(rawTbl)
+				if tbl == "" || createdTables[tbl] {
+					continue
+				}
 				findings = append(findings, model.Finding{
 					RuleID:   "SQL_DESTRUCTIVE_DROP",
 					Category: "prod-integrity",
@@ -142,6 +153,19 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 					Line:     st.startLine,
 					Message:  fmt.Sprintf("Destructive SQL DROP TABLE %q in up-migration", tbl),
 					FixHint:  "Ensure expand-and-contract rollout before dropping live schema objects, or waive if intentional.",
+				})
+			}
+		} else if rm := sqlRenameTableRe.FindStringSubmatch(st.text); len(rm) >= 3 {
+			oldTbl := cleanSQLIdent(rm[1])
+			if !createdTables[oldTbl] {
+				findings = append(findings, model.Finding{
+					RuleID:   "SQL_BREAKING_RENAME",
+					Category: "prod-integrity",
+					Severity: sqlSev,
+					File:     relPath,
+					Line:     st.startLine,
+					Message:  fmt.Sprintf("RENAME TABLE %q breaks zero-downtime deployments reading the old table name", oldTbl),
+					FixHint:  "Use expand-and-contract (create new table, backfill, switch reads, drop old) instead of in-place RENAME TABLE.",
 				})
 			}
 		} else if sm := sqlDropSchemaRe.FindStringSubmatch(st.text); len(sm) >= 3 {
@@ -182,8 +206,8 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 					FixHint:  "Add an explicit WHERE predicate or waive with `-- loup:allow SQL_DESTRUCTIVE_DROP reason=\"...\"` if a full-table delete is intentional.",
 				})
 			}
-		} else if cdm := sqlCTEDeleteRe.FindStringSubmatch(st.text); len(cdm) >= 2 && !sqlWhereClauseRe.MatchString(st.text[strings.LastIndex(strings.ToLower(st.text), "delete"):]) {
-			tbl := cleanSQLIdent(cdm[1])
+		} else if loc := sqlCTEDeleteRe.FindStringSubmatchIndex(st.text); len(loc) >= 4 && !sqlWhereClauseRe.MatchString(st.text[loc[1]:]) {
+			tbl := cleanSQLIdent(st.text[loc[2]:loc[3]])
 			if !createdTables[tbl] {
 				findings = append(findings, model.Finding{
 					RuleID:   "SQL_DESTRUCTIVE_DROP",
@@ -208,8 +232,8 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 					FixHint:  "Add an explicit WHERE predicate or batch backfill safely.",
 				})
 			}
-		} else if cum := sqlCTEUpdateRe.FindStringSubmatch(st.text); len(cum) >= 2 && !sqlWhereClauseRe.MatchString(st.text[strings.LastIndex(strings.ToLower(st.text), "update"):]) {
-			tbl := cleanSQLIdent(cum[1])
+		} else if loc := sqlCTEUpdateRe.FindStringSubmatchIndex(st.text); len(loc) >= 4 && !sqlWhereClauseRe.MatchString(st.text[loc[1]:]) {
+			tbl := cleanSQLIdent(st.text[loc[2]:loc[3]])
 			if !createdTables[tbl] {
 				findings = append(findings, model.Finding{
 					RuleID:   "SQL_DESTRUCTIVE_DROP",
@@ -320,6 +344,41 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 							Message:  fmt.Sprintf("ALTER TABLE %q RENAME breaks zero-downtime deployments reading the old name", tbl),
 							FixHint:  "Use expand-and-contract (add new column/table, backfill, switch reads, drop old) instead of in-place RENAME.",
 						})
+					} else if cm := sqlMySQLChangeRe.FindStringSubmatch(act); len(cm) >= 3 {
+						oldCol, newCol := cleanSQLIdent(cm[1]), cleanSQLIdent(cm[2])
+						if oldCol != newCol {
+							findings = append(findings, model.Finding{
+								RuleID:   "SQL_BREAKING_RENAME",
+								Category: "prod-integrity",
+								Severity: sqlSev,
+								File:     relPath,
+								Line:     st.startLine,
+								Message:  fmt.Sprintf("MySQL ALTER TABLE %q CHANGE COLUMN %q -> %q breaks zero-downtime deployments", tbl, oldCol, newCol),
+								FixHint:  "Use expand-and-contract (add new column, backfill, switch reads, drop old) instead of CHANGE COLUMN rename.",
+							})
+						} else {
+							findings = append(findings, model.Finding{
+								RuleID:       "SQL_LOCKING_INDEX",
+								Category:     "prod-integrity",
+								Severity:     model.SevAdvisory,
+								AdvisoryOnly: true,
+								File:         relPath,
+								Line:         st.startLine,
+								Message:      fmt.Sprintf("MySQL ALTER TABLE %q CHANGE COLUMN %q may rebuild table under metadata lock", tbl, oldCol),
+								FixHint:      "Verify ALGORITHM=INPLACE/INSTANT compatibility or run online schema change on large tables.",
+							})
+						}
+					} else if mm := sqlMySQLModifyRe.FindStringSubmatch(act); len(mm) >= 2 {
+						findings = append(findings, model.Finding{
+							RuleID:       "SQL_LOCKING_INDEX",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         st.startLine,
+							Message:      fmt.Sprintf("MySQL ALTER TABLE %q MODIFY COLUMN %q may rebuild table under lock", tbl, cleanSQLIdent(mm[1])),
+							FixHint:      "Verify ALGORITHM=INPLACE/INSTANT compatibility or run online schema change on large tables.",
+						})
 					}
 					if isPostgres && sqlVolatileDefRe.MatchString(act) {
 						isHeavyLockingAlter = true
@@ -369,7 +428,9 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 				tbl := cleanSQLIdent(m[1])
 				if !createdTables[tbl] && !strings.Contains(lowStmt, "concurrently") {
 					var fixEdit *model.TextEdit
-					if !inTx {
+					// Never auto-insert CONCURRENTLY inside explicit transactions OR transactional migrators
+					// (Prisma, Atlas, Goose without `-- +goose NO TRANSACTION`), which would fail at runtime!
+					if !inTx && !sqlMigrationRunsInImplicitTx(relPath, headNorm) {
 						fixEdit = buildSQLConcurrentIndexFix(relPath, headNorm, st.startLine)
 					}
 					findings = append(findings, model.Finding{
@@ -626,10 +687,38 @@ func isCodeMigrationPath(lowPath string) bool {
 	return strings.Contains(base, "migration")
 }
 
+// sqlTailHasWhereAfterKeyword checks whether a `WHERE` clause exists AFTER the last standalone
+// `DELETE` or `UPDATE` keyword (ignoring column names like `deleted_at` or `updated_at`!).
+func sqlTailHasWhereAfterKeyword(stmt string, kwRe *model.LazyRegexp) bool {
+	locs := kwRe.FindAllStringIndex(stmt, -1)
+	if len(locs) == 0 {
+		return sqlWhereClauseRe.MatchString(stmt)
+	}
+	lastStart := locs[len(locs)-1][0]
+	return sqlWhereClauseRe.MatchString(stmt[lastStart:])
+}
+
+// sqlMigrationRunsInImplicitTx reports whether the SQL migrator wraps this file in an implicit transaction
+// (Prisma, Atlas without txmode=none, or Goose without `-- +goose NO TRANSACTION`), where auto-inserting
+// `CREATE INDEX CONCURRENTLY` would fail at runtime.
+func sqlMigrationRunsInImplicitTx(relPath, headNorm string) bool {
+	lowPath := strings.ToLower(filepath.ToSlash(relPath))
+	lowBody := strings.ToLower(headNorm)
+	if strings.Contains(lowBody, "+goose no transaction") || strings.Contains(lowBody, "atlas:txmode none") ||
+		strings.Contains(lowBody, "migrate:no-transaction") || strings.Contains(lowBody, "dbmate:no-transaction") {
+		return false
+	}
+	if strings.Contains(lowPath, "prisma/migrations/") || strings.Contains(lowBody, "-- +goose up") || strings.Contains(lowBody, "atlas:") {
+		return true
+	}
+	return false
+}
+
 // checkCodeMigrationSafetyWithAdded scans TypeORM/Knex/Drizzle/Alembic/EF Core code migrations
-// strictly inside `up` / `upgrade` / `Up` blocks (excluding `down` / `downgrade` / `Down`) for
-// destructive DROP TABLE / DROP SCHEMA / DROP DATABASE / TRUNCATE / dropTable / dropColumn calls.
-func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added map[int]string) []model.Finding {
+// strictly inside `up` / `upgrade` / `Up` blocks (resetting on unindented Python `def` boundaries!)
+// for destructive DROP/TRUNCATE, Alembic `op.execute`, `nullable=False` without `server_default`,
+// `rename_table`/`new_column_name`, and locking `op.create_index`.
+func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added map[int]string, sqlDialect string, repoHasPostgres bool) []model.Finding {
 	if !isCodeMigrationPath(lowPath) {
 		return nil
 	}
@@ -645,6 +734,10 @@ func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added 
 		return nil
 	}
 
+	isPy := strings.HasSuffix(lowPath, ".py")
+	dialect := strings.ToLower(strings.TrimSpace(sqlDialect))
+	isPostgres := dialect == "postgres" || dialect == "postgresql" || (dialect == "" && (repoHasPostgres || strings.Contains(strings.ToLower(headNorm), "postgresql")))
+
 	inUp := false
 	inDown := false
 	var findings []model.Finding
@@ -658,6 +751,11 @@ func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added 
 		if codeMigUpStartRe.MatchString(raw) {
 			inUp = true
 			inDown = false
+			continue
+		}
+		// Reset `inUp` when another top-level Python function starts (e.g. helper `def _cleanup():` after `upgrade()`).
+		if isPy && inUp && pyTopDefRe.MatchString(raw) {
+			inUp = false
 			continue
 		}
 		if !inUp || inDown {
@@ -681,8 +779,109 @@ func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added 
 				FixHint:  "Ensure expand-and-contract rollout before dropping live schema objects in up(), or waive with `// loup:allow SQL_DESTRUCTIVE_DROP reason=\"...\"`.",
 			})
 		}
+		if isPy {
+			// Extract the exact balanced `(...)` span of this specific Alembic call (never bleeding into sibling calls!).
+			if strings.Contains(raw, "op.add_column(") {
+				callSpan := extractBalancedPyCallSpan(lines, i, "op.add_column(", 12)
+				if alembicAddColNNRe.MatchString(callSpan) && !strings.Contains(callSpan, "server_default") {
+					findings = append(findings, model.Finding{
+						RuleID:   "SQL_UNSAFE_NOT_NULL",
+						Category: "prod-integrity",
+						Severity: model.SevBlocker,
+						File:     relPath,
+						Line:     lineNum,
+						Message:  "Alembic op.add_column adds nullable=False column without server_default",
+						FixHint:  "Supply server_default=... or add nullable=True -> backfill -> op.alter_column(..., nullable=False).",
+					})
+				}
+			}
+			if strings.Contains(raw, "op.rename_table(") {
+				findings = append(findings, model.Finding{
+					RuleID:   "SQL_BREAKING_RENAME",
+					Category: "prod-integrity",
+					Severity: model.SevBlocker,
+					File:     relPath,
+					Line:     lineNum,
+					Message:  "Alembic rename_table breaks zero-downtime deployments",
+					FixHint:  "Use expand-and-contract (add new table/column, backfill, switch reads, drop old).",
+				})
+			} else if strings.Contains(raw, "op.alter_column(") {
+				callSpan := extractBalancedPyCallSpan(lines, i, "op.alter_column(", 12)
+				if strings.Contains(callSpan, "new_column_name") {
+					findings = append(findings, model.Finding{
+						RuleID:   "SQL_BREAKING_RENAME",
+						Category: "prod-integrity",
+						Severity: model.SevBlocker,
+						File:     relPath,
+						Line:     lineNum,
+						Message:  "Alembic alter_column(new_column_name=...) breaks zero-downtime deployments",
+						FixHint:  "Use expand-and-contract (add new table/column, backfill, switch reads, drop old).",
+					})
+				}
+			}
+			if isPostgres && alembicCreateIdxRe.MatchString(raw) {
+				callSpan := extractBalancedPyCallSpan(lines, i, "op.create_index(", 12)
+				if !strings.Contains(callSpan, "postgresql_concurrently=True") {
+					findings = append(findings, model.Finding{
+						RuleID:       "SQL_LOCKING_INDEX",
+						Category:     "prod-integrity",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         relPath,
+						Line:         lineNum,
+						Message:      "Alembic op.create_index on Postgres without postgresql_concurrently=True blocks writes",
+						FixHint:      "Pass postgresql_concurrently=True inside `with op.get_context().autocommit_block():`.",
+					})
+				}
+			}
+		}
 	}
 	return findings
+}
+
+// extractBalancedPyCallSpan extracts strictly the balanced `(...)` call starting at `anchor` on `lines[startIdx]`
+// (bounded to `maxLines`) so consecutive Alembic `op.*` calls NEVER bleed parameters across each other!
+func extractBalancedPyCallSpan(lines []string, startIdx int, anchor string, maxLines int) string {
+	endIdx := min(len(lines), startIdx+maxLines)
+	joined := strings.Join(lines[startIdx:endIdx], " ")
+	pos := strings.Index(joined, anchor)
+	if pos < 0 {
+		return lines[startIdx]
+	}
+	openIdx := pos + len(anchor) - 1
+	depth := 0
+	var quote byte
+	escaped := false
+	for i := openIdx; i < len(joined); i++ {
+		c := joined[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return joined[pos : i+1]
+			}
+		}
+	}
+	return joined[pos:]
 }
 
 // detectRepoPostgres checks whether indexed repo files clearly import a Postgres driver (pgx/lib/pq/psycopg/asyncpg/pg).

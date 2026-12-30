@@ -353,27 +353,33 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 			if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() >= 2 {
 				targetObj := strings.TrimSpace(args.NamedChild(0).Text(src))
 				if tsSpyTargetIsLocalSUT(targetObj, facts) {
+					sev := "advisory"
+					detail := "SUT object spied/stubbed via " + callee
+					if tsSpyOnHasMockStubChain(node, lang, src) {
+						sev = "blocker"
+						detail = "SUT object stubbed with mock return/implementation via " + callee
+					}
 					facts.Signals = append(facts.Signals, SecuritySignal{
 						Kind:     "sut_mocked",
 						Line:     line,
-						Detail:   "SUT object spied/stubbed via " + callee,
+						Detail:   detail,
 						Target:   targetObj,
-						Severity: "advisory",
+						Severity: sev,
 					})
 				}
 			}
 		}
 		if !isTest {
-			if callee == "jwt.verify" || (callee == "verify" && fileImportsPkg(facts, "jsonwebtoken")) {
+			if callee == "jwt.verify" || callee == "jose.jwtVerify" || callee == "jwtVerify" || (callee == "verify" && fileImportsPkg(facts, "jsonwebtoken")) {
 				facts.JWTVerifyCount++
 			}
-			if callee == "jwt.decode" || (callee == "decode" && fileImportsPkg(facts, "jsonwebtoken")) {
+			if callee == "jwt.decode" || callee == "jose.decodeJwt" || callee == "decodeJwt" || (callee == "decode" && fileImportsPkg(facts, "jsonwebtoken")) {
 				facts.Signals = append(facts.Signals, SecuritySignal{
 					Kind:     "auth_tls_downgrade",
 					Line:     line,
-					Detail:   "Unverified JWT decode in production code",
+					Detail:   "Unverified JWT decode in production code (" + callee + ")",
 					Target:   "jwt.decode",
-					Severity: "advisory", // Upgraded to Blocker in anticheat.go when replacing jwt.verify!
+					Severity: "advisory", // Upgraded to Blocker in anticheat.go when replacing jwt.verify/jwtVerify!
 				})
 			}
 			if isTSRouteCall(callee) && facts.Lang != LangTSX && !strings.HasSuffix(strings.ToLower(facts.Path), ".jsx") {
@@ -420,14 +426,17 @@ func handleTSJSNode(node *gts.Node, kind string, lang *gts.Language, src []byte,
 					facts.Signals = append(facts.Signals, SecuritySignal{Kind: "auth_tls_downgrade", Line: line, Detail: "Insecure JWT algorithm 'none' allowed", Target: "algorithms_none", Severity: "blocker"})
 				}
 				if kText == "credentials" && vText == "true" {
-					if obj := node.Parent(); obj != nil && (strings.Contains(obj.Text(src), `"*"`) || strings.Contains(obj.Text(src), `'*'`)) {
-						facts.Signals = append(facts.Signals, SecuritySignal{
-							Kind:     "auth_tls_downgrade",
-							Line:     line,
-							Detail:   "Insecure wildcard CORS origin '*' combined with credentials: true",
-							Target:   "cors_wildcard_credentials",
-							Severity: "blocker",
-						})
+					if obj := node.Parent(); obj != nil {
+						objText := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(obj.Text(src))
+						if strings.Contains(objText, `"*"`) || strings.Contains(objText, `'*'`) || strings.Contains(objText, "origin:true") {
+							facts.Signals = append(facts.Signals, SecuritySignal{
+								Kind:     "auth_tls_downgrade",
+								Line:     line,
+								Detail:   "Insecure permissive CORS origin ('*' or origin: true) combined with credentials: true",
+								Target:   "cors_wildcard_credentials",
+								Severity: "blocker",
+							})
+						}
 					}
 				}
 			}

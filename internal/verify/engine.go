@@ -3,14 +3,10 @@ package verify
 import (
 	"cmp"
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -87,30 +83,9 @@ func CheckPostTextSinglePass(relPath string, baseBytes, headBytes []byte, sqlDia
 	findings = append(findings, checkSilentFallbacksWithAdded(relPath, headNorm, added)...)
 	findings = append(findings, CheckChatbotResidue(relPath, added)...)
 	findings = append(findings, checkSecretsInternalWithAdded(relPath, headNorm, added, true)...)
+	findings = append(findings, CheckGitHubActionsSecurityWithAdded(relPath, headNorm, added)...)
 	findings = append(findings, checkSQLMigrationSafetyWithAdded(relPath, headNorm, added, sqlDialect, false)...)
 	return findings, supp
-}
-
-// targetBlobSpec returns the git object spec (`:0:<path>` for --staged, `<HeadRef>:<path>` for commits)
-// and true when target bytes MUST be fetched from Git rather than the disk working tree.
-func targetBlobSpec(opts Options, relPath string) (string, bool) {
-	if opts.StagedOnly {
-		return ":0:" + filepath.ToSlash(relPath), true
-	}
-	if opts.HeadRef != "" {
-		return opts.HeadRef + ":" + filepath.ToSlash(relPath), true
-	}
-	return "", false
-}
-
-func readTargetFileBytes(ctx context.Context, repo *gitrepo.Repo, opts Options, relPath string) ([]byte, error) {
-	if opts.StagedOnly {
-		return repo.ShowStagedFile(ctx, relPath)
-	}
-	if opts.HeadRef != "" {
-		return repo.ShowFile(ctx, opts.HeadRef, relPath)
-	}
-	return repo.ReadWorkingFile(relPath)
 }
 
 // Run executes the Commit Integrity Gate on a repository diff.
@@ -172,96 +147,24 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	// SECURITY P0 FIX: Unicode backdoor, secrets & Lockfile integrity NEVER get bypassed by exclude_paths,
 	// batched in a single `git cat-file --batch` instead of N sequential `git show` forks!
-	if len(excludedTextChanges) > 0 && repo != nil {
-		var exSpecs []string
-		for _, ch := range excludedTextChanges {
-			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
-				exSpecs = append(exSpecs, spec)
-			}
-			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
-				exSpecs = append(exSpecs, opts.BaseRef+":"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
-			}
-		}
-		var exBlobs map[string][]byte
-		if len(exSpecs) > 0 {
-			exBlobs, _ = repo.BatchShowFiles(ctx, exSpecs)
-		}
-		for _, ch := range excludedTextChanges {
-			var hb, bb []byte
-			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
-				if exBlobs != nil {
-					hb = exBlobs[spec]
-				} else if opts.StagedOnly {
-					hb, _ = repo.ShowStagedFile(ctx, ch.Path)
-				} else {
-					hb, _ = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
-				}
-			} else {
-				hb, _ = repo.ReadWorkingFile(ch.Path)
-			}
-			if len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
-				continue
-			}
-			if f, ok := detectUnicodeBackdoorWithConfig(ch.Path, string(hb), true, policyCfg); ok {
-				rep.Findings = append(rep.Findings, f)
-			}
-			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
-				refPath := filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path))
-				if exBlobs != nil {
-					bb = exBlobs[opts.BaseRef+":"+refPath]
-				} else {
-					bb, _ = repo.ShowFile(ctx, opts.BaseRef, refPath)
-				}
-			}
-			rep.Findings = append(rep.Findings, CheckSecretsOnly(ch.Path, bb, hb)...)
-			if isLockfileName(strings.ToLower(filepath.Base(ch.Path))) {
-				rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, bb, hb)...)
-			}
-		}
-	}
+	rep.Findings = append(rep.Findings, checkExcludedTextSecurity(ctx, repo, excludedTextChanges, opts, policyCfg)...)
 	rep.FilesChecked = len(filtered)
 
-	// SECURITY P0 FIX: Load custom `.loup/languages/*.{toml,scm}` strictly from BaseRef!
+	// SECURITY P0 FIX: Load custom `.loup/languages/*.toml` strictly from BaseRef!
 	if !opts.TrustedParserLoaded {
 		parser = loadTrustedParser(ctx, repo, opts.BaseRef, parser)
 	}
 
-	// Batch-load all BaseRef (and HeadRef / staged index `:0` when committed/staged) blobs in a SINGLE `git cat-file --batch -Z` call!
-	var batchSpecs []string
-	for _, ch := range filtered {
-		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
-			refPath := cmp.Or(ch.OldPath, ch.Path)
-			batchSpecs = append(batchSpecs, opts.BaseRef+":"+filepath.ToSlash(refPath))
-		}
-		if ch.Kind != gitrepo.ChangeDeleted {
-			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
-				batchSpecs = append(batchSpecs, spec)
-			}
-		}
-	}
-	var batchBlobs map[string][]byte
-	if repo != nil && len(batchSpecs) > 0 {
-		var batchErr error
-		batchBlobs, batchErr = repo.BatchShowFiles(ctx, batchSpecs)
-		if batchErr != nil {
-			batchBlobs = nil // Trigger clean ShowFile fallback instead of failing open!
-		}
-	}
+	// Phase 1: Batch-load all BaseRef and HeadRef/staged/working-tree blobs for filtered changes.
+	loaded, baseRawByPath, headRawByPath, headFileBytes, deletedFiles, liveFiles := loadFilteredChanges(ctx, repo, filtered, opts)
 
 	var astPairs []FilePair
-	baseRawByPath := make(map[string][]byte, len(filtered))
-	headRawByPath := make(map[string][]byte, len(filtered))
 	addedLinesByPath := make(map[string]map[int]string, len(filtered))
 	removedLinesByPath := make(map[string]map[int]bool, len(filtered))
-	var headFileBytes map[string][]byte
-	if opts.HeadRef != "" || opts.StagedOnly {
-		headFileBytes = make(map[string][]byte, len(filtered))
-	}
-	deletedFiles := make(map[string]bool)
-	liveFiles := make(map[string]bool)
 	deletedExportedSyms := make(map[string]bool)
 	addedExportedSyms := make(map[string]bool)
 	deletedRoutes := make(map[string]bool)
+	deletedRouteMethods := make(map[string]bool)
 	addedRoutes := make(map[string]bool)
 	deletedTables := make(map[string]bool)
 	addedTables := make(map[string]bool)
@@ -270,86 +173,6 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	changedExports := make(map[string]bool)
 	breakingExports := make(map[string]bool)
 	schemaChanged := make(map[string]bool)
-
-	type loadedChange struct {
-		ch        gitrepo.FileChange
-		baseBytes []byte
-		headBytes []byte
-		headNorm  string
-	}
-	loaded := make([]loadedChange, 0, len(filtered))
-
-	// Phase 1: Batch-load working-tree files with ONE shared os.OpenRoot handle when reading live disk files.
-	var workingRaw map[string][]byte
-	if repo != nil && opts.HeadRef == "" && !opts.StagedOnly {
-		var diskRels []string
-		for _, ch := range filtered {
-			if ch.Kind != gitrepo.ChangeDeleted {
-				diskRels = append(diskRels, ch.Path)
-			}
-		}
-		workingRaw = repo.ReadWorkingFiles(diskRels, 0)
-	}
-	for _, ch := range filtered {
-		var baseBytes, headBytes []byte
-		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {
-			refPath := cmp.Or(ch.OldPath, ch.Path)
-			spec := opts.BaseRef + ":" + filepath.ToSlash(refPath)
-			if b, ok := batchBlobs[spec]; ok {
-				baseBytes = b
-			} else if batchBlobs == nil && repo != nil {
-				if b, err := repo.ShowFile(ctx, opts.BaseRef, refPath); err == nil {
-					baseBytes = b
-				}
-			}
-		}
-		if ch.Kind == gitrepo.ChangeRenamed && ch.OldPath != "" {
-			deletedFiles[ch.OldPath] = true
-		}
-		if ch.Kind != gitrepo.ChangeDeleted {
-			liveFiles[ch.Path] = true
-			if spec, ok := targetBlobSpec(opts, ch.Path); ok {
-				if b, hit := batchBlobs[spec]; hit {
-					headBytes = b
-					headFileBytes[ch.Path] = b
-				} else if batchBlobs == nil && repo != nil {
-					var b []byte
-					var err error
-					if opts.StagedOnly {
-						b, err = repo.ShowStagedFile(ctx, ch.Path)
-					} else {
-						b, err = repo.ShowFile(ctx, opts.HeadRef, ch.Path)
-					}
-					if err == nil {
-						headBytes = b
-						headFileBytes[ch.Path] = b
-					}
-				}
-			} else if b, hit := workingRaw[filepath.ToSlash(ch.Path)]; hit {
-				headBytes = b
-			} else if repo != nil {
-				if b, err := repo.ReadWorkingFile(ch.Path); err == nil {
-					headBytes = b
-				}
-			}
-		} else {
-			deletedFiles[ch.Path] = true
-			if len(baseBytes) > 0 && !isBinaryForPath(ch.Path, baseBytes) {
-				baseRawByPath[filepath.ToSlash(ch.Path)] = baseBytes
-			}
-		}
-
-		headNorm := ""
-		if len(headBytes) > 0 && !isBinaryForPath(ch.Path, headBytes) {
-			normPath := filepath.ToSlash(ch.Path)
-			if len(baseBytes) > 0 {
-				baseRawByPath[normPath] = baseBytes
-			}
-			headRawByPath[normPath] = headBytes
-			headNorm = strings.ReplaceAll(string(headBytes), "\r\n", "\n")
-		}
-		loaded = append(loaded, loadedChange{ch: ch, baseBytes: baseBytes, headBytes: headBytes, headNorm: headNorm})
-	}
 
 	// Parallel Phase 1b: compute LCS line diffs, changed CSTs, and Base/Head FileFacts misses across GOMAXPROCS!
 	// FactsCache lookup (`opts.BaseFactsLookup`) is strictly read-only during parallel execution; newly parsed
@@ -476,8 +299,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			// Wave 4: 100% offline lockfile hash/URL integrity & package.json lifecycle script guard
 			rep.Findings = append(rep.Findings, CheckLockfileIntegrity(ch.Path, baseBytes, headBytes)...)
 			rep.Findings = append(rep.Findings, CheckPackageLifecycleScripts(ch.Path, baseBytes, headBytes)...)
-			// Wave 8 + v3: Raw secrets (HardBlocker), suppression spike, Squawk SQL safety & OpenAPI breaking changes
+			// Wave 8 + v3: Raw secrets (HardBlocker), GitHub Actions security, suppression spike, Squawk SQL safety & OpenAPI breaking changes
 			rep.Findings = append(rep.Findings, checkSecretsInternalWithAdded(ch.Path, headNorm, added, true)...)
+			rep.Findings = append(rep.Findings, CheckGitHubActionsSecurityWithAdded(ch.Path, headNorm, added)...)
 			rep.Findings = append(rep.Findings, checkSQLMigrationSafetyWithAdded(ch.Path, headNorm, added, policyCfg.Verify.SQLDialect, repoHasPostgres)...)
 			rep.Findings = append(rep.Findings, CheckOpenAPIBreakingChanges(ch.Path, baseBytes, headBytes)...)
 			// Wave 4/13: opt-in slopsquatting registry 404 check honoring BaseRef `.npmrc`/`.cargo/config.toml` (strictly disabled when offline!)
@@ -542,13 +366,19 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			// Diff-delta deleted routes, SQL tables, and CLI flags for zero-FP doc drift checks!
 			headRouteSet := make(map[string]bool)
 			headRouteCanon := make(map[string]bool)
+			headMethodCanon := make(map[string]bool)
 			headTableSet := make(map[string]bool)
 			if headFacts != nil {
 				for _, rt := range headFacts.Routes {
 					rl := strings.ToLower(rt.Path)
 					cl := canonicalizeRoutePath(rt.Path)
+					hm := strings.ToUpper(strings.TrimSpace(rt.Method))
+					if hm == "" {
+						hm = "ANY"
+					}
 					headRouteSet[rl] = true
 					headRouteCanon[cl] = true
+					headMethodCanon[hm+" "+cl] = true
 					addedRoutes[rl] = true
 					addedRoutes[cl] = true
 				}
@@ -562,8 +392,14 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 				for _, rt := range baseFacts.Routes {
 					rl := strings.ToLower(rt.Path)
 					cl := canonicalizeRoutePath(rt.Path)
+					bm := strings.ToUpper(strings.TrimSpace(rt.Method))
+					if bm == "" {
+						bm = "ANY"
+					}
 					if !headRouteSet[rl] && !headRouteCanon[cl] && len(rt.Path) >= 4 {
 						deletedRoutes[rl] = true
+					} else if !headMethodCanon[bm+" "+cl] && !headMethodCanon["ANY "+cl] && len(rt.Path) >= 4 {
+						deletedRouteMethods[rl] = true
 					}
 				}
 				for _, tb := range baseFacts.Tables {
@@ -646,8 +482,15 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Findings = append(rep.Findings, CheckLockfileManifestDesync(ctx, repo, opts.BaseRef, changes, filtered, baseRawByPath, headRawByPath, opts.WorkingFiles)...)
 	// Spec 13D: Cross-route authz middleware consistency & full-stack frontend/backend route contract drift
 	rep.Findings = append(rep.Findings, CheckRouteMissingAuthz(astPairs, headRawByPath)...)
-	if len(deletedRoutes) > 0 {
-		rep.Findings = append(rep.Findings, CheckFullStackRouteDriftWithStaged(ctx, repo, opts.HeadRef, opts.StagedOnly, stage, deletedRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
+	if len(deletedRoutes) > 0 || len(deletedRouteMethods) > 0 {
+		fsRoutes := make(map[string]bool, len(deletedRoutes)+len(deletedRouteMethods))
+		for r := range deletedRoutes {
+			fsRoutes[r] = true
+		}
+		for r := range deletedRouteMethods {
+			fsRoutes[r] = true
+		}
+		rep.Findings = append(rep.Findings, CheckFullStackRouteDriftWithStaged(ctx, repo, opts.HeadRef, opts.StagedOnly, stage, fsRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
 	}
 	// Wave 6/12: Active KB note link/symbol/wikilink integrity (diff-scoped on PRs unless opts.AllKB!)
 	kbToCheck := opts.KBNotes
@@ -705,9 +548,12 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	effectiveRules := rules.ResolveActiveRulesWithPacks(policyCfg.Verify.Packs, trustedRules)
 	if len(effectiveRules) > 0 {
+		// Overlay HeadRef/staged FileFacts from astPairs onto opts.RepoFiles so `deny_external`
+		// sees exact snapshot imports in `--ci` / `--staged` instead of stale working-tree facts!
+		evalRepoFiles := overlayRepoFilesWithASTPairs(opts.RepoFiles, astPairs)
 		rep.Findings = append(rep.Findings, rules.Evaluate(effectiveRules, rules.EvalContext{
 			Graph:            evalGraph,
-			RepoFiles:        opts.RepoFiles,
+			RepoFiles:        evalRepoFiles,
 			ChangedFiles:     changedPaths,
 			ChangedExports:   changedExports,
 			SchemaChanged:    schemaChanged,
@@ -906,149 +752,4 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		rep.ExitCode = model.ExitOK
 	}
 	return rep, nil
-}
-
-// applyDemotedAdvisories suppresses locally auto-demoted noisy advisory rules (North Star §7).
-// SECURITY INVARIANT: Runs BEFORE Stage/Risk downgrades, skips disk read in CI mode, and NEVER suppresses
-// any SevBlocker, HardBlocker, NoInlineWaiver, External, Core Integrity, or Workflow-Hygiene Blocker rule!
-func applyDemotedAdvisories(repo *gitrepo.Repo, ciMode bool, explicit []string, findings []model.Finding) ([]model.Finding, map[string]bool) {
-	if len(findings) == 0 {
-		return findings, nil
-	}
-	demoted := make(map[string]bool, len(explicit))
-	for _, id := range explicit {
-		if id != "" {
-			demoted[id] = true
-		}
-	}
-	if len(demoted) == 0 && !ciMode && repo != nil {
-		for _, dir := range []string{
-			repo.SharedCacheDir(),
-			repo.CacheDir(),
-		} {
-			if dir == "" || dir == "loup" {
-				continue
-			}
-			raw, err := os.ReadFile(filepath.Join(dir, model.DemotedAdvisoriesFileName))
-			if err != nil || len(raw) == 0 {
-				continue
-			}
-			var doc model.DemotedAdvisories
-			if json.Unmarshal(raw, &doc) == nil {
-				for _, id := range doc.Rules {
-					if id != "" {
-						demoted[id] = true
-					}
-				}
-				break
-			}
-		}
-	}
-	if len(demoted) == 0 {
-		return findings, nil
-	}
-	kept := make([]model.Finding, 0, len(findings))
-	for _, f := range findings {
-		if f.Severity != model.SevAdvisory || f.HardBlocker || f.NoInlineWaiver || f.External ||
-			isCoreIntegrityBlocker(f) || isWorkflowHygieneBlocker(f.RuleID) {
-			kept = append(kept, f)
-			continue
-		}
-		if demoted[f.RuleID] {
-			continue
-		}
-		kept = append(kept, f)
-	}
-	return kept, demoted
-}
-
-// trustedArchetypeExcludeGlobs returns unit-scoped ExcludeGlobs/VendoredGlobs ONLY for game-engine
-// units whose canonical project marker file already existed in BaseRef (preventing untrusted working-tree
-// injection of `project.godot` or `ProjectSettings/ProjectVersion.txt` from disabling verification).
-func trustedArchetypeExcludeGlobs(ctx context.Context, repo *gitrepo.Repo, baseRef string, arch config.WorkspaceTopology) []string {
-	if repo == nil || baseRef == "" || len(arch.Units) == 0 {
-		return nil
-	}
-	type unitCheck struct {
-		unit    config.WorkspaceUnit
-		markers []string
-	}
-	var checks []unitCheck
-	var specs []string
-	for _, u := range arch.Units {
-		if len(u.ExcludeGlobs) == 0 && len(u.VendoredGlobs) == 0 {
-			continue
-		}
-		var ms []string
-		pfx := ""
-		if u.Root != "" {
-			pfx = u.Root + "/"
-		}
-		switch u.Kind {
-		case config.ArchetypeUnity:
-			ms = []string{pfx + "ProjectSettings/ProjectVersion.txt", pfx + "Packages/manifest.json"}
-		case config.ArchetypeGodot:
-			ms = []string{pfx + "project.godot"}
-		default:
-			continue
-		}
-		checks = append(checks, unitCheck{unit: u, markers: ms})
-		for _, m := range ms {
-			specs = append(specs, baseRef+":"+m)
-		}
-	}
-	if len(specs) == 0 {
-		return nil
-	}
-	blobs, err := repo.BatchShowFiles(ctx, specs)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, uc := range checks {
-		trusted := false
-		for _, m := range uc.markers {
-			if len(blobs[baseRef+":"+m]) > 0 {
-				trusted = true
-				break
-			}
-		}
-		if trusted {
-			out = append(out, uc.unit.ExcludeGlobs...)
-			out = append(out, uc.unit.VendoredGlobs...)
-		}
-	}
-	return out
-}
-
-// isNonCodeBinaryOrAssetPath returns true for binary media, compiled artifacts, and Unity serialized
-// asset files (.meta, .prefab, .unity, .asset, .mat, etc.) that cannot contain source code, SQL, or lockfiles.
-// Skipping them before git show / LCS prevents multi-minute stalls on 1,000-file Unity scene/asset commits.
-func isNonCodeBinaryOrAssetPath(relPath string) bool {
-	ext := strings.ToLower(filepath.Ext(relPath))
-	switch ext {
-	case ".meta", ".prefab", ".unity", ".asset", ".mat", ".anim", ".controller", ".overridecontroller",
-		".rendertexture", ".lighting", ".cubemap", ".physicmaterial", ".physicsmaterial2d", ".flare",
-		".fontsettings", ".guiskin", ".mixer", ".terrainlayer", ".terrain", ".brush", ".mask", ".playable",
-		".signal", ".spriteatlas", ".shadervariants", ".mesh", ".raw", ".r16", ".dds", ".ktx", ".ktx2", ".astc",
-		".bank", ".fsb", ".bytes",
-		".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".psd", ".tif", ".tiff", ".webp", ".ico", ".exr", ".hdr",
-		".mp3", ".wav", ".ogg", ".flac", ".aif", ".aiff", ".mp4", ".mov", ".avi", ".webm",
-		".fbx", ".obj", ".blend", ".dae", ".3ds", ".glb", ".gltf",
-		".ttf", ".otf", ".woff", ".woff2", ".eot",
-		".zip", ".gz", ".tar", ".tgz", ".7z", ".rar", ".bz2", ".xz", ".pdf",
-		".dll", ".so", ".dylib", ".exe", ".a", ".lib", ".bin", ".dat", ".pak", ".bundle", ".pyc", ".pyo", ".class", ".jar", ".wasm",
-		".sqlite", ".sqlite3", ".db", ".parquet", ".arrow", ".npy", ".npz", ".pkl", ".pt", ".onnx":
-		return true
-	}
-	return false
-}
-
-func gitBlobOIDVerify(raw []byte) string {
-	h := sha1.New()
-	_, _ = h.Write([]byte("blob "))
-	_, _ = h.Write([]byte(strconv.Itoa(len(raw))))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(raw)
-	return hex.EncodeToString(h.Sum(nil))
 }

@@ -75,7 +75,32 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 	pyTripleQuote := ""
 	lowRel := strings.ToLower(relPath)
 	isPyFile := strings.HasSuffix(lowRel, ".py")
+	isYAMLFile := strings.HasSuffix(lowRel, ".yml") || strings.HasSuffix(lowRel, ".yaml")
+	isTFFile := strings.HasSuffix(lowRel, ".tf") || strings.HasSuffix(lowRel, ".tfvars")
 	usesCBlockComments := hasCStyleBlockComments(lowRel)
+	inK8sStringData := false
+	k8sStringDataIndent := -1
+	inTFSecretVar := false
+
+	// 0. Live `.env` / `.env.production` / `.env.local` commit blocker (excludes `.env.example`/`.sample`/`.template`/tests/fixtures).
+	if !isSoftTestOrDoc && !isFixturePath && !isSecretExamplePath(relPath) && isLiveDotEnvPath(relPath) && hasLiveEnvAssignment(added) {
+		firstLn := 0
+		for ln := range added {
+			if firstLn == 0 || ln < firstLn {
+				firstLn = ln
+			}
+		}
+		findings = append(findings, model.Finding{
+			RuleID:      "LIVE_ENV_FILE_COMMITTED",
+			Category:    "agent-sec",
+			Severity:    model.SevBlocker,
+			HardBlocker: true,
+			File:        relPath,
+			Line:        max(1, firstLn),
+			Message:     fmt.Sprintf("Committed live environment file %q containing runtime configuration/secrets", relPath),
+			FixHint:     "Add this file to .gitignore, remove it from Git, and commit only a sanitized .env.example template.",
+		})
+	}
 
 	for i, line := range lines {
 		ln := i + 1
@@ -86,6 +111,29 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 			inBlockComment = advanceCBlockCommentState(line, inBlockComment)
 		} else if isPyFile {
 			pyTripleQuote = advancePyTripleQuoteState(line, pyTripleQuote)
+		}
+		if isYAMLFile {
+			trimmedYAML := strings.TrimSpace(line)
+			if trimmedYAML != "" && !strings.HasPrefix(trimmedYAML, "#") {
+				indent := len(line) - len(strings.TrimLeft(line, " \t"))
+				if inK8sStringData && indent <= k8sStringDataIndent {
+					inK8sStringData = false
+					k8sStringDataIndent = -1
+				}
+				if strings.HasPrefix(trimmedYAML, "stringData:") {
+					inK8sStringData = true
+					k8sStringDataIndent = indent
+				}
+			}
+		} else if isTFFile {
+			trimmedTF := strings.TrimSpace(line)
+			if strings.HasPrefix(strings.ToLower(trimmedTF), "variable ") {
+				lowTF := strings.ToLower(trimmedTF)
+				inTFSecretVar = strings.Contains(lowTF, "secret") || strings.Contains(lowTF, "password") ||
+					strings.Contains(lowTF, "token") || strings.Contains(lowTF, "api_key") || strings.Contains(lowTF, "private_key")
+			} else if trimmedTF == "}" {
+				inTFSecretVar = false
+			}
 		}
 		if _, ok := added[ln]; !ok {
 			continue
@@ -176,6 +224,21 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 			}
 		}
 
+		// 2b2. Hardcoded signed JWT (`eyJ...`) strictly in production code (tests/docs/fixtures/examples excluded!)
+		if !dbMatched && !isSecretExamplePath(relPath) && !wasInBlockOrDoc && scanLineSignedJWT(line) {
+			findings = append(findings, model.Finding{
+				RuleID:      "RAW_SECRET_IN_CODE",
+				Category:    "agent-sec",
+				Severity:    model.SevBlocker,
+				HardBlocker: true,
+				File:        relPath,
+				Line:        ln,
+				Message:     "Hardcoded signed JWT bearer token detected in added production code",
+				FixHint:     "Remove the hardcoded JWT and obtain tokens dynamically at runtime.",
+			})
+			continue
+		}
+
 		// 2c. Generic hardcoded secret assignment -> STRICTLY AdvisoryOnly: true (never blocks or promotes!)
 		if !dbMatched {
 			if advMsg, ok := scanLineGenericSecretAdvisoryForPath(relPath, line); ok {
@@ -189,6 +252,36 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 					Message:      advMsg,
 					FixHint:      "Move real credentials to environment/secrets manager, or ignore if this is a public non-secret identifier.",
 				})
+			} else if inK8sStringData && !strings.HasPrefix(strings.TrimSpace(line), "stringData:") {
+				if m := genericSecretYAMLKVRe.FindStringSubmatch(line); len(m) >= 2 {
+					if h, ok := scanHighEntropyValue(m[1]); ok {
+						findings = append(findings, model.Finding{
+							RuleID:       "GENERIC_HARDCODED_SECRET",
+							Category:     "agent-sec",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         ln,
+							Message:      fmt.Sprintf("High-entropy secret literal inside Kubernetes/YAML stringData (len=%d, H=%.2f)", len(m[1]), h),
+							FixHint:      "Use ExternalSecrets, SealedSecrets, or cluster secret injection instead of plaintext stringData.",
+						})
+					}
+				}
+			} else if inTFSecretVar {
+				if m := genericSecretTFDefaultRe.FindStringSubmatch(line); len(m) >= 2 {
+					if h, ok := scanHighEntropyValue(m[1]); ok {
+						findings = append(findings, model.Finding{
+							RuleID:       "GENERIC_HARDCODED_SECRET",
+							Category:     "agent-sec",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         relPath,
+							Line:         ln,
+							Message:      fmt.Sprintf("High-entropy default secret literal in Terraform variable block (len=%d, H=%.2f)", len(m[1]), h),
+							FixHint:      "Remove default secret value and pass sensitive Terraform variables via TF_VAR_* or secrets manager.",
+						})
+					}
+				}
 			}
 		}
 
@@ -196,7 +289,7 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 		// Tier C Blocker (waivable via `// loup:allow`), prod-only (NEVER in CheckSecretsOnly on excluded/vendored files,
 		// examples, or interior block-comment/docstring lines!), strict secret-suffix allowlist!
 		if checkSuppressions && !dbMatched && !wasInBlockOrDoc && !isSecretExamplePath(relPath) {
-			if envVar, ok := detectSecretEnvFallback(line); ok {
+			if envVar, ok := detectSecretEnvFallbackForPath(relPath, line); ok {
 				findings = append(findings, model.Finding{
 					RuleID:   "SECRET_ENV_FALLBACK_DEFAULT",
 					Category: "agent-sec",
@@ -243,13 +336,38 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 	return findings
 }
 
-// isSecretHardExcludedPath fully excludes evals and example templates.
+// isSecretHardExcludedPath excludes only explicit example/sample/template files (never blind `eval/` on user repos!).
 func isSecretHardExcludedPath(relPath string) bool {
 	l := strings.ToLower(relPath)
-	if strings.HasSuffix(l, ".example") || strings.HasSuffix(l, ".sample") || strings.HasSuffix(l, ".env.template") {
-		return true
+	return strings.HasSuffix(l, ".example") || strings.HasSuffix(l, ".sample") || strings.HasSuffix(l, ".env.template")
+}
+
+// isLiveDotEnvPath reports true for committed live `.env` files (e.g. `.env`, `.env.local`, `.env.production`)
+// while excluding safe templates (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.schema`, `.env.test`).
+func isLiveDotEnvPath(relPath string) bool {
+	base := strings.ToLower(filepath.Base(relPath))
+	if base != ".env" && !strings.HasPrefix(base, ".env.") {
+		return false
 	}
-	return strings.HasPrefix(l, "eval/") || strings.Contains(l, "/eval/")
+	for _, safeSuf := range []string{".example", ".sample", ".template", ".dist", ".schema", ".defaults", ".default", ".test", ".ci", ".mock"} {
+		if strings.HasSuffix(base, safeSuf) || strings.Contains(base, safeSuf+".") {
+			return false
+		}
+	}
+	return true
+}
+
+func hasLiveEnvAssignment(added map[int]string) bool {
+	for _, ln := range added {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(t, "="); ok && strings.TrimSpace(k) != "" && strings.Trim(strings.TrimSpace(v), `"'`) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // isSecretFixturePath identifies testdata/fixtures/mocks where vendor secrets downgrade to Advisory
@@ -265,7 +383,7 @@ func isSecretFixturePath(relPath string) bool {
 }
 
 // isSecretExcludedPath checks exact directory segment boundaries (`HasPrefix(l, seg) || Contains(l, "/"+seg)`)
-// so `eval/` NEVER falsely excludes `internal/retrieval/`!
+// without blindly excluding `eval/` directories on arbitrary user repositories!
 func isSecretExcludedPath(relPath string) bool {
 	l := strings.ToLower(relPath)
 	if astcore.IsTestFile(l) || astcore.IsTestHelperFile(l) ||
@@ -274,7 +392,7 @@ func isSecretExcludedPath(relPath string) bool {
 		strings.HasSuffix(l, ".env.template") {
 		return true
 	}
-	for _, seg := range []string{"testdata/", "fixtures/", "eval/", "mocks/"} {
+	for _, seg := range []string{"testdata/", "fixtures/", "mocks/"} {
 		if strings.HasPrefix(l, seg) || strings.Contains(l, "/"+seg) {
 			return true
 		}
@@ -283,11 +401,16 @@ func isSecretExcludedPath(relPath string) bool {
 }
 
 func detectSecretEnvFallback(line string) (string, bool) {
+	return detectSecretEnvFallbackForPath("", line)
+}
+
+func detectSecretEnvFallbackForPath(relPath, line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
 		return "", false
 	}
-	code := stripLineCommentsPreservingStrings(line, true, false)
+	allowHash := relPath == "" || isHashCommentExt(strings.ToLower(filepath.Ext(relPath)))
+	code := stripLineCommentsPreservingStrings(line, allowHash, false)
 	if code == "" {
 		return "", false
 	}

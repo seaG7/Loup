@@ -116,11 +116,15 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 		callee := fnNode.Text(src)
 		if isTest {
 			// Per 02-VERIFIER-SPEC §2.1: match ONLY real mocking calls targeting local SUT code
-			// (NEVER flag HTTP `client.patch("/api/...")`, `monkeypatch.setenv`, or stdlib/3rd-party mocks like `requests.get`!).
+			// including `patch.multiple` and aliased `from unittest.mock import patch as p`!
+			isAliasedPatch, isAliasedPatchObj := classifyPyAliasedPatchCallee(callee, facts)
 			isSUTPatch := strings.Contains(callee, "monkeypatch.setattr") ||
 				callee == "patch" || callee == "mock.patch" ||
-				callee == "unittest.mock.patch" || callee == "mocker.patch"
-			if strings.HasSuffix(callee, "patch.object") {
+				callee == "unittest.mock.patch" || callee == "mocker.patch" ||
+				callee == "patch.multiple" || callee == "mock.patch.multiple" ||
+				callee == "unittest.mock.patch.multiple" || callee == "mocker.patch.multiple" ||
+				isAliasedPatch
+			if strings.HasSuffix(callee, "patch.object") || isAliasedPatchObj {
 				if args := node.ChildByFieldName("arguments", lang); args != nil && args.NamedChildCount() > 0 {
 					first := strings.TrimSpace(args.NamedChild(0).Text(src))
 					lowFirst := strings.ToLower(first)
@@ -138,7 +142,7 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 					if len(posArgs) > 0 {
 						target = posArgs[0]
 					}
-					if strings.HasSuffix(callee, "patch.object") {
+					if strings.HasSuffix(callee, "patch.object") || isAliasedPatchObj {
 						if len(posArgs) >= 2 {
 							attrName = posArgs[1]
 						}
@@ -185,16 +189,30 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				}
 			}
 		} else {
+			if callee == "ssl._create_unverified_context" || callee == "_create_unverified_context" ||
+				callee == "urllib3.disable_warnings" || strings.HasSuffix(callee, ".disable_warnings") {
+				facts.Signals = append(facts.Signals, SecuritySignal{
+					Kind:     "auth_tls_downgrade",
+					Line:     line,
+					Detail:   "TLS verification or warnings disabled in production code (" + callee + ")",
+					Target:   callee,
+					Severity: "blocker",
+				})
+			}
 			argsNode := node.ChildByFieldName("arguments", lang)
 			if argsNode != nil {
 				aText := argsNode.Text(src)
-				hasVerifyFalse := strings.Contains(aText, "verify=False") || strings.Contains(aText, "verify = False")
+				compactA := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(aText)
+				hasVerifyFalse := strings.Contains(compactA, "verify=False")
 				hasVerifySigFalse := strings.Contains(aText, "verify_signature") && strings.Contains(aText, "False")
-				if hasVerifySigFalse || (hasVerifyFalse && isPythonHTTPClientCall(callee)) {
+				hasVerifyExpFalse := strings.Contains(compactA, `"verify_exp":False`) || strings.Contains(compactA, `'verify_exp':False`)
+				hasAlgNone := strings.Contains(compactA, `algorithm="none"`) || strings.Contains(compactA, `algorithm='none'`) ||
+					pyAlgorithmsIncludesNone(compactA)
+				if hasVerifySigFalse || hasVerifyExpFalse || hasAlgNone || (hasVerifyFalse && isPythonHTTPClientCall(callee)) {
 					facts.Signals = append(facts.Signals, SecuritySignal{
 						Kind:     "auth_tls_downgrade",
 						Line:     line,
-						Detail:   "TLS/signature verification disabled in production code",
+						Detail:   "TLS/JWT verification disabled in production code",
 						Target:   callee,
 						Severity: "blocker",
 					})
@@ -337,4 +355,52 @@ func isPyAllCapsIdent(s string) bool {
 		}
 	}
 	return hasUpper
+}
+
+// classifyPyAliasedPatchCallee recognizes `from unittest.mock import patch as p` (`p(...)`, `p.multiple(...)`, `p.object(...)`)
+// while keeping `patch.object` / `p.object` routed through the strict arg-0 local-SUT check!
+func classifyPyAliasedPatchCallee(callee string, facts *FileFacts) (isDirectPatch bool, isPatchObj bool) {
+	if facts == nil || callee == "" {
+		return false, false
+	}
+	for _, imp := range facts.Imports {
+		tl := strings.ToLower(imp.Target)
+		if !strings.Contains(tl, "unittest.mock") && !strings.HasPrefix(tl, "mock ") && tl != "mock" {
+			continue
+		}
+		for _, b := range imp.Bindings {
+			if b.ImportedName == "patch" && b.LocalName != "" && b.LocalName != "patch" {
+				if callee == b.LocalName || callee == b.LocalName+".multiple" {
+					return true, false
+				}
+				if callee == b.LocalName+".object" {
+					return false, true
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+// pyAlgorithmsIncludesNone checks whether `algorithms=[...]` or `algorithms=(...)` includes `"none"` / `'none'`
+// (e.g. `algorithms=["HS256","none"]` or `algorithms=("none",)`).
+func pyAlgorithmsIncludesNone(compactA string) bool {
+	idx := strings.Index(compactA, "algorithms=")
+	if idx < 0 {
+		return false
+	}
+	rest := compactA[idx+len("algorithms="):]
+	if len(rest) == 0 || (rest[0] != '[' && rest[0] != '(') {
+		return false
+	}
+	closeCh := byte(']')
+	if rest[0] == '(' {
+		closeCh = ')'
+	}
+	end := strings.IndexByte(rest, closeCh)
+	if end < 0 {
+		return false
+	}
+	inner := strings.ToLower(rest[1:end])
+	return strings.Contains(inner, `"none"`) || strings.Contains(inner, `'none'`)
 }

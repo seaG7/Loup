@@ -21,29 +21,47 @@ import (
 )
 
 // PrivateRegistryConfig stores trusted BaseRef/HEAD private registry overrides so
-// PHANTOM_PACKAGE_404 never false-positives on private npm scopes or Cargo mirrors.
+// PHANTOM_PACKAGE_404 never false-positives on private npm scopes, PyPI indexes, or Cargo mirrors.
 type PrivateRegistryConfig struct {
-	NPMGlobalCustom     bool
-	NPMCustomScopes     map[string]bool // lower-case "@scope" -> true
+	NPMGlobalCustom      bool
+	NPMCustomScopes      map[string]bool // lower-case "@scope" -> true
 	CargoReplaceCratesIO bool
+	PyPICustom           bool
 }
 
-// LoadTrustedPrivateRegistries reads `.npmrc` and `.cargo/config.toml` / `.cargo/config`
+// LoadTrustedPrivateRegistries reads `.npmrc`, `pip.conf`, `uv.toml`, `pyproject.toml`, and `.cargo/config.toml`
 // STRICTLY from baseRef (never working tree or HeadRef!) to prevent same-PR bypasses!
 func LoadTrustedPrivateRegistries(ctx context.Context, repo *gitrepo.Repo, baseRef, manifestPath string) PrivateRegistryConfig {
 	var cfg PrivateRegistryConfig
+	for _, envKey := range []string{"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" && !isDefaultPyPIRegistry(v) {
+			cfg.PyPICustom = true
+		}
+	}
 	if repo == nil || baseRef == "" {
 		return cfg
 	}
-	// Check nearest ancestor `.npmrc` from manifestPath up to repo root.
+	// Check nearest ancestor `.npmrc`, `uv.toml`, and `pyproject.toml` from manifestPath up to repo root.
 	dir := path.Dir(filepath.ToSlash(manifestPath))
 	for {
-		cand := ".npmrc"
-		if dir != "" && dir != "." {
-			cand = dir + "/.npmrc"
+		joinRel := func(name string) string {
+			if dir == "" || dir == "." {
+				return name
+			}
+			return dir + "/" + name
 		}
-		if raw, err := repo.ShowFile(ctx, baseRef, cand); err == nil && len(raw) > 0 {
+		if raw, err := repo.ShowFile(ctx, baseRef, joinRel(".npmrc")); err == nil && len(raw) > 0 {
 			mergeNPMRC(&cfg, raw)
+		}
+		if !cfg.PyPICustom {
+			if raw, err := repo.ShowFile(ctx, baseRef, joinRel("uv.toml")); err == nil && len(raw) > 0 {
+				mergeUVConfig(&cfg, raw)
+			}
+		}
+		if !cfg.PyPICustom {
+			if raw, err := repo.ShowFile(ctx, baseRef, joinRel("pyproject.toml")); err == nil && len(raw) > 0 {
+				mergePyProjectRegistries(&cfg, raw)
+			}
 		}
 		if dir == "" || dir == "." {
 			break
@@ -53,6 +71,21 @@ func LoadTrustedPrivateRegistries(ctx context.Context, repo *gitrepo.Repo, baseR
 			break
 		}
 		dir = next
+	}
+
+	if !cfg.PyPICustom {
+		for _, pipCfg := range []string{"pip.conf", ".pip/pip.conf", ".uv.toml"} {
+			if raw, err := repo.ShowFile(ctx, baseRef, pipCfg); err == nil && len(raw) > 0 {
+				if strings.HasSuffix(pipCfg, ".toml") {
+					mergeUVConfig(&cfg, raw)
+				} else {
+					mergePipConf(&cfg, raw)
+				}
+				if cfg.PyPICustom {
+					break
+				}
+			}
+		}
 	}
 
 	for _, cargoCfg := range []string{".cargo/config.toml", ".cargo/config"} {
@@ -129,8 +162,107 @@ func (c PrivateRegistryConfig) skipsPackage(ecosystem, pkg string) bool {
 		}
 	case "crates":
 		return c.CargoReplaceCratesIO
+	case "pypi":
+		return c.PyPICustom
 	}
 	return false
+}
+
+func isDefaultPyPIRegistry(u string) bool {
+	lu := strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	return lu == "" || lu == "https://pypi.org/simple" || lu == "https://pypi.org" || lu == "https://pypi.python.org/simple"
+}
+
+func mergePipConf(cfg *PrivateRegistryConfig, raw []byte) {
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") || strings.HasPrefix(t, "[") {
+			continue
+		}
+		k, v, ok := strings.Cut(t, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if (k == "index-url" || k == "extra-index-url") && v != "" && !isDefaultPyPIRegistry(v) {
+			cfg.PyPICustom = true
+			return
+		}
+	}
+}
+
+func mergeUVConfig(cfg *PrivateRegistryConfig, raw []byte) {
+	var parsed struct {
+		IndexURL      string   `toml:"index-url"`
+		ExtraIndexURL []string `toml:"extra-index-url"`
+		Index         []struct {
+			URL string `toml:"url"`
+		} `toml:"index"`
+	}
+	if toml.Unmarshal(raw, &parsed) != nil {
+		return
+	}
+	if parsed.IndexURL != "" && !isDefaultPyPIRegistry(parsed.IndexURL) {
+		cfg.PyPICustom = true
+		return
+	}
+	for _, u := range parsed.ExtraIndexURL {
+		if u != "" && !isDefaultPyPIRegistry(u) {
+			cfg.PyPICustom = true
+			return
+		}
+	}
+	for _, idx := range parsed.Index {
+		if idx.URL != "" && !isDefaultPyPIRegistry(idx.URL) {
+			cfg.PyPICustom = true
+			return
+		}
+	}
+}
+
+func mergePyProjectRegistries(cfg *PrivateRegistryConfig, raw []byte) {
+	var parsed struct {
+		Tool struct {
+			UV struct {
+				IndexURL      string   `toml:"index-url"`
+				ExtraIndexURL []string `toml:"extra-index-url"`
+				Index         []struct {
+					URL string `toml:"url"`
+				} `toml:"index"`
+			} `toml:"uv"`
+			Poetry struct {
+				Source []struct {
+					URL string `toml:"url"`
+				} `toml:"source"`
+			} `toml:"poetry"`
+		} `toml:"tool"`
+	}
+	if toml.Unmarshal(raw, &parsed) != nil {
+		return
+	}
+	if parsed.Tool.UV.IndexURL != "" && !isDefaultPyPIRegistry(parsed.Tool.UV.IndexURL) {
+		cfg.PyPICustom = true
+		return
+	}
+	for _, u := range parsed.Tool.UV.ExtraIndexURL {
+		if u != "" && !isDefaultPyPIRegistry(u) {
+			cfg.PyPICustom = true
+			return
+		}
+	}
+	for _, idx := range parsed.Tool.UV.Index {
+		if idx.URL != "" && !isDefaultPyPIRegistry(idx.URL) {
+			cfg.PyPICustom = true
+			return
+		}
+	}
+	for _, src := range parsed.Tool.Poetry.Source {
+		if src.URL != "" && !isDefaultPyPIRegistry(src.URL) {
+			cfg.PyPICustom = true
+			return
+		}
+	}
 }
 
 // CheckPhantomPackages checks ONLY newly added manifest dependencies against official package registries

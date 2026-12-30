@@ -76,7 +76,7 @@ func runCheckAutoFix(repoRoot, headRef string, trustedCfg config.Config, ciMode,
 }
 
 func renderSARIF210Report(rep *verify.Report) error {
-	return writeJSON(review.BuildSARIF210(rep.Findings, version))
+	return writeJSON(review.BuildSARIF210WithRaw(rep.Findings, version, rep.HeadRawByPath))
 }
 
 func renderGitHubReviewReport(rep *verify.Report) error {

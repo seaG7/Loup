@@ -15,6 +15,7 @@ func BuiltInAutoFixRuleIDs() []string {
 		"PROD_DEBUG_LEFTOVER",
 		"RULES_FILE_BACKDOOR",
 		"SNAPSHOT_AUTO_UPDATE_FLAG",
+		"SQL_LOCKING_FK",
 		"SQL_LOCKING_INDEX",
 		"SQL_MISSING_LOCK_TIMEOUT",
 		"TEST_ONLY_ADDED",
@@ -70,6 +71,10 @@ func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byt
 			}
 		case "SQL_LOCKING_INDEX":
 			if ed := buildInsertSQLConcurrentlyEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "SQL_LOCKING_FK":
+			if ed := buildInsertSQLNotValidEdit(f.File, norm, f.Line); ed != nil {
 				f.Fix = ed
 			}
 		case "RULES_FILE_BACKDOOR":
@@ -316,12 +321,12 @@ func stripSQLLineComment(line string) string {
 }
 
 // buildInsertSQLConcurrentlyEdit inserts `CONCURRENTLY ` after `CREATE [UNIQUE] INDEX` or `DROP INDEX`
-// in `.sql` migrations when not inside an explicit `BEGIN` / `START TRANSACTION` block.
+// in `.sql` migrations when not inside an explicit transaction OR transactional migrator (Prisma/Atlas/Goose).
 func buildInsertSQLConcurrentlyEdit(relPath, norm string, lineNum int) *model.TextEdit {
 	if strings.ToLower(filepath.Ext(relPath)) != ".sql" {
 		return nil
 	}
-	if hasExplicitSQLTx(norm) {
+	if hasExplicitSQLTx(norm) || sqlMigrationRunsInImplicitTx(relPath, norm) {
 		return nil
 	}
 	start, end, ok := lineByteSpan(norm, lineNum)
@@ -343,6 +348,102 @@ func buildInsertSQLConcurrentlyEdit(relPath, norm string, lineNum int) *model.Te
 		EndByte:     ins,
 		Replacement: "CONCURRENTLY ",
 		RuleID:      "SQL_LOCKING_INDEX",
+	}
+}
+
+// buildInsertSQLNotValidEdit appends ` NOT VALID` before the terminating `;` of an
+// `ALTER TABLE ... ADD [CONSTRAINT ...] FOREIGN KEY ...;` statement in a `.sql` migration.
+func buildInsertSQLNotValidEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	if strings.ToLower(filepath.Ext(relPath)) != ".sql" {
+		return nil
+	}
+	start, _, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	// Scan forward from start of statement to find its terminating `;` outside comments and single quotes,
+	// rejecting multi-action ALTER TABLE statements (top-level `,` outside parentheses)!
+	inSingle := false
+	inBlock := false
+	inLine := false
+	parenDepth := 0
+	semiPos := -1
+	for i := start; i < len(norm) && i < start+4096; i++ {
+		c := norm[i]
+		if inLine {
+			if c == '\n' {
+				inLine = false
+			}
+			continue
+		}
+		if inBlock {
+			if c == '*' && i+1 < len(norm) && norm[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(norm) && norm[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(norm) && norm[i+1] == '-' {
+			inLine = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(norm) && norm[i+1] == '*' {
+			inBlock = true
+			i++
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			continue
+		}
+		switch c {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ',':
+			if parenDepth == 0 {
+				return nil // Multi-action ALTER TABLE: refuse to blindly append NOT VALID at statement end!
+			}
+		case ';':
+			semiPos = i
+		}
+		if semiPos >= 0 {
+			break
+		}
+	}
+	if semiPos < 0 {
+		return nil
+	}
+	stmt := norm[start:semiPos]
+	up := strings.ToUpper(stmt)
+	if !strings.Contains(up, "FOREIGN KEY") || strings.Contains(up, "NOT VALID") {
+		return nil
+	}
+	// Only attach when this is a single-action ALTER TABLE statement (no top-level `,` separating multiple actions).
+	ins := semiPos
+	for ins > start && (norm[ins-1] == ' ' || norm[ins-1] == '\t') {
+		ins--
+	}
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   ins,
+		EndByte:     ins,
+		Replacement: " NOT VALID",
+		RuleID:      "SQL_LOCKING_FK",
 	}
 }
 
@@ -379,13 +480,34 @@ func buildStripInvisibleRuneEdit(relPath, norm string, lineNum int) *model.TextE
 	var cleaned strings.Builder
 	cleaned.Grow(len(line))
 	found := false
-	for idx, r := range line {
+	runes := []rune(line)
+	for i, r := range runes {
 		// Preserve legitimate leading UTF-8 BOM at byte 0 of file, and preserve valid RTL/ZWNJ/SHY in i18n/locale files!
-		if r == 0xFEFF && start == 0 && idx == 0 {
+		if r == 0xFEFF && start == 0 && i == 0 {
 			cleaned.WriteRune(r)
 			continue
 		}
 		if i18nFile && (r == 0x200C || r == 0x200E || r == 0x200F || r == 0x00AD) {
+			cleaned.WriteRune(r)
+			continue
+		}
+		// Strip stray U+FE0F (Emoji Variation Selector-16) when NOT immediately preceded by an emoji base rune.
+		if r == 0xFE0F {
+			if i == 0 || !isEmojiBaseRune(runes[i-1]) {
+				found = true
+				continue
+			}
+			cleaned.WriteRune(r)
+			continue
+		}
+		// Strip stray U+200D (Zero-Width Joiner) outside emoji sequences (unless i18n file).
+		if r == 0x200D && !i18nFile {
+			prevEmoji := i > 0 && (isEmojiBaseRune(runes[i-1]) || runes[i-1] == 0xFE0F)
+			nextEmoji := i+1 < len(runes) && isEmojiBaseRune(runes[i+1])
+			if !(prevEmoji && nextEmoji) {
+				found = true
+				continue
+			}
 			cleaned.WriteRune(r)
 			continue
 		}

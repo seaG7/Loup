@@ -1,7 +1,9 @@
 package verify
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
@@ -93,6 +96,11 @@ func parseChangedCSTs(headRawByPath map[string][]byte) map[string]*astcore.Parse
 	for rel, raw := range headRawByPath {
 		if len(raw) == 0 || len(raw) > 2*1024*1024 {
 			continue
+		}
+		// Wave 35.3 P0 CRLF invariant: always parse CSTs from LF-normalized bytes so all
+		// structural rule `TextEdit` byte offsets are guaranteed in LF coordinates!
+		if bytes.Contains(raw, []byte{'\r'}) {
+			raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 		}
 		jobs = append(jobs, cstJob{rel: rel, raw: raw})
 	}
@@ -461,6 +469,48 @@ func isKnownTextOrSecurityPath(relPath string) bool {
 	return false
 }
 
+// ApplyStageAndRiskPolicy applies Loup's canonical stage/mode/profile/risk policy to findings
+// (exported so post-verify streams like `loup check --worktrees` enforce the exact same policy).
+func ApplyStageAndRiskPolicy(findings []model.Finding, stage ExecutionStage, mode string, profile RepoProfile, risk model.RiskSummary) []model.Finding {
+	return applyStageAndRiskPolicy(findings, stage, mode, profile, risk)
+}
+
+// overlayRepoFilesWithASTPairs returns a snapshot-accurate FileFacts slice replacing/adding
+// modified files from astPairs (Head) and omitting deleted files so `deny_external` in
+// `--ci` / `--staged` never reads stale working-tree imports.
+func overlayRepoFilesWithASTPairs(repoFiles []*astcore.FileFacts, astPairs []FilePair) []*astcore.FileFacts {
+	if len(astPairs) == 0 {
+		return repoFiles
+	}
+	byPath := make(map[string]*astcore.FileFacts, len(astPairs))
+	for _, p := range astPairs {
+		byPath[filepath.ToSlash(p.Path)] = p.Head // nil means deleted
+	}
+	out := make([]*astcore.FileFacts, 0, len(repoFiles)+len(astPairs))
+	seen := make(map[string]bool, len(repoFiles))
+	for _, rf := range repoFiles {
+		if rf == nil {
+			continue
+		}
+		norm := filepath.ToSlash(rf.Path)
+		seen[norm] = true
+		if head, touched := byPath[norm]; touched {
+			if head != nil {
+				out = append(out, head)
+			}
+			continue
+		}
+		out = append(out, rf)
+	}
+	for _, p := range astPairs {
+		norm := filepath.ToSlash(p.Path)
+		if !seen[norm] && p.Head != nil {
+			out = append(out, p.Head)
+		}
+	}
+	return out
+}
+
 // mergeExternalFindings integrates Layer-8 external Control Plane findings (--ingest / [[adapters]]) into
 // Loup's verification stream with diff-hunk filtering (added + deletion-adjacent lines), scope-aware
 // crash-safe built-in rule superseding, and severity-safe semantic dedup (external Advisories NEVER drop built-in HardBlockers!).
@@ -542,10 +592,16 @@ func mergeExternalFindings(builtIn, external []model.Finding, superseded map[str
 	}
 
 	// 2. Drop built-ins superseded strictly within matching adapter scope OR semantically duplicated by >= severity specialist.
+	// SECURITY: NEVER allow `supersedes` to suppress a HardBlocker unless the superseding adapter actually
+	// scanned `bf.File` (represented by a non-empty file/glob list matching `bf.File`, never an empty wildcard!).
 	out := make([]model.Finding, 0, len(builtIn)+len(keptExt))
 	for _, bf := range builtIn {
 		if globs, isSup := supScopes[strings.ToUpper(bf.RuleID)]; isSup {
-			if len(globs) == 0 || rules.MatchAnyGlob(globs, bf.File) {
+			if bf.HardBlocker {
+				if len(globs) > 0 && rules.MatchAnyGlob(globs, bf.File) {
+					continue
+				}
+			} else if len(globs) == 0 || rules.MatchAnyGlob(globs, bf.File) {
 				continue
 			}
 		}
@@ -586,4 +642,58 @@ func inferBuiltInDedupDomain(f model.Finding) string {
 		return "sast"
 	}
 	return ""
+}
+
+// applyDemotedAdvisories suppresses locally auto-demoted noisy advisory rules (North Star §7).
+// SECURITY INVARIANT: Runs BEFORE Stage/Risk downgrades, skips disk read in CI mode, and NEVER suppresses
+// any SevBlocker, HardBlocker, NoInlineWaiver, External, Core Integrity, or Workflow-Hygiene Blocker rule!
+func applyDemotedAdvisories(repo *gitrepo.Repo, ciMode bool, explicit []string, findings []model.Finding) ([]model.Finding, map[string]bool) {
+	if len(findings) == 0 {
+		return findings, nil
+	}
+	demoted := make(map[string]bool, len(explicit))
+	for _, id := range explicit {
+		if id != "" {
+			demoted[id] = true
+		}
+	}
+	if len(demoted) == 0 && !ciMode && repo != nil {
+		for _, dir := range []string{
+			repo.SharedCacheDir(),
+			repo.CacheDir(),
+		} {
+			if dir == "" || dir == "loup" {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, model.DemotedAdvisoriesFileName))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			var doc model.DemotedAdvisories
+			if json.Unmarshal(raw, &doc) == nil {
+				for _, id := range doc.Rules {
+					if id != "" {
+						demoted[id] = true
+					}
+				}
+				break
+			}
+		}
+	}
+	if len(demoted) == 0 {
+		return findings, nil
+	}
+	kept := make([]model.Finding, 0, len(findings))
+	for _, f := range findings {
+		if f.Severity != model.SevAdvisory || f.HardBlocker || f.NoInlineWaiver || f.External ||
+			isCoreIntegrityBlocker(f) || isWorkflowHygieneBlocker(f.RuleID) {
+			kept = append(kept, f)
+			continue
+		}
+		if demoted[f.RuleID] {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept, demoted
 }

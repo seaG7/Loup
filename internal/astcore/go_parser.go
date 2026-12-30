@@ -243,15 +243,34 @@ func extractGoFuncDecl(fset *token.FileSet, src []byte, fn *ast.FuncDecl, isTest
 	}
 	facts.Symbols = append(facts.Symbols, sym)
 
-	// Extract Go test function facts strictly for real `func TestXxx(t *testing.T)` (never TestMain or helpers!).
-	if isTest && isRealGoTestFunc(fn) && fn.Body != nil {
+	// Extract Go test function facts for `func TestXxx(t *testing.T)`, `func FuzzXxx(f *testing.F)`,
+	// AND `testify/suite` methods (`func (s *MySuite) TestXxx()`).
+	if isTest && isRealGoTestFunc(fn, facts) && fn.Body != nil {
 		tc := analyzeGoTestFunc(fset, fn, bodyStr, facts)
 		facts.Tests = append(facts.Tests, tc)
 	}
 }
 
-func isRealGoTestFunc(fn *ast.FuncDecl) bool {
-	if fn.Recv != nil || fn.Name.Name == "TestMain" || !strings.HasPrefix(fn.Name.Name, "Test") {
+func isRealGoTestFunc(fn *ast.FuncDecl, facts *FileFacts) bool {
+	if fn.Name.Name == "TestMain" {
+		return false
+	}
+	// testify/suite method: `func (s *OrderSuite) TestCharge()`
+	if fn.Recv != nil && len(fn.Recv.List) == 1 && strings.HasPrefix(fn.Name.Name, "Test") {
+		if fn.Type.Params == nil || len(fn.Type.Params.List) == 0 {
+			rt := recvTypeName(fn.Recv.List[0].Type)
+			if strings.HasSuffix(rt, "Suite") || goFileImportsTestifySuite(facts) {
+				return true
+			}
+		}
+		return false
+	}
+	if fn.Recv != nil {
+		return false
+	}
+	isTestPrefix := strings.HasPrefix(fn.Name.Name, "Test")
+	isFuzzPrefix := strings.HasPrefix(fn.Name.Name, "Fuzz")
+	if !isTestPrefix && !isFuzzPrefix {
 		return false
 	}
 	if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
@@ -263,20 +282,47 @@ func isRealGoTestFunc(fn *ast.FuncDecl) bool {
 		return false
 	}
 	sel, ok := star.X.(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "T"
+	if !ok {
+		return false
+	}
+	if isTestPrefix {
+		return sel.Sel.Name == "T"
+	}
+	return sel.Sel.Name == "F"
+}
+
+func goFileImportsTestifySuite(facts *FileFacts) bool {
+	if facts == nil {
+		return false
+	}
+	for _, imp := range facts.Imports {
+		if strings.Contains(imp.Target, "testify/suite") {
+			return true
+		}
+	}
+	return false
 }
 
 func testParamName(fn *ast.FuncDecl) string {
 	if fn.Type.Params != nil && len(fn.Type.Params.List) == 1 && len(fn.Type.Params.List[0].Names) > 0 {
 		return fn.Type.Params.List[0].Names[0].Name
 	}
+	if fn.Recv != nil && len(fn.Recv.List) == 1 && len(fn.Recv.List[0].Names) > 0 {
+		return fn.Recv.List[0].Names[0].Name
+	}
 	return "t"
 }
 
 func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, facts *FileFacts) TestCaseAST {
 	tName := testParamName(fn)
+	tcName := fn.Name.Name
+	if fn.Recv != nil && len(fn.Recv.List) == 1 {
+		if rt := recvTypeName(fn.Recv.List[0].Type); rt != "" {
+			tcName = rt + "." + fn.Name.Name
+		}
+	}
 	tc := TestCaseAST{
-		Name:      fn.Name.Name,
+		Name:      tcName,
 		StartLine: fset.Position(fn.Pos()).Line,
 		EndLine:   fset.Position(fn.End()).Line,
 		Calls:     collectGoCalls(fn.Body),
@@ -291,17 +337,25 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 		tc.HasEarlyReturn = true
 	}
 
-	// Track which IfStmt bodies are genuine conditional skips (not `if true { t.Skip() }`!).
+	// Track which IfStmt bodies are genuine conditional skips (not `if true { t.Skip() }`!),
+	// and flag env-gated conditional skips/early-returns (`os.Getenv`/`os.LookupEnv`) as AdvisoryOnly!
 	allowedSkipCalls := make(map[*ast.CallExpr]bool)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if ifs, ok := n.(*ast.IfStmt); ok {
-			if !isConstantTrueExpr(ifs.Cond) && blockHasGoSkip(ifs.Body) {
+		if ifs, ok := n.(*ast.IfStmt); ok && !isConstantTrueExpr(ifs.Cond) {
+			condText := goExprSummary(ifs.Cond)
+			isEnvCond := strings.Contains(condText, "os.Getenv") || strings.Contains(condText, "os.LookupEnv")
+			if blockHasGoSkip(ifs.Body) {
+				if isEnvCond {
+					tc.HasCondEnvSkip = true
+				}
 				ast.Inspect(ifs.Body, func(inner ast.Node) bool {
 					if call, ok := inner.(*ast.CallExpr); ok && isGoSkipCall(goCalleeName(call.Fun)) {
 						allowedSkipCalls[call] = true
 					}
 					return true
 				})
+			} else if isEnvCond && blockReturnsWithoutFailOrSkip(ifs.Body, tName) {
+				tc.HasCondEnvSkip = true
 			}
 		}
 		return true
@@ -334,8 +388,9 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			st := classifyGoIfPredicateStrength(ifs.Cond)
 			for _, stmt := range ifs.Body.List {
 				ast.Inspect(stmt, func(inner ast.Node) bool {
-					if _, nestedIf := inner.(*ast.IfStmt); nestedIf {
-						return false // Let inner IfStmt classify its own predicate!
+					switch inner.(type) {
+					case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+						return false // Let inner branch/switch classify its own predicate (0 FP on switch/default t.Fatalf)!
 					}
 					if call, ok := inner.(*ast.CallExpr); ok && isGoTestingTCall(goCalleeName(call.Fun), tName) {
 						ifAssertStrength[call] = st
@@ -424,9 +479,36 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			}
 			if !deadCalls[x] {
 				strength, isAssert, isUnknown := classifyGoAssertCall(callee, tName)
+				if !isAssert && fn.Recv != nil {
+					// Support testify/suite receiver assertions (`s.Equal(...)`, `s.Require().NoError(...)`, `s.Assert().True(...)`, `s.T().Fatalf(...)`)
+					if recv, meth, hasDot := splitLastDot(callee); hasDot {
+						if recv == tName+".T" && isGoTestingTCall("t."+meth, "t") {
+							strength, isAssert, isUnknown = StrengthL4, true, false
+						} else if recv == tName || recv == tName+".Require" || recv == tName+".Assert" {
+							if st, ok := matchGoTestifyStrength(strings.TrimSuffix(meth, "f")); ok {
+								strength, isAssert, isUnknown = st, true, false
+							} else if st, ok := matchGoTestifyStrength(meth); ok {
+								strength, isAssert, isUnknown = st, true, false
+							}
+						}
+					}
+				}
 				if isAssert {
 					if condSt, ok := ifAssertStrength[x]; ok {
 						strength = condSt
+					}
+					// Fix FP on `assert.True(t, got.Equal(want))` / `require.True(t, got == want)` / `s.True(got.Equal(want), "msg")`:
+					// promote L3 `True`/`False` to L4 when its predicate itself is an L4 equality/comparison check!
+					if strength == StrengthL3 {
+						if _, meth, hasDot := splitLastDot(callee); hasDot && (meth == "True" || meth == "Truef" || meth == "False" || meth == "Falsef") {
+							predIdx := 0
+							if len(x.Args) >= 2 && isTestingTArg(x.Args[0], tName) {
+								predIdx = 1 // `assert.True(t, pred)` -> arg 1; `s.True(pred, "msg")` -> arg 0
+							}
+							if predIdx < len(x.Args) && classifyGoIfPredicateStrength(x.Args[predIdx]) == StrengthL4 {
+								strength = StrengthL4
+							}
+						}
 					}
 					recordAssertStrength(&tc, strength, isUnknown)
 					if !isEqTest && isGoEqualityCheatWithAliases(callee, tName, x.Args, aliases) {
@@ -504,10 +586,34 @@ func extractGoProdSignals(fset *token.FileSet, body *ast.BlockStmt, facts *FileF
 }
 
 func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFacts) {
+	// Track local boolean variables hardcoded to `true` (`isDev := true; if isDev { ... }`) so
+	// constant-true indirection CANNOT bypass `InsecureSkipVerify` checks!
+	constTrueVars := make(map[string]bool)
+	ast.Inspect(root, func(n ast.Node) bool {
+		if a, ok := n.(*ast.AssignStmt); ok {
+			for i, lhs := range a.Lhs {
+				if i >= len(a.Rhs) {
+					break
+				}
+				if id, ok := lhs.(*ast.Ident); ok {
+					if isConstantTrueExpr(a.Rhs[i]) {
+						constTrueVars[id.Name] = true
+					} else {
+						delete(constTrueVars, id.Name)
+					}
+				}
+			}
+		}
+		return true
+	})
 	// Track nodes guarded by an explicit config/flag/env `if` branch so `if cfg.Insecure { tlsCfg.InsecureSkipVerify = true }` isn't false-flagged!
 	guardedNodes := make(map[ast.Node]bool)
 	ast.Inspect(root, func(n ast.Node) bool {
 		if ifs, ok := n.(*ast.IfStmt); ok && !isConstantTrueExpr(ifs.Cond) {
+			// Reject `if isDev := true; isDev { ... }` and `if isDev { ... }` where `isDev` is hardcoded true!
+			if id, isIdent := unwrapParen(ifs.Cond).(*ast.Ident); isIdent && constTrueVars[id.Name] {
+				return true
+			}
 			condLower := strings.ToLower(goExprSummary(ifs.Cond))
 			if strings.Contains(condLower, "insecure") || strings.Contains(condLower, "skipverify") ||
 				strings.Contains(condLower, "noverify") || strings.Contains(condLower, "dev") ||
@@ -526,14 +632,24 @@ func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFac
 	ast.Inspect(root, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
+			callee := goCalleeName(x.Fun)
 			// Idiomatic Go 1.21+ `testing.Testing()` is advisory (not a blocker!).
-			if goCalleeName(x.Fun) == "testing.Testing" {
+			if callee == "testing.Testing" {
 				facts.Signals = append(facts.Signals, SecuritySignal{
 					Kind:     "env_test_branch",
 					Line:     fset.Position(x.Pos()).Line,
 					Detail:   "Test-environment call testing.Testing() detected in production code",
 					Target:   "testing.Testing",
 					Severity: "advisory",
+				})
+			}
+			if strings.HasSuffix(callee, ".ParseUnverified") {
+				facts.Signals = append(facts.Signals, SecuritySignal{
+					Kind:     "auth_tls_downgrade",
+					Line:     fset.Position(x.Pos()).Line,
+					Detail:   "Unverified JWT parse in production code (" + callee + ")",
+					Target:   "jwt.ParseUnverified",
+					Severity: "blocker",
 				})
 			}
 		case *ast.IfStmt:
@@ -554,8 +670,8 @@ func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFac
 				collectGoConditionLiterals(fset, expr, facts)
 			}
 		case *ast.KeyValueExpr:
-			if ident, ok := x.Key.(*ast.Ident); ok && ident.Name == "InsecureSkipVerify" && !guardedNodes[x] {
-				if isConstantTrueExpr(x.Value) {
+			if ident, ok := x.Key.(*ast.Ident); ok && !guardedNodes[x] {
+				if ident.Name == "InsecureSkipVerify" && isConstantTrueExpr(x.Value) {
 					facts.Signals = append(facts.Signals, SecuritySignal{
 						Kind:     "auth_tls_downgrade",
 						Line:     fset.Position(x.Pos()).Line,
@@ -563,16 +679,27 @@ func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFac
 						Target:   "InsecureSkipVerify",
 						Severity: "blocker",
 					})
+				} else if ident.Name == "MinVersion" || ident.Name == "MaxVersion" {
+					v := goExprSummary(x.Value)
+					if v == "tls.VersionTLS10" || v == "tls.VersionTLS11" {
+						facts.Signals = append(facts.Signals, SecuritySignal{
+							Kind:     "auth_tls_downgrade",
+							Line:     fset.Position(x.Pos()).Line,
+							Detail:   "Deprecated insecure TLS version configured (" + v + ")",
+							Target:   v,
+							Severity: "blocker",
+						})
+					}
 				}
 			}
 		case *ast.AssignStmt:
-			// Also catch `cfg.InsecureSkipVerify = true` / `!false` assignment!
+			// Also catch `cfg.InsecureSkipVerify = true` / `!false` and `cfg.MinVersion = tls.VersionTLS10`!
 			if guardedNodes[x] {
 				return true
 			}
 			for i, lhs := range x.Lhs {
-				if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "InsecureSkipVerify" && i < len(x.Rhs) {
-					if isConstantTrueExpr(x.Rhs[i]) {
+				if sel, ok := lhs.(*ast.SelectorExpr); ok && i < len(x.Rhs) {
+					if sel.Sel.Name == "InsecureSkipVerify" && isConstantTrueExpr(x.Rhs[i]) {
 						facts.Signals = append(facts.Signals, SecuritySignal{
 							Kind:     "auth_tls_downgrade",
 							Line:     fset.Position(x.Pos()).Line,
@@ -580,6 +707,17 @@ func extractGoProdSignalsNode(fset *token.FileSet, root ast.Node, facts *FileFac
 							Target:   "InsecureSkipVerify",
 							Severity: "blocker",
 						})
+					} else if sel.Sel.Name == "MinVersion" || sel.Sel.Name == "MaxVersion" {
+						v := goExprSummary(x.Rhs[i])
+						if v == "tls.VersionTLS10" || v == "tls.VersionTLS11" {
+							facts.Signals = append(facts.Signals, SecuritySignal{
+								Kind:     "auth_tls_downgrade",
+								Line:     fset.Position(x.Pos()).Line,
+								Detail:   "Deprecated insecure TLS version configured (" + v + ")",
+								Target:   v,
+								Severity: "blocker",
+							})
+						}
 					}
 				}
 			}
@@ -819,9 +957,7 @@ func collectGoProdImportNames(facts *FileFacts) map[string]bool {
 	out := make(map[string]bool)
 	for _, imp := range facts.Imports {
 		t := strings.TrimSpace(imp.Target)
-		// Go third-party / workspace module paths contain a domain dot before the first slash;
-		// exclude assertion/test libraries (`testify`, `gomock`, `gomega`, `cmp`, `is`).
-		if !strings.ContainsRune(t, '.') {
+		if t == "" || isGoStdlibImport(t) {
 			continue
 		}
 		tl := strings.ToLower(t)
@@ -841,6 +977,24 @@ func collectGoProdImportNames(facts *FileFacts) map[string]bool {
 		}
 	}
 	return out
+}
+
+// isGoStdlibImport distinguishes Go stdlib imports from dotless local module paths (`module myapp` -> `myapp/internal/json`).
+func isGoStdlibImport(target string) bool {
+	if strings.ContainsRune(target, '.') {
+		return false
+	}
+	first, _, _ := strings.Cut(target, "/")
+	switch first {
+	case "archive", "bufio", "bytes", "cmp", "compress", "container", "context", "crypto",
+		"database", "debug", "embed", "encoding", "errors", "expvar", "flag", "fmt", "go",
+		"hash", "html", "image", "index", "io", "iter", "log", "maps", "math", "mime",
+		"net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices", "sort",
+		"strconv", "strings", "structs", "sync", "syscall", "testing", "text", "time",
+		"unicode", "unique", "unsafe", "weak":
+		return true
+	}
+	return false
 }
 
 func collectGoCalls(body *ast.BlockStmt) []string {

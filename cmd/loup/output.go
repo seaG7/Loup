@@ -2,6 +2,8 @@ package main
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -239,6 +241,7 @@ func printReleaseWaiverAudit(findings []model.Finding) {
 
 func renderGitLabCQ(rep *verify.Report) error {
 	type cqItem struct {
+		Type        string `json:"type"`
 		Description string `json:"description"`
 		CheckName   string `json:"check_name"`
 		Fingerprint string `json:"fingerprint"`
@@ -251,17 +254,26 @@ func renderGitLabCQ(rep *verify.Report) error {
 		} `json:"location"`
 	}
 	items := make([]cqItem, 0, len(rep.Findings))
+	occByKey := make(map[string]int, len(rep.Findings))
 	for _, f := range rep.Findings {
 		if f.OverriddenBy != "" {
 			continue
 		}
+		normPath := filepath.ToSlash(f.File)
+		line := max(1, f.Line)
+		baseFP := verify.FindingFingerprint(f, "")
+		occKey := fmt.Sprintf("%s:%s:%d", baseFP, normPath, line)
+		occByKey[occKey]++
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", occKey, occByKey[occKey])))
+
 		var it cqItem
+		it.Type = "issue"
 		it.Description = f.Message
 		it.CheckName = f.RuleID
-		it.Fingerprint = verify.FindingFingerprint(f, "")
+		it.Fingerprint = hex.EncodeToString(sum[:16])
 		it.Severity = cmp.Or(map[model.Severity]string{model.SevBlocker: "blocker", model.SevAdvisory: "minor"}[f.Severity], "minor")
-		it.Location.Path = f.File
-		it.Location.Lines.Begin = max(1, f.Line)
+		it.Location.Path = normPath
+		it.Location.Lines.Begin = line
 		items = append(items, it)
 	}
 	return writeJSON(items)

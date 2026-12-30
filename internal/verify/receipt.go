@@ -36,6 +36,9 @@ func ComputePolicyTreeSHA256(ctx context.Context, repo *gitrepo.Repo, baseRef st
 	}
 	addCand(config.DefaultFileName)
 	addCand(cmp.Or(cfg.Verify.BaselinePath, ".loup/baseline.json"))
+	addCand(".loup/filters.toml")
+	addCand("sgconfig.yml")
+	addCand(".github/workflows/loup-check.yml")
 
 	for _, dirSpec := range []struct {
 		dir  string

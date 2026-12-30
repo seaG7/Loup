@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -170,7 +171,7 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 				overlap = true
 				break
 			}
-			if i > 0 && ed.EndByte > edits[i-1].StartByte {
+			if i > 0 && (ed.EndByte > edits[i-1].StartByte || (ed.StartByte == edits[i-1].StartByte && ed.EndByte == edits[i-1].EndByte)) {
 				overlap = true
 				break
 			}
@@ -246,12 +247,12 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			continue
 		}
 
-		// Atomic confined write via os.OpenRoot
-		tmpRel := filepath.ToSlash(filepath.Join(filepath.Dir(rel), fmt.Sprintf(".loup-fix-%s.tmp", filepath.Base(rel))))
+		// Atomic confined write via os.OpenRoot with unique PID+timestamp temp name (safe under concurrent runs!)
+		tmpRel := filepath.ToSlash(filepath.Join(filepath.Dir(rel), fmt.Sprintf(".loup-fix-%s-%d-%d.tmp", filepath.Base(rel), os.Getpid(), time.Now().UnixNano())))
 		if strings.HasPrefix(tmpRel, "./") {
 			tmpRel = strings.TrimPrefix(tmpRel, "./")
 		}
-		tf, oErr := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		tf, oErr := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if oErr != nil {
 			res.SkippedEdits += len(edits)
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: temp open failed (%v)", rel, oErr))

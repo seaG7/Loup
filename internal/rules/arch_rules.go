@@ -150,16 +150,26 @@ func evalBoundaryAllow(r model.RuleSpec, ctx EvalContext, allAllowScopes []strin
 	if ctx.Graph == nil {
 		return nil
 	}
+	hops := cmp.Or(r.MaxHops, 1)
+	sources := collectAffectedSources(ctx.Graph, ctx.ChangedFiles, hops)
+	changedSet := make(map[string]bool, len(ctx.ChangedFiles))
+	for _, cf := range ctx.ChangedFiles {
+		changedSet[filepath.ToSlash(cf)] = true
+	}
 	var findings []model.Finding
-	for _, rawF := range ctx.ChangedFiles {
-		f := filepath.ToSlash(rawF)
+	for _, f := range sources {
 		// Restrict boundary_allow checks to graph-indexed source files (never README.md, go.mod, CI YAML!)
-		if _, inGraph := ctx.Graph.FileNodeID(f); !inGraph || astcore.IsTestFile(f) || astcore.IsTestHelperFile(f) {
+		fromID, inGraph := ctx.Graph.FileNodeID(f)
+		if !inGraph {
+			continue
+		}
+		if r.ExcludeTests && (astcore.IsTestFile(f) || astcore.IsTestHelperFile(f)) {
 			continue
 		}
 		inScope := MatchAnyGlob(r.Scope, f)
 		if !inScope {
-			if strings.EqualFold(r.UnclaimedModules, "forbid") && !MatchAnyGlob(allAllowScopes, f) && !MatchAnyGlob(r.AllowTargets, f) {
+			if changedSet[f] && !astcore.IsTestFile(f) && !astcore.IsTestHelperFile(f) &&
+				strings.EqualFold(r.UnclaimedModules, "forbid") && !MatchAnyGlob(allAllowScopes, f) && !MatchAnyGlob(r.AllowTargets, f) {
 				findings = append(findings, model.Finding{
 					RuleID:         "CUSTOM:" + r.ID,
 					Category:       "custom-rule",
@@ -172,10 +182,46 @@ func evalBoundaryAllow(r model.RuleSpec, ctx EvalContext, allAllowScopes []strin
 			}
 			continue
 		}
-		for _, dep := range ctx.Graph.DirectDependencies(f) {
+		if hops > 1 {
+			chain, ok := ctx.Graph.ReachesTargetPathOpts(f, hops, r.AllowTypeOnly, func(dep string) bool {
+				return !MatchAnyGlob(r.Scope, dep) && !MatchAnyGlob(r.AllowTargets, dep)
+			})
+			if ok && len(chain) >= 2 {
+				witness := strings.Join(chain, " -> ")
+				findings = append(findings, model.Finding{
+					RuleID:         "CUSTOM:" + r.ID,
+					Category:       "custom-rule",
+					Severity:       r.Severity,
+					NoInlineWaiver: r.Severity == model.SevBlocker,
+					File:           f,
+					Line:           findImportLine(ctx, f, chain[1]),
+					Message:        cmp.Or(r.Message, fmt.Sprintf("Import %s is outside allow_targets", witness)),
+					Evidence:       witness,
+				})
+			}
+			continue
+		}
+		seenDep := make(map[string]bool)
+		var deps []string
+		for _, e := range ctx.Graph.OutEdges(fromID, 0) {
+			if e.Kind != model.EdgeImports && (r.AllowTypeOnly || e.Kind != model.EdgeTypeImports) {
+				continue
+			}
+			if int(e.To) >= len(ctx.Graph.Nodes) || ctx.Graph.Nodes[e.To].Kind != model.NodeFile {
+				continue
+			}
+			dep := filepath.ToSlash(ctx.Graph.Nodes[e.To].File)
+			if dep == "" || seenDep[dep] {
+				continue
+			}
+			seenDep[dep] = true
 			if MatchAnyGlob(r.Scope, dep) || MatchAnyGlob(r.AllowTargets, dep) {
 				continue
 			}
+			deps = append(deps, dep)
+		}
+		slices.Sort(deps)
+		for _, dep := range deps {
 			findings = append(findings, model.Finding{
 				RuleID:         "CUSTOM:" + r.ID,
 				Category:       "custom-rule",

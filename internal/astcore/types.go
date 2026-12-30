@@ -123,6 +123,7 @@ type TestCaseAST struct {
 	HasOnly          bool           `cbor:"11,keyasint"`
 	HasUncondSkip    bool           `cbor:"12,keyasint"`
 	HasReasonedSkip  bool           `cbor:"17,keyasint,omitempty"` // #[ignore = "reason"], @pytest.mark.xfail (Blocker on existing tests, Advisory on new)
+	HasCondEnvSkip   bool           `cbor:"21,keyasint,omitempty"` // conditional env skip (os.Getenv / process.env / os.getenv): strictly AdvisoryOnly on existing tests!
 	HasEarlyReturn   bool           `cbor:"13,keyasint"`           // top-level return before first assert
 	HasSwallowed     bool           `cbor:"14,keyasint"` // assert inside try/catch{} or recover() without fail
 	HasEqualityCheat bool           `cbor:"15,keyasint"` // x == x (excluding .not & *Eq* tests)
