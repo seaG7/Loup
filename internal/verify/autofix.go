@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -20,8 +21,9 @@ import (
 // AutoFixOptions controls safe local `loup check --fix` execution.
 type AutoFixOptions struct {
 	RepoRoot       string
-	FixTests       bool // default false: test files are hard-denied from autofix
-	FixExternal    bool // default false: external SARIF fixes[] require explicit --fix-external opt-in
+	Config         config.Config // trusted BaseRef config for unified IsPolicyFileWithConfig / ProtectedConfigs guard
+	FixTests       bool          // default false: test files are hard-denied from autofix
+	FixExternal    bool          // default false: external SARIF fixes[] require explicit --fix-external opt-in
 	DryRun         bool
 	Parser         astcore.Parser
 	ExpectedHashes map[string]string // optional relPath -> sha256(bytes at parse time) for TOCTOU defense
@@ -76,10 +78,10 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			f.Fix.Replacement == "" &&
 			!strings.HasPrefix(lowRel, ".git/") &&
 			isSnapshotCIFile(rel) &&
-			!IsPolicyFile(rel) &&
+			!IsPolicyFileWithConfig(rel, opts.Config) &&
 			!isAIInstructionFile(lowRel)
 		if !allowPureSnapshotFlagStrip {
-			if reason := autofixDenyReason(rel, opts.FixTests); reason != "" {
+			if reason := autofixDenyReason(rel, opts.FixTests, opts.Config); reason != "" {
 				res.SkippedEdits++
 				res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: %s", rel, reason))
 				continue
@@ -275,18 +277,18 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 	return res, nil
 }
 
-func autofixDenyReason(rel string, fixTests bool) string {
+func autofixDenyReason(rel string, fixTests bool, cfg config.Config) string {
 	low := strings.ToLower(filepath.ToSlash(rel))
 	if strings.HasPrefix(low, ".git/") || low == ".git" {
 		return "git internals denied"
 	}
-	if IsPolicyFile(rel) {
+	if IsPolicyFileWithConfig(rel, cfg) {
 		return "policy file denied from autofix"
 	}
 	if isAIInstructionFile(rel) {
 		return "AI instruction file denied from autofix"
 	}
-	if IsToolchainConfigFile(rel, nil) {
+	if IsToolchainConfigFile(rel, cfg.Verify.ProtectedConfigs) {
 		return "CI/linter/build config file denied from autofix"
 	}
 	if !fixTests && (astcore.IsTestFile(rel) || astcore.IsTestHelperFile(rel)) {

@@ -73,7 +73,7 @@ func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byt
 				f.Fix = ed
 			}
 		case "RULES_FILE_BACKDOOR":
-			if !isPolicyFile(f.File) && !isAIInstructionFile(strings.ToLower(f.File)) {
+			if !isPolicyFile(f.File) && !isToolchainIgnoreFile(f.File) && !isAIInstructionFile(strings.ToLower(f.File)) {
 				if ed := buildStripInvisibleRuneEdit(f.File, norm, f.Line); ed != nil {
 					f.Fix = ed
 				}

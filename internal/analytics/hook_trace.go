@@ -29,8 +29,9 @@ var (
 	piiPathExtendedRe = model.NewLazyRegexp(`(?i)(/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/mnt/[a-z]/Users/[^/\s]+/|[A-Z]:[/\\]Users[/\\][^/\\\s]+[/\\])`)
 	uriCredsRe        = model.NewLazyRegexp(`(://)[^:@\s/]+:[^@\s/]+(@)`)
 	cliSecretFlagRe   = model.NewLazyRegexp(`(?i)(--?(?:token|secret|password|passwd|pwd|api[-_]?key|auth(?:orization)?|client[-_]?secret|access[-_]?key)\s*[= ]\s*)(?:"[^"]*"|'[^']*'|\S+)`)
+	envSecretAssignRe = model.NewLazyRegexp(`(?i)\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET|AUTH(?:_?TOKEN)?|CREDENTIAL|DATABASE_URL|CONN(?:ECTION)?_?STR(?:ING)?)|[A-Za-z0-9_]+_KEY|password|token|secret|passwd)\s*=\s*(?:"[^"]*"|'[^']*'|\S+)`)
 	bearerSecretRe    = model.NewLazyRegexp(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	knownTokenRe      = model.NewLazyRegexp(`\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b`)
+	knownTokenRe      = model.NewLazyRegexp(`\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b`)
 )
 
 // ScrubPII redacts user home directories across POSIX, macOS, WSL, and Windows paths.
@@ -57,10 +58,13 @@ func ScrubCmdText(s string) string {
 	if strings.ContainsRune(s, '-') {
 		s = cliSecretFlagRe.ReplaceAllString(s, "${1}<redacted>")
 	}
+	if strings.ContainsRune(s, '=') {
+		s = envSecretAssignRe.ReplaceAllString(s, "${1}=<redacted>")
+	}
 	if strings.Contains(strings.ToLower(s), "bearer ") {
 		s = bearerSecretRe.ReplaceAllString(s, "${1}<redacted>")
 	}
-	if strings.ContainsAny(s, "_-") || strings.Contains(s, "AKIA") {
+	if strings.ContainsAny(s, "_-.") || strings.Contains(s, "AKIA") || strings.Contains(s, "AIza") || strings.Contains(s, "eyJ") {
 		s = knownTokenRe.ReplaceAllString(s, "<redacted>")
 	}
 	if len(s) > 256 {
@@ -70,10 +74,10 @@ func ScrubCmdText(s string) string {
 }
 
 func mayContainScrubbableSecretOrPath(s string) bool {
-	if strings.ContainsRune(s, '/') || strings.ContainsRune(s, '\\') || strings.ContainsRune(s, '@') || strings.ContainsRune(s, '-') || strings.ContainsRune(s, '_') {
+	if strings.ContainsAny(s, `/\@-_=.`) {
 		return true
 	}
-	if strings.Contains(s, "AKIA") || strings.Contains(strings.ToLower(s), "bearer ") {
+	if strings.Contains(s, "AKIA") || strings.Contains(s, "AIza") || strings.Contains(s, "eyJ") || strings.Contains(strings.ToLower(s), "bearer ") {
 		return true
 	}
 	return false

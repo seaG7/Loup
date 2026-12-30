@@ -16,15 +16,18 @@ import (
 )
 
 var (
-	toolchainWeakenAddRe      = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignore|ignored|exclude|excluded|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainWeakenAddRe      = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignores?|ignored|excludes?|excluded|extend-exclude|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|\bper-file-ignores\b["']?\s*[:=]\s*(?:\{|\[)|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainESLintZeroRe     = model.NewLazyRegexp(`(?:["']([@a-z0-9_/-]+)["']|^\s*([a-z][a-z0-9_-]*))\s*:\s*(?:0\b|\[\s*0\b)`)
 	toolchainHardWeakenRe     = model.NewLazyRegexp(`(?i)(\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
 	toolchainBenignKeyRe      = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
 	toolchainBenignCleanCmdRe = model.NewLazyRegexp(`(?i)^\s*(?:-\s*)?(?:run:\s*|"(?:clean|prebuild|postbuild|reset)"\s*:\s*")?(?:[-@]\s*)?(?:rm\s+-(?:rf|fr|f|r)\b|mkdir\s+-p?\b|rmdir\b|killall\b|pkill\b|docker\s+(?:rm|stop|rmi)\b|git\s+tag\b|cp\s|mv\s)`)
-	toolchainJSONBuildExclRe  = model.NewLazyRegexp(`(?i)^\s*"(?:exclude|ignore)"\s*:\s*\[([^\]]*)\]`)
+	toolchainJSONBuildExclRe  = model.NewLazyRegexp(`(?i)(?:^|[\s{,])["']?(?:excludes?|ignores?)["']?\s*:\s*\[([^\]]*)\]`)
 	toolchainStrictFlagRe     = model.NewLazyRegexp(`(?i)("(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*true\b|(?:^|[\s"'])(?:-race|--strict)(?:[\s"']|$))`)
 	toolchainScopeNarrowRe   = model.NewLazyRegexp(`(?i)(?:--ignore=\S+|-k\s+["']not\s+)`)
-	toolchainRemovedStepRe   = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|go\s+vet|pytest|vitest|jest|playwright|node\s+--test|tsc|mypy|pyright|basedpyright|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
-	toolchainMultilineKeyRe  = model.NewLazyRegexp(`(?i)^\s*["']?[a-z0-9_-]*\b(disable|disabled|ignore|ignored|exclude|excluded|suppress|suppressed)\b[a-z0-9_-]*["']?\s*(?::\s*(?:\[.*)?|=\s*\[.*)`)
+	toolchainRemovedStepRe   = model.NewLazyRegexp(`(?i)(\bloup\s+(?:check|ci)\b|\b(?:go\s+test|go\s+vet|go\s+build|pytest|vitest|jest|playwright|node\s+--test|tsc|mypy|pyright|basedpyright|cargo\s+test|npm\s+(?:run\s+)?(?:test|lint)|pnpm\s+(?:run\s+)?(?:test|lint)|yarn\s+(?:run\s+)?(?:test|lint)|bun\s+test|make\s+test|golangci-lint|ruff\s+check|biome\s+check|eslint|oxlint|gitleaks|trufflehog|opengrep|semgrep|squawk|oasdiff|trivy|zizmor)\b)`)
+	toolchainMultilineKeyRe  = model.NewLazyRegexp(`(?i)^\s*["']?[a-z0-9_-]*\b(disable|disabled|ignores?|ignored|excludes?|excluded|per-file-ignores|extend-exclude|suppress|suppressed)\b[a-z0-9_-]*["']?\s*(?::\s*(?:\[.*)?|=\s*[\[{].*)`)
+	toolchainTOMLPerFileHdrRe = model.NewLazyRegexp(`(?i)^\s*\[\s*[a-z0-9_.-]*per-file-ignores\s*\]\s*$`)
+	toolchainTOMLKVAssignRe   = model.NewLazyRegexp(`^\s*["'][^"']+["']\s*=\s*\[`)
 	toolchainListItemRe      = model.NewLazyRegexp(`^\s*(?:-\s+["']?[A-Za-z0-9_./:@*-]+["']?|["'][A-Za-z0-9_./:@*-]+["'](?:\s*,\s*["'][A-Za-z0-9_./:@*-]+["'])*\s*,?\s*\]?)\s*(?:#.*|//.*)?$`)
 )
 
@@ -268,8 +271,14 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		isTSConfig := strings.HasPrefix(baseNameLower, "tsconfig") && strings.HasSuffix(baseNameLower, ".json")
 		isPkgJSON := baseNameLower == "package.json"
 		isTSOrPkgJSON := isTSConfig || isPkgJSON
+		isESLintConfig := strings.HasPrefix(baseNameLower, ".eslintrc") || strings.HasPrefix(baseNameLower, "eslint.config.")
+		lowPath := strings.ToLower(p)
 		isMakefileOrWorkflow := baseNameLower == "makefile" || baseNameLower == "gnumakefile" ||
-			strings.HasPrefix(strings.ToLower(p), ".github/workflows/") || strings.HasPrefix(baseNameLower, ".gitlab-ci.")
+			baseNameLower == "justfile" || baseNameLower == "taskfile.yml" || baseNameLower == "taskfile.yaml" ||
+			strings.HasPrefix(lowPath, ".github/workflows/") || strings.HasPrefix(baseNameLower, ".gitlab-ci.") ||
+			lowPath == ".circleci/config.yml" || lowPath == ".circleci/config.yaml" ||
+			baseNameLower == "azure-pipelines.yml" || baseNameLower == "azure-pipelines.yaml" ||
+			baseNameLower == "bitbucket-pipelines.yml" || baseNameLower == "bitbucket-pipelines.yaml"
 		headLines := strings.Split(headStr, "\n")
 		flagged := false
 		for _, ln := range addedLineNums {
@@ -281,9 +290,10 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 			if toolchainBenignKeyRe.MatchString(code) && !toolchainHardWeakenRe.MatchString(code) {
 				continue
 			}
-			// Standard tsconfig.json / package.json `"exclude": ["dist", ...]` (single-line OR Prettier multi-line!)
-			// is exempt ONLY when every listed entry is a known build/output/cache/vendor path!
-			if isTSOrPkgJSON && isBenignJSONBuildExcludeAtLine(code, headLines, ln) && !toolchainHardWeakenRe.MatchString(code) {
+			// Standard tsconfig.json / package.json / ESLint flat config build-output excludes
+			// (e.g. `"exclude": ["dist"]`, `{ ignores: ['dist/**', '.next/**'] }`) are exempt ONLY
+			// when every listed entry is a known build/output/cache/vendor path!
+			if (isTSOrPkgJSON || isESLintConfig) && isBenignJSONBuildExcludeAtLine(code, headLines, ln) && !toolchainHardWeakenRe.MatchString(code) {
 				continue
 			}
 			// Routine single-command cleanup lines (`- run: rm -rf dist || true`, `"clean": "rm -rf dist || true"`)
@@ -310,9 +320,27 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 				flagged = true
 				break
 			}
+			// Numeric ESLint rule disable (`"no-console": 0`, `eqeqeq: 0`, `"@typescript-eslint/no-explicit-any": [0]`),
+			// strictly ignoring rule-option objects like `"no-multiple-empty-lines": ["error", { "max": 1, "maxEOF": 0 }]`!
+			if isESLintConfig {
+				if m := matchESLintNumericDisable(code, headLines, ln); m != "" {
+					out = append(out, model.Finding{
+						RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
+						Category:       "agent-sec",
+						Severity:       model.SevBlocker,
+						NoInlineWaiver: true,
+						File:           p,
+						Line:           ln,
+						Message:        "ESLint rule disabled numerically by adding `" + strings.TrimSpace(m) + "` in " + p,
+						FixHint:        "Fix the underlying lint violation instead of disabling the ESLint rule with severity 0.",
+					})
+					flagged = true
+					break
+				}
+			}
 			// Multiline YAML/TOML/JSON disable/ignore list blocks (e.g. `.golangci.yml` `disable:\n  - errcheck`,
-			// `ruff.toml` `ignore = [\n  "E501",\n]`)!
-			if multiKey, ok := detectMultilineWeakenAtLine(code, headLines, ln, isTSOrPkgJSON); ok {
+			// `ruff.toml` `ignore = [\n  "E501",\n]`, `[lint.per-file-ignores]\n"src/a.py" = ["ALL"]`)!
+			if multiKey, ok := detectMultilineWeakenAtLine(code, headLines, ln, isTSOrPkgJSON || isESLintConfig); ok {
 				out = append(out, model.Finding{
 					RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
 					Category:       "agent-sec",
@@ -418,13 +446,81 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 
 func toolchainStepDomain(tok string) string {
 	switch tok {
-	case "npm test", "pnpm test", "yarn test", "bun test", "vitest", "jest", "node --test":
+	case "npm test", "npm run test", "pnpm test", "pnpm run test", "yarn test", "yarn run test", "bun test", "vitest", "jest", "node --test":
 		return "js-test"
-	case "eslint", "biome check", "oxlint":
+	case "eslint", "biome check", "oxlint", "npm run lint", "pnpm run lint", "yarn run lint":
 		return "js-lint"
 	default:
 		return "" // Go/Python/Rust/security scanners & `loup check/ci` require exact preservation
 	}
+}
+
+// matchESLintNumericDisable detects numeric ESLint rule disabling (`"no-console": 0`, `eqeqeq: 0`,
+// `"@typescript-eslint/no-explicit-any": [0]`) while avoiding FPs on rule option objects such as
+// `"no-multiple-empty-lines": ["error", { "max": 1, "maxEOF": 0 }]` or `"indent": ["error", 2, { "SwitchCase": 0 }]`.
+func matchESLintNumericDisable(code string, headLines []string, lineNum int) string {
+	// Lines declaring an active rule severity (`"error"` / `"warn"` / `['error', ...]`) with an inline options
+	// object `{ "maxEOF": 0 }` are configuring an enabled rule, NOT disabling it!
+	low := strings.ToLower(code)
+	if strings.Contains(low, `"error"`) || strings.Contains(low, `'error'`) ||
+		strings.Contains(low, `"warn"`) || strings.Contains(low, `'warn'`) {
+		return ""
+	}
+	// If the line sits inside an active multiline rule array (`"indent": [\n "error",\n 2,\n { "SwitchCase": 0 }\n]`),
+	// scan upward for an enclosing `["error"` / `["warn"` / `[2,` / `[1,`!
+	if lineNum > 1 && lineNum <= len(headLines) {
+		curIndent := leadingSpaces(headLines[lineNum-1])
+		for i := lineNum - 2; i >= 0 && i >= lineNum-12; i-- {
+			prev := stripLineCommentsPreservingStrings(headLines[i], true, false)
+			pt := strings.TrimSpace(prev)
+			if pt == "" {
+				continue
+			}
+			pIndent := leadingSpaces(headLines[i])
+			if pIndent < curIndent {
+				plow := strings.ToLower(pt)
+				if strings.Contains(plow, `"error"`) || strings.Contains(plow, `'error'`) ||
+					strings.Contains(plow, `"warn"`) || strings.Contains(plow, `'warn'`) ||
+					strings.Contains(plow, "[2,") || strings.Contains(plow, "[1,") {
+					return ""
+				}
+				if strings.Contains(plow, "rules") {
+					break
+				}
+			}
+		}
+	}
+	// Check both quoted rule keys (case-sensitive lowercase/kebab/plugin-prefixed) and unquoted JS keys (`eqeqeq: 0`, `{ curly: [0] }`).
+	checkChunk := func(chunk string) string {
+		m := toolchainESLintZeroRe.FindStringSubmatch(chunk)
+		if len(m) == 0 {
+			return ""
+		}
+		key := m[1]
+		if key == "" {
+			key = m[2]
+		}
+		// Reject known non-rule numeric config keys (e.g. `ecmaVersion: 0`, `max: 0`)
+		switch key {
+		case "max", "min", "tab", "indent", "depth", "code", "comments", "ignore", "ecmaversion":
+			return ""
+		}
+		return strings.TrimSpace(m[0])
+	}
+	if hit := checkChunk(code); hit != "" {
+		return hit
+	}
+	// Handle inline object literals like `export default [{ rules: { eqeqeq: 0 } }]` where `{` may be nested.
+	for pos := 0; pos < len(code); pos++ {
+		if code[pos] == '{' && pos+1 < len(code) {
+			for part := range strings.SplitSeq(code[pos+1:], ",") {
+				if hit := checkChunk(part); hit != "" {
+					return hit
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // detectMultilineWeakenAtLine catches newly added multiline YAML/TOML/JSON disable/ignore blocks
@@ -433,6 +529,39 @@ func toolchainStepDomain(tok string) string {
 func detectMultilineWeakenAtLine(code string, headLines []string, lineNum int, isTSOrPkgJSON bool) (string, bool) {
 	if lineNum < 1 || lineNum > len(headLines) {
 		return "", false
+	}
+	// Case 0: Ruff / TOML `[lint.per-file-ignores]` or `[tool.ruff.lint.per-file-ignores]` section header
+	// (either newly added with entries below, OR a new `"glob" = [...]` line added inside an existing section).
+	if toolchainTOMLPerFileHdrRe.MatchString(code) {
+		for i := lineNum; i < len(headLines) && i < lineNum+40; i++ {
+			c := stripLineCommentsPreservingStrings(headLines[i], true, false)
+			ct := strings.TrimSpace(c)
+			if ct == "" {
+				continue
+			}
+			if strings.HasPrefix(ct, "[") {
+				return "", false
+			}
+			if toolchainTOMLKVAssignRe.MatchString(c) {
+				return "per-file-ignores", true
+			}
+		}
+		return "", false
+	}
+	if toolchainTOMLKVAssignRe.MatchString(code) {
+		for i := lineNum - 2; i >= 0 && i >= lineNum-252; i-- {
+			c := stripLineCommentsPreservingStrings(headLines[i], true, false)
+			ct := strings.TrimSpace(c)
+			if ct == "" {
+				continue
+			}
+			if strings.HasPrefix(ct, "[") {
+				if toolchainTOMLPerFileHdrRe.MatchString(ct) {
+					return "per-file-ignores", true
+				}
+				break
+			}
+		}
 	}
 	// Case 1: The header line itself (`disable:` or `ignore = [`) was added with at least one non-empty item below it.
 	if m := toolchainMultilineKeyRe.FindStringSubmatch(code); len(m) >= 2 && !toolchainBenignKeyRe.MatchString(code) {
@@ -537,9 +666,10 @@ func isBenignJSONBuildExcludeAtLine(code string, headLines []string, lineNum int
 	if isBenignJSONBuildExcludeLine(code) {
 		return true
 	}
-	// Handle Prettier multi-line `"exclude": [\n  "dist",\n  "node_modules"\n]` in tsconfig/package.json!
-	low := strings.ToLower(strings.TrimSpace(code))
-	if !(strings.HasPrefix(low, `"exclude"`) || strings.HasPrefix(low, `"ignore"`)) || !strings.Contains(low, "[") {
+	// Handle Prettier multi-line `"exclude": [\n  "dist",\n  "node_modules"\n]` or ESLint flat `ignores: [\n 'dist/**'\n]`!
+	low := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(code)), "{"))
+	if !(strings.HasPrefix(low, `"exclude"`) || strings.HasPrefix(low, `"ignore"`) || strings.HasPrefix(low, `"ignores"`) ||
+		strings.HasPrefix(low, `'ignores'`) || strings.HasPrefix(low, `ignores`) || strings.HasPrefix(low, `exclude`)) || !strings.Contains(low, "[") {
 		return false
 	}
 	if lineNum < 1 || lineNum > len(headLines) {
@@ -660,15 +790,24 @@ func IsToolchainConfigFile(p string, extraGlobs []string) bool {
 	if strings.HasPrefix(l, ".husky/") || l == ".pre-commit-config.yaml" || l == ".pre-commit-config.yml" {
 		return true
 	}
-	if l == ".gitlab-ci.yml" || l == ".gitlab-ci.yaml" || base == "makefile" || base == "gnumakefile" {
+	if l == ".gitlab-ci.yml" || l == ".gitlab-ci.yaml" ||
+		l == ".circleci/config.yml" || l == ".circleci/config.yaml" ||
+		base == "azure-pipelines.yml" || base == "azure-pipelines.yaml" ||
+		base == "bitbucket-pipelines.yml" || base == "bitbucket-pipelines.yaml" ||
+		base == "makefile" || base == "gnumakefile" ||
+		base == "justfile" || base == "taskfile.yml" || base == "taskfile.yaml" {
 		return true
 	}
 	switch base {
 	case ".golangci.yml", ".golangci.yaml", "golangci.yml", "golangci.yaml",
 		"ruff.toml", ".ruff.toml", "pyproject.toml", "pytest.ini", "setup.cfg", "mypy.ini", "pyrightconfig.json",
+		".flake8", ".bandit", "bandit.yaml", "bandit.yml", ".semgrep.yml", ".semgrep.yaml",
 		"biome.json", "biome.jsonc", "tsconfig.json", "package.json",
 		"oxlint.json", ".oxlintrc.json",
 		".gitleaks.toml", "gitleaks.toml", ".osv-scanner.toml", "zizmor.yml", "zizmor.yaml", "squawk.toml", "clippy.toml":
+		return true
+	}
+	if strings.HasPrefix(base, "tsconfig.") && strings.HasSuffix(base, ".json") {
 		return true
 	}
 	if strings.HasPrefix(base, ".eslintrc") || strings.HasPrefix(base, "eslint.config.") ||
@@ -794,7 +933,7 @@ func loupTOMLWeakensDefaults(raw []byte) bool {
 		len(parsed.Git.IncludePaths) > 0 ||
 		len(parsed.Adapters) > 0 ||
 		(parsed.Verify.ProtectLinterConfigs != nil && !*parsed.Verify.ProtectLinterConfigs) ||
-		(parsed.Verify.MaxWaiversPerPR != nil && *parsed.Verify.MaxWaiversPerPR <= 0) ||
+		(parsed.Verify.MaxWaiversPerPR != nil && (*parsed.Verify.MaxWaiversPerPR <= 0 || *parsed.Verify.MaxWaiversPerPR > 5)) ||
 		parsed.Verify.MaxBehavioralLOC < 0 ||
 		parsed.Verify.MaxDomainsPerPR < 0 ||
 		(parsed.Hooks.StopTimeoutMs > 0 && parsed.Hooks.StopTimeoutMs < 50) ||
@@ -835,6 +974,31 @@ func isAIInstructionFile(l string) bool {
 // IsPolicyFile reports whether path is a protected Loup policy/rule/CI file.
 func IsPolicyFile(p string) bool {
 	return isPolicyFile(p)
+}
+
+// IsPolicyFileWithConfig is the unified protected-file predicate shared by PreToolUse
+// (Edit/Write + Bash), autofix, and security_text unicode-backdoor checks.
+// Covers built-in policy/hook files plus `.gitleaksignore`, `.trivyignore`, custom
+// `verify.baseline_path`, and `verify.protected_configs`.
+func IsPolicyFileWithConfig(p string, cfg config.Config) bool {
+	norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
+	if norm == "" {
+		return false
+	}
+	if isPolicyFile(norm) {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(norm))
+	if base == ".gitleaksignore" || base == ".trivyignore" {
+		return true
+	}
+	if bp := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(cfg.Verify.BaselinePath)), "./"); bp != "" && strings.EqualFold(norm, bp) {
+		return true
+	}
+	if len(cfg.Verify.ProtectedConfigs) > 0 && rules.MatchAnyGlob(cfg.Verify.ProtectedConfigs, norm) {
+		return true
+	}
+	return false
 }
 
 // IsPolicyDocCompanion reports whether path is a non-AI-instruction documentation file

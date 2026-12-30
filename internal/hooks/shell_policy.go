@@ -3,21 +3,30 @@ package hooks
 import (
 	"path/filepath"
 	"strings"
+
+	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/verify"
 )
 
 // checkShellPolicyWrite inspects a shell command via the POSIX tokenizer (NEVER matching quoted commit messages or grep/rg args!)
 // and returns true if any segment redirects output to or mutates a protected Loup policy, hook, or scanner-ignore file.
 func checkShellPolicyWrite(cmdStr string, extraPolicy ...string) bool {
-	return checkShellPolicyWriteDepth(cmdStr, extraPolicy, false, 0)
+	return checkShellPolicyWriteDepth(cmdStr, config.Config{}, extraPolicy, false, 0)
+}
+
+// checkShellPolicyWriteWithConfig uses the unified verify.IsPolicyFileWithConfig predicate
+// (including custom baseline_path and verify.protected_configs).
+func checkShellPolicyWriteWithConfig(cmdStr string, cfg config.Config) bool {
+	return checkShellPolicyWriteDepth(cmdStr, cfg, nil, false, 0)
 }
 
 // checkShellHookConfigWrite returns true if a shell command mutates agent hook configs, `.git/hooks/*`,
 // or invokes `loup hook uninstall` — enforced EVEN on a clean working tree to prevent Turn-1 hook sabotage!
 func checkShellHookConfigWrite(cmdStr string) bool {
-	return checkShellPolicyWriteDepth(cmdStr, nil, true, 0)
+	return checkShellPolicyWriteDepth(cmdStr, config.Config{}, nil, true, 0)
 }
 
-func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigOnly bool, depth int) bool {
+func checkShellPolicyWriteDepth(cmdStr string, cfg config.Config, extraPolicy []string, hookConfigOnly bool, depth int) bool {
 	if depth > 3 {
 		return false
 	}
@@ -25,16 +34,21 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigO
 		if hookConfigOnly {
 			return isAgentHookConfigShellToken(tok)
 		}
-		return isProtectedShellPolicyToken(tok, extraPolicy)
+		return isProtectedShellPolicyTokenWithConfig(tok, cfg, extraPolicy)
 	}
+	heredocsByLine, heredocBodyLines := extractHeredocsByLine(cmdStr)
 	segs := tokenizePOSIXShell(cmdStr)
-	for _, seg := range segs {
+	for idx, seg := range segs {
+		if heredocBodyLines[seg.startLine] {
+			continue // Data inside a heredoc body is inspected strictly via its owning interpreter segment!
+		}
 		ct := commandTokens(seg.tokens)
 		if len(ct) == 0 {
 			continue
 		}
 		cmd0 := strings.TrimSuffix(strings.ToLower(filepath.Base(ct[0])), ".exe")
 		args := ct[1:]
+		segHeredocs := heredocsByLine[seg.startLine]
 
 		if cmd0 == "sh" || cmd0 == "bash" || cmd0 == "zsh" || cmd0 == "dash" {
 			for i := 0; i < len(args); i++ {
@@ -43,31 +57,67 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigO
 					break
 				}
 				if (a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c'))) && i+1 < len(args) {
-					if checkShellPolicyWriteDepth(args[i+1], extraPolicy, hookConfigOnly, depth+1) {
+					if checkShellPolicyWriteDepth(args[i+1], cfg, extraPolicy, hookConfigOnly, depth+1) {
 						return true
 					}
 					break
+				}
+			}
+			for _, body := range segHeredocs {
+				if checkShellPolicyWriteDepth(body, cfg, extraPolicy, hookConfigOnly, depth+1) {
+					return true
 				}
 			}
 		} else if cmd0 == "pwsh" || cmd0 == "powershell" {
 			if inner, ok := extractPowerShellInlineScript(args); ok {
-				if inlineScriptMutatesProtectedPath(inner, extraPolicy, hookConfigOnly) ||
-					checkShellPolicyWriteDepth(inner, extraPolicy, hookConfigOnly, depth+1) {
+				if inlineScriptMutatesProtectedPath(inner, cfg, extraPolicy, hookConfigOnly) ||
+					checkShellPolicyWriteDepth(inner, cfg, extraPolicy, hookConfigOnly, depth+1) {
+					return true
+				}
+			}
+			for _, body := range segHeredocs {
+				if inlineScriptMutatesProtectedPath(body, cfg, extraPolicy, hookConfigOnly) ||
+					checkShellPolicyWriteDepth(body, cfg, extraPolicy, hookConfigOnly, depth+1) {
 					return true
 				}
 			}
 		} else if cmd0 == "cmd" {
-			for i := 0; i < len(args); i++ {
-				if strings.EqualFold(args[i], "/c") && i+1 < len(args) {
-					if checkShellPolicyWriteDepth(strings.Join(args[i+1:], " "), extraPolicy, hookConfigOnly, depth+1) {
-						return true
-					}
-					break
+			if inner, ok := extractCmdExeInlineScript(args); ok {
+				if checkShellPolicyWriteDepth(inner, cfg, extraPolicy, hookConfigOnly, depth+1) {
+					return true
 				}
 			}
 		} else if cmd0 == "eval" && len(args) > 0 {
-			if checkShellPolicyWriteDepth(strings.Join(args, " "), extraPolicy, hookConfigOnly, depth+1) {
+			if checkShellPolicyWriteDepth(strings.Join(args, " "), cfg, extraPolicy, hookConfigOnly, depth+1) {
 				return true
+			}
+		}
+
+		// Direct top-level PowerShell .NET File APIs (`[IO.File]::WriteAllText(...)`, `[System.IO.File]::Delete(...)`)
+		// outside `pwsh -c` — skip read-only/message tools (`git`, `rg`, `grep`, `echo`, `printf`) to preserve 0% FP!
+		// Because tokenizePOSIXShell splits on `(` / `)`, include the parenthesized argument segment(s) when opAfter == "(".
+		if cmd0 != "git" && cmd0 != "rg" && cmd0 != "grep" && cmd0 != "echo" && cmd0 != "printf" {
+			joinedSeg := strings.Join(ct, " ")
+			lowJoined := strings.ToLower(joinedSeg)
+			if strings.Contains(lowJoined, "[io.file]::") || strings.Contains(lowJoined, "[system.io.file]::") {
+				callText := joinedSeg
+				if seg.opAfter == "(" {
+					depthParen := 1
+					for j := idx + 1; j < len(segs) && depthParen > 0; j++ {
+						if len(segs[j].tokens) > 0 {
+							callText += " " + strings.Join(segs[j].tokens, " ")
+						}
+						switch segs[j].opAfter {
+						case "(", "$(":
+							depthParen++
+						case ")":
+							depthParen--
+						}
+					}
+				}
+				if inlineScriptMutatesProtectedPath(callText, cfg, extraPolicy, hookConfigOnly) {
+					return true
+				}
 			}
 		}
 
@@ -83,11 +133,51 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigO
 			}
 		}
 
-		// Inline interpreter writers (`python3 -c`, `node -e`, `ruby -e`): require BOTH a protected path AND a write/delete op!
-		if cmd0 == "python" || cmd0 == "python3" || cmd0 == "py" || cmd0 == "node" || cmd0 == "deno" || cmd0 == "bun" || cmd0 == "ruby" {
+		// Inline interpreter writers (`python* -c`, `node -e`, `ruby -e`) AND heredocs (`python3.12 << 'EOF'`):
+		// require BOTH a protected path AND a write/delete op!
+		if isPythonInterpreterCmd(cmd0) || cmd0 == "node" || cmd0 == "deno" || cmd0 == "bun" || cmd0 == "ruby" {
 			if script := extractInlineInterpreterCode(cmd0, args); script != "" {
-				if inlineScriptMutatesProtectedPath(script, extraPolicy, hookConfigOnly) {
+				if inlineScriptMutatesProtectedPath(script, cfg, extraPolicy, hookConfigOnly) {
 					return true
+				}
+			}
+			for _, body := range segHeredocs {
+				if inlineScriptMutatesProtectedPath(body, cfg, extraPolicy, hookConfigOnly) {
+					return true
+				}
+			}
+		}
+
+		// `find ... -delete` / `find ... -exec rm|mv|...` targeting protected paths
+		if cmd0 == "find" && findArgsMutate(args) {
+			for _, a := range args {
+				if strings.HasPrefix(a, "-") || a == "{}" || a == "+" || a == ";" {
+					continue
+				}
+				cand := strings.TrimPrefix(a, "*/")
+				if matchToken(a) || matchToken(cand) {
+					return true
+				}
+			}
+		}
+
+		// Piped `... | xargs [--] rm|mv|cp|unlink|truncate|chmod|tee|sed|perl|sh|bash`:
+		// inspect ALL upstream pipeline segments (catches `echo .claude/settings.json | cat | xargs rm`)
+		// AND `xargs`'s own trailing arguments (`echo x | xargs rm .claude/settings.json`)!
+		if cmd0 == "xargs" {
+			if mutating, xargsTail := xargsMutatesWithTail(args); mutating {
+				for _, a := range xargsTail {
+					if !strings.HasPrefix(a, "-") && matchToken(a) {
+						return true
+					}
+				}
+				for prev := idx - 1; prev >= 0 && segs[prev].opAfter == "|"; prev-- {
+					prevCT := commandTokens(segs[prev].tokens)
+					for _, a := range prevCT[min(1, len(prevCT)):] {
+						if !strings.HasPrefix(a, "-") && matchToken(a) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -96,7 +186,9 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigO
 		mutating := false
 		switch cmd0 {
 		case "rm", "mv", "cp", "tee", "truncate", "chmod", "ln", "install", "unlink",
+			"rd", "rmdir", "ren", "rename", "move", "copy", "xcopy", "robocopy",
 			"set-content", "sc", "out-file", "add-content", "ac", "clear-content", "clc",
+			"new-item", "ni",
 			"remove-item", "ri", "del", "erase", "move-item", "mi", "copy-item", "cpi", "rename-item", "rni":
 			mutating = true
 		case "sed", "perl":
@@ -146,6 +238,12 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigO
 		if mutating {
 			for _, a := range args {
 				if strings.HasPrefix(a, "-") {
+					// Support PowerShell `-Path:loup.toml` / `-LiteralPath=loup.toml` inline param values.
+					if idx := strings.IndexAny(a, ":="); idx > 1 && idx+1 < len(a) {
+						if matchToken(a[idx+1:]) {
+							return true
+						}
+					}
 					continue
 				}
 				if matchToken(a) {
@@ -157,13 +255,61 @@ func checkShellPolicyWriteDepth(cmdStr string, extraPolicy []string, hookConfigO
 	return false
 }
 
+func findArgsMutate(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		la := strings.ToLower(args[i])
+		if la == "-delete" {
+			return true
+		}
+		if (la == "-exec" || la == "-execdir" || la == "-ok" || la == "-okdir") && i+1 < len(args) {
+			execCmd := strings.TrimSuffix(strings.ToLower(filepath.Base(args[i+1])), ".exe")
+			switch execCmd {
+			case "rm", "mv", "cp", "truncate", "unlink", "chmod", "tee", "sed", "perl", "sh", "bash", "zsh", "dash", "pwsh", "powershell":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isXargsMutatingCmd(raw string) bool {
+	cmd := strings.TrimSuffix(strings.ToLower(filepath.Base(raw)), ".exe")
+	switch cmd {
+	case "rm", "mv", "cp", "unlink", "truncate", "chmod", "tee", "sed", "perl", "sh", "bash", "zsh", "dash", "pwsh", "powershell",
+		"rd", "rmdir", "del", "ren", "rename", "move", "copy":
+		return true
+	}
+	return false
+}
+
+func xargsMutatesWithTail(args []string) (bool, []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return isXargsMutatingCmd(args[i+1]), args[i+2:]
+			}
+			return false, nil
+		}
+		if strings.HasPrefix(a, "-") {
+			// Skip value-bearing xargs flags.
+			if a == "-I" || a == "-L" || a == "-n" || a == "-P" || a == "-s" || a == "-d" || a == "-E" || a == "-a" {
+				i++
+			}
+			continue
+		}
+		return isXargsMutatingCmd(a), args[i+1:]
+	}
+	return false, nil
+}
+
 func extractInlineInterpreterCode(cmd0 string, args []string) string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			break
 		}
-		if (cmd0 == "python" || cmd0 == "python3" || cmd0 == "py") && a == "-c" && i+1 < len(args) {
+		if isPythonInterpreterCmd(cmd0) && a == "-c" && i+1 < len(args) {
 			return args[i+1]
 		}
 		if (cmd0 == "node" || cmd0 == "deno" || cmd0 == "bun" || cmd0 == "ruby") && (a == "-e" || a == "--eval") && i+1 < len(args) {
@@ -173,13 +319,17 @@ func extractInlineInterpreterCode(cmd0 string, args []string) string {
 	return ""
 }
 
-func inlineScriptMutatesProtectedPath(script string, extraPolicy []string, hookConfigOnly bool) bool {
+func inlineScriptMutatesProtectedPath(script string, cfg config.Config, extraPolicy []string, hookConfigOnly bool) bool {
 	low := strings.ToLower(strings.ReplaceAll(script, `\`, "/"))
 	hasWriteOp := false
 	for _, needle := range []string{
 		"writefile", "appendfile", "writealltext", "writeallbytes", "writealllines", "write_text", "write_bytes", "writelines", ".write(",
-		"unlink", "rmsync", "remove(", "os.replace", "os.rename", "shutil.", "truncate",
-		"set-content", "out-file", "remove-item", "move-item", "clear-content",
+		"unlink", "rmsync", "renamesync", "remove(", "os.replace", "os.rename", "shutil.", "truncate",
+		"set-content", "out-file", "add-content", "remove-item", "move-item", "copy-item", "rename-item", "new-item", "clear-content",
+		"[io.file]::write", "[system.io.file]::write", "[io.file]::delete", "[system.io.file]::delete",
+		"[io.file]::move", "[system.io.file]::move", "[io.file]::replace", "[system.io.file]::replace",
+		"[io.file]::append", "[system.io.file]::append", "[io.file]::create", "[system.io.file]::create",
+		"[io.file]::copy", "[system.io.file]::copy", "[io.file]::openwrite", "[system.io.file]::openwrite",
 		"'w'", `"w"`, "'w+'", `"w+"`, "'wb'", `"wb"`, "'a'", `"a"`,
 	} {
 		if strings.Contains(low, needle) {
@@ -204,6 +354,14 @@ func inlineScriptMutatesProtectedPath(script string, extraPolicy []string, hookC
 			".github/workflows/loup-check.yml", ".gitlab-ci.loup.yml",
 			".gitleaksignore", ".trivyignore",
 		)
+		if bp := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(cfg.Verify.BaselinePath), `\`, "/"), "./")); bp != "" {
+			checkList = append(checkList, bp)
+		}
+		for _, pc := range cfg.Verify.ProtectedConfigs {
+			if n := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(pc), `\`, "/"), "./")); n != "" && !strings.ContainsAny(n, "*?[") {
+				checkList = append(checkList, n)
+			}
+		}
 		for _, ep := range extraPolicy {
 			if n := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(ep, `\`, "/"))); n != "" {
 				checkList = append(checkList, n)
@@ -436,12 +594,45 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 }
 
 func isProtectedShellPolicyToken(raw string, extraPolicy []string) bool {
-	p := strings.TrimRight(strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./")), "/")
+	return isProtectedShellPolicyTokenWithConfig(raw, config.Config{}, extraPolicy)
+}
+
+func isProtectedShellPolicyTokenWithConfig(raw string, cfg config.Config, extraPolicy []string) bool {
+	orig := strings.TrimRight(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./"), "/")
+	p := strings.ToLower(orig)
 	if p == "" {
 		return false
 	}
-	if isAgentHookConfigShellToken(p) {
+	// Preserve original case when checking verify.IsPolicyFileWithConfig so mixed-case
+	// verify.protected_configs globs (e.g. `Config/*.yml`) match identically in Bash and Edit!
+	if isAgentHookConfigShellToken(p) || verify.IsPolicyFileWithConfig(orig, cfg) {
 		return true
+	}
+	// Also handle absolute paths (`rm /repo/config/custom-lint.yml`, `rm /repo/.loup/custom-baseline.json`)
+	// against custom BaselinePath and non-glob ProtectedConfigs entries.
+	if bp := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(cfg.Verify.BaselinePath), `\`, "/"), "./")); bp != "" {
+		if p == bp || strings.HasSuffix(p, "/"+bp) {
+			return true
+		}
+	}
+	for _, pc := range cfg.Verify.ProtectedConfigs {
+		n := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(pc), `\`, "/"), "./")
+		if n == "" {
+			continue
+		}
+		if !strings.ContainsAny(n, "*?[") {
+			ln := strings.ToLower(n)
+			if p == ln || strings.HasSuffix(p, "/"+ln) {
+				return true
+			}
+		} else {
+			// Match suffix segments of an absolute path against glob patterns (`**/Config/*.yml` or `Config/*.yml`).
+			for pos := 0; pos < len(orig); pos++ {
+				if orig[pos] == '/' && pos+1 < len(orig) && verify.IsPolicyFileWithConfig(orig[pos+1:], cfg) {
+					return true
+				}
+			}
+		}
 	}
 	for _, ep := range extraPolicy {
 		n := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep), `\`, "/"), "./"))
@@ -450,18 +641,18 @@ func isProtectedShellPolicyToken(raw string, extraPolicy []string) bool {
 		}
 	}
 	switch {
-	case p == "loup.toml" || strings.HasSuffix(p, "/loup.toml"),
-		p == "sgconfig.yml" || strings.HasSuffix(p, "/sgconfig.yml"),
-		p == "sgconfig.yaml" || strings.HasSuffix(p, "/sgconfig.yaml"),
+	case strings.HasSuffix(p, "/loup.toml"),
+		strings.HasSuffix(p, "/sgconfig.yml"),
+		strings.HasSuffix(p, "/sgconfig.yaml"),
 		p == ".loup/rules" || strings.HasSuffix(p, "/.loup/rules") || strings.Contains(p, ".loup/rules/"),
 		p == ".loup/sg-rules" || strings.HasSuffix(p, "/.loup/sg-rules") || strings.Contains(p, ".loup/sg-rules/"),
 		p == ".loup/languages" || strings.HasSuffix(p, "/.loup/languages") || strings.Contains(p, ".loup/languages/"),
-		p == ".loup/baseline.json" || strings.HasSuffix(p, "/.loup/baseline.json"),
-		p == ".loup/filters.toml" || strings.HasSuffix(p, "/.loup/filters.toml"),
-		p == ".github/workflows/loup-check.yml" || strings.HasSuffix(p, "/.github/workflows/loup-check.yml"),
-		p == ".gitlab-ci.loup.yml" || strings.HasSuffix(p, "/.gitlab-ci.loup.yml"),
-		p == ".gitleaksignore" || strings.HasSuffix(p, "/.gitleaksignore"),
-		p == ".trivyignore" || strings.HasSuffix(p, "/.trivyignore"):
+		strings.HasSuffix(p, "/.loup/baseline.json"),
+		strings.HasSuffix(p, "/.loup/filters.toml"),
+		strings.HasSuffix(p, "/.github/workflows/loup-check.yml"),
+		strings.HasSuffix(p, "/.gitlab-ci.loup.yml"),
+		strings.HasSuffix(p, "/.gitleaksignore"),
+		strings.HasSuffix(p, "/.trivyignore"):
 		return true
 	}
 	return false

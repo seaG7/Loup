@@ -244,7 +244,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 						}
 						continue
 					}
-					if hooks.IsPolicyOrHookRelPath(rel, cfg.Verify.BaselinePath) {
+					if hooks.IsPolicyOrHookRelPathWithConfig(rel, cfg) {
 						touchesPolicy = true
 						break
 					}
@@ -324,7 +324,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 						if stopCtx.Err() != nil {
 							stopTimedOut = true
 							hookReason = "timeout:parse"
-						} else if !dec.Blocked {
+						} else if !dec.Blocked && !dec.HasOverride {
 							hooks.SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, stopFP, changes, sessID)
 						}
 					} else {

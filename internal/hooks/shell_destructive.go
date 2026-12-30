@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -16,16 +17,26 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 	if depth > 3 {
 		return false, ""
 	}
+	heredocsByLine, heredocBodyLines := extractHeredocsByLine(cmdStr)
 	segs := tokenizePOSIXShell(cmdStr)
 	for idx, seg := range segs {
+		if heredocBodyLines[seg.startLine] {
+			continue // Data inside a heredoc body is inspected strictly via its owning interpreter segment!
+		}
+		// Check ONLY env-assignment positions (leading NAME=val, env/export/set, PowerShell $env:...)
+		// for GIT_CONFIG_PARAMETERS / GIT_CONFIG_KEY_* hooksPath bypass — NEVER match commit messages!
+		if segHasGitConfigHooksPathEnv(seg.tokens) {
+			return true, "Refusing git `core.hooksPath` environment override — do not bypass verification hooks"
+		}
 		ct := commandTokens(seg.tokens)
 		if len(ct) == 0 {
 			continue
 		}
 		cmd0 := strings.TrimSuffix(strings.ToLower(filepath.Base(ct[0])), ".exe")
 		args := ct[1:]
+		segHeredocs := heredocsByLine[seg.startLine]
 
-		// 0. Recursively inspect nested shell `-c` / `eval` / `pwsh -c` / `cmd /c` script strings!
+		// 0. Recursively inspect nested shell `-c` / `eval` / `pwsh -c` / `cmd /c` / `cmd /k` & heredoc payloads!
 		if cmd0 == "sh" || cmd0 == "bash" || cmd0 == "zsh" || cmd0 == "dash" {
 			for i := 0; i < len(args); i++ {
 				a := args[i]
@@ -39,19 +50,26 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					break
 				}
 			}
+			for _, body := range segHeredocs {
+				if blk, reason := checkDestructiveDepth(body, depth+1); blk {
+					return true, reason
+				}
+			}
 		} else if cmd0 == "pwsh" || cmd0 == "powershell" {
 			if inner, ok := extractPowerShellInlineScript(args); ok {
 				if blk, reason := checkDestructiveDepth(inner, depth+1); blk {
 					return true, reason
 				}
 			}
+			for _, body := range segHeredocs {
+				if blk, reason := checkDestructiveDepth(body, depth+1); blk {
+					return true, reason
+				}
+			}
 		} else if cmd0 == "cmd" {
-			for i := 0; i < len(args); i++ {
-				if strings.EqualFold(args[i], "/c") && i+1 < len(args) {
-					if blk, reason := checkDestructiveDepth(strings.Join(args[i+1:], " "), depth+1); blk {
-						return true, reason
-					}
-					break
+			if inner, ok := extractCmdExeInlineScript(args); ok {
+				if blk, reason := checkDestructiveDepth(inner, depth+1); blk {
+					return true, reason
 				}
 			}
 		} else if cmd0 == "eval" && len(args) > 0 {
@@ -60,7 +78,7 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 			}
 		}
 
-		// 1. Destructive `rm -rf` targeting root/home/parent/glob (2-pass flag+operand scan catches `rm / -rf`!)
+		// 1. Destructive `rm -rf` / PowerShell `rm -Recurse` targeting root/system/home/parent/glob
 		if cmd0 == "rm" {
 			hasR, hasF := false, false
 			var operands []string
@@ -70,39 +88,53 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					flagsDone = true
 					continue
 				}
-				if !flagsDone && strings.HasPrefix(a, "--") {
-					if a == "--recursive" {
+				la := strings.ToLower(a)
+				if !flagsDone && strings.HasPrefix(la, "--") {
+					if la == "--recursive" {
 						hasR = true
-					} else if a == "--force" {
+					} else if la == "--force" {
 						hasF = true
 					}
 					continue
 				}
-				if !flagsDone && strings.HasPrefix(a, "-") && len(a) > 1 {
+				if !flagsDone && strings.HasPrefix(la, "-") && len(la) > 1 {
+					if la == "-recurse" || la == "-r" {
+						hasR = true
+						continue
+					}
+					if la == "-force" || la == "-fo" {
+						hasF = true
+						continue
+					}
+					if idx := strings.IndexAny(a, ":="); idx > 1 && idx+1 < len(a) {
+						operands = append(operands, a[idx+1:])
+						continue
+					}
 					if strings.ContainsAny(a[1:], "rR") {
 						hasR = true
 					}
-					if strings.ContainsRune(a[1:], 'f') {
+					if strings.ContainsAny(a[1:], "fF") {
 						hasF = true
 					}
 					continue
 				}
 				operands = append(operands, a)
 			}
-			if hasR && hasF {
+			if hasR {
 				for _, op := range operands {
-					if op == "/" || strings.HasPrefix(op, "/") || op == "~" || strings.HasPrefix(op, "~/") ||
+					if (hasF && (op == "/" || strings.HasPrefix(op, "/") || op == "~" || strings.HasPrefix(op, "~/") ||
 						strings.HasPrefix(op, "$HOME") || strings.HasPrefix(op, "${HOME}") ||
-						op == ".." || strings.HasPrefix(op, "../") || op == "*" {
-						return true, "Refusing destructive recursive delete (`rm -rf`) targeting root/home/parent path"
+						op == ".." || strings.HasPrefix(op, "../") || op == "*")) ||
+						isDangerousWindowsDeleteTarget(op) {
+						return true, "Refusing destructive recursive delete (`rm`) targeting root/system/home/parent path"
 					}
 				}
 			}
 		}
 
-		// 1b. Windows PowerShell destructive `Remove-Item` / `ri` / `del` / `rmdir` with `-Recurse` + `-Force`
+		// 1b. Windows PowerShell / cmd destructive `Remove-Item` / `ri` / `del` / `rd` / `rmdir`
 		if cmd0 == "remove-item" || cmd0 == "ri" || cmd0 == "del" || cmd0 == "erase" || cmd0 == "rd" || cmd0 == "rmdir" {
-			hasR, hasF := false, false
+			hasR := false
 			var operands []string
 			for _, a := range args {
 				la := strings.ToLower(a)
@@ -111,21 +143,24 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					continue
 				}
 				if la == "-force" || la == "-fo" || la == "/f" || la == "/q" {
-					hasF = true
 					continue
 				}
-				if strings.HasPrefix(la, "-") || strings.HasPrefix(la, "/") {
+				if strings.HasPrefix(la, "-") {
+					if idx := strings.IndexAny(a, ":="); idx > 1 && idx+1 < len(a) {
+						operands = append(operands, a[idx+1:])
+					}
+					continue
+				}
+				// Only skip cmd switches like `/s`, `/q` (len > 1), NEVER bare `/` root path!
+				if strings.HasPrefix(la, "/") && len(la) > 1 {
 					continue
 				}
 				operands = append(operands, a)
 			}
-			if hasR && hasF {
+			if hasR {
 				for _, op := range operands {
-					normOp := strings.ReplaceAll(op, `\`, "/")
-					if normOp == "/" || strings.HasPrefix(normOp, "/") || normOp == "~" || strings.HasPrefix(normOp, "~/") ||
-						normOp == ".." || strings.HasPrefix(normOp, "../") || normOp == "*" ||
-						(len(normOp) >= 2 && normOp[1] == ':' && (len(normOp) == 2 || normOp[2:] == "/")) {
-						return true, "Refusing destructive recursive delete targeting root/home/parent path"
+					if isDangerousWindowsDeleteTarget(op) {
+						return true, "Refusing destructive recursive delete targeting root/system/home/parent path"
 					}
 				}
 			}
@@ -146,6 +181,9 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					}
 					if a == "--force" || a == "-f" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f')) || (strings.HasPrefix(a, "+") && len(a) > 1) {
 						return true, "Refusing force-push (`git push --force` / `+ref`) — use `--force-with-lease` or ask the user explicitly"
+					}
+					if a == "--mirror" {
+						return true, "Refusing `git push --mirror` — destructive remote mirror overwrite"
 					}
 					if a == "--delete" || a == "-d" || (strings.HasPrefix(a, ":") && len(a) > 1) {
 						return true, "Refusing remote branch deletion (`git push --delete` / `:ref`) — ask the user explicitly"
@@ -182,14 +220,73 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 				}
 			case "checkout":
 				afterDashDash := false
-				for _, a := range subArgs {
+				for i := 0; i < len(subArgs); i++ {
+					a := subArgs[i]
 					if a == "--" {
 						afterDashDash = true
 						continue
 					}
-					if afterDashDash && (a == "." || a == "./") {
-						return true, "Refusing `git checkout -- .` — destructive working-tree wipe"
+					if !afterDashDash && (a == "-b" || a == "-B" || a == "--orphan" || a == "--conflict" || a == "--pathspec-from-file") {
+						i++
+						continue
 					}
+					if !afterDashDash && strings.HasPrefix(a, "-") {
+						continue
+					}
+					if a == "." || a == "./" {
+						return true, "Refusing `git checkout .` — destructive working-tree wipe"
+					}
+				}
+			case "restore":
+				hasStaged := false
+				hasWorktree := false
+				afterDashDash := false
+				targetsDot := false
+				for i := 0; i < len(subArgs); i++ {
+					a := subArgs[i]
+					if a == "--" {
+						afterDashDash = true
+						continue
+					}
+					if !afterDashDash {
+						if a == "--staged" || a == "-S" {
+							hasStaged = true
+							continue
+						}
+						if a == "--worktree" || a == "-W" {
+							hasWorktree = true
+							continue
+						}
+						if a == "-s" {
+							i++
+							continue
+						}
+						if strings.HasPrefix(a, "-s") {
+							continue // attached `-s<rev>` (e.g. `-sSOMEBRANCH`) is `--source`, NEVER `-S` (`--staged`)!
+						}
+						if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+							if strings.ContainsRune(a[1:], 'S') {
+								hasStaged = true
+							}
+							if strings.ContainsRune(a[1:], 'W') {
+								hasWorktree = true
+							}
+							continue
+						}
+						if a == "--source" || a == "--conflict" || a == "--pathspec-from-file" {
+							i++
+							continue
+						}
+						if strings.HasPrefix(a, "-") {
+							continue
+						}
+					}
+					if a == "." || a == "./" {
+						targetsDot = true
+					}
+				}
+				if targetsDot && (!hasStaged || hasWorktree) {
+					return true, "Refusing `git restore .` — destructive working-tree wipe"
 				}
 			case "config":
 				for _, a := range subArgs {
@@ -258,4 +355,113 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// segHasGitConfigHooksPathEnv inspects ONLY env-assignment positions (leading `NAME=val`,
+// `env`/`export`/`set` assignments, and PowerShell `$env:GIT_CONFIG_* = ...` in both 1-token and 3-token forms)
+// so commit messages like `git commit -m "fix GIT_CONFIG_PARAMETERS=core.hooksPath"` NEVER false-positive!
+func segHasGitConfigHooksPathEnv(tokens []string) bool {
+	isGitCfgEnvName := func(name string) bool {
+		low := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "$env:"))
+		return low == "git_config_parameters" || strings.HasPrefix(low, "git_config_key_")
+	}
+	checkKV := func(tok string) bool {
+		eq := strings.IndexByte(tok, '=')
+		if eq <= 0 {
+			return false
+		}
+		return isGitCfgEnvName(tok[:eq]) && strings.Contains(strings.ToLower(tok[eq+1:]), "core.hookspath")
+	}
+
+	// 1. PowerShell `$env:GIT_CONFIG_PARAMETERS = "..."` or `$env:GIT_CONFIG_KEY_0=core.hooksPath` at start of segment
+	if len(tokens) > 0 && strings.HasPrefix(strings.ToLower(tokens[0]), "$env:") {
+		if checkKV(tokens[0]) {
+			return true
+		}
+		if len(tokens) >= 3 && tokens[1] == "=" && isGitCfgEnvName(tokens[0]) && strings.Contains(strings.ToLower(tokens[2]), "core.hookspath") {
+			return true
+		}
+	}
+
+	// 2. Leading POSIX env assignments (`GIT_CONFIG_PARAMETERS=... cmd`) and `env` / `export` / `set` wrappers
+	for i := 0; i < len(tokens); i++ {
+		t := tokens[i]
+		if eq := strings.IndexByte(t, '='); eq > 0 && isShellIdent(t[:eq]) {
+			if checkKV(t) {
+				return true
+			}
+			continue
+		}
+		base := strings.TrimSuffix(strings.ToLower(filepath.Base(t)), ".exe")
+		if base == "env" || base == "export" || base == "set" {
+			for j := i + 1; j < len(tokens); j++ {
+				tj := tokens[j]
+				if strings.HasPrefix(tj, "-") {
+					if tj == "-u" || tj == "-C" || tj == "-S" || tj == "--unset" || tj == "--chdir" {
+						j++
+					}
+					continue
+				}
+				if eq := strings.IndexByte(tj, '='); eq > 0 && isShellIdent(tj[:eq]) {
+					if checkKV(tj) {
+						return true
+					}
+					continue
+				}
+				break
+			}
+			return false
+		}
+		break
+	}
+	return false
+}
+
+// isDangerousWindowsDeleteTarget reports whether a Windows recursive delete operand targets a
+// drive root, system directory, user home directory, or parent/glob escape.
+func isDangerousWindowsDeleteTarget(op string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(op), `\`, "/"))
+	if norm == "" {
+		return false
+	}
+	if norm == "*" {
+		return true
+	}
+	for _, envPrefix := range []string{
+		"$env:userprofile", "$env:home", "$env:homedrive", "$env:systemroot", "$env:windir",
+		"$env:programfiles", "$home", "${home}", "%userprofile%", "%windir%", "%systemroot%", "%programfiles%",
+	} {
+		if norm == envPrefix || strings.HasPrefix(norm, envPrefix+"/") {
+			return true
+		}
+	}
+	// Drive root (`c:`, `c:/`) or system/home directories (`c:/windows`, `c:/program files`, `c:/users`, `c:/users/<user>`),
+	// path.Clean'd so `C:\Users\alice\..` resolves to `c:/users` and is blocked!
+	if len(norm) >= 2 && norm[0] >= 'a' && norm[0] <= 'z' && norm[1] == ':' {
+		rest := strings.TrimPrefix(norm[2:], "/")
+		if rest == "" || rest == "*" {
+			return true
+		}
+		cleanedRest := strings.TrimPrefix(path.Clean("/"+rest), "/")
+		if cleanedRest == "" || cleanedRest == "." || cleanedRest == "*" {
+			return true
+		}
+		parts := strings.Split(cleanedRest, "/")
+		switch parts[0] {
+		case "windows", "program files", "program files (x86)", "programdata", "system32":
+			return true
+		case "users":
+			// Block `C:\Users` and direct user home root `C:\Users\<name>`, while allowing `C:\Users\<name>\proj\dist`.
+			if len(parts) <= 2 {
+				return true
+			}
+		}
+		return false
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "/" || strings.HasPrefix(cleaned, "/") || cleaned == "~" || strings.HasPrefix(cleaned, "~/") ||
+		cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "*" {
+		return true
+	}
+	return false
 }

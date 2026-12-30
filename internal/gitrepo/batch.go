@@ -26,7 +26,7 @@ func (r *Repo) BatchShowFiles(ctx context.Context, specs []string) (map[string][
 		}
 	}
 
-	cmd := newGitCommand(ctx, r.TopLevel, "cat-file", "--batch", "-Z")
+	cmd := newGitCommand(ctx, r.TopLevel, "--no-optional-locks", "cat-file", "--batch", "-Z")
 
 	var stdinBuf bytes.Buffer
 	for _, s := range specs {
@@ -121,7 +121,7 @@ func (r *Repo) batchShowFilesLegacy(ctx context.Context, specs []string) (map[st
 		stdinBuf.WriteString(s)
 		stdinBuf.WriteByte('\n')
 	}
-	cmd := newGitCommand(ctx, r.TopLevel, "cat-file", "--batch")
+	cmd := newGitCommand(ctx, r.TopLevel, "--no-optional-locks", "cat-file", "--batch")
 	cmd.Stdin = &stdinBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

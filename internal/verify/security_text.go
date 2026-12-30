@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -325,6 +326,10 @@ func detectUnicodeBackdoor(path, content string) (model.Finding, bool) {
 }
 
 func detectUnicodeBackdoorExcluded(path, content string, excluded bool) (model.Finding, bool) {
+	return detectUnicodeBackdoorWithConfig(path, content, excluded, config.Config{})
+}
+
+func detectUnicodeBackdoorWithConfig(path, content string, excluded bool, cfg config.Config) (model.Finding, bool) {
 	// O(N) pure-ASCII byte fast-path: skips []rune allocation (4x file size) on 99% of source files!
 	hasNonASCII := false
 	for i := 0; i < len(content); i++ {
@@ -337,7 +342,7 @@ func detectUnicodeBackdoorExcluded(path, content string, excluded bool) (model.F
 		return model.Finding{}, false
 	}
 	lpath := strings.ToLower(filepath.ToSlash(path))
-	skipZeroWidth := excluded && !isAIInstructionFile(lpath) && !isPolicyFile(lpath)
+	skipZeroWidth := excluded && !isAIInstructionFile(lpath) && !IsPolicyFileWithConfig(path, cfg)
 	runes := []rune(content)
 	line := 1
 	vsRun := 0
@@ -455,7 +460,7 @@ func isSensitiveClientEnvVar(name string) bool {
 
 func isI18nOrCopyFile(p string) bool {
 	l := strings.ToLower(filepath.ToSlash(p))
-	if isAIInstructionFile(l) || isPolicyFile(l) {
+	if isAIInstructionFile(l) || isPolicyFile(l) || isToolchainIgnoreFile(l) {
 		return false
 	}
 	for _, ext := range []string{".po", ".pot", ".arb", ".xlf", ".xliff", ".strings", ".ftl"} {

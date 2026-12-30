@@ -218,7 +218,10 @@ func finalizeFindingsWithRaw(in []model.Finding, pairs []FilePair, headRawByPath
 		}
 	}
 
-	allowOnceRule, allowOnceSHA := parseAllowOnce(cmp.Or(opts.AllowOnce, os.Getenv("LOUP_ALLOW_ONCE")))
+	var allowOnceRule, allowOnceSHA string
+	if opts.CI {
+		allowOnceRule, allowOnceSHA = parseAllowOnce(cmp.Or(opts.AllowOnce, os.Getenv("LOUP_ALLOW_ONCE")))
+	}
 	stage := DetectStage(opts)
 	effMode := effectiveVerifyMode(opts.Config, opts.Mode)
 	disallowAllInline := stage == StageRelease && opts.Config.Verify.ZeroWaiversOnRelease

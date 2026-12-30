@@ -73,7 +73,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 			})
 		}
-		if checkShellPolicyWrite(cmdStr, cfg.Verify.BaselinePath) && hasDirtyCodeFiles(ctx, repo) {
+		if checkShellPolicyWriteWithConfig(cmdStr, cfg) && hasDirtyCodeFiles(ctx, repo, cfg) {
 			return wrapPreBlock(cmdStr, Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.\n  fix: " + verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true),
@@ -82,7 +82,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		}
 		// Block shell-heredoc `apply_patch << 'EOF'` touching policy files alongside code edits!
 		if repo != nil && strings.Contains(cmdStr, "*** ") {
-			if dec := checkBatchPolicyTampering(ctx, repo, parseApplyPatchPaths(cmdStr), cfg.Verify.BaselinePath); dec.Blocked {
+			if dec := checkBatchPolicyTamperingWithConfig(ctx, repo, parseApplyPatchPaths(cmdStr), cfg); dec.Blocked {
 				return wrapPreBlock(cmdStr, dec)
 			}
 		}
@@ -132,7 +132,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 	}
 
 	if fps := ev.ExtractFilePaths(); len(fps) > 0 && repo != nil {
-		if dec := checkBatchPolicyTampering(ctx, repo, fps, cfg.Verify.BaselinePath); dec.Blocked {
+		if dec := checkBatchPolicyTamperingWithConfig(ctx, repo, fps, cfg); dec.Blocked {
 			return wrapPreBlock(strings.Join(fps, ","), dec)
 		}
 		var rels []string
@@ -184,12 +184,17 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 }
 
 func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths []string, extraPolicy ...string) Decision {
-	extraSet := make(map[string]bool, len(extraPolicy))
-	for _, ep := range extraPolicy {
-		if n := strings.ToLower(strings.TrimSpace(filepath.ToSlash(ep))); n != "" {
-			extraSet[n] = true
+	var cfg config.Config
+	if len(extraPolicy) > 0 {
+		cfg.Verify.BaselinePath = extraPolicy[0]
+		if len(extraPolicy) > 1 {
+			cfg.Verify.ProtectedConfigs = extraPolicy[1:]
 		}
 	}
+	return checkBatchPolicyTamperingWithConfig(ctx, repo, rawPaths, cfg)
+}
+
+func checkBatchPolicyTamperingWithConfig(ctx context.Context, repo *gitrepo.Repo, rawPaths []string, cfg config.Config) Decision {
 	var policyRel, batchCodeRel string
 	for _, fp := range rawPaths {
 		rel := toRepoRel(repo.TopLevel, fp)
@@ -204,7 +209,7 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 			}
 		}
-		if verify.IsPolicyFile(rel) || extraSet[strings.ToLower(rel)] {
+		if verify.IsPolicyFileWithConfig(rel, cfg) {
 			if policyRel == "" {
 				policyRel = rel
 			}
@@ -224,7 +229,7 @@ func checkBatchPolicyTampering(ctx context.Context, repo *gitrepo.Repo, rawPaths
 	}
 	secCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	if dirtyCode, ok := firstDirtyCodeFile(secCtx, repo); ok {
+	if dirtyCode, ok := firstDirtyCodeFile(secCtx, repo, cfg); ok {
 		return Decision{
 			Blocked: true,
 			Message: fmt.Sprintf("loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing edit to protected policy file %q while code file %q has uncommitted changes.\n  fix: %s", policyRel, dirtyCode, verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true)),
@@ -241,15 +246,15 @@ func preToolUXBudget() time.Duration {
 	return 40 * time.Millisecond
 }
 
-func hasDirtyCodeFiles(ctx context.Context, repo *gitrepo.Repo) bool {
+func hasDirtyCodeFiles(ctx context.Context, repo *gitrepo.Repo, cfg config.Config) bool {
 	// Dedicated 1500ms budget for security policy-tampering check (never fail-open on 40ms/150ms UX budget!).
 	secCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	_, ok := firstDirtyCodeFile(secCtx, repo)
+	_, ok := firstDirtyCodeFile(secCtx, repo, cfg)
 	return ok
 }
 
-func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) {
+func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo, cfg config.Config) (string, bool) {
 	if repo == nil {
 		return "", false
 	}
@@ -257,7 +262,7 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 	changes, err := repo.DiffWorkingTreeFast(ctx)
 	if err == nil {
 		for _, ch := range changes {
-			if !verify.IsPolicyFile(ch.Path) && !verify.IsPolicyDocCompanion(ch.Path) {
+			if !verify.IsPolicyFileWithConfig(ch.Path, cfg) && !verify.IsPolicyDocCompanion(ch.Path) {
 				return ch.Path, true
 			}
 		}
@@ -269,7 +274,7 @@ func firstDirtyCodeFile(ctx context.Context, repo *gitrepo.Repo) (string, bool) 
 	}
 	if dirty, dErr := repo.DirtyPaths(ctx); dErr == nil {
 		for p := range dirty {
-			if !verify.IsPolicyFile(p) && !verify.IsPolicyDocCompanion(p) {
+			if !verify.IsPolicyFileWithConfig(p, cfg) && !verify.IsPolicyDocCompanion(p) {
 				return p, true
 			}
 		}
@@ -405,14 +410,8 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		}
 	}
 
-	// Only spawn `git rev-parse HEAD` when LOUP_ALLOW_ONCE is actually set (saves 1 git spawn on 99.9% of edits!).
-	headSHA := ""
-	if len(findings) > 0 && os.Getenv("LOUP_ALLOW_ONCE") != "" {
-		headSHA, _ = repo.HeadSHA(ctx)
-	}
 	final := verify.FinalizeFindings(findings, pairs, verify.Options{
 		BaseRef:         "HEAD",
-		CurrentSHA:      headSHA,
 		Stage:           string(verify.StageLocal),
 		SkipUnusedAllow: true,
 		Config:          cfg,
@@ -521,8 +520,18 @@ func HandleStopDiffOnlyWithRaw(ctx context.Context, repo *gitrepo.Repo, cfg conf
 		SkipUnusedAllow:     true,
 		PreloadedWorkingRaw: preloadedRaw,
 	})
-	if err != nil || rep == nil || rep.BlockerCount == 0 {
-		return Decision{}
+	if err != nil || rep == nil {
+		return Decision{HasOverride: true} // Never poison StopClean cache on verifier error!
+	}
+	if rep.BlockerCount == 0 {
+		hasOverride := false
+		for _, f := range rep.Findings {
+			if f.OverriddenBy != "" {
+				hasOverride = true
+				break
+			}
+		}
+		return Decision{HasOverride: hasOverride}
 	}
 	return formatStopBlockerDecision(repo, rep, changes, ev)
 }

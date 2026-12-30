@@ -36,7 +36,7 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		rawStage, stageErr = r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "--stage", "-z")
+		rawStage, stageErr = r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--stage", "-z")
 	}()
 	go func() {
 		defer wg.Done()
@@ -74,7 +74,7 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 		// dirtyErr so callers never assume an empty dirtyMap is authoritative!
 		dirtyErr = statusErr
 		if ctx.Err() == nil {
-			if rawDO, doErr := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-d", "-o", "--exclude-standard", "-t", "-z"); doErr == nil && len(rawDO) > 0 {
+			if rawDO, doErr := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "-d", "-o", "--exclude-standard", "-t", "-z"); doErr == nil && len(rawDO) > 0 {
 				for entry := range bytes.SplitSeq(rawDO, []byte{0}) {
 					if len(entry) < 3 || entry[1] != ' ' {
 						continue
@@ -115,8 +115,8 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 		if p == "" || deleted[p] {
 			continue
 		}
-		// Extract 40-char blob OID from `<mode> <oid> <stage>` when stage == 0 (unconflicted)
-		if fields := bytes.Fields(meta); len(fields) >= 2 {
+		// Extract 40-char blob OID from `<mode> <oid> <stage>` strictly when stage == 0 (unconflicted)
+		if fields := bytes.Fields(meta); len(fields) >= 3 && string(fields[2]) == "0" {
 			if _, existed := blobOIDs[p]; !existed {
 				blobOIDs[p] = string(fields[1])
 			}

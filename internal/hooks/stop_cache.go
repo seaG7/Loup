@@ -273,18 +273,21 @@ func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config
 }
 
 // IsPolicyOrHookRelPath checks a resolved repo-relative path against ALL authoritative policy,
-// hook config, and custom baseline targets (zero drift with `verify.IsPolicyFile` / `verify.IsAgentHookConfigFile`).
+// hook config, and custom baseline targets (zero drift with `verify.IsPolicyFileWithConfig`).
 func IsPolicyOrHookRelPath(rel, customBaseline string) bool {
+	var cfg config.Config
+	cfg.Verify.BaselinePath = customBaseline
+	return IsPolicyOrHookRelPathWithConfig(rel, cfg)
+}
+
+// IsPolicyOrHookRelPathWithConfig checks a resolved repo-relative path against the unified
+// verify.IsPolicyFileWithConfig predicate (including `.gitleaksignore`, `.trivyignore`,
+// custom `verify.baseline_path`, and `verify.protected_configs`).
+func IsPolicyOrHookRelPathWithConfig(rel string, cfg config.Config) bool {
 	if rel == "" {
 		return false
 	}
-	if verify.IsAgentHookConfigFile(rel) || verify.IsPolicyFile(rel) {
-		return true
-	}
-	if cb := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(customBaseline)), "./"); cb != "" && strings.EqualFold(rel, cb) {
-		return true
-	}
-	return false
+	return verify.IsAgentHookConfigFile(rel) || verify.IsPolicyFileWithConfig(rel, cfg)
 }
 
 // MayTouchPolicyPath returns true if any raw unresolved file path might target a Loup policy, rule,
@@ -295,7 +298,7 @@ func MayTouchPolicyPath(paths []string) bool {
 		base := filepath.Base(norm)
 		if base == "loup.toml" || base == ".gitignore" || base == ".gitattributes" ||
 			base == "baseline.json" || base == "sgconfig.yml" || base == "sgconfig.yaml" ||
-			base == ".gitlab-ci.loup.yml" ||
+			base == ".gitlab-ci.loup.yml" || base == ".gitleaksignore" || base == ".trivyignore" ||
 			strings.Contains(norm, "/.loup/") || strings.HasPrefix(norm, ".loup/") ||
 			strings.Contains(norm, "/.claude/") || strings.HasPrefix(norm, ".claude/") ||
 			strings.Contains(norm, "/.codex/") || strings.HasPrefix(norm, ".codex/") ||

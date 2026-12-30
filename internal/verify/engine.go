@@ -202,7 +202,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			if len(hb) == 0 || isBinaryForPath(ch.Path, hb) {
 				continue
 			}
-			if f, ok := detectUnicodeBackdoorExcluded(ch.Path, string(hb), true); ok {
+			if f, ok := detectUnicodeBackdoorWithConfig(ch.Path, string(hb), true, policyCfg); ok {
 				rep.Findings = append(rep.Findings, f)
 			}
 			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && opts.BaseRef != "" {

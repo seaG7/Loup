@@ -24,16 +24,10 @@ func (r *Repo) SharedCacheDir() string {
 	return r.CacheDir()
 }
 
-// hasGitEnvOverride reports whether git repository location env vars are overridden
-// (in which case pure-Go `.git` walking must defer to `git.exe`).
-func hasGitEnvOverride() bool {
-	return os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" ||
-		os.Getenv("GIT_COMMON_DIR") != "" || os.Getenv("GIT_CEILING_DIRECTORIES") != ""
-}
-
 // tryOpenFast resolves TopLevel, GitDir, CommonDir, and HEAD commit SHA in pure Go (<0.5ms, zero git forks!).
+// Supports standard `.git` directories, worktree gitfiles, AND pure-Go `GIT_DIR` (e.g. inside `pre-commit` hooks).
 func tryOpenFast(cwd string) (*Repo, string, bool) {
-	if cwd == "" || hasGitEnvOverride() {
+	if cwd == "" || os.Getenv("GIT_CEILING_DIRECTORIES") != "" {
 		return nil, "", false
 	}
 	cur, err := filepath.Abs(cwd)
@@ -41,6 +35,57 @@ func tryOpenFast(cwd string) (*Repo, string, bool) {
 		return nil, "", false
 	}
 	if _, statErr := os.Stat(cur); statErr != nil {
+		return nil, "", false
+	}
+	// If GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR are set (common inside git hooks like pre-commit),
+	// resolve purely in Go when they match `cwd` (or fall through to normal `.git` walk when `cwd` is a different repo/worktree).
+	envGD := strings.TrimSpace(os.Getenv("GIT_DIR"))
+	envWT := strings.TrimSpace(os.Getenv("GIT_WORK_TREE"))
+	envCD := strings.TrimSpace(os.Getenv("GIT_COMMON_DIR"))
+	if (envGD != "" || envWT != "" || envCD != "") && !shouldStripGitOverrideEnv(cur) {
+		if envGD != "" {
+			gd := envGD
+			if !filepath.IsAbs(gd) {
+				if procCwd, wdErr := os.Getwd(); wdErr == nil && procCwd != "" {
+					gd = filepath.Join(procCwd, gd)
+				} else {
+					gd = filepath.Join(cur, gd)
+				}
+			}
+			gd = filepath.Clean(gd)
+			if fi, sErr := os.Stat(gd); sErr != nil || !fi.IsDir() {
+				return nil, "", false
+			}
+			top := ""
+			if envWT != "" {
+				top = envWT
+				if !filepath.IsAbs(top) {
+					if procCwd, wdErr := os.Getwd(); wdErr == nil && procCwd != "" {
+						top = filepath.Join(procCwd, top)
+					} else {
+						top = filepath.Join(cur, top)
+					}
+				}
+				top = filepath.Clean(top)
+			} else if localGD := resolveLocalGitDir(cur); localGD != "" && sameCleanPath(localGD, gd) {
+				// Find exact repo root owning `.git`
+				walk := cur
+				for {
+					if _, lErr := os.Lstat(filepath.Join(walk, ".git")); lErr == nil {
+						top = walk
+						break
+					}
+					p := filepath.Dir(walk)
+					if p == walk {
+						break
+					}
+					walk = p
+				}
+			}
+			if top != "" {
+				return openFromResolvedGitDir(top, gd, envCD)
+			}
+		}
 		return nil, "", false
 	}
 	for {
@@ -61,7 +106,7 @@ func tryOpenFast(cwd string) (*Repo, string, bool) {
 // readHeadFast reads the current branch name ("HEAD" when detached) and commit SHA (empty when unborn)
 // directly from `<gitDir>/HEAD` + loose/packed refs without spawning `git.exe`.
 func readHeadFast(gitDir, commonDir string) (branch string, sha string, ok bool) {
-	if gitDir == "" || hasGitEnvOverride() {
+	if gitDir == "" {
 		return "", "", false
 	}
 	if commonDir == "" {
@@ -138,8 +183,20 @@ func parseDotGitFast(topLevel, dotGit string, fi os.FileInfo) (*Repo, string, bo
 		return nil, "", false
 	}
 
+	return openFromResolvedGitDir(topLevel, gitDir, "")
+}
+
+func openFromResolvedGitDir(topLevel, gitDir, envCommonDir string) (*Repo, string, bool) {
 	commonDir := gitDir
-	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+	if envCommonDir != "" {
+		if filepath.IsAbs(envCommonDir) {
+			commonDir = filepath.Clean(envCommonDir)
+		} else if procCwd, err := os.Getwd(); err == nil && procCwd != "" {
+			commonDir = filepath.Clean(filepath.Join(procCwd, envCommonDir))
+		} else {
+			commonDir = filepath.Clean(filepath.Join(gitDir, envCommonDir))
+		}
+	} else if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
 		rel := strings.TrimSpace(string(rawCommon))
 		if rel != "" {
 			if filepath.IsAbs(rel) {

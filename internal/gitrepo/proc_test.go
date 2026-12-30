@@ -19,7 +19,7 @@ func TestGitNeutralLocaleEnvParity(t *testing.T) {
 		t.Setenv("USERPROFILE", `C:\Users\loup-test-user`)
 		t.Setenv("PATH", `C:\Windows\System32`)
 	}
-	env := gitNeutralLocaleEnv()
+	env := gitNeutralLocaleEnv("")
 	var hasLC, hasLang, hasHome, hasPath bool
 	var homeVal, pathVal string
 	for _, kv := range env {

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/review"
@@ -25,7 +26,7 @@ import (
 //   - Uses trusted BaseRef rules already verified in `rep`
 //   - Captures SHA-256 hashes of parsed HeadRawByPath for TOCTOU protection
 //   - Applies edits via verify.ApplyFixes (os.OpenRoot, hard-deny policy/AI/gen/test, post-fix parse verification).
-func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dryRun bool, parser astcore.Parser, changes []gitrepo.FileChange, rep *verify.Report) (int, int, map[string]bool) {
+func runCheckAutoFix(repoRoot, headRef string, trustedCfg config.Config, ciMode, fixTests, fixExternal, dryRun bool, parser astcore.Parser, changes []gitrepo.FileChange, rep *verify.Report) (int, int, map[string]bool) {
 	if ciMode || headRef != "" {
 		fmt.Fprintln(os.Stderr, "loup check --fix: refused in --ci or commit-range mode (autofix operates strictly on local working tree)")
 		return model.ExitRuntimeError, 0, nil
@@ -42,6 +43,7 @@ func runCheckAutoFix(repoRoot, headRef string, ciMode, fixTests, fixExternal, dr
 	expectedHashes := buildAutofixExpectedHashes(repoRoot, rep, allowedFiles)
 	res, err := verify.ApplyFixes(rep.Findings, verify.AutoFixOptions{
 		RepoRoot:       repoRoot,
+		Config:         trustedCfg,
 		FixTests:       fixTests,
 		FixExternal:    fixExternal,
 		DryRun:         dryRun,

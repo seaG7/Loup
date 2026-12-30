@@ -41,6 +41,7 @@ type Event struct {
 // Returns RuleIDs cleanly so Layer 8 cmd/loup can record telemetry without hooks importing analytics!
 type Decision struct {
 	Blocked           bool
+	HasOverride       bool     // True when any finding was waived/overridden (prevents caching StopClean)
 	LoopBroken        bool     // True when 3-strike loop breaker triggered (logged to runs.jsonl!)
 	LoopCount         int      // Consecutive repeat count for this session/target/rule
 	Message           string   // Emitted to stderr (or agent-native JSON for Cursor/Gemini/Antigravity) when Blocked == true

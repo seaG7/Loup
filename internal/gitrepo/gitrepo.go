@@ -174,7 +174,7 @@ func (r *Repo) RecentCommitSubjectsForPaths(ctx context.Context, rels []string, 
 
 // ResolveCommitSHA resolves any git ref (branch, tag, HEAD~1, SHA) to its full 40-char commit SHA.
 func (r *Repo) ResolveCommitSHA(ctx context.Context, ref string) (string, error) {
-	out, err := r.git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	out, err := r.git(ctx, "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil {
 		return "", err
 	}
@@ -361,10 +361,10 @@ func (r *Repo) DiffStaged(ctx context.Context, baseRef string) ([]FileChange, er
 	if strings.HasPrefix(baseRef, "-") {
 		return nil, fmt.Errorf("invalid git ref starting with '-'")
 	}
-	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--cached", "--raw", "-z", "-M40%", baseRef)
+	raw, err := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--cached", "--raw", "-z", "-M40%", baseRef)
 	if err != nil {
 		if baseRef == "HEAD" && isUnbornHeadErr(err) {
-			raw, err = r.gitBytes(ctx, "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--cached", "--raw", "-z", "-M40%", EmptyTreeSHA)
+			raw, err = r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--cached", "--raw", "-z", "-M40%", EmptyTreeSHA)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("git diff staged against %s: %w", baseRef, err)
@@ -688,7 +688,7 @@ func (r *Repo) ReadWorkingFile(relPath string) ([]byte, error) {
 // ListBlobOIDs returns a map of POSIX relative path -> Git Blob OID for tracked regular files.
 // Using blob OIDs eliminates racy-git mtime bugs and shares cache entries across branches.
 func (r *Repo) ListBlobOIDs(ctx context.Context) (map[string]string, error) {
-	raw, err := r.gitBytes(ctx, "-c", "core.quotepath=false", "ls-files", "-s", "-z")
+	raw, err := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "-s", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("git ls-files -s: %w", err)
 	}
@@ -702,8 +702,8 @@ func (r *Repo) ListBlobOIDs(ctx context.Context) (map[string]string, error) {
 			continue
 		}
 		fields := bytes.Fields(meta)
-		if len(fields) < 2 {
-			continue
+		if len(fields) < 3 || string(fields[2]) != "0" {
+			continue // skip conflicted stages (1=base, 2=ours, 3=theirs) so common ancestor never poisons OID cache
 		}
 		mode := string(fields[0])
 		if mode == "160000" || mode == "120000" { // skip submodules and symlinks
@@ -873,7 +873,7 @@ func (r *Repo) RecentCommitSubjects(ctx context.Context, baseRef string, limit i
 	if limit <= 0 || baseRef == "" || baseRef == "HEAD" || strings.HasPrefix(baseRef, "-") {
 		return nil
 	}
-	out, err := r.git(ctx, "log", fmt.Sprintf("-n%d", limit), "--format=%s", baseRef+"..HEAD")
+	out, err := r.git(ctx, "--no-optional-locks", "log", fmt.Sprintf("-n%d", limit), "--format=%s", baseRef+"..HEAD")
 	if err != nil {
 		return nil
 	}

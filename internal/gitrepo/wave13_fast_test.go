@@ -45,10 +45,15 @@ func TestOpenHeadSHACurrentBranchPureGoAndEnvGuard(t *testing.T) {
 		t.Fatalf("expected Open on non-existent dir to fail")
 	}
 
-	// Verify GIT_DIR and GIT_CEILING_DIRECTORIES overrides bypass pure-Go shortcut cleanly.
+	// Verify matching GIT_DIR resolves purely in Go (0 git spawns in pre-commit),
+	// while non-matching/detached GIT_DIR (without GIT_WORK_TREE) and GIT_CEILING_DIRECTORIES defer cleanly.
 	t.Setenv("GIT_DIR", filepath.Join(dir, ".git"))
+	if fastRepo, fastSHA, ok := tryOpenFast(dir); !ok || fastRepo == nil || fastSHA != sha {
+		t.Fatalf("expected tryOpenFast to support matching GIT_DIR, got ok=%v sha=%q (want %q)", ok, fastSHA, sha)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(dir, "nonexistent-git-dir"))
 	if _, _, ok := tryOpenFast(dir); ok {
-		t.Fatalf("expected tryOpenFast to return false when GIT_DIR is set")
+		t.Fatalf("expected tryOpenFast to return false when GIT_DIR points to a non-existent dir")
 	}
 	t.Setenv("GIT_DIR", "")
 	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))

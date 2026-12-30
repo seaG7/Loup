@@ -19,6 +19,7 @@ type shellSegment struct {
 	spans         []tokenSpan // Exact [start, end) byte spans in original input parallel to tokens
 	redirTargets  []string    // Explicit output redirection destination tokens (`> file`, `>> file`)
 	opAfter       string      // Operator following this segment: "", ";", "&&", "||", "|", "&", "\n", "(", ")", "{", "}"
+	startLine     int         // 0-based line number in input where this segment began
 	hasRedir      bool
 	hasExpansion  bool
 	hasSubprocess bool
@@ -38,8 +39,14 @@ func tokenizePOSIXShell(input string) []shellSegment {
 	inDouble := false
 	escaped := false
 	expectRedirTarget := false
+	curLine := 0
+	segHasStart := false
 
 	startTok := func(pos int) {
+		if !segHasStart {
+			cur.startLine = curLine
+			segHasStart = true
+		}
 		if !inTok {
 			tokStart = pos
 			inTok = true
@@ -66,6 +73,7 @@ func tokenizePOSIXShell(input string) []shellSegment {
 			cur.opAfter = op
 			segs = append(segs, cur)
 			cur = shellSegment{}
+			segHasStart = false
 		}
 	}
 
@@ -73,12 +81,18 @@ func tokenizePOSIXShell(input string) []shellSegment {
 	for i := 0; i < n; i++ {
 		c := input[i]
 		if escaped {
+			if c == '\n' {
+				curLine++
+			}
 			startTok(i)
 			tok.WriteByte(c)
 			escaped = false
 			continue
 		}
 		if inSingle {
+			if c == '\n' {
+				curLine++
+			}
 			if c == '\'' {
 				inSingle = false
 			} else {
@@ -88,6 +102,9 @@ func tokenizePOSIXShell(input string) []shellSegment {
 			continue
 		}
 		if inDouble {
+			if c == '\n' {
+				curLine++
+			}
 			// Per POSIX sh rules, `\` inside double quotes escapes ONLY `"`, `\`, `$`, `` ` ``, `\n`.
 			// Preserves Windows paths like `rm ".claude\settings.json"` so policy/hook guards cannot be bypassed!
 			if c == '\\' && i+1 < n {
@@ -143,6 +160,7 @@ func tokenizePOSIXShell(input string) []shellSegment {
 				}
 				if i < n && input[i] == '\n' {
 					flushSeg("\n", i)
+					curLine++
 				}
 				continue
 			}
@@ -151,6 +169,7 @@ func tokenizePOSIXShell(input string) []shellSegment {
 			continue
 		case '\n':
 			flushSeg("\n", i)
+			curLine++
 			continue
 		case ';':
 			flushSeg(";", i)
@@ -275,6 +294,19 @@ func commandTokens(tokens []string) []string {
 				}
 			}
 			continue
+		case "exec":
+			i++
+			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+				fl := tokens[i]
+				i++
+				if fl == "--" {
+					break
+				}
+				if fl == "-a" && i < len(tokens) {
+					i++
+				}
+			}
+			continue
 		case "command", "nohup", "time", "builtin":
 			i++
 			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
@@ -294,6 +326,175 @@ func commandTokens(tokens []string) []string {
 	return tokens[i:]
 }
 
+// extractCmdExeInlineScript extracts the inline payload after `cmd /c`, `cmd /k`,
+// or attached `cmd /c"..."` / `cmd /k"..."` (which POSIX tokenization collapses into `/c...`).
+func extractCmdExeInlineScript(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		la := strings.ToLower(a)
+		if (la == "/c" || la == "/k") && i+1 < len(args) {
+			return strings.Join(args[i+1:], " "), true
+		}
+		if len(a) > 2 && (strings.HasPrefix(la, "/c") || strings.HasPrefix(la, "/k")) {
+			rest := a[2:]
+			if i+1 < len(args) {
+				rest = rest + " " + strings.Join(args[i+1:], " ")
+			}
+			return strings.TrimSpace(rest), true
+		}
+	}
+	return "", false
+}
+
+// extractHeredocsByLine parses quote-aware POSIX heredocs (`<< 'EOF'`, `<< ''EOF`, `<<-EOF`)
+// and returns:
+//   - byOpenerLine: opener 0-based line index -> heredoc body strings
+//   - bodyLines: set of 0-based line indices belonging to heredoc bodies (so top-level segment
+//     tokenization never mistakes data inside `cat << 'EOF'` for executed shell commands!).
+func extractHeredocsByLine(cmdStr string) (map[int][]string, map[int]bool) {
+	if !strings.Contains(cmdStr, "<<") {
+		return nil, nil
+	}
+	norm := strings.ReplaceAll(cmdStr, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	out := make(map[int][]string)
+	bodyLines := make(map[int]bool)
+	for i := 0; i < len(lines); i++ {
+		ln := lines[i]
+		type hdSpec struct {
+			delim     string
+			stripTabs bool
+		}
+		var specs []hdSpec
+		inSingle := false
+		inDouble := false
+		for k := 0; k < len(ln); k++ {
+			c := ln[k]
+			if inSingle {
+				if c == '\'' {
+					inSingle = false
+				}
+				continue
+			}
+			if inDouble {
+				if c == '\\' && k+1 < len(ln) {
+					k++
+					continue
+				}
+				if c == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if c == '\\' && k+1 < len(ln) {
+				k++
+				continue
+			}
+			if c == '\'' {
+				inSingle = true
+				continue
+			}
+			if c == '"' {
+				inDouble = true
+				continue
+			}
+			if c == '#' && (k == 0 || ln[k-1] == ' ' || ln[k-1] == '\t') {
+				break
+			}
+			if c == '<' && k+1 < len(ln) && ln[k+1] == '<' {
+				// Skip `<<<` here-strings (single-line, already tokenized as args).
+				if k+2 < len(ln) && ln[k+2] == '<' {
+					k += 2
+					continue
+				}
+				j := k + 2
+				stripTabs := false
+				if j < len(ln) && ln[j] == '-' {
+					stripTabs = true
+					j++
+				}
+				for j < len(ln) && (ln[j] == ' ' || ln[j] == '\t') {
+					j++
+				}
+				var delim strings.Builder
+				q := byte(0)
+				for ; j < len(ln); j++ {
+					ch := ln[j]
+					if q != 0 {
+						if ch == q {
+							q = 0
+							continue // POSIX allows mixed quotes like `<< ''EOF` or `<< 'E'OF`!
+						}
+						if q == '"' && ch == '\\' && j+1 < len(ln) {
+							j++
+							delim.WriteByte(ln[j])
+							continue
+						}
+						delim.WriteByte(ch)
+						continue
+					}
+					if ch == '\'' || ch == '"' {
+						q = ch
+						continue
+					}
+					if ch == '\\' && j+1 < len(ln) {
+						j++
+						delim.WriteByte(ln[j])
+						continue
+					}
+					if ch == ' ' || ch == '\t' || ch == ';' || ch == '&' || ch == '|' || ch == '>' || ch == '<' || ch == ')' || ch == '#' {
+						break
+					}
+					delim.WriteByte(ch)
+				}
+				if d := delim.String(); d != "" {
+					specs = append(specs, hdSpec{delim: d, stripTabs: stripTabs})
+				}
+				k = j - 1
+			}
+		}
+		if len(specs) == 0 {
+			continue
+		}
+		openerLine := i
+		j := i + 1
+		for _, sp := range specs {
+			var body strings.Builder
+			for ; j < len(lines); j++ {
+				bodyLines[j] = true
+				cand := lines[j]
+				if sp.stripTabs {
+					cand = strings.TrimLeft(cand, "\t")
+				}
+				if cand == sp.delim {
+					j++
+					break
+				}
+				if body.Len() > 0 {
+					body.WriteByte('\n')
+				}
+				body.WriteString(lines[j])
+			}
+			if body.Len() > 0 {
+				out[openerLine] = append(out[openerLine], body.String())
+			}
+		}
+		i = j - 1
+	}
+	return out, bodyLines
+}
+
+func isPythonInterpreterCmd(cmd0 string) bool {
+	if cmd0 == "python" || cmd0 == "py" {
+		return true
+	}
+	if strings.HasPrefix(cmd0, "python") && len(cmd0) > 6 && cmd0[6] >= '0' && cmd0[6] <= '9' {
+		return true
+	}
+	return false
+}
+
+// isShellIdent reports whether s is a valid POSIX shell identifier.
 func isShellIdent(s string) bool {
 	if s == "" {
 		return false

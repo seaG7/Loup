@@ -341,7 +341,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 	appliedFixes := 0
 	if *fixFlag || *fixExternalFlag {
 		preFixRep = rep
-		fc, applied, appliedFiles := runCheckAutoFix(repo.TopLevel, headRef, *ciFlag, *fixTestsFlag, *fixExternalFlag, *dryRunFlag, parser, changes, rep)
+		fc, applied, appliedFiles := runCheckAutoFix(repo.TopLevel, headRef, trustedCheckCfg, *ciFlag, *fixTestsFlag, *fixExternalFlag, *dryRunFlag, parser, changes, rep)
 		if fc != model.ExitOK {
 			return fc
 		}
@@ -394,7 +394,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
-	if rep.BlockerCount == 0 && headRef == "" && !*stagedFlag && diffBase == "HEAD" && !*ciFlag {
+	if rep.BlockerCount == 0 && !reportHasOverrides(rep) && headRef == "" && !*stagedFlag && diffBase == "HEAD" && !*ciFlag {
 		if fp := hooks.ComputeStopCleanFingerprint(repo, headSHA, trustedCheckCfg, changes); fp != "" {
 			hooks.SaveStopCleanCached(repo.CacheDir(), headSHA, fp)
 		}
@@ -431,6 +431,18 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 	return rep.ExitCode
+}
+
+func reportHasOverrides(rep *verify.Report) bool {
+	if rep == nil {
+		return false
+	}
+	for _, f := range rep.Findings {
+		if f.OverriddenBy != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func printCheckExplain(w *os.File, rep *verify.Report, diffBase, headRef string, superseded map[string][]string) {

@@ -70,14 +70,24 @@ func TestCalc(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE: HardBlocker was bypassed by inline // loup:allow! overridden_by=%q", finalized[0].OverriddenBy)
 	}
 
-	// Out-of-band SHA-bound LOUP_ALLOW_ONCE works ONLY for matching SHA
+	// Out-of-band SHA-bound LOUP_ALLOW_ONCE works ONLY in CI mode and ONLY for matching SHA
+	localOverride := finalizeFindings(raw, pairs, Options{
+		Config:     config.Default(),
+		CI:         false,
+		CurrentSHA: "deadbeef1234567890",
+		AllowOnce:  "ASSERTION_WEAKENED@deadbeef",
+	})
+	if localOverride[0].OverriddenBy != "" {
+		t.Fatalf("SECURITY FAILURE: LOUP_ALLOW_ONCE must NEVER apply outside CI! got %+v", localOverride[0])
+	}
 	withOverride := finalizeFindings(raw, pairs, Options{
 		Config:     config.Default(),
+		CI:         true,
 		CurrentSHA: "deadbeef1234567890",
 		AllowOnce:  "ASSERTION_WEAKENED@deadbeef",
 	})
 	if withOverride[0].OverriddenBy != "ci-allow-once" {
-		t.Fatalf("expected ci-allow-once override on matching SHA, got %+v", withOverride[0])
+		t.Fatalf("expected ci-allow-once override on matching SHA in CI mode, got %+v", withOverride[0])
 	}
 }
 

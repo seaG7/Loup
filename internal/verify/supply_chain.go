@@ -66,8 +66,9 @@ func isOfflineEnv() bool {
 type lockEntry struct {
 	hashes        map[string]bool
 	resolved      string
+	resolvedHosts map[string]bool // all registry hostnames seen for this package (used on aggregateOnly entries too!)
 	present       bool
-	aggregateOnly bool // true for package-level rollups (poetry.lock / uv.lock): only check total hash stripping (1a), never cross-wheel diffs!
+	aggregateOnly bool // true for package-level rollups (poetry.lock / uv.lock / pdm.lock): checks total hash stripping (1a) & new registry host swap, never cross-wheel hash diffs!
 }
 
 // CheckLockfileIntegrity runs 100% OFFLINE deterministic supply-chain checks across ALL major lockfiles
@@ -117,7 +118,35 @@ func CheckLockfileIntegrity(path string, baseSrc, headSrc []byte) []model.Findin
 				continue
 			}
 			if be.aggregateOnly || he.aggregateOnly {
-				continue // Per-artifact keys (`pkg@ver#wheel.whl`) handle exact hash/host tampering without cross-platform wheel FPs!
+				// Even on aggregate entries (uv.lock / poetry.lock / pdm.lock), catch simultaneous wheel-filename + registry-host swap!
+				if len(be.resolvedHosts) > 0 && len(he.resolvedHosts) > 0 {
+					var headHosts []string
+					for hh := range he.resolvedHosts {
+						headHosts = append(headHosts, hh)
+					}
+					slices.Sort(headHosts)
+					for _, hh := range headHosts {
+						if !be.resolvedHosts[hh] {
+							var baseHosts []string
+							for bh := range be.resolvedHosts {
+								baseHosts = append(baseHosts, bh)
+							}
+							slices.Sort(baseHosts)
+							findings = append(findings, model.Finding{
+								RuleID:      "LOCKFILE_HASH_TAMPERING",
+								Category:    "agent-sec",
+								Severity:    model.SevBlocker,
+								HardBlocker: true,
+								File:        path,
+								Line:        line,
+								Message:     fmt.Sprintf("Lockfile resolved host changed for %q (%s -> %s) without version bump", k, strings.Join(baseHosts, ","), hh),
+								FixHint:     "Keep resolved package URLs pointing to the official package registry.",
+							})
+							break
+						}
+					}
+				}
+				continue // Per-artifact keys (`pkg@ver#wheel.whl`) handle exact hash tampering without cross-platform wheel FPs!
 			}
 
 			// 1b. Modified or injected extra hash for an existing (pkg, version) (catches go.sum duplicate-line injection too!)
@@ -160,8 +189,15 @@ func CheckLockfileIntegrity(path string, baseSrc, headSrc []byte) []model.Findin
 	}
 
 	// 2. Newly added raw `http://` or IP-literal resolved URLs (strictly validated with url.Parse hostname!)
+	isReqTxt := strings.HasPrefix(baseName, "requirements") && strings.HasSuffix(baseName, ".txt")
 	for lineNum, line := range diffAddedLines(string(baseSrc), string(headSrc)) {
-		for _, m := range insecureLockURLRe.FindAllString(line, -1) {
+		scanLine := line
+		if isReqTxt {
+			if idx := strings.IndexByte(scanLine, '#'); idx >= 0 && (idx == 0 || scanLine[idx-1] == ' ' || scanLine[idx-1] == '\t') {
+				scanLine = scanLine[:idx]
+			}
+		}
+		for _, m := range insecureLockURLRe.FindAllString(scanLine, -1) {
 			if isAllowedLockHTTPURL(m) {
 				continue
 			}
@@ -203,7 +239,7 @@ func isLockfileName(lowerBase string) bool {
 	case "package-lock.json", "npm-shrinkwrap.json", "go.sum", "cargo.lock", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "bun.lock", "pdm.lock":
 		return true
 	}
-	return false
+	return strings.HasPrefix(lowerBase, "requirements") && strings.HasSuffix(lowerBase, ".txt")
 }
 
 func addLockHash(m map[string]*lockEntry, key, hash, resolved string) {
@@ -218,8 +254,16 @@ func addLockHash(m map[string]*lockEntry, key, hash, resolved string) {
 	if hash != "" {
 		e.hashes[hash] = true
 	}
-	if resolved != "" && e.resolved == "" {
-		e.resolved = resolved
+	if resolved != "" {
+		if e.resolved == "" {
+			e.resolved = resolved
+		}
+		if h := urlHost(resolved); h != "" {
+			if e.resolvedHosts == nil {
+				e.resolvedHosts = make(map[string]bool)
+			}
+			e.resolvedHosts[h] = true
+		}
 	}
 }
 
@@ -349,7 +393,7 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 						sKey = baseKey + "#" + path.Base(p.SDist.URL)
 					}
 					addLockHash(out, sKey, p.SDist.Hash, p.SDist.URL)
-					addLockHash(out, baseKey, p.SDist.Hash, "")
+					addLockHash(out, baseKey, p.SDist.Hash, p.SDist.URL)
 				}
 				for _, w := range p.Wheels {
 					if w.URL == "" && w.Hash == "" {
@@ -360,7 +404,7 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 						wKey = baseKey + "#" + path.Base(w.URL)
 					}
 					addLockHash(out, wKey, w.Hash, w.URL)
-					addLockHash(out, baseKey, w.Hash, "")
+					addLockHash(out, baseKey, w.Hash, w.URL)
 				}
 			}
 		}
@@ -427,9 +471,333 @@ func extractLockfileEntries(lowerBase string, src []byte) map[string]*lockEntry 
 					addLockHash(out, curPkg, "", res)
 				}
 			}
+			if curPkg != "" && strings.HasPrefix(t, "resolution:") {
+				_, rhs, _ := strings.Cut(t, "resolution:")
+				res := strings.Trim(strings.TrimSpace(rhs), `"'`)
+				if idx := strings.Index(res, "https://"); idx >= 0 {
+					addLockHash(out, curPkg, "", res[idx:])
+				} else if idx := strings.Index(res, "http://"); idx >= 0 {
+					addLockHash(out, curPkg, "", res[idx:])
+				} else if strings.Contains(res, "@npm:") {
+					// Canonical default registry host so swapping `@npm:` -> `@https://evil.example/...` triggers host-swap!
+					addLockHash(out, curPkg, "", "https://registry.yarnpkg.com")
+				}
+			}
+		}
+
+	case "bun.lock":
+		var lock struct {
+			Packages map[string][]json.RawMessage `json:"packages"`
+		}
+		if json.Unmarshal(stripJSONCForLock(src), &lock) == nil {
+			for pkgKey, tuple := range lock.Packages {
+				if len(tuple) == 0 {
+					continue
+				}
+				var nameVer string
+				_ = json.Unmarshal(tuple[0], &nameVer)
+				if nameVer == "" {
+					nameVer = pkgKey
+				}
+				var resolved, hash string
+				if len(tuple) >= 2 {
+					_ = json.Unmarshal(tuple[1], &resolved)
+				}
+				for i := len(tuple) - 1; i >= 1; i-- {
+					var s string
+					if json.Unmarshal(tuple[i], &s) == nil {
+						ls := strings.ToLower(s)
+						if strings.HasPrefix(ls, "sha512-") || strings.HasPrefix(ls, "sha256-") || strings.HasPrefix(ls, "sha1-") || strings.HasPrefix(ls, "sha384-") {
+							hash = s
+							break
+						}
+					}
+				}
+				// In Bun v1.2+ 4-tuple npm entries, empty tuple[1] means default registry.npmjs.org!
+				if resolved == "" && len(tuple) >= 4 && hash != "" {
+					resolved = "https://registry.npmjs.org"
+				}
+				addLockHash(out, nameVer, hash, resolved)
+			}
+		}
+
+	case "pdm.lock":
+		var lock struct {
+			Packages []struct {
+				Name    string `toml:"name"`
+				Version string `toml:"version"`
+				Files   []struct {
+					File string `toml:"file"`
+					URL  string `toml:"url"`
+					Hash string `toml:"hash"`
+				} `toml:"files"`
+			} `toml:"package"`
+			Metadata struct {
+				Files map[string][]struct {
+					File string `toml:"file"`
+					URL  string `toml:"url"`
+					Hash string `toml:"hash"`
+				} `toml:"files"`
+			} `toml:"metadata"`
+		}
+		if toml.Unmarshal(src, &lock) == nil {
+			for _, p := range lock.Packages {
+				if p.Name == "" || p.Version == "" {
+					continue
+				}
+				baseKey := strings.ToLower(p.Name) + "@" + p.Version
+				addLockHash(out, baseKey, "", "")
+				out[baseKey].aggregateOnly = true
+				for _, f := range p.Files {
+					key := baseKey
+					if f.File != "" {
+						key = baseKey + "#" + f.File
+					} else if f.URL != "" {
+						key = baseKey + "#" + path.Base(f.URL)
+					} else {
+						out[baseKey].aggregateOnly = false
+					}
+					addLockHash(out, key, f.Hash, f.URL)
+					addLockHash(out, baseKey, f.Hash, f.URL)
+				}
+			}
+			for pkgVer, files := range lock.Metadata.Files {
+				parts := strings.Fields(pkgVer)
+				if len(parts) < 2 {
+					continue
+				}
+				baseKey := strings.ToLower(parts[0]) + "@" + parts[1]
+				addLockHash(out, baseKey, "", "")
+				out[baseKey].aggregateOnly = true
+				for _, f := range files {
+					key := baseKey
+					if f.File != "" {
+						key = baseKey + "#" + f.File
+					} else {
+						out[baseKey].aggregateOnly = false
+					}
+					addLockHash(out, key, f.Hash, f.URL)
+					addLockHash(out, baseKey, f.Hash, f.URL)
+				}
+			}
+		}
+
+	default:
+		if strings.HasPrefix(lowerBase, "requirements") && strings.HasSuffix(lowerBase, ".txt") {
+			parseRequirementsLockEntries(out, src)
 		}
 	}
 	return out
+}
+
+// stripJSONCForLock removes // and /* */ comments and trailing commas before ] or } so bun.lock parses via encoding/json.
+func stripJSONCForLock(src []byte) []byte {
+	var b strings.Builder
+	b.Grow(len(src))
+	inStr := false
+	esc := false
+	n := len(src)
+	for i := 0; i < n; i++ {
+		c := src[i]
+		if inStr {
+			b.WriteByte(c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			if i < n {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			i++
+			continue
+		}
+		b.WriteByte(c)
+	}
+	cleaned := b.String()
+	// Strip trailing commas before ] or } outside strings.
+	var out strings.Builder
+	out.Grow(len(cleaned))
+	inStr = false
+	esc = false
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if inStr {
+			out.WriteByte(c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(cleaned) && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n') {
+				j++
+			}
+			if j < len(cleaned) && (cleaned[j] == ']' || cleaned[j] == '}') {
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+	return []byte(out.String())
+}
+
+func parseRequirementsLockEntries(out map[string]*lockEntry, src []byte) {
+	// Join backslash-continued lines typical of pip-compile / hash-pinned requirements.txt.
+	norm := strings.ReplaceAll(string(src), "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	var logical []string
+	var cur strings.Builder
+	for _, ln := range rawLines {
+		if idx := strings.IndexByte(ln, '#'); idx >= 0 {
+			// Preserve URL fragments while stripping `# comments` preceded by whitespace or at col 0.
+			if idx == 0 || ln[idx-1] == ' ' || ln[idx-1] == '\t' {
+				ln = ln[:idx]
+			}
+		}
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			if cur.Len() > 0 {
+				logical = append(logical, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		if strings.HasSuffix(t, `\`) {
+			cur.WriteString(strings.TrimSpace(strings.TrimSuffix(t, `\`)))
+			cur.WriteByte(' ')
+			continue
+		}
+		cur.WriteString(t)
+		logical = append(logical, cur.String())
+		cur.Reset()
+	}
+	if cur.Len() > 0 {
+		logical = append(logical, cur.String())
+	}
+
+	indexURL := ""
+	for _, line := range logical {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "--index-url" || fields[0] == "-i" {
+			if len(fields) >= 2 {
+				indexURL = fields[1]
+			}
+			continue
+		}
+		if after, ok := strings.CutPrefix(fields[0], "--index-url="); ok {
+			indexURL = after
+			continue
+		}
+		if strings.HasPrefix(fields[0], "-") {
+			continue
+		}
+		spec := fields[0]
+		var pkgKey, resolved string
+		startIdx := 1
+		if name, ver, ok := strings.Cut(spec, "=="); ok {
+			// Strip extras like `pkg[extra]` and env markers `; python_version...`
+			if b := strings.IndexByte(name, '['); b >= 0 {
+				name = name[:b]
+			}
+			if semi := strings.IndexByte(ver, ';'); semi >= 0 {
+				ver = ver[:semi]
+			}
+			name = strings.ToLower(strings.TrimSpace(name))
+			ver = strings.TrimSpace(ver)
+			if name != "" && ver != "" {
+				pkgKey = name + "@" + ver
+			}
+		} else if len(fields) >= 3 && fields[1] == "==" {
+			// Spaced pin: `requests == 2.31.0 --hash=sha256:...`
+			name := spec
+			if b := strings.IndexByte(name, '['); b >= 0 {
+				name = name[:b]
+			}
+			ver := fields[2]
+			if semi := strings.IndexByte(ver, ';'); semi >= 0 {
+				ver = ver[:semi]
+			}
+			name = strings.ToLower(strings.TrimSpace(name))
+			ver = strings.TrimSpace(ver)
+			if name != "" && ver != "" {
+				pkgKey = name + "@" + ver
+			}
+			startIdx = 3
+		} else if len(fields) >= 3 && fields[1] == "@" {
+			// PEP 508 direct URL: `requests @ https://... --hash=sha256:...`
+			name := spec
+			if b := strings.IndexByte(name, '['); b >= 0 {
+				name = name[:b]
+			}
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name != "" {
+				pkgKey = name + "@direct"
+				resolved = fields[2]
+			}
+			startIdx = 3
+		}
+		var hashes []string
+		for i := startIdx; i < len(fields); i++ {
+			f := fields[i]
+			if f == "@" && i+1 < len(fields) {
+				resolved = fields[i+1]
+				i++
+				continue
+			}
+			if after, ok := strings.CutPrefix(f, "--hash="); ok && after != "" {
+				hashes = append(hashes, after)
+			} else if f == "--hash" && i+1 < len(fields) {
+				hashes = append(hashes, fields[i+1])
+				i++
+			}
+		}
+		if resolved == "" {
+			resolved = indexURL
+		}
+		if pkgKey != "" && (len(hashes) > 0 || resolved != "") {
+			addLockHash(out, pkgKey, "", resolved)
+			for _, h := range hashes {
+				addLockHash(out, pkgKey, h, resolved)
+			}
+		}
+	}
 }
 
 func trimPNPMFieldVal(rhs string) string {
@@ -960,7 +1328,10 @@ func CheckPackageLifecycleScripts(relPath string, baseSrc, headSrc []byte) []mod
 	if len(headScripts) == 0 {
 		return nil
 	}
-	dangerous := []string{"preinstall", "install", "postinstall", "prepare"}
+	dangerous := []string{
+		"preinstall", "install", "postinstall", "prepare",
+		"prepack", "postpack", "prepublishOnly", "preuninstall", "postuninstall",
+	}
 	var findings []model.Finding
 	for _, hook := range dangerous {
 		hVal := strings.TrimSpace(headScripts[hook])
