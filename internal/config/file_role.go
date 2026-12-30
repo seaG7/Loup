@@ -103,3 +103,28 @@ func IsVendoredPath(relPath string) bool {
 func IsGeneratedPath(relPath string) bool {
 	return ClassifyFileRole(relPath) == RoleGenerated
 }
+
+// IsMinifiedJSContent detects minified/bundled third-party JavaScript blobs by content
+// (`.js`/`.mjs`/`.cjs`, >= 4 KiB, average line length > 250 bytes across the first 8 KiB)
+// so minified SDKs under `public/` never choke AST parsers or inflate `oversized_files`,
+// while unminified first-party scripts (`public/sw.js`, `static/app.js`) remain fully indexed.
+func IsMinifiedJSContent(relPath string, raw []byte) bool {
+	if len(raw) < 4096 {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(relPath))
+	if ext != ".js" && ext != ".mjs" && ext != ".cjs" {
+		return false
+	}
+	sample := raw
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+	}
+	lines := 1
+	for _, b := range sample {
+		if b == '\n' {
+			lines++
+		}
+	}
+	return len(sample)/lines > 250
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
@@ -205,8 +206,11 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	baseBundle := verify.LoadTrustedBaseBundle(ctx, repo, diffBase, cfg, parser)
-	if !trustedLoaded {
+	var baseBundle verify.BasePolicyBundle
+	if trustedLoaded {
+		baseBundle = verify.LoadTrustedBaseBundleWithConfig(ctx, repo, diffBase, trustedCheckCfg, parser)
+	} else {
+		baseBundle = verify.LoadTrustedBaseBundle(ctx, repo, diffBase, cfg, parser)
 		trustedCheckCfg = baseBundle.Config
 	}
 	if baseBundle.Parser != nil {
@@ -214,27 +218,36 @@ func cmdCheck(ctx context.Context, args []string) int {
 	} else {
 		parser = verify.LoadTrustedParser(ctx, repo, diffBase, parser)
 	}
-	files, g, workingFiles, factsCache := indexRepoFull(ctx, repo, parser, indexOpts{
-		TrustedConfig: &trustedCheckCfg,
-		StagedOnly:    *stagedFlag,
-		SkipJITWarm:   *ciFlag || *noRecord,
-	})
-	baseFactsLookup := buildBaseFactsLookupFromCache(factsCache)
-	kbCfg := cfg
-	kbCfg.Docs.KBDirs = trustedCheckCfg.Docs.KBDirs
-	var kbNotes []model.KBNote
-	if *stagedFlag {
-		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, ":0")
-	} else if headRef == "" {
-		kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
-	} else {
-		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
-	}
 	effStage := verify.DetectStage(verify.Options{CI: *ciFlag, Stage: *stageFlag, Config: trustedCheckCfg})
 	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
-	var hotspotByFile map[string]float64
-	if *reviewFlag {
-		hotspotByFile = loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
+	var (
+		files           []*astcore.FileFacts
+		g               *graph.Graph
+		workingFiles    []string
+		factsCache      *graph.FactsCache
+		baseFactsLookup func(path string, baseBytes []byte) *astcore.FileFacts
+		kbNotes         []model.KBNote
+		hotspotByFile   map[string]float64
+	)
+	if diffNeedsCodeGraph(changes, parser, trustedCheckCfg, allKB, *checkWT, repoWideIngest) {
+		files, g, workingFiles, factsCache = indexRepoFull(ctx, repo, parser, indexOpts{
+			TrustedConfig: &trustedCheckCfg,
+			StagedOnly:    *stagedFlag,
+			SkipJITWarm:   *ciFlag || *noRecord,
+		})
+		baseFactsLookup = buildBaseFactsLookupFromCache(factsCache)
+		kbCfg := cfg
+		kbCfg.Docs.KBDirs = trustedCheckCfg.Docs.KBDirs
+		if *stagedFlag {
+			kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, ":0")
+		} else if headRef == "" {
+			kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+		} else {
+			kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
+		}
+		if *reviewFlag {
+			hotspotByFile = loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
+		}
 	}
 	ingestedFindings, ingErr := loadIngestedFindings(ingestFlags, repo.TopLevel)
 	if ingErr != nil {
@@ -530,18 +543,30 @@ func cmdReview(ctx context.Context, args []string) int {
 	effStage := verify.DetectStage(verify.Options{CI: *ciFlag, Config: trustedCfg})
 	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
 
-	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg, SkipJITWarm: true})
-	kbCfg := cfg
-	kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
-	var kbNotes []model.KBNote
-	if headRef == "" {
-		kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
-	} else {
-		kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
+	baseBundle := verify.LoadTrustedBaseBundleWithConfig(ctx, repo, diffBase, trustedCfg, astcore.NewParserWithRepo(repo.TopLevel))
+	parser := baseBundle.Parser
+	if parser == nil {
+		parser = verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
+	}
+	var (
+		files         []*astcore.FileFacts
+		g             *graph.Graph
+		workingFiles  []string
+		kbNotes       []model.KBNote
+		hotspotByFile map[string]float64
+	)
+	if diffNeedsCodeGraph(changes, parser, trustedCfg, allKB, false, false) {
+		files, g, workingFiles = indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg, SkipJITWarm: true})
+		kbCfg := cfg
+		kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
+		if headRef == "" {
+			kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+		} else {
+			kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
+		}
+		hotspotByFile = loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 	}
 	customRules, _ := rules.LoadDir(repo.TopLevel)
-	hotspotByFile := loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 
 	vRep, vErr := verify.Run(ctx, repo, parser, changes, verify.Options{
 		BaseRef:             diffBase,
@@ -558,6 +583,7 @@ func cmdReview(ctx context.Context, args []string) int {
 		HotspotScoreByFile:  hotspotByFile,
 		TrustedPolicyLoaded: true,
 		TrustedParserLoaded: true,
+		BaseBundle:          &baseBundle,
 	})
 	if vErr != nil {
 		fmt.Fprintf(os.Stderr, "loup review: warning: verify: %v\n", vErr)
@@ -748,6 +774,68 @@ func buildAndPrintReviewPacket(
 		fmt.Print(pkt.FormatTextWithBudget(budgetTokens))
 	}
 	return nil
+}
+
+func diffNeedsCodeGraph(changes []gitrepo.FileChange, parser astcore.Parser, cfg config.Config, allKB, checkWT, repoWideIngest bool) bool {
+	if len(changes) == 0 || allKB || checkWT || repoWideIngest {
+		return true
+	}
+	kbDirs := cfg.Docs.KBDirs
+	if len(kbDirs) == 0 {
+		kbDirs = docindex.DefaultKBDirs
+	}
+	for _, ch := range changes {
+		// Deleting or renaming a doc/asset can still trigger KB_BROKEN_PATH_LINK / DOC_SYMBOL_OR_PATH_DRIFT!
+		if ch.Kind == gitrepo.ChangeDeleted || ch.OldPath != "" {
+			return true
+		}
+		norm := filepath.ToSlash(ch.Path)
+		low := strings.ToLower(norm)
+		if parser != nil {
+			if _, ok := parser.Supports(norm); ok {
+				return true
+			}
+		}
+		if verify.IsPolicyFileWithConfig(norm, cfg) || verify.IsToolchainConfigFile(norm, cfg.Verify.ProtectedConfigs) || verify.IsAgentHookConfigFile(norm) {
+			return true
+		}
+		base := strings.ToLower(filepath.Base(norm))
+		if base == "claude.md" || base == "agents.md" || base == "gemini.md" || base == "copilot-instructions.md" || base == ".cursorrules" || base == "skill.md" {
+			return true
+		}
+		if strings.HasPrefix(low, ".loup/") || strings.HasPrefix(low, ".github/") || strings.HasPrefix(low, ".gitlab/") || strings.HasPrefix(low, ".husky/") {
+			return true
+		}
+		if docindex.IsKBPath(norm, kbDirs) {
+			return true
+		}
+		if isManifestOrLockfileName(base) {
+			return true
+		}
+		ext := strings.ToLower(filepath.Ext(norm))
+		isPlainDoc := ext == ".md" || ext == ".mdx" || ext == ".txt" || ext == ".rst" || ext == ".adoc"
+		if ext == ".txt" && (strings.HasPrefix(base, "requirements") || strings.HasPrefix(base, "constraints") || base == "cmakelists.txt") {
+			return true
+		}
+		isAsset := config.ClassifyFileRole(norm) == config.RoleAsset
+		if !isPlainDoc && !isAsset {
+			return true
+		}
+	}
+	return false
+}
+
+func isManifestOrLockfileName(lowerBase string) bool {
+	if strings.HasSuffix(lowerBase, ".lock") || strings.HasSuffix(lowerBase, ".lockb") || strings.HasSuffix(lowerBase, ".lockfile") {
+		return true
+	}
+	switch lowerBase {
+	case "go.sum", "go.mod", "go.work", "go.work.sum",
+		"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml",
+		"packages.lock.json", "packages-lock.json", "pyproject.toml", "pipfile", "setup.py", "setup.cfg":
+		return true
+	}
+	return false
 }
 
 func runHistoryAudit(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, customRules []model.RuleSpec, n int) int {

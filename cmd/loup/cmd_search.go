@@ -75,12 +75,51 @@ func formatUnifiedSearchOutputPrecomputed(
 			fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)
 		}
 	}
-	var docHits []docindex.BM25Hit
+	var rawDocHits []docindex.BM25Hit
 	docLimit := min(max(limit, 1), 15)
 	if docSearchIdx != nil {
-		docHits = docSearchIdx.Search(query, docLimit)
+		rawDocHits = docSearchIdx.Search(query, docLimit*2)
 	} else if len(notes) > 0 || len(sections) > 0 {
-		docHits = docindex.SearchBM25(query, notes, sections, docLimit)
+		rawDocHits = docindex.SearchBM25(query, notes, sections, docLimit*2)
+	}
+	// Scale BM25 relevance floor by corpus size so small repos (2-9 sections) keep exact doc matches,
+	// while large repos filter weak incidental single-token README/CHANGELOG noise; also deduplicate
+	// localized README mirrors (e.g. README.ru.md) regardless of score ordering whenever README.md matched.
+	minDocScore := 0.0
+	if len(sections) >= 10 {
+		minDocScore = 1.5
+	}
+	hasRootREADME := false
+	for _, dh := range rawDocHits {
+		if !dh.IsNote && dh.Score < minDocScore {
+			continue
+		}
+		srcFile := dh.Section.SourceFile
+		if dh.IsNote {
+			srcFile = dh.Note.File
+		}
+		if strings.EqualFold(filepath.Base(srcFile), "readme.md") {
+			hasRootREADME = true
+			break
+		}
+	}
+	var docHits []docindex.BM25Hit
+	for _, dh := range rawDocHits {
+		if !dh.IsNote && dh.Score < minDocScore {
+			continue
+		}
+		srcFile := dh.Section.SourceFile
+		if dh.IsNote {
+			srcFile = dh.Note.File
+		}
+		lowBase := strings.ToLower(filepath.Base(srcFile))
+		if hasRootREADME && strings.HasPrefix(lowBase, "readme.") && strings.HasSuffix(lowBase, ".md") && lowBase != "readme.md" {
+			continue
+		}
+		docHits = append(docHits, dh)
+		if len(docHits) >= docLimit {
+			break
+		}
 	}
 	if len(docHits) > 0 {
 		b.WriteString("[KB & Docs]\n")

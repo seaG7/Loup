@@ -68,7 +68,7 @@ func TestWave36_PreToolHotPathAndSessionIsolatedStopCache(t *testing.T) {
 		t.Fatalf("expected TryStopCleanFastNoGit miss for isolated sess-B")
 	}
 
-	// 2. Burst TTL check: entries older than 25s MUST expire (so external edits are caught on next Stop).
+	// 2. Burst TTL check: entries older than stopCleanNoGitBurstTTL MUST expire (so external edits are caught on next Stop).
 	stopPath := filepath.Join(repo.CacheDir(), "stop-clean-"+sessionHashKey("sess-A")+".json")
 	raw, err := os.ReadFile(stopPath)
 	if err != nil {
@@ -78,11 +78,11 @@ func TestWave36_PreToolHotPathAndSessionIsolatedStopCache(t *testing.T) {
 	if err := json.Unmarshal(raw, &ent); err != nil {
 		t.Fatal(err)
 	}
-	ent.VerifiedAt = time.Now().Add(-30 * time.Second)
+	ent.VerifiedAt = time.Now().Add(-(stopCleanNoGitBurstTTL + 5*time.Second))
 	updated, _ := json.Marshal(ent)
 	_ = os.WriteFile(stopPath, updated, 0o600)
 	if TryStopCleanFastNoGit(repo, headSHA, cfg, "sess-A") {
-		t.Fatalf("expected expired (>25s) stop-clean burst entry to miss")
+		t.Fatalf("expected expired (>%v) stop-clean burst entry to miss", stopCleanNoGitBurstTTL)
 	}
 
 	// 3. RecordSessionEditedPaths strictly appends (no compaction on hot path); CompactSessionEdits compacts lazily.

@@ -442,8 +442,40 @@ func hookProfileRank(p string) int {
 	}
 }
 
-// ValidateLocalOverrides checks `<cacheDir>/local.toml` strictly against localOverridesSchema
-// so typos or disallowed security keys (`[verify]`, `auto_wrap_allow`) surface cleanly in `loup doctor`.
+// localOverridesValidationSchema mirrors localOverridesSchema while explicitly tolerating
+// known deprecated legacy leaf keys removed in earlier Loup versions (e.g. `docs.output_mode`,
+// `hooks.auto_wrap_git`) so upgraded repos pass `loup doctor` without weakening strict rejection
+// of disallowed security/policy keys (`docs.kb_dirs`, `docs.sources`, `verify.*`, `auto_wrap_allow`).
+type localOverridesValidationSchema struct {
+	View struct {
+		MaxNodes int `toml:"max_nodes"`
+		MaxEdges int `toml:"max_edges"`
+	} `toml:"view"`
+	Analytics struct {
+		Enabled *bool `toml:"enabled"`
+	} `toml:"analytics"`
+	Docs struct {
+		OutputMode string `toml:"output_mode"`
+	} `toml:"docs"`
+	Hooks struct {
+		Profile       string `toml:"profile"`
+		AutoWrap      *bool  `toml:"auto_wrap"`
+		AutoWrapGit   *bool  `toml:"auto_wrap_git"`
+		JITContext    *bool  `toml:"jit_context"`
+		JITHeuristics *bool  `toml:"jit_heuristics"`
+		StopTimeoutMs int    `toml:"stop_timeout_ms"`
+	} `toml:"hooks"`
+	Domains map[string]DomainMeta `toml:"domains"`
+}
+
+var deprecatedLocalOverrideSections = map[string]bool{
+	"search": true,
+	"design": true,
+}
+
+// ValidateLocalOverrides checks `<cacheDir>/local.toml` strictly against localOverridesValidationSchema
+// so typos or disallowed security keys (`[verify]`, `docs.kb_dirs`, `auto_wrap_allow`) surface cleanly in
+// `loup doctor`, while gracefully ignoring known deprecated legacy keys removed in earlier upgrades.
 func ValidateLocalOverrides(cacheDir string) error {
 	if cacheDir == "" {
 		return nil
@@ -459,10 +491,24 @@ func ValidateLocalOverrides(cacheDir string) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
-	var probe localOverridesSchema
+	var probe localOverridesValidationSchema
 	dec := toml.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&probe); err != nil {
+		var sme *toml.StrictMissingError
+		if errors.As(err, &sme) && len(sme.Errors) > 0 {
+			allDeprecated := true
+			for _, e := range sme.Errors {
+				k := e.Key()
+				if len(k) == 0 || !deprecatedLocalOverrideSections[strings.ToLower(k[0])] {
+					allDeprecated = false
+					break
+				}
+			}
+			if allDeprecated {
+				return nil
+			}
+		}
 		return fmt.Errorf("invalid %s: %w", p, err)
 	}
 	return nil

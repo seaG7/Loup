@@ -217,7 +217,9 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 		}
 		s.snapMu.Unlock()
 	}
+	factsLoadT0 := time.Now()
 	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
+	s.RecordPhaseMs("facts_load", int(time.Since(factsLoadT0).Milliseconds()))
 	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
 
 	type parseJob struct {
@@ -386,6 +388,9 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 						}
 					}
 					norm := gitrepo.NormalizeLF(raw)
+					if config.IsMinifiedJSContent(j.rel, norm) {
+						continue
+					}
 					key := ""
 					if j.oid != "" {
 						key = graph.BlobCacheKey(j.rel, j.oid)

@@ -368,7 +368,7 @@ func selectRelevantDocSections(sections []model.DocSection, targets, matchedPath
 				best = s
 			}
 		}
-		if best > 0 {
+		if best >= 2 {
 			add(sec, best)
 		}
 	}
@@ -381,11 +381,22 @@ func selectRelevantDocSections(sections []model.DocSection, targets, matchedPath
 		}
 		return cmp.Compare(a.sec.StartLine, b.sec.StartLine)
 	})
+	hasRootREADME := false
+	for _, c := range cands {
+		if strings.EqualFold(filepath.Base(c.sec.SourceFile), "readme.md") {
+			hasRootREADME = true
+			break
+		}
+	}
 	perFile := make(map[string]int)
 	var out []model.DocSection
 	for _, c := range cands {
 		if len(out) >= maxTotalSections {
 			break
+		}
+		lowBase := strings.ToLower(filepath.Base(c.sec.SourceFile))
+		if hasRootREADME && strings.HasPrefix(lowBase, "readme.") && strings.HasSuffix(lowBase, ".md") && lowBase != "readme.md" {
+			continue
 		}
 		if perFile[c.sec.SourceFile] >= maxPerSourceFile {
 			continue

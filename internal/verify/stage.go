@@ -83,7 +83,7 @@ func DetectProfile(repoRoot string, files []*astcore.FileFacts, cfg config.Confi
 	if srcCount >= 500 || (hasCodeowners && len(domains) >= 8) {
 		return ProfilePlatform
 	}
-	if srcCount < 30 && !hasCI && !hasCodeowners && !hasRules {
+	if files != nil && srcCount < 30 && !hasCI && !hasCodeowners && !hasRules {
 		return ProfilePrototype
 	}
 	return ProfileProduct
@@ -154,7 +154,7 @@ func DetectProfileAtRef(ctx context.Context, repo *gitrepo.Repo, baseRef, repoRo
 	if srcCount >= 500 || (hasCodeowners && len(domains) >= 8) {
 		return ProfilePlatform
 	}
-	if srcCount < 30 && !hasCI && !hasCodeowners && !hasRules {
+	if files != nil && srcCount < 30 && !hasCI && !hasCodeowners && !hasRules {
 		return ProfilePrototype
 	}
 	return ProfileProduct

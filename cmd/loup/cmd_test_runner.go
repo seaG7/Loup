@@ -119,6 +119,19 @@ func cmdTest(ctx context.Context, args []string) int {
 	}
 	customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd)
 	if customCmd == "" {
+		allNonCode := true
+		for _, cp := range changedPaths {
+			if !isNonCodeDocOrConfigPath(cp) {
+				allNonCode = false
+				break
+			}
+		}
+		if allNonCode {
+			if !*listOnly {
+				fmt.Printf("loup test: no paired tests matched %d non-code changed file(s).\n", len(changedPaths))
+			}
+			return model.ExitOK
+		}
 		allNoCLI := false
 		noCLIKind := ""
 		for _, cp := range changedPaths {
@@ -592,13 +605,23 @@ func isLocalWrapperCleanAgainstBase(ctx context.Context, repo *gitrepo.Repo, dif
 }
 
 func isNonCodeDocOrConfigPath(rel string) bool {
-	// Keep `.json`/`.toml` OUT of this list so `server/package.json` or `server/tsconfig.json`
-	// in mixed Unity+CLI monorepos never falsely skips the CLI unit!
-	switch strings.ToLower(filepath.Ext(rel)) {
+	// Keep `.json`/`.toml`, manifest `.txt` (`requirements*.txt`, `CMakeLists.txt`), and test fixtures
+	// (`/testdata/`, `/fixtures/`, `/__snapshots__/`) OUT of this list so tests are never skipped!
+	norm := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(rel), `\`, "/"))
+	if strings.Contains(norm, "/testdata/") || strings.HasPrefix(norm, "testdata/") ||
+		strings.Contains(norm, "/fixtures/") || strings.HasPrefix(norm, "fixtures/") ||
+		strings.Contains(norm, "/__snapshots__/") {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(norm))
+	ext := strings.ToLower(filepath.Ext(norm))
+	if ext == ".txt" && (strings.HasPrefix(base, "requirements") || strings.HasPrefix(base, "constraints") || base == "cmakelists.txt") {
+		return false
+	}
+	switch ext {
 	case ".md", ".mdx", ".txt", ".rst", ".adoc", ".meta", ".gitignore":
 		return true
 	}
-	base := strings.ToLower(filepath.Base(rel))
 	return base == "license" || base == "readme" || base == "changelog"
 }
 

@@ -90,12 +90,11 @@ type kbAppliesTo struct {
 var DefaultKBDirs = []string{"docs/kb", "docs/adr"}
 
 // IsNativeAgentRulePath reports whether relPath is a native Claude Code (`.claude/rules/*.md`),
-// Cursor (`.cursor/rules/*.mdc`), OpenCode (`.opencode/rules/*.md`), or open `.agents/rules/*.md` rule file.
+// Cursor (`.cursor/rules/*.mdc`), or open `.agents/rules/*.md` rule file.
 func IsNativeAgentRulePath(relPath string) bool {
 	p := strings.ToLower(strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/"))
 	return (strings.HasPrefix(p, ".claude/rules/") && strings.HasSuffix(p, ".md")) ||
 		(strings.HasPrefix(p, ".cursor/rules/") && strings.HasSuffix(p, ".mdc")) ||
-		(strings.HasPrefix(p, ".opencode/rules/") && strings.HasSuffix(p, ".md")) ||
 		(strings.HasPrefix(p, ".agents/rules/") && strings.HasSuffix(p, ".md"))
 }
 

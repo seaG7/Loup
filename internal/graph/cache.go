@@ -28,8 +28,8 @@ const (
 	FactsDeltaFileName = "facts-delta.cbor"
 	factsLockFileName  = "facts.lock"
 	factsLockStale     = 5 * time.Second
-	maxDeltaBytes      = 512 * 1024
-	maxDeltaFrames     = 64
+	maxDeltaBytes      = 128 * 1024
+	maxDeltaFrames     = 16
 )
 
 // ErrDeltaNeedsCompaction indicates the delta sidecar cannot be used (missing base cache or over threshold)

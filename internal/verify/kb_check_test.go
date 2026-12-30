@@ -151,11 +151,15 @@ func TestSpec16_NativeAgentRulesScalarScopeAndDefensiveGlobs(t *testing.T) {
 	if !ok || n1.ParseError != "" {
 		t.Fatalf("expected .claude/rules scalar scope to parse cleanly, got ok=%v err=%q", ok, n1.ParseError)
 	}
-	// 2. `.opencode/rules/*.md` with defensive globs (`**/__tests__/**/*.ts`, `vitest.setup.ts`) MUST NOT emit KB_BROKEN_PATH_LINK!
+	// 2. `.cursor/rules/*.mdc` with defensive globs (`**/__tests__/**/*.ts`, `vitest.setup.ts`) MUST NOT emit KB_BROKEN_PATH_LINK!
 	ocRaw := []byte("---\ndescription: Test discipline\nglobs:\n  - '**/*.test.ts'\n  - '**/__tests__/**/*.ts'\n  - 'vitest.setup.ts'\n---\n# Tests\n")
-	n2, ok := docindex.ParseKBNote(".opencode/rules/31-test-discipline.md", ocRaw, nil)
+	n2, ok := docindex.ParseKBNote(".cursor/rules/31-test-discipline.mdc", ocRaw, nil)
 	if !ok || n2.ParseError != "" {
-		t.Fatalf("expected .opencode/rules globs to parse cleanly, got ok=%v err=%q", ok, n2.ParseError)
+		t.Fatalf("expected .cursor/rules globs to parse cleanly, got ok=%v err=%q", ok, n2.ParseError)
+	}
+	// Verify foreign `.opencode/rules/` is no longer treated as a project KB path.
+	if docindex.IsKBPath(".opencode/rules/11-chat.md", nil) {
+		t.Fatalf("expected .opencode/rules/ excluded from IsKBPath")
 	}
 	// 3. Mirrored native agent rules (`.claude/rules/` synced to `.agents/rules/`) MUST NOT emit KB_DUPLICATE_ID!
 	n3, ok := docindex.ParseKBNote(".agents/rules/25-coding-standards.md", claudeRaw, nil)

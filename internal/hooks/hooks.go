@@ -107,13 +107,16 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 			}
 		}
 		// Record `*bash*` sentinel for non-readonly shell commands so Bash-only edits NEVER skip Stop/SubagentStop!
+		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
 		if repo != nil && !isPureReadOnlyShellCommand(cmdStr) {
 			if sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID)); sessID != "" {
 				RecordSessionEditedPaths(repo.CacheDir(), sessID, []string{"*bash*"})
+				if runInBg {
+					MarkSessionBgBash(repo.CacheDir(), sessID)
+				}
 			}
 		}
 		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks with a tight UX deadline!
-		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
 		if cfg.Hooks.AutoWrap && !runInBg {
 			uxCtx, uxCancel := context.WithTimeout(ctx, preToolUXBudget())
 			wrapped, ok := AutoWrapCommandWithRepo(uxCtx, repo, cmdStr, ev.Agent, lookPath)
@@ -542,6 +545,12 @@ func HandleStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 // HandleStopDiffOnlyWithRaw reuses pre-read working-tree file bytes from ComputeStopCleanFingerprintWithRaw
 // so Stop never reads the same dirty files from disk twice.
 func HandleStopDiffOnlyWithRaw(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, changes []gitrepo.FileChange, preloadedRaw map[string][]byte, ev Event) Decision {
+	return HandleStopDiffOnlyWithRawAndSkip(ctx, repo, cfg, parser, changes, preloadedRaw, nil, ev)
+}
+
+// HandleStopDiffOnlyWithRawAndSkip additionally accepts a fail-closed per-file clean-SHA skip set so
+// 1-file edits on large dirty trees only re-parse/re-diff newly changed files while always verifying tampering.
+func HandleStopDiffOnlyWithRawAndSkip(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, parser astcore.Parser, changes []gitrepo.FileChange, preloadedRaw map[string][]byte, skipVerified map[string]bool, ev Event) Decision {
 	if ev.StopHookActive || ev.LoopCount > 0 || repo == nil || len(changes) == 0 {
 		return Decision{}
 	}
@@ -557,6 +566,7 @@ func HandleStopDiffOnlyWithRaw(ctx context.Context, repo *gitrepo.Repo, cfg conf
 		TrustedParserLoaded: true,
 		SkipUnusedAllow:     true,
 		PreloadedWorkingRaw: preloadedRaw,
+		SkipVerifiedPaths:   skipVerified,
 	})
 	if err != nil || rep == nil {
 		return Decision{HasOverride: true} // Never poison StopClean cache on verifier error!

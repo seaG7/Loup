@@ -76,6 +76,16 @@ type BasePolicyBundle struct {
 // in at most 2 git spawns (instead of 6 sequential ls-tree/show calls), strictly filtering `.loup/`
 // to config/rule/language extensions so committed `.scip` files are never loaded into RAM.
 func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallbackCfg config.Config, fallbackParser astcore.Parser) BasePolicyBundle {
+	return loadTrustedBaseBundleImpl(ctx, repo, baseRef, fallbackCfg, fallbackParser, nil)
+}
+
+// LoadTrustedBaseBundleWithConfig reuses an already-loaded BaseRef Config (from LoadTrustedPolicyConfig)
+// to eliminate a redundant `git show <base>:loup.toml` subprocess on every `loup check`.
+func LoadTrustedBaseBundleWithConfig(ctx context.Context, repo *gitrepo.Repo, baseRef string, preloadedCfg config.Config, fallbackParser astcore.Parser) BasePolicyBundle {
+	return loadTrustedBaseBundleImpl(ctx, repo, baseRef, preloadedCfg, fallbackParser, &preloadedCfg)
+}
+
+func loadTrustedBaseBundleImpl(ctx context.Context, repo *gitrepo.Repo, baseRef string, fallbackCfg config.Config, fallbackParser astcore.Parser, preloadedCfg *config.Config) BasePolicyBundle {
 	if repo == nil || baseRef == "" {
 		return BasePolicyBundle{
 			BaseRef: baseRef,
@@ -83,33 +93,42 @@ func LoadTrustedBaseBundle(ctx context.Context, repo *gitrepo.Repo, baseRef stri
 			Parser:  fallbackParser,
 		}
 	}
-	// Run `git show <base>:loup.toml` and `git ls-tree -r <base> -- .loup` in parallel (2 -> 1 RTT!).
 	var (
 		tomlRaw   []byte
 		tomlErr   error
 		loupFiles []string
 		loupErr   error
-		wg        sync.WaitGroup
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		tomlRaw, tomlErr = repo.ShowFile(ctx, baseRef, config.DefaultFileName)
-	}()
-	go func() {
-		defer wg.Done()
+	if preloadedCfg != nil {
 		loupFiles, loupErr = repo.ListTreeFiles(ctx, baseRef, ".loup")
-	}()
-	wg.Wait()
-
-	cfg := config.Default()
-	if tomlErr == nil && len(tomlRaw) > 0 {
-		if uErr := toml.Unmarshal(tomlRaw, &cfg); uErr != nil {
-			// Reset cleanly on malformed BaseRef:loup.toml (matches loadTrustedPolicyConfig!).
-			cfg = config.Default()
-		}
+	} else {
+		// Run `git show <base>:loup.toml` and `git ls-tree -r <base> -- .loup` in parallel (2 -> 1 RTT!).
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			tomlRaw, tomlErr = repo.ShowFile(ctx, baseRef, config.DefaultFileName)
+		}()
+		go func() {
+			defer wg.Done()
+			loupFiles, loupErr = repo.ListTreeFiles(ctx, baseRef, ".loup")
+		}()
+		wg.Wait()
 	}
-	config.NormalizeAndApplyEnv(&cfg)
+
+	var cfg config.Config
+	if preloadedCfg != nil {
+		cfg = *preloadedCfg
+	} else {
+		cfg = config.Default()
+		if tomlErr == nil && len(tomlRaw) > 0 {
+			if uErr := toml.Unmarshal(tomlRaw, &cfg); uErr != nil {
+				// Reset cleanly on malformed BaseRef:loup.toml (matches loadTrustedPolicyConfig!).
+				cfg = config.Default()
+			}
+		}
+		config.NormalizeAndApplyEnv(&cfg)
+	}
 
 	if ctx.Err() != nil || loupErr != nil {
 		// Fail-closed: do NOT mark bundle Loaded when context cancelled or `.loup` listing failed!

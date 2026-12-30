@@ -384,21 +384,60 @@ func expandSingleBracePath(p string) []string {
 	return out
 }
 
-// isLikelyNonFileRouteToken filters bare 2-segment tokens like `recipient/lookup` or `GET/POST`
-// whose first segment is not an existing top-level repo entry and that have no known file extension.
+var (
+	numericSlashTokenRe = model.NewLazyRegexp(`^\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)+$`)
+	externalHostPrefixRe = model.NewLazyRegexp(`^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|io|dev|net|in|ru|ai|co|gg|app|cloud|edu|gov)$`)
+)
+
+var knownSourceRootSegs = map[string]bool{
+	"src": true, "cmd": true, "internal": true, "pkg": true, "apps": true, "packages": true,
+	"docs": true, "scripts": true, "tests": true, "eval": true, "lib": true, "services": true,
+	"migrations": true, "prisma": true, "supabase": true,
+}
+
+func hasAlphabeticExt(seg string) bool {
+	ext := filepath.Ext(seg)
+	if ext == "" || len(ext) > 8 {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+// isLikelyNonFileRouteToken filters non-file slash tokens like `recipient/lookup`, `GET/POST`,
+// TCP port lists (`3100/5433/6380`), version ratios (`3.0/3.5`), variant shorthands (`H5a/c/d`),
+// and external Go/module URLs (`github.com/org/repo`) while preserving real stale file paths.
 func isLikelyNonFileRouteToken(p string, topEntries map[string]bool) bool {
 	if strings.ContainsAny(p, ":{}") || strings.HasPrefix(p, "@") || strings.Contains(p, "..") {
 		return true
 	}
-	segs := strings.Split(strings.Trim(p, "/"), "/")
-	if len(segs) != 2 {
+	trimmed := strings.Trim(p, "/")
+	if numericSlashTokenRe.MatchString(trimmed) {
+		return true
+	}
+	segs := strings.Split(trimmed, "/")
+	if len(segs) < 2 {
+		return false
+	}
+	firstLow := strings.ToLower(segs[0])
+	if !topEntries[segs[0]] && externalHostPrefixRe.MatchString(firstLow) {
+		return true
+	}
+	last := segs[len(segs)-1]
+	if hasAlphabeticExt(last) {
 		return false
 	}
 	if topEntries[segs[0]] {
 		return false
 	}
-	ext := strings.ToLower(filepath.Ext(segs[1]))
-	if ext != "" && len(ext) <= 8 {
+	// Only treat extensionless 3+ segment paths under unambiguous code roots (`src/`, `internal/`, `apps/`, etc.)
+	// as real repo paths; 2-segment extensionless prose/routes (`api/users`, `frontend/backend`) require topEntries match!
+	if len(segs) >= 3 && knownSourceRootSegs[firstLow] {
 		return false
 	}
 	return true

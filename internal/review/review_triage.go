@@ -240,6 +240,14 @@ func matchReviewKBNotes(notes []model.KBNote, changedPaths []string, g *graph.Gr
 		if n.Status != "active" || n.ParseError != "" {
 			continue
 		}
+		// Never leak personal/agent dot-dir prompt rules (.claude/rules, .opencode/rules, .cursor/rules, .agents/rules)
+		// into PR/commit review invariants — surface strictly repository project KB notes!
+		lowFile := strings.ToLower(strings.ReplaceAll(n.File, `\`, "/"))
+		if strings.HasPrefix(lowFile, ".claude/") || strings.HasPrefix(lowFile, ".cursor/") ||
+			strings.HasPrefix(lowFile, ".opencode/") || strings.HasPrefix(lowFile, ".agents/") ||
+			strings.HasPrefix(lowFile, ".codex/") || strings.HasPrefix(lowFile, ".gemini/") {
+			continue
+		}
 		matched := false
 		for _, ch := range changedPaths {
 			dom := g.FileDomain(ch)

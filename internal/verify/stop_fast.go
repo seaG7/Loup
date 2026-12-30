@@ -78,6 +78,9 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 			(!negatedByUser && len(archExcludeGlobs) > 0 && rules.MatchAnyGlob(archExcludeGlobs, ch.Path))
 		if excluded {
 			if ch.Kind != gitrepo.ChangeDeleted && repo != nil {
+				if opts.SkipVerifiedPaths[filepath.ToSlash(ch.Path)] {
+					continue
+				}
 				excludedTextChanges = append(excludedTextChanges, ch)
 				if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
 					refPath := cmp.Or(ch.OldPath, ch.Path)
@@ -88,7 +91,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		}
 		filtered = append(filtered, ch)
 		changedPaths = append(changedPaths, ch.Path)
-		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
+		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && !opts.SkipVerifiedPaths[filepath.ToSlash(ch.Path)] {
 			refPath := cmp.Or(ch.OldPath, ch.Path)
 			batchSpecs = append(batchSpecs, rep.BaseRef+":"+filepath.ToSlash(refPath))
 		}
@@ -111,7 +114,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 			specSet[s] = true
 		}
 		for _, ch := range changes {
-			if !filteredSet[ch.Path] && IsToolchainConfigFile(ch.Path, policyCfg.Verify.ProtectedConfigs) {
+			if !filteredSet[ch.Path] && !opts.SkipVerifiedPaths[filepath.ToSlash(ch.Path)] && IsToolchainConfigFile(ch.Path, policyCfg.Verify.ProtectedConfigs) {
 				excludedToolchain = append(excludedToolchain, ch)
 				if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
 					refPath := cmp.Or(ch.OldPath, ch.Path)
@@ -218,11 +221,46 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		isTextHead bool
 		isAST      bool
 	}
+	const (
+		stopMaxNonTestASTBytes = 256 * 1024
+		stopMaxTestASTBytes    = 1024 * 1024
+	)
 	items := make([]stopWorkItem, 0, len(filtered))
+	var toolchainChanges []gitrepo.FileChange
 	for _, ch := range filtered {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
 		}
+		normPath := filepath.ToSlash(ch.Path)
+		if opts.SkipVerifiedPaths[normPath] {
+			// Still run O(1) path-level generated-file check so reverting a companion `.proto`/schema
+			// can NEVER bypass GENERATED_FILE_HAND_EDITED on an unchanged generated file!
+			// Lazily load baseBytes ONLY if the O(1) probe triggers (preserves generator version-header bump exemption!).
+			if ch.Kind != gitrepo.ChangeDeleted {
+				hb := readWorking(ch.Path)
+				if len(hb) > 0 && !isBinaryForPath(ch.Path, hb) {
+					if f := CheckGeneratedHandEdit(ch.Path, nil, hb, changedPaths); f != nil {
+						var bb []byte
+						if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && repo != nil {
+							refPath := cmp.Or(ch.OldPath, ch.Path)
+							spec := rep.BaseRef + ":" + filepath.ToSlash(refPath)
+							if b, ok := batchBlobs[spec]; ok {
+								bb = b
+							} else if loaded := loadStopBaseBlobsCached(ctx, repo, rep.BaseRef, opts.CurrentSHA, []string{spec}); loaded != nil {
+								bb = loaded[spec]
+							} else {
+								bb, _ = repo.ShowFile(ctx, rep.BaseRef, refPath)
+							}
+						}
+						if f2 := CheckGeneratedHandEdit(ch.Path, bb, hb, changedPaths); f2 != nil {
+							rep.Findings = append(rep.Findings, *f2)
+						}
+					}
+				}
+			}
+			continue
+		}
+		toolchainChanges = append(toolchainChanges, ch)
 		var baseBytes, headBytes []byte
 		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
 			refPath := cmp.Or(ch.OldPath, ch.Path)
@@ -249,7 +287,13 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		isAST := false
 		if parser != nil {
 			if _, ok := parser.Supports(ch.Path); ok && (len(baseBytes) > 0 || len(headBytes) > 0) {
-				isAST = true
+				maxAST := stopMaxNonTestASTBytes
+				if astcore.IsTestFile(normPath) || astcore.IsTestHelperFile(normPath) {
+					maxAST = stopMaxTestASTBytes
+				}
+				if len(baseBytes) <= maxAST && len(headBytes) <= maxAST {
+					isAST = true
+				}
 			}
 		}
 		if isTextHead || isAST {
@@ -339,9 +383,12 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	if ctx.Err() != nil {
 		return rep, ctx.Err()
 	}
-	// Toolchain config anti-tampering on RAW unfiltered changes (so exclude_paths never bypasses CI/linter protection!)
+	// Toolchain config anti-tampering on non-skipped changes (including excluded toolchain configs so exclude_paths never bypasses CI/linter protection!)
 	if protectToolchain {
-		rep.Findings = append(rep.Findings, CheckToolchainConfigTampering(changes, baseRawByPath, headRawByPath, policyCfg)...)
+		tcChanges := append(toolchainChanges, excludedToolchain...)
+		if len(tcChanges) > 0 {
+			rep.Findings = append(rep.Findings, CheckToolchainConfigTampering(tcChanges, baseRawByPath, headRawByPath, policyCfg)...)
+		}
 	}
 	if len(astPairs) > 0 {
 		rep.Findings = append(rep.Findings, CheckASTIntegrity(astPairs)...)
@@ -557,24 +604,30 @@ func loadStopBaseBlobsCached(ctx context.Context, repo *gitrepo.Repo, baseRef, h
 			}
 		}
 	}
+	const maxInlineBlobWritesPerStop = 8
+	written := 0
 	for i, spec := range misses {
 		raw := fetched[spec]
 		if len(raw) > 0 {
 			out[spec] = raw
 		}
 		normRel := missRels[i]
-		if normRel == "" || ctx.Err() != nil {
+		if normRel == "" || ctx.Err() != nil || written >= maxInlineBlobWritesPerStop {
 			continue
 		}
 		sum := sha256.Sum256([]byte(normRel))
 		key := prefix + "-" + hex.EncodeToString(sum[:])[:16]
 		if len(raw) == 0 {
-			_ = model.AtomicWriteFile(filepath.Join(blobDir, key+".absent"), []byte("0"), 0o600)
+			if model.AtomicWriteFile(filepath.Join(blobDir, key+".absent"), []byte("0"), 0o600) == nil {
+				written++
+			}
 		} else if len(raw) <= stopMaxCachedBlobSize {
 			if enc, ok := stopBlobEncPool.Get().(*zstd.Encoder); ok && enc != nil {
 				comp := enc.EncodeAll(raw, make([]byte, 0, len(raw)/3))
 				stopBlobEncPool.Put(enc)
-				_ = model.AtomicWriteFile(filepath.Join(blobDir, key+".zst"), comp, 0o600)
+				if model.AtomicWriteFile(filepath.Join(blobDir, key+".zst"), comp, 0o600) == nil {
+					written++
+				}
 			}
 		}
 	}

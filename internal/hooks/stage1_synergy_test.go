@@ -88,8 +88,8 @@ func TestStage1_NativeAgentSynergyAndZeroGitStopFastPath(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package a\nfunc F() {}\nfunc G() {}\n"), 0o644)
 	changes := []gitrepo.FileChange{{Path: "a.go", Kind: gitrepo.ChangeModified}}
 	fp := ComputeStopCleanFingerprint(repo, headSHA, cfg, changes)
-	SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, fp, changes, "sess-1")
 	RecordSessionEditedPaths(repo.CacheDir(), "sess-1", []string{"a.go"})
+	SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, fp, changes, "sess-1")
 
 	if !TryStopCleanFastNoGit(repo, headSHA, cfg, "sess-1") {
 		t.Fatalf("expected TryStopCleanFastNoGit to hit on unchanged verified file")

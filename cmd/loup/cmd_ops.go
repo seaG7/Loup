@@ -475,7 +475,14 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			Message: lErr.Error(),
 		})
 	}
-	if cfg.Hooks.JITContext && repo.CacheDir() != "" {
+	hasInstalledHooks := false
+	for _, it := range items {
+		if it.Check == "agent_hooks" && it.Status == "PASS" {
+			hasInstalledHooks = true
+			break
+		}
+	}
+	if cfg.Hooks.JITContext && hasInstalledHooks && repo.CacheDir() != "" {
 		if headSHA, hErr := repo.HeadSHA(ctx); hErr == nil && headSHA != "" {
 			kbCachePath := filepath.Join(repo.CacheDir(), "kb-cache.json")
 			if rawKB, rErr := os.ReadFile(kbCachePath); rErr != nil {
@@ -486,7 +493,8 @@ func cmdDoctor(ctx context.Context, args []string) int {
 				})
 			} else {
 				var hdr struct {
-					HeadSHA string `json:"head_sha"`
+					HeadSHA string    `json:"head_sha"`
+					SavedAt time.Time `json:"saved_at"`
 				}
 				if json.Unmarshal(rawKB, &hdr) == nil && hdr.HeadSHA == headSHA {
 					items = append(items, setup.DoctorItem{
@@ -494,11 +502,17 @@ func cmdDoctor(ctx context.Context, args []string) int {
 						Check:   "jit_cache",
 						Message: "JIT context cache (kb-cache.json) is warm for HEAD",
 					})
+				} else if !hdr.SavedAt.IsZero() && time.Since(hdr.SavedAt) <= 24*time.Hour {
+					items = append(items, setup.DoctorItem{
+						Status:  "PASS",
+						Check:   "jit_cache",
+						Message: "JIT context cache (kb-cache.json) is warm (24h cross-commit cache active)",
+					})
 				} else {
 					items = append(items, setup.DoctorItem{
 						Status:  "GAP",
 						Check:   "jit_cache",
-						Message: "JIT context cache (kb-cache.json) is stale vs HEAD — run `loup check` once to refresh",
+						Message: "JIT context cache (kb-cache.json) is stale (>24h) — run `loup check` once to refresh",
 					})
 				}
 			}
@@ -565,6 +579,18 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo) []setup
 				}
 				out = append(out, setup.DoctorItem{Status: st, Check: "hook_latency", Message: msg})
 			}
+		}
+	}
+
+	// Detect stale legacy SessionStart/PreCompact Loup entries in .agents/hooks.json (Antigravity ignores them).
+	if rawAG, aErr := os.ReadFile(filepath.Join(repoRoot, ".agents", "hooks.json")); aErr == nil && len(rawAG) > 0 {
+		sAG := string(rawAG)
+		if strings.Contains(sAG, "loup") && (strings.Contains(sAG, "session-start") || strings.Contains(sAG, "pre-compact")) {
+			out = append(out, setup.DoctorItem{
+				Status:  "RISK",
+				Check:   "antigravity_hooks",
+				Message: ".agents/hooks.json contains legacy Loup session-start/pre-compact hooks (no-op spawns) — run `loup hook install --agent antigravity --scope local` to clean",
+			})
 		}
 	}
 
@@ -808,7 +834,7 @@ func countSourceLinesFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Co
 				}
 				raw, rErr := io.ReadAll(f)
 				_ = f.Close()
-				if rErr != nil || len(raw) == 0 {
+				if rErr != nil || len(raw) == 0 || config.IsMinifiedJSContent(norm, raw) {
 					continue
 				}
 				lc := bytes.Count(raw, []byte{'\n'}) + 1

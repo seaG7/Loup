@@ -354,10 +354,29 @@ func FindPairedTestsTiered(g *Graph, files []*astcore.FileFacts, workingFiles []
 		tier1Score[tf] += 1
 	}
 
+	evalEdited := false
+	for p := range directSet {
+		low := strings.ToLower(p)
+		if strings.HasPrefix(low, "eval/") || strings.Contains(low, "/eval/") ||
+			strings.HasPrefix(path.Base(low), "bench_") || strings.HasSuffix(low, "_bench_test.go") {
+			evalEdited = true
+			break
+		}
+	}
+	isHeavyEvalOrBenchTest := func(tf string) bool {
+		if evalEdited || directSet[tf] {
+			return false
+		}
+		low := strings.ToLower(tf)
+		base := path.Base(low)
+		return strings.HasPrefix(low, "eval/") || strings.Contains(low, "/eval/") ||
+			strings.HasPrefix(base, "bench_") || strings.HasSuffix(base, "_bench_test.go")
+	}
+
 	// Always emit ALL Tier-1 matched tests before Tier-2-only tests, up to cap 40 (never dropping modified tests!).
 	tier1Out := make([]string, 0, len(tier1Score))
 	for tf, sc := range tier1Score {
-		if sc > 0 {
+		if sc > 0 && !isHeavyEvalOrBenchTest(tf) {
 			tier1Out = append(tier1Out, tf)
 		}
 	}
@@ -370,7 +389,7 @@ func FindPairedTestsTiered(g *Graph, files []*astcore.FileFacts, workingFiles []
 
 	tier2Out := make([]string, 0, len(tier2Score))
 	for tf, sc := range tier2Score {
-		if sc > 0 && tier1Score[tf] == 0 {
+		if sc > 0 && tier1Score[tf] == 0 && !isHeavyEvalOrBenchTest(tf) {
 			tier2Out = append(tier2Out, tf)
 		}
 	}

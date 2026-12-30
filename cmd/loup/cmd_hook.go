@@ -340,25 +340,43 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 						stopCancel()
 						stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(true))*time.Millisecond))
 					}
-					stopFP, preloadedRaw := hooks.ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
+					stopFP, policyHash, fileHashes, preloadedRaw := hooks.ComputeStopCleanFingerprintWithDetails(repo, headSHA, cfg, changes)
 					if !hooks.IsStopCleanCachedForSession(repo.CacheDir(), headSHA, stopFP, sessID) {
-						parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
-						dec = hooks.HandleStopDiffOnlyWithRaw(stopCtx, repo, cfg, parser, changes, preloadedRaw, ev)
-						if stopCtx.Err() != nil {
+						skipSet := hooks.LoadStopIncrementalSkipSet(repo.CacheDir(), headSHA, policyHash, sessID, changes, fileHashes)
+						if len(skipSet) > 0 {
+							hookReason = fmt.Sprintf("dirty:%d/%d", len(changes)-len(skipSet), len(changes))
+						}
+						decCh := make(chan hooks.Decision, 1)
+						go func() {
+							parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
+							decCh <- hooks.HandleStopDiffOnlyWithRawAndSkip(stopCtx, repo, cfg, parser, changes, preloadedRaw, skipSet, ev)
+						}()
+						select {
+						case dec = <-decCh:
+							if !dec.Blocked && stopCtx.Err() != nil {
+								dec = hooks.Decision{}
+								stopTimedOut = true
+								hookReason = "timeout:parse"
+							} else if !dec.Blocked && !dec.HasOverride {
+								// Compact BEFORE saving so StopClean metadata captures the post-compact session state!
+								hooks.CompactSessionEdits(repo.CacheDir(), sessID)
+								hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, policyHash, stopFP, changes, fileHashes, sessID)
+							}
+						case <-stopCtx.Done():
 							stopTimedOut = true
 							hookReason = "timeout:parse"
-						} else if !dec.Blocked && !dec.HasOverride {
-							hooks.SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, stopFP, changes, sessID)
 						}
 					} else {
 						hookReason = "clean_cached"
+						// Refresh VerifiedAt + SessionMutSeq so subsequent read-only turns hit clean_cached_nogit (<2ms)!
+						hooks.CompactSessionEdits(repo.CacheDir(), sessID)
+						hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, policyHash, stopFP, changes, fileHashes, sessID)
 					}
-					hooks.CompactSessionEdits(repo.CacheDir(), sessID)
 				} else if cErr == nil {
 					hookReason = "clean"
-					cleanFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, nil)
-					hooks.SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, cleanFP, nil, sessID)
+					cleanFP, cleanPolicyHash, _, _ := hooks.ComputeStopCleanFingerprintWithDetails(repo, headSHA, cfg, nil)
 					hooks.CompactSessionEdits(repo.CacheDir(), sessID)
+					hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, cleanPolicyHash, cleanFP, nil, nil, sessID)
 				} else if stopCtx.Err() != nil {
 					stopTimedOut = true
 					hookReason = "timeout:diff"

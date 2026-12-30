@@ -47,6 +47,7 @@ type Options struct {
 	BaseFactsLookup      func(path string, baseBytes []byte) *astcore.FileFacts // Optional cache lookup (facts.cbor.zst) to skip re-parsing unchanged Base snapshots!
 	BaseBundle           *BasePolicyBundle               // Optional pre-fetched BaseRef bundle (skips duplicate ls-tree/show calls!)
 	PreloadedWorkingRaw  map[string][]byte               // Optional pre-read working-tree raw bytes (avoids 2x disk reads on Stop!)
+	SkipVerifiedPaths    map[string]bool                 // Optional per-file clean-SHA skip set for incremental Stop (never skips RuleTampering or GeneratedHandEdit!)
 }
 
 // Report is the structured output of `loup check`.

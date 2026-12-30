@@ -93,7 +93,11 @@ func IsRetrievableDoc(relPath string) bool {
 	if !strings.HasSuffix(p, ".md") {
 		return false
 	}
-	for _, seg := range []string{"docs/loup/", ".loup/", "node_modules/", "vendor/"} {
+	for _, seg := range []string{
+		"docs/loup/", ".loup/", "node_modules/", "vendor/",
+		".opencode/", ".superpowers/", ".codex/", ".gemini/", ".windsurf/",
+		".claude/skills/", ".agents/skills/", ".claude/commands/",
+	} {
 		if strings.HasPrefix(p, seg) || strings.Contains(p, "/"+seg) {
 			return false
 		}
