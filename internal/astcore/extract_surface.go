@@ -2,6 +2,8 @@ package astcore
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"go/ast"
 	"go/token"
 
@@ -164,7 +166,8 @@ func goTypeSpecKindAndSig(src []byte, fset *token.FileSet, s *ast.TypeSpec) (str
 			return "struct", "type " + typeName + " struct{}"
 		}
 		if len(fields) > 8 {
-			fields = append(fields[:8:8], "+more")
+			tailSum := sha256.Sum256([]byte(strings.Join(fields[8:], "\x00")))
+			fields = append(fields[:8:8], "+more[h:"+hex.EncodeToString(tailSum[:4])+"]")
 		}
 		return "struct", "type " + typeName + " struct { " + strings.Join(fields, "; ") + " }"
 
@@ -187,7 +190,8 @@ func goTypeSpecKindAndSig(src []byte, fset *token.FileSet, s *ast.TypeSpec) (str
 			return "interface", "type " + typeName + " interface{}"
 		}
 		if len(methods) > 8 {
-			methods = append(methods[:8:8], "+more")
+			tailSum := sha256.Sum256([]byte(strings.Join(methods[8:], "\x00")))
+			methods = append(methods[:8:8], "+more[h:"+hex.EncodeToString(tailSum[:4])+"]")
 		}
 		return "interface", "type " + typeName + " interface { " + strings.Join(methods, "; ") + " }"
 

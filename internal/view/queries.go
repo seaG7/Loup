@@ -7,10 +7,18 @@ import (
 	"strings"
 
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/model"
 )
+
+const maxMermaidQueryNodes = 40
 
 // RenderReaches answers "what transitively depends on <target>?" (upstream impact query for `loup map --reaches`).
 func RenderReaches(g *graph.Graph, target, format string) string {
+	return RenderReachesWithOpts(g, target, format, false)
+}
+
+// RenderReachesWithOpts supports explicit `--plain` ASCII output alongside UTF-8/Mermaid.
+func RenderReachesWithOpts(g *graph.Graph, target, format string, plain bool) string {
 	if g == nil || strings.TrimSpace(target) == "" {
 		return "(no target specified)\n"
 	}
@@ -32,18 +40,78 @@ func RenderReaches(g *graph.Graph, target, format string) string {
 	}
 	if len(seeds) == 0 {
 		if _, ok := g.FileNodeID(t); ok {
-			br := g.SymbolBlastRadius([]string{t}, 3)
-			if format == "mermaid" {
-				var mEdges [][2]string
-				for _, f := range br {
-					mEdges = append(mEdges, [2]string{f, t})
+			// Real reverse BFS preserving exact hop depth and actual caller -> callee edges (NEVER fabricating direct edges!).
+			const maxFileHops = 4
+			visited := map[string]int{t: 0}
+			type fItem struct {
+				path string
+				hop  int
+			}
+			q := []fItem{{path: t, hop: 0}}
+			var reached []string
+			var bfsEdges [][2]string
+			edgeSeen := make(map[[2]string]bool)
+			fileDependents := func(fp string) []string {
+				seen := make(map[string]bool)
+				var out []string
+				for _, c := range g.DirectSymbolCallers(fp) {
+					if c != "" && c != fp && !seen[c] {
+						seen[c] = true
+						out = append(out, c)
+					}
 				}
-				return renderMermaidEdgeList(mEdges, []string{t})
+				if fid, ok := g.FileNodeID(fp); ok {
+					for _, kind := range []model.EdgeKind{model.EdgeImports, model.EdgeTypeImports} {
+						for _, e := range g.InEdges(fid, kind) {
+							if n := g.Nodes[e.From]; n.Kind == model.NodeFile && n.File != "" && n.File != fp && !seen[n.File] {
+								seen[n.File] = true
+								out = append(out, n.File)
+							}
+						}
+					}
+				}
+				slices.Sort(out)
+				return out
+			}
+			for len(q) > 0 {
+				cur := q[0]
+				q = q[1:]
+				if cur.hop >= maxFileHops {
+					continue
+				}
+				for _, prev := range fileDependents(cur.path) {
+					pair := [2]string{prev, cur.path}
+					if _, seen := visited[prev]; !seen {
+						visited[prev] = cur.hop + 1
+						reached = append(reached, prev)
+						if !edgeSeen[pair] {
+							edgeSeen[pair] = true
+							bfsEdges = append(bfsEdges, pair)
+						}
+						q = append(q, fItem{path: prev, hop: cur.hop + 1})
+					} else if visited[prev] == cur.hop+1 && !edgeSeen[pair] {
+						edgeSeen[pair] = true
+						bfsEdges = append(bfsEdges, pair)
+					}
+				}
+			}
+			slices.SortFunc(reached, func(a, b string) int {
+				if c := cmp.Compare(visited[a], visited[b]); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			if format == "mermaid" {
+				return renderMermaidEdgeList(bfsEdges, []string{t})
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "=== REACHES %s (%d file(s)) ===\n", t, len(br))
-			for _, f := range br {
-				fmt.Fprintf(&b, "  • %s ──▶ %s\n", f, t)
+			fmt.Fprintf(&b, "=== REACHES %s (%d file(s)) ===\n", t, len(reached))
+			if len(reached) == 0 {
+				b.WriteString("  (0 upstream dependents)\n")
+				return b.String()
+			}
+			for _, f := range reached {
+				fmt.Fprintf(&b, "  [hop %d] %s\n", visited[f], f)
 			}
 			return b.String()
 		}
@@ -86,6 +154,10 @@ func RenderReaches(g *graph.Graph, target, format string) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== UPSTREAM REACHING %s (%d domain(s)) ===\n", strings.Join(seeds, ", "), len(reached))
+	if len(reached) == 0 {
+		b.WriteString("  (0 upstream dependents)\n")
+		return b.String()
+	}
 	for _, r := range reached {
 		fmt.Fprintf(&b, "  [hop %d] %s\n", visited[r], r)
 	}
@@ -94,6 +166,11 @@ func RenderReaches(g *graph.Graph, target, format string) string {
 
 // RenderDepsOf answers "what does <source> transitively depend on?" (`loup map --deps-of`).
 func RenderDepsOf(g *graph.Graph, source, format string) string {
+	return RenderDepsOfWithOpts(g, source, format, false)
+}
+
+// RenderDepsOfWithOpts supports explicit `--plain` ASCII output alongside UTF-8/Mermaid.
+func RenderDepsOfWithOpts(g *graph.Graph, source, format string, plain bool) string {
 	if g == nil || strings.TrimSpace(source) == "" {
 		return "(no source specified)\n"
 	}
@@ -113,18 +190,57 @@ func RenderDepsOf(g *graph.Graph, source, format string) string {
 		}
 	}
 	if len(seeds) == 0 {
-		if deps := g.DirectDependencies(s); len(deps) > 0 {
-			if format == "mermaid" {
-				var mEdges [][2]string
-				for _, d := range deps {
-					mEdges = append(mEdges, [2]string{s, d})
+		if _, ok := g.FileNodeID(s); ok {
+			// Real transitive forward BFS with honest `0 dependencies` output when leaf file exists!
+			const maxFileHops = 6
+			visited := map[string]int{s: 0}
+			type fItem struct {
+				path string
+				hop  int
+			}
+			q := []fItem{{path: s, hop: 0}}
+			var deps []string
+			var bfsEdges [][2]string
+			edgeSeen := make(map[[2]string]bool)
+			for len(q) > 0 {
+				cur := q[0]
+				q = q[1:]
+				if cur.hop >= maxFileHops {
+					continue
 				}
-				return renderMermaidEdgeList(mEdges, []string{s})
+				for _, nxt := range g.DirectDependencies(cur.path) {
+					pair := [2]string{cur.path, nxt}
+					if _, seen := visited[nxt]; !seen {
+						visited[nxt] = cur.hop + 1
+						deps = append(deps, nxt)
+						if !edgeSeen[pair] {
+							edgeSeen[pair] = true
+							bfsEdges = append(bfsEdges, pair)
+						}
+						q = append(q, fItem{path: nxt, hop: cur.hop + 1})
+					} else if visited[nxt] == cur.hop+1 && !edgeSeen[pair] {
+						edgeSeen[pair] = true
+						bfsEdges = append(bfsEdges, pair)
+					}
+				}
+			}
+			slices.SortFunc(deps, func(a, b string) int {
+				if c := cmp.Compare(visited[a], visited[b]); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			if format == "mermaid" {
+				return renderMermaidEdgeList(bfsEdges, []string{s})
 			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "=== DEPENDENCIES OF %s (%d file(s)) ===\n", s, len(deps))
+			if len(deps) == 0 {
+				b.WriteString("  (0 dependencies)\n")
+				return b.String()
+			}
 			for _, d := range deps {
-				fmt.Fprintf(&b, "  • %s ──▶ %s\n", s, d)
+				fmt.Fprintf(&b, "  [hop %d] %s\n", visited[d], d)
 			}
 			return b.String()
 		}
@@ -166,6 +282,10 @@ func RenderDepsOf(g *graph.Graph, source, format string) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== DEPENDENCIES OF %s (%d domain(s)) ===\n", strings.Join(seeds, ", "), len(deps))
+	if len(deps) == 0 {
+		b.WriteString("  (0 dependencies)\n")
+		return b.String()
+	}
 	for _, d := range deps {
 		fmt.Fprintf(&b, "  [hop %d] %s\n", visited[d], d)
 	}
@@ -174,6 +294,11 @@ func RenderDepsOf(g *graph.Graph, source, format string) string {
 
 // RenderShortestPath computes and prints the shortest dependency path `from -> ... -> to` (`loup map --path`).
 func RenderShortestPath(g *graph.Graph, from, to, format string) string {
+	return RenderShortestPathWithOpts(g, from, to, format, false)
+}
+
+// RenderShortestPathWithOpts supports short domain suffix names, honest >12-hop vs disconnected reporting, and --plain ASCII.
+func RenderShortestPathWithOpts(g *graph.Graph, from, to, format string, plain bool) string {
 	if g == nil || strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
 		return "(both source and target are required for --path)\n"
 	}
@@ -183,25 +308,46 @@ func RenderShortestPath(g *graph.Graph, from, to, format string) string {
 	if _, ok1 := g.FileNodeID(fNorm); ok1 {
 		if _, ok2 := g.FileNodeID(tNorm); ok2 {
 			if fNorm == tNorm {
-				return formatChain([]string{fNorm}, format)
+				return formatChain([]string{fNorm}, format, plain)
 			}
-			if chain, ok := g.ReachesTargetPath(fNorm, 12, func(cand string) bool { return cand == tNorm }); ok {
-				return formatChain(chain, format)
+			const maxFilePathHops = 12
+			if chain, ok := g.ReachesTargetPath(fNorm, maxFilePathHops, func(cand string) bool { return cand == tNorm }); ok {
+				return formatChain(chain, format, plain)
 			}
-			return fmt.Sprintf("No dependency path from %s to %s.\n", fNorm, tNorm)
+			// Distinguish genuinely disconnected vs path longer than 12 hops!
+			if deeper, ok := g.ReachesTargetPath(fNorm, 64, func(cand string) bool { return cand == tNorm }); ok {
+				return fmt.Sprintf("No dependency path from %s to %s within %d hops (shortest path is %d hops; narrow with a closer intermediate file).\n",
+					fNorm, tNorm, maxFilePathHops, max(0, len(deeper)-1))
+			}
+			return fmt.Sprintf("No dependency path from %s to %s (disconnected).\n", fNorm, tNorm)
 		}
 	}
 
 	domains, edges := g.DomainEdges()
-	domSet := make(map[string]bool, len(domains))
-	for _, d := range domains {
-		domSet[d] = true
+	resolveDom := func(q string) (string, bool) {
+		for _, d := range domains {
+			if d == q {
+				return d, true
+			}
+		}
+		var matches []string
+		for _, d := range domains {
+			if strings.HasSuffix(d, "/"+q) || strings.HasSuffix(d, "."+q) {
+				matches = append(matches, d)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0], true
+		}
+		return "", false
 	}
-	if !domSet[fNorm] || !domSet[tNorm] {
+	fDom, okF := resolveDom(fNorm)
+	tDom, okT := resolveDom(tNorm)
+	if !okF || !okT {
 		return fmt.Sprintf("loup map --path: unknown domain or file (from=%q, to=%q)\n", from, to)
 	}
-	if fNorm == tNorm {
-		return formatChain([]string{fNorm}, format)
+	if fDom == tDom {
+		return formatChain([]string{fDom}, format, plain)
 	}
 	outAdj := make(map[string][]string)
 	for pair := range edges {
@@ -210,14 +356,14 @@ func RenderShortestPath(g *graph.Graph, from, to, format string) string {
 	for k := range outAdj {
 		slices.Sort(outAdj[k])
 	}
-	visited := map[string]bool{fNorm: true}
+	visited := map[string]bool{fDom: true}
 	parent := make(map[string]string)
-	q := []string{fNorm}
+	q := []string{fDom}
 	found := false
 	for len(q) > 0 {
 		cur := q[0]
 		q = q[1:]
-		if cur == tNorm {
+		if cur == tDom {
 			found = true
 			break
 		}
@@ -231,21 +377,21 @@ func RenderShortestPath(g *graph.Graph, from, to, format string) string {
 		}
 	}
 	if !found {
-		return fmt.Sprintf("No dependency path from %s to %s.\n", fNorm, tNorm)
+		return fmt.Sprintf("No dependency path from %s to %s (disconnected).\n", fDom, tDom)
 	}
 	var chain []string
-	for cur := tNorm; ; {
+	for cur := tDom; ; {
 		chain = append(chain, cur)
-		if cur == fNorm {
+		if cur == fDom {
 			break
 		}
 		cur = parent[cur]
 	}
 	slices.Reverse(chain)
-	return formatChain(chain, format)
+	return formatChain(chain, format, plain)
 }
 
-func formatChain(chain []string, format string) string {
+func formatChain(chain []string, format string, plain bool) string {
 	if format == "mermaid" {
 		var b strings.Builder
 		b.WriteString("```mermaid\nflowchart LR\n")
@@ -258,23 +404,29 @@ func formatChain(chain []string, format string) string {
 		b.WriteString("```\n")
 		return b.String()
 	}
-	return fmt.Sprintf("=== SHORTEST PATH (%d hop(s)) ===\n  %s\n", max(0, len(chain)-1), strings.Join(chain, " ──▶ "))
+	gl := resolveGlyphs(plain)
+	return fmt.Sprintf("=== SHORTEST PATH (%d hop(s)) ===\n  %s\n", max(0, len(chain)-1), strings.Join(chain, gl.arrow))
 }
 
 func renderMermaidEdgeList(edges [][2]string, fallbackNodes []string) string {
 	var b strings.Builder
 	b.WriteString("```mermaid\nflowchart TD\n")
 	idMap := make(map[string]string)
+	omittedNodes := make(map[string]bool)
 	next := 1
-	reg := func(lbl string) string {
+	reg := func(lbl string) (string, bool) {
 		if id, ok := idMap[lbl]; ok {
-			return id
+			return id, true
+		}
+		if len(idMap) >= maxMermaidQueryNodes {
+			omittedNodes[lbl] = true
+			return "", false
 		}
 		id := fmt.Sprintf("n%d", next)
 		next++
 		idMap[lbl] = id
 		fmt.Fprintf(&b, "    %s[\"%s\"]\n", id, sanitizeMermaidLabel(lbl))
-		return id
+		return id, true
 	}
 	if len(edges) == 0 {
 		for _, n := range fallbackNodes {
@@ -282,11 +434,16 @@ func renderMermaidEdgeList(edges [][2]string, fallbackNodes []string) string {
 		}
 	} else {
 		for _, e := range edges {
-			u := reg(e[0])
-			v := reg(e[1])
-			fmt.Fprintf(&b, "    %s --> %s\n", u, v)
+			u, okU := reg(e[0])
+			v, okV := reg(e[1])
+			if okU && okV {
+				fmt.Fprintf(&b, "    %s --> %s\n", u, v)
+			}
 		}
 	}
 	b.WriteString("```\n")
+	if len(omittedNodes) > 0 {
+		fmt.Fprintf(&b, "_Omitted %d node(s) beyond %d-node Mermaid readability cap._\n", len(omittedNodes), maxMermaidQueryNodes)
+	}
 	return b.String()
 }

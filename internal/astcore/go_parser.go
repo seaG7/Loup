@@ -2,7 +2,9 @@ package astcore
 
 import (
 	"errors"
+	"bytes"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/scanner"
 	"go/token"
@@ -1083,10 +1085,21 @@ func recvTypeName(expr ast.Expr) string {
 }
 
 func goFuncSignature(src []byte, fset *token.FileSet, fn *ast.FuncDecl) string {
+	// Normalize via go/format with a fresh FileSet (zero line info) so multi-line parameter lists
+	// format onto a single canonical line without trailing commas (0 FP on reformatting!).
+	stub := &ast.FuncDecl{
+		Recv: fn.Recv,
+		Name: fn.Name,
+		Type: fn.Type,
+	}
+	var buf bytes.Buffer
+	if format.Node(&buf, token.NewFileSet(), stub) == nil && buf.Len() > 0 {
+		return strings.Join(strings.Fields(buf.String()), " ")
+	}
 	start := fset.Position(fn.Pos()).Offset
 	end := fset.Position(fn.Type.End()).Offset
 	if start >= 0 && end <= len(src) && start < end {
-		return strings.TrimSpace(string(src[start:end]))
+		return strings.Join(strings.Fields(string(src[start:end])), " ")
 	}
 	return fn.Name.Name
 }

@@ -1,6 +1,8 @@
 package astcore
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
 	gts "github.com/odvcencio/gotreesitter"
@@ -817,10 +819,99 @@ func pyDeclSignature(node *gts.Node, lang *gts.Language, src []byte) string {
 		txt = txt[:idx]
 	}
 	collapsed := strings.Join(strings.Fields(txt), " ")
+	if node.Type(lang) == "class_definition" {
+		if modelSig := pyStructuredClassSignature(node, lang, src, collapsed); modelSig != "" {
+			return modelSig
+		}
+	}
 	if len(collapsed) > 240 {
-		collapsed = collapsed[:240]
+		collapsed = truncateUTF8Bytes(collapsed, 240)
 	}
 	return collapsed
+}
+
+// pyStructuredClassSignature enriches Python Pydantic BaseModel, @dataclass, TypedDict, NamedTuple,
+// and Enum class signatures with their annotated attributes / enum members (up to 24 + SHA-256 tail digest)
+// so breaking schema field edits appear directly in External Surface Delta!
+func pyStructuredClassSignature(node *gts.Node, lang *gts.Language, src []byte, header string) string {
+	hasDataclassDec := false
+	var keptDecs []string
+	if p := node.Parent(); p != nil && p.Type(lang) == "decorated_definition" {
+		for i := range p.NamedChildCount() {
+			ch := p.NamedChild(i)
+			if ch != nil && ch.Type(lang) == "decorator" {
+				dt := strings.Join(strings.Fields(ch.Text(src)), " ")
+				low := strings.ToLower(dt)
+				if strings.Contains(low, "dataclass") {
+					hasDataclassDec = true
+					keptDecs = append(keptDecs, dt)
+				} else if strings.Contains(low, "model_validator") || strings.Contains(low, "pydantic") {
+					keptDecs = append(keptDecs, dt)
+				}
+			}
+		}
+	}
+	isModelBase := false
+	if super := node.ChildByFieldName("superclasses", lang); super != nil {
+		st := super.Text(src)
+		for _, base := range []string{"BaseModel", "TypedDict", "NamedTuple", "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "BaseSettings", "SQLModel"} {
+			if strings.Contains(st, base) {
+				isModelBase = true
+				break
+			}
+		}
+	}
+	if !hasDataclassDec && !isModelBase {
+		return ""
+	}
+	body := node.ChildByFieldName("body", lang)
+	if body == nil {
+		return ""
+	}
+	var fields []string
+	for i := range body.NamedChildCount() {
+		stmt := body.NamedChild(i)
+		if stmt == nil {
+			continue
+		}
+		if stmt.Type(lang) == "expression_statement" && stmt.NamedChildCount() == 1 {
+			stmt = stmt.NamedChild(0)
+		}
+		if stmt.Type(lang) != "assignment" {
+			continue
+		}
+		left := stmt.ChildByFieldName("left", lang)
+		if left == nil || left.Type(lang) != "identifier" {
+			continue
+		}
+		name := strings.TrimSpace(left.Text(src))
+		if name == "" || strings.HasPrefix(name, "_") {
+			continue
+		}
+		// Include typed annotations (`email: str`, `nick: Optional[str] = None`) and Enum values (`RED = "red"`)
+		hasType := stmt.ChildByFieldName("type", lang) != nil
+		if !hasType && !strings.Contains(header, "Enum") && !strings.Contains(header, "Flag") {
+			continue
+		}
+		fTxt := strings.Join(strings.Fields(stmt.Text(src)), " ")
+		if len(fTxt) > 96 {
+			fTxt = truncateUTF8Bytes(fTxt, 93) + "..."
+		}
+		fields = append(fields, fTxt)
+	}
+	prefix := ""
+	if len(keptDecs) > 0 {
+		prefix = strings.Join(keptDecs, " ") + " "
+	}
+	hdr := strings.TrimSuffix(header, ":")
+	if len(fields) == 0 {
+		return prefix + hdr + " {}"
+	}
+	if len(fields) > 24 {
+		tailSum := sha256.Sum256([]byte(strings.Join(fields[24:], "\x00")))
+		fields = append(fields[:24:24], "+more[h:"+hex.EncodeToString(tailSum[:4])+"]")
+	}
+	return prefix + hdr + " { " + strings.Join(fields, "; ") + " }"
 }
 
 func isPythonHTTPClientCall(callee string) bool {

@@ -301,12 +301,29 @@ func countLayerPairCrossings(upper, lower []string, edges []InputEdge) int {
 			ps = append(ps, pair{up, lp})
 		}
 	}
+	if len(ps) <= 1 {
+		return 0
+	}
+	// Barth-Mutzel-Junger O(E log E) bilayer crossing counter via Fenwick Tree (BIT).
+	slices.SortFunc(ps, func(a, b pair) int {
+		if c := cmp.Compare(a.u, b.u); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.v, b.v)
+	})
+	size := len(lower) + 1
+	bit := make([]int, size+1)
 	crossings := 0
-	for i := 0; i < len(ps); i++ {
-		for j := i + 1; j < len(ps); j++ {
-			if (ps[i].u < ps[j].u && ps[i].v > ps[j].v) || (ps[i].u > ps[j].u && ps[i].v < ps[j].v) {
-				crossings++
-			}
+	for seen, p := range ps {
+		idx := p.v + 1
+		// Count earlier edges with v <= p.v
+		le := 0
+		for i := idx; i > 0; i -= i & -i {
+			le += bit[i]
+		}
+		crossings += seen - le
+		for i := idx; i <= size; i += i & -i {
+			bit[i]++
 		}
 	}
 	return crossings

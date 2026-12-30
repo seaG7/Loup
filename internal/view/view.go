@@ -17,8 +17,45 @@ type Options struct {
 	Scope    string // optional domain prefix zoom (with file-level drill-down in ASCII!)
 	Format   string // ascii | mermaid
 	UseELK   bool   // opt-in Mermaid v11 ELK layout frontmatter (default false for GitHub/Obsidian portability)
+	Plain    bool   // force pure 7-bit ASCII glyphs (also auto-enabled on non-UTF-8 Windows consoles)
 	MaxNodes int
 	MaxEdges int
+}
+
+type asciiGlyphs struct {
+	topCorner string
+	midTee    string
+	botCorner string
+	vert      string
+	bullet    string
+	cycle     string
+	arrow     string
+	horiz     string
+}
+
+func resolveGlyphs(plain bool) asciiGlyphs {
+	if plain || !supportsUTF8Console() {
+		return asciiGlyphs{
+			topCorner: "+- ",
+			midTee:    "|- ",
+			botCorner: "+- ",
+			vert:      "|  ",
+			bullet:    "* ",
+			cycle:     "! ",
+			arrow:     " --> ",
+			horiz:     "-",
+		}
+	}
+	return asciiGlyphs{
+		topCorner: "┌─ ",
+		midTee:    "├─ ",
+		botCorner: "└─ ",
+		vert:      "│  ",
+		bullet:    "• ",
+		cycle:     "⟳ ",
+		arrow:     " ──▶ ",
+		horiz:     "─",
+	}
 }
 
 // Render builds either a stratified Unicode box-and-flow ASCII diagram (<=80 cols, <=28 lines)
@@ -85,7 +122,7 @@ func Render(g *graph.Graph, opts Options) string {
 	case "mermaid":
 		return renderMermaid(res, primaryEdges, opts.UseELK)
 	default:
-		return renderStratifiedASCII(g, res, primaryEdges, opts.Scope)
+		return renderStratifiedASCII(g, res, primaryEdges, opts.Scope, opts.Plain)
 	}
 }
 
@@ -240,9 +277,10 @@ func renderMermaid(res layout.Result, edges []layout.LayoutEdge, useELK bool) st
 	return b.String()
 }
 
-// renderStratifiedASCII renders a compact, <=80-col, <=28-line Unicode box-and-flow diagram
+// renderStratifiedASCII renders a compact, <=80-col, <=28-line Unicode (or --plain ASCII) box-and-flow diagram
 // optimized for chat windows and terminal agents, plus real file-level drill-down when Scope matches a domain.
-func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.LayoutEdge, scope string) string {
+func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.LayoutEdge, scope string, plain bool) string {
+	gl := resolveGlyphs(plain)
 	var b strings.Builder
 	title := "=== LOUP ARCHITECTURE MAP ==="
 	if scope != "" {
@@ -268,15 +306,7 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 	}
 	writeLine(title)
 
-	if len(res.CompositionRoots) > 0 {
-		names := make([]string, len(res.CompositionRoots))
-		for i, n := range res.CompositionRoots {
-			names[i] = "[" + n.Label + "]"
-		}
-		writeLine("┌─ Roots: " + strings.Join(names, "  "))
-	}
-
-	// Group core nodes by layer and show crisp layer boxes + outgoing flow arrows
+	// Build outgoing edge lists for both core nodes and composition roots.
 	outMap := make(map[string][]string)
 	for _, e := range edges {
 		lbl := e.To
@@ -284,6 +314,56 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 			lbl += " (cycle!)"
 		}
 		outMap[e.From] = append(outMap[e.From], lbl)
+	}
+
+	truncated := false
+	if len(res.CompositionRoots) > 0 {
+		names := make([]string, len(res.CompositionRoots))
+		rootSet := make(map[string]bool, len(res.CompositionRoots))
+		for i, n := range res.CompositionRoots {
+			names[i] = "[" + n.Label + "]"
+			rootSet[n.ID] = true
+		}
+		writeLine(gl.topCorner + "Roots: " + strings.Join(names, "  "))
+		// Surface top outgoing edges from Composition Roots so entry-to-core wiring is visible in ASCII!
+		rootTargets := make(map[string][]string)
+		layerByID := make(map[string]int, len(res.Nodes))
+		for _, n := range res.Nodes {
+			layerByID[n.ID] = n.Layer
+		}
+		var rootEdges []layout.LayoutEdge
+		for _, e := range res.AllEdges {
+			if rootSet[e.From] {
+				if _, isCore := layerByID[e.To]; isCore {
+					rootEdges = append(rootEdges, e)
+				}
+			}
+		}
+		slices.SortFunc(rootEdges, func(a, b layout.LayoutEdge) int {
+			if c := cmp.Compare(layerByID[a.To], layerByID[b.To]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.From, b.From); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.To, b.To)
+		})
+		for _, e := range rootEdges {
+			if len(rootTargets[e.From]) < 5 && !slices.Contains(rootTargets[e.From], e.To) {
+				rootTargets[e.From] = append(rootTargets[e.From], e.To)
+			}
+		}
+		for _, r := range res.CompositionRoots {
+			if deps := rootTargets[r.ID]; len(deps) > 0 {
+				if !writeLine(gl.vert + gl.bullet + r.Label + gl.arrow + strings.Join(deps, ", ")) {
+					truncated = true
+					break
+				}
+			}
+		}
 	}
 
 	maxLayer := 0
@@ -297,21 +377,21 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 		byLayer[n.Layer] = append(byLayer[n.Layer], n)
 	}
 
-	truncated := false
+	rule45 := strings.Repeat(gl.horiz, 45)
 	for li, row := range byLayer {
-		if len(row) == 0 {
+		if truncated || len(row) == 0 {
 			continue
 		}
 		if len(byLayer) > 1 {
-			if !writeLine(fmt.Sprintf("├─ L%d ─────────────────────────────────────────────", li+1)) {
+			if !writeLine(fmt.Sprintf("%sL%d %s", gl.midTee, li+1, rule45)) {
 				truncated = true
 				break
 			}
 		}
 		for _, n := range row {
-			mark := "│  • "
+			mark := gl.vert + gl.bullet
 			if n.InCycle {
-				mark = "│  ⟳ "
+				mark = gl.vert + gl.cycle
 			}
 			deps := outMap[n.ID]
 			if len(deps) == 0 {
@@ -322,8 +402,8 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 				continue
 			}
 			// Wrap dependency lists cleanly on comma boundaries (NEVER truncate a target domain name mid-word!).
-			prefix := mark + n.Label + " ──▶ "
-			contIndent := "│      "
+			prefix := mark + n.Label + gl.arrow
+			contIndent := gl.vert + "    "
 			cur := prefix
 			for i, d := range deps {
 				sep := ""
@@ -355,13 +435,21 @@ func renderStratifiedASCII(g *graph.Graph, res layout.Result, edges []layout.Lay
 		for i, n := range res.SharedFoundations {
 			names[i] = n.Label
 		}
-		if !writeLine("└─ [shared foundation]: " + strings.Join(names, ", ")) {
+		if !writeLine(gl.botCorner + "[shared foundation]: " + strings.Join(names, ", ")) {
 			truncated = true
 		}
 	}
 
 	if len(res.Cycles) > 0 {
-		b.WriteString(fmt.Sprintf("  ! %d cycle(s) detected\n", len(res.Cycles)))
+		var parts []string
+		for _, c := range res.Cycles {
+			parts = append(parts, strings.Join(c, " <-> "))
+		}
+		cycLine := fmt.Sprintf("  ! %d cycle(s): %s", len(res.Cycles), strings.Join(parts, "; "))
+		if runes := []rune(cycLine); len(runes) > 80 {
+			cycLine = string(runes[:77]) + "..."
+		}
+		b.WriteString(cycLine + "\n")
 	}
 
 	// Real file-level drill-down when Scope targets a specific domain (excluding tests, ranked by FileCentrality)!

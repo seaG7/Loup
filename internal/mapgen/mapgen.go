@@ -42,10 +42,11 @@ type Input struct {
 	BusFactorByDom  map[string]int     // domain -> bus factor (>=1)
 	HotspotByFile   map[string]float64 // file -> churn_90d * complexity hotspot score
 	ChurnByFile     map[string]int     // file -> 90d commit churn count
-	CloneCountByDom map[string]int     // domain -> AST LSH clone pair count
-	HasGitMetrics   bool               // true when git-history cache/refresh populated churn/rework/bus-factor
-	HiddenCoChange  []CoChangeArc
-	Health          *StudioHealth // Optional unified Studio KPIs (populated by Layer 8)
+	CloneCountByDom   map[string]int // domain -> AST LSH clone pair count
+	HasGitMetrics     bool           // true when git-history cache/refresh populated churn/rework/bus-factor
+	MetricsCachedFrom string         // optional Stale-While-Revalidate label (e.g. "cached from abc1234, 3 commits ago")
+	HiddenCoChange    []CoChangeArc
+	Health            *StudioHealth // Optional unified Studio KPIs (populated by Layer 8)
 }
 
 // StudioWeekPoint is one weekly ROI bucket for the 8-week sparkline in map.html#metrics.
@@ -125,18 +126,21 @@ type MapIR struct {
 	CompositionRoots  []DomainCard        `json:"composition_roots,omitempty"`
 	SharedFoundations []DomainCard        `json:"shared_foundations,omitempty"`
 	Subsystems        []SubsystemFrame    `json:"subsystems,omitempty"`
-	Edges             []layout.LayoutEdge `json:"edges"`
-	AllEdges          []layout.LayoutEdge `json:"all_edges"`
+	Edges              []layout.LayoutEdge `json:"edges"`
+	AllEdges           []layout.LayoutEdge `json:"all_edges"`
+	EdgeEvidence       map[string][]string `json:"edge_evidence,omitempty"`
 	DiffAddedEdges     [][2]string         `json:"diff_added_edges,omitempty"`
 	DiffRemovedEdges   [][2]string         `json:"diff_removed_edges,omitempty"`
 	ChangedFiles       []string            `json:"changed_files,omitempty"`
 	ImpactedTests      []string            `json:"impacted_tests,omitempty"`
-	Cycles            [][]string          `json:"cycles,omitempty"`
-	CoChanges         []CoChangeArc       `json:"co_changes,omitempty"`
+	Cycles             [][]string          `json:"cycles,omitempty"`
+	CoChanges          []CoChangeArc       `json:"co_changes,omitempty"`
 	Flows              []FlowTrace         `json:"flows,omitempty"`
 	HasDiff            bool                `json:"has_diff,omitempty"`
 	HasGitMetrics      bool                `json:"has_git_metrics,omitempty"`
+	MetricsCachedFrom  string              `json:"metrics_cached_from,omitempty"`
 	SymbolEdgesTrimmed bool                `json:"symbol_edges_trimmed,omitempty"`
+	DegradedNotice     string              `json:"degraded_notice,omitempty"`
 	Health             *StudioHealth       `json:"health,omitempty"`
 }
 
@@ -709,6 +713,7 @@ func BuildIR(in Input) MapIR {
 	flows := buildFlowsForMap(in.Graph, res, 25)
 	subsystems := buildSubsystems(in.Graph, res)
 	diffAdded, diffRemoved := computeDiffEdges(in.BaseGraph, in.Graph, visibleDoms)
+	edgeEvidence := buildEdgeEvidence(in.Graph, res.AllEdges)
 	repoRoot := ""
 	if !in.NoAbsPaths && strings.TrimSpace(in.RepoRoot) != "" {
 		repoRoot = filepath.ToSlash(strings.TrimSpace(in.RepoRoot))
@@ -728,6 +733,7 @@ func BuildIR(in Input) MapIR {
 		Subsystems:        subsystems,
 		Edges:             res.Edges,
 		AllEdges:          res.AllEdges,
+		EdgeEvidence:      edgeEvidence,
 		DiffAddedEdges:    diffAdded,
 		DiffRemovedEdges:  diffRemoved,
 		ChangedFiles:      slices.Clone(in.ChangedFiles),
@@ -737,6 +743,7 @@ func BuildIR(in Input) MapIR {
 		Flows:             flows,
 		HasDiff:           len(in.ChangedFiles) > 0,
 		HasGitMetrics:     in.HasGitMetrics || len(in.ChurnByFile) > 0 || len(in.ReworkByDomain) > 0 || len(in.BusFactorByDom) > 0,
+		MetricsCachedFrom: in.MetricsCachedFrom,
 		Health:            in.Health,
 	}
 }

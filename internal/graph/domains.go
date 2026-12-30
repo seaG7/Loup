@@ -211,12 +211,22 @@ func computeAdaptiveDomains(files []*astcore.FileFacts, dr *domainResolver) map[
 		}
 	}
 	oversized := make(map[string]bool)
+	pkgExpand := make(map[string]bool)
 	for d, cnt := range domProdCount {
-		if cnt > 35 && !explicitDom[d] {
+		if explicitDom[d] {
+			continue
+		}
+		if cnt > 35 {
 			oversized[d] = true
+			continue
+		}
+		// Adaptively expand `src/<pkg>/*` (Python/TS) and `internal/<pkg>/*` (Go) once a single package
+		// exceeds 10 production files and contains >=2 non-trivial subpackages, avoiding a 1-box collapse.
+		if cnt > 10 && (strings.HasPrefix(d, "src/") || strings.HasPrefix(d, "internal/")) && strings.Count(d, "/") == 1 {
+			pkgExpand[d] = true
 		}
 	}
-	if len(oversized) == 0 {
+	if len(oversized) == 0 && len(pkgExpand) == 0 {
 		return out
 	}
 	subCandidate := func(fp, baseDom string) string {
@@ -244,16 +254,36 @@ func computeAdaptiveDomains(files []*astcore.FileFacts, dr *domainResolver) map[
 		return ""
 	}
 	subCounts := make(map[string]int)
+	subGroupsByBase := make(map[string]map[string]int)
 	for _, f := range files {
 		if f == nil || astcore.IsTestFile(f.Path) {
 			continue
 		}
 		base := out[f.Path]
-		if !oversized[base] {
+		if !oversized[base] && !pkgExpand[base] {
 			continue
 		}
 		if sub := subCandidate(f.Path, base); sub != "" {
 			subCounts[sub]++
+			if pkgExpand[base] {
+				if subGroupsByBase[base] == nil {
+					subGroupsByBase[base] = make(map[string]int)
+				}
+				subGroupsByBase[base][sub]++
+			}
+		}
+	}
+	// Only activate pkgExpand when the package genuinely has >=2 subpackages with >=2 production files each.
+	activePkgExpand := make(map[string]bool)
+	for base, subs := range subGroupsByBase {
+		qualifying := 0
+		for _, c := range subs {
+			if c >= 2 {
+				qualifying++
+			}
+		}
+		if qualifying >= 2 {
+			activePkgExpand[base] = true
 		}
 	}
 	for _, f := range files {
@@ -261,10 +291,14 @@ func computeAdaptiveDomains(files []*astcore.FileFacts, dr *domainResolver) map[
 			continue
 		}
 		base := out[f.Path]
-		if !oversized[base] {
+		if !oversized[base] && !activePkgExpand[base] {
 			continue
 		}
-		if sub := subCandidate(f.Path, base); sub != "" && subCounts[sub] >= 3 {
+		minFiles := 3
+		if activePkgExpand[base] && !oversized[base] {
+			minFiles = 2
+		}
+		if sub := subCandidate(f.Path, base); sub != "" && subCounts[sub] >= minFiles {
 			out[f.Path] = sub
 		}
 	}

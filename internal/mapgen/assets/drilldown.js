@@ -48,6 +48,27 @@ function renderDrillDown(domainID){
 
   const buckets = [];
   files.forEach(f => { const r = rank[f.path] || 0; while (buckets.length <= r) buckets.push([]); buckets[r].push(f); });
+  // Sugiyama 4-pass barycenter ordering across file ranks before wrapping to minimize edge crossings in Drill-Down!
+  const parMap = Object.create(null);
+  files.forEach(f => { parMap[f.path] = []; });
+  intEdges.forEach(([u, v]) => { if (parMap[v]) parMap[v].push(u); });
+  const orderBucketBy = (bIdx, nbrMap, refBucket) => {
+    const refPos = Object.create(null);
+    refBucket.forEach((f, i) => { refPos[f.path] = i; });
+    const score = Object.create(null);
+    buckets[bIdx].forEach((f, i) => {
+      let sum = 0, cnt = 0;
+      (nbrMap[f.path] || []).forEach(nb => {
+        if (refPos[nb] !== undefined) { sum += refPos[nb]; cnt++; }
+      });
+      score[f.path] = cnt > 0 ? sum / cnt : i;
+    });
+    buckets[bIdx].sort((a, b) => (score[a.path] - score[b.path]) || a.path.localeCompare(b.path));
+  };
+  for (let pass = 0; pass < 4; pass++) {
+    for (let r = 1; r < buckets.length; r++) orderBucketBy(r, parMap, buckets[r - 1]);
+    for (let r = buckets.length - 2; r >= 0; r--) orderBucketBy(r, adj, buckets[r + 1]);
+  }
   const rows = [];
   buckets.forEach(b => { for (let i = 0; i < b.length; i += 4) rows.push(b.slice(i, i + 4)); });
 
@@ -206,10 +227,18 @@ function renderDrillDown(domainID){
   });
 
   const nodeG = svgEl("g");
+  const q = state.query.trim().toLowerCase();
+  let matchCnt = 0;
+  let firstMatchPt = null;
   files.forEach(f => {
     const p = pos[f.path];
     const isSel = selFile === f.path;
-    const g = svgEl("g", {transform:"translate(" + p.x + "," + p.y + ")", class:"node-g"});
+    const matchSearch = !q || f.path.toLowerCase().includes(q) || (f.top_symbols || []).some(s => s.toLowerCase().includes(q));
+    if (q && matchSearch) {
+      matchCnt++;
+      if (!firstMatchPt) firstMatchPt = [p.x + p.w / 2, p.y + p.h / 2];
+    }
+    const g = svgEl("g", {transform:"translate(" + p.x + "," + p.y + ")", class: "node-g" + ((!matchSearch && !isSel) ? " node-dim" : "")});
     const stroke = isSel ? cssVar("--accent") : (f.changed ? cssVar("--changed") : ((f.hotspot_score || 0) >= 20 || (f.complexity || 0) >= 25 ? cssVar("--danger") : cssVar("--border")));
     g.appendChild(svgEl("rect", {width:p.w, height:p.h, rx:8, ry:8, fill:cssVar("--card"), stroke, "stroke-width": isSel ? 2.6 : 1.6}));
     const showCC = (f.complexity || 0) >= 10;
@@ -227,6 +256,7 @@ function renderDrillDown(domainID){
   });
   vp.appendChild(edgeG);
   vp.appendChild(nodeG);
+  updateSearchMatchCount(matchCnt, firstMatchPt);
   renderMinimap();
 }
 

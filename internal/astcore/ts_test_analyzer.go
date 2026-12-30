@@ -1,8 +1,11 @@
 package astcore
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	gts "github.com/odvcencio/gotreesitter"
 )
@@ -186,6 +189,14 @@ func isTSExported(node *gts.Node, lang *gts.Language) bool {
 }
 
 func tsDeclSignature(node *gts.Node, lang *gts.Language, src []byte) string {
+	switch node.Type(lang) {
+	case "interface_declaration":
+		return tsInterfaceSignature(node, lang, src)
+	case "type_alias_declaration":
+		return tsTypeAliasSignature(node, lang, src)
+	case "enum_declaration":
+		return tsEnumSignature(node, lang, src)
+	}
 	var body *gts.Node
 	if node.Type(lang) == "variable_declarator" {
 		if val := node.ChildByFieldName("value", lang); val != nil {
@@ -208,6 +219,128 @@ func tsDeclSignature(node *gts.Node, lang *gts.Language, src []byte) string {
 		collapsed = collapsed[:240]
 	}
 	return collapsed
+}
+
+func tsStripCommentsCompact(node *gts.Node, lang *gts.Language, src []byte) string {
+	if node == nil {
+		return ""
+	}
+	start := int(node.StartByte())
+	end := int(node.EndByte())
+	if start < 0 || end > len(src) || start >= end {
+		return ""
+	}
+	var comments [][2]int
+	gts.Walk(node, func(n *gts.Node, _ int) gts.WalkAction {
+		if n == nil {
+			return gts.WalkContinue
+		}
+		if n.Type(lang) == "comment" {
+			cs, ce := int(n.StartByte()), int(n.EndByte())
+			if cs >= start && ce <= end && cs < ce {
+				comments = append(comments, [2]int{cs, ce})
+			}
+			return gts.WalkSkipChildren
+		}
+		return gts.WalkContinue
+	})
+	if len(comments) == 0 {
+		return strings.Join(strings.Fields(string(src[start:end])), " ")
+	}
+	var sb strings.Builder
+	cur := start
+	for _, c := range comments {
+		if c[0] > cur {
+			sb.Write(src[cur:c[0]])
+			sb.WriteByte(' ')
+		}
+		if c[1] > cur {
+			cur = c[1]
+		}
+	}
+	if cur < end {
+		sb.Write(src[cur:end])
+	}
+	return strings.Join(strings.Fields(sb.String()), " ")
+}
+
+func tsInterfaceSignature(node *gts.Node, lang *gts.Language, src []byte) string {
+	body := node.ChildByFieldName("body", lang)
+	header := ""
+	if body != nil && body.StartByte() > node.StartByte() && int(body.StartByte()) <= len(src) {
+		header = strings.Join(strings.Fields(string(src[node.StartByte():body.StartByte()])), " ")
+	} else {
+		header = tsStripCommentsCompact(node, lang, src)
+	}
+	if body == nil {
+		return header
+	}
+	var members []string
+	for i := range body.NamedChildCount() {
+		ch := body.NamedChild(i)
+		if ch == nil || ch.Type(lang) == "comment" {
+			continue
+		}
+		m := strings.TrimRight(strings.TrimSpace(tsStripCommentsCompact(ch, lang, src)), ";,")
+		if m != "" {
+			members = append(members, m)
+		}
+	}
+	if len(members) == 0 {
+		return header + " {}"
+	}
+	const maxPreview = 24
+	if len(members) <= maxPreview {
+		return header + " { " + strings.Join(members, "; ") + " }"
+	}
+	h := sha256.Sum256([]byte(strings.Join(members, "\n")))
+	return header + " { " + strings.Join(members[:maxPreview], "; ") + "; +more[h:" + hex.EncodeToString(h[:4]) + "] }"
+}
+
+func tsTypeAliasSignature(node *gts.Node, lang *gts.Language, src []byte) string {
+	full := strings.TrimRight(strings.TrimSpace(tsStripCommentsCompact(node, lang, src)), ";")
+	if len(full) <= 240 {
+		return full
+	}
+	h := sha256.Sum256([]byte(full))
+	cut := 216
+	for cut > 0 && !utf8.RuneStart(full[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(full[:cut]) + " ... [h:" + hex.EncodeToString(h[:4]) + "]"
+}
+
+func tsEnumSignature(node *gts.Node, lang *gts.Language, src []byte) string {
+	body := node.ChildByFieldName("body", lang)
+	header := ""
+	if body != nil && body.StartByte() > node.StartByte() && int(body.StartByte()) <= len(src) {
+		header = strings.Join(strings.Fields(string(src[node.StartByte():body.StartByte()])), " ")
+	} else {
+		header = tsStripCommentsCompact(node, lang, src)
+	}
+	if body == nil {
+		return header
+	}
+	var members []string
+	for i := range body.NamedChildCount() {
+		ch := body.NamedChild(i)
+		if ch == nil || ch.Type(lang) == "comment" {
+			continue
+		}
+		m := strings.TrimRight(strings.TrimSpace(tsStripCommentsCompact(ch, lang, src)), ",;")
+		if m != "" {
+			members = append(members, m)
+		}
+	}
+	if len(members) == 0 {
+		return header + " {}"
+	}
+	const maxPreview = 24
+	if len(members) <= maxPreview {
+		return header + " { " + strings.Join(members, ", ") + " }"
+	}
+	h := sha256.Sum256([]byte(strings.Join(members, "\n")))
+	return header + " { " + strings.Join(members[:maxPreview], ", ") + ", +more[h:" + hex.EncodeToString(h[:4]) + "] }"
 }
 
 func isTSRouteCall(callee string) bool {

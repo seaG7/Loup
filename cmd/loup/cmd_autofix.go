@@ -80,7 +80,14 @@ func renderSARIF210Report(rep *verify.Report) error {
 }
 
 func renderGitHubReviewReport(rep *verify.Report) error {
-	return writeJSON(review.BuildGitHubInlineReviewScoped(rep.Findings, rep.Risk, rep.FilesChecked, rep.HeadRawByPath, rep.AddedLinesByPath))
+	return renderGitHubReviewReportWithOpts(rep, "", nil)
+}
+
+func renderGitHubReviewReportWithOpts(rep *verify.Report, eventOverride string, pkt *review.Packet) error {
+	return writeJSON(review.BuildGitHubInlineReviewWithOptions(rep.Findings, rep.Risk, rep.FilesChecked, rep.HeadRawByPath, rep.AddedLinesByPath, review.GitHubReviewOptions{
+		EventOverride: eventOverride,
+		Packet:        pkt,
+	}))
 }
 
 func cmdRule(ctx context.Context, args []string) int {

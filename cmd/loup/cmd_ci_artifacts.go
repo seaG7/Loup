@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
@@ -69,15 +71,20 @@ func emitCISinks(rep *verify.Report, pkt *review.Packet, sinks ciArtifactSinks, 
 // (self-contained offline HTML map) from the SINGLE `loup ci` indexRepo pass (zero redundant indexing!).
 func emitCISinglePassExtras(
 	sinks ciArtifactSinks,
-	repoRoot string,
+	repo *gitrepo.Repo,
 	cfg config.Config,
 	changes []gitrepo.FileChange,
+	rep *verify.Report,
 	g *graph.Graph,
 	files []*astcore.FileFacts,
 	workingFiles []string,
 	kbNotes []model.KBNote,
 	activeRules []model.RuleSpec,
 ) {
+	repoRoot := ""
+	if repo != nil {
+		repoRoot = repo.TopLevel
+	}
 	changedPaths := make([]string, 0, len(changes))
 	for _, ch := range changes {
 		changedPaths = append(changedPaths, ch.Path)
@@ -115,19 +122,96 @@ func emitCISinglePassExtras(
 		if len(changedPaths) > 0 {
 			impactedTests = graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, g.BlastRadius(changedPaths, 2))
 		}
+		// Reuse already-parsed rep.ASTPairs to populate BaseGraph (+NEW/-REMOVED edges) & SigDeltas with 0 extra git spawns!
+		var baseGraph *graph.Graph
+		sigDeltas := make(map[string][]string)
+		if rep != nil && len(rep.ASTPairs) > 0 {
+			baseOverlay := make(map[string]*astcore.FileFacts, len(rep.ASTPairs))
+			deletedInBase := make(map[string]bool)
+			for _, p := range rep.ASTPairs {
+				np := filepath.ToSlash(p.Path)
+				if p.Base != nil {
+					baseOverlay[np] = p.Base
+				} else {
+					deletedInBase[np] = true
+				}
+				if p.Base != nil && p.Head != nil {
+					if deltas := diffExportedSignatures(p.Base, p.Head); len(deltas) > 0 {
+						sigDeltas[p.Path] = deltas
+					}
+				}
+			}
+			if len(baseOverlay) > 0 || len(deletedInBase) > 0 {
+				baseFiles := make([]*astcore.FileFacts, 0, len(files)+len(baseOverlay))
+				emitted := make(map[string]bool, len(files))
+				for _, f := range files {
+					if f == nil {
+						continue
+					}
+					np := filepath.ToSlash(f.Path)
+					if deletedInBase[np] {
+						continue
+					}
+					if bf, ok := baseOverlay[np]; ok {
+						baseFiles = append(baseFiles, bf)
+						emitted[np] = true
+					} else {
+						baseFiles = append(baseFiles, f)
+						emitted[np] = true
+					}
+				}
+				for np, bf := range baseOverlay {
+					if !emitted[np] {
+						baseFiles = append(baseFiles, bf)
+					}
+				}
+				baseGraph = graph.Build(repoRoot, baseFiles)
+			}
+		}
+		// Compute zero-git AST clones + cached StudioHealth so CI maps include clones & telemetry KPIs.
+		ent := analytics.ComputeStructuralEntropyFromCache(files, g, nil, analytics.DefaultCoChangeOptions())
+		var cloneCountByDom map[string]int
+		if ent != nil {
+			cloneCountByDom = ent.ClonedByDomain
+		}
+		var studioHealth *mapgen.StudioHealth
+		if repo != nil {
+			events, _ := loadRepoRunEvents(repo)
+			runsDir := sharedRunsDir(repo)
+			customIDs := make([]string, 0, len(activeRules))
+			for _, r := range activeRules {
+				customIDs = append(customIDs, r.ID)
+			}
+			runM := analytics.AggregateRuns(events, customIDs, time.Now().UTC())
+			trace := analytics.LoadHookTrace(runsDir, time.Time{})
+			verdictTrace := analytics.LoadHookTraceRolling(runsDir, 14, 200)
+			stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, len(files) > 50000)
+			gain := analytics.BuildGainSummaryWithVerdictTrace(events, trace, &verdictTrace, 0, stopBudgetMs)
+			studioHealth = buildStudioHealth(&analytics.FullReport{
+				RepoName:  filepath.Base(repoRoot),
+				Entropy:   ent,
+				Runs:      runM,
+				Gain:      &gain,
+				HookTrace: &trace,
+			}, events)
+		}
 		ir := mapgen.BuildIR(mapgen.Input{
-			RepoName:      filepath.Base(repoRoot),
-			RepoRoot:      repoRoot,
-			NoAbsPaths:    true,
-			MaxDomains:    40,
-			Graph:         g,
-			Files:         files,
-			Notes:         kbNotes,
-			Rules:         activeRules,
-			Config:        cfg,
-			Codeowners:    gitrepo.LoadCodeowners(repoRoot),
-			ChangedFiles:  changedPaths,
-			ImpactedTests: impactedTests,
+			RepoName:        filepath.Base(repoRoot),
+			RepoRoot:        repoRoot,
+			NoAbsPaths:      true,
+			MaxDomains:      40,
+			Graph:           g,
+			BaseGraph:       baseGraph,
+			Files:           files,
+			Notes:           kbNotes,
+			Rules:           activeRules,
+			Config:          cfg,
+			Codeowners:      gitrepo.LoadCodeowners(repoRoot),
+			ChangedFiles:    changedPaths,
+			ImpactedTests:   impactedTests,
+			SigDeltas:       sigDeltas,
+			CloneCountByDom: cloneCountByDom,
+			Health:          studioHealth,
 		})
 		_ = mapgen.WriteFile(sinks.mapOut, ir)
 	}
@@ -135,11 +219,7 @@ func emitCISinglePassExtras(
 
 func writeBoundedStepSummary(path, md string) {
 	const truncNotice = "\n\n> _Truncated to stay within GitHub Step Summary 1 MiB limit; inspect JSON/SARIF/Fix-Packet artifact for full findings._\n"
-	content := md + "\n"
-	if len(content) > maxGitHubStepSummaryBytes {
-		cut := max(0, maxGitHubStepSummaryBytes-len(truncNotice))
-		content = content[:cut] + truncNotice
-	}
+	content := review.CapMarkdownBytes(md+"\n", maxGitHubStepSummaryBytes, truncNotice)
 	if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		_, _ = f.WriteString(content)
 		_ = f.Close()

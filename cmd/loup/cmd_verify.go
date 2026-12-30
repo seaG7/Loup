@@ -59,8 +59,9 @@ func cmdCheck(ctx context.Context, args []string) int {
 	record := fs.Bool("record", false, "Explicitly record telemetry (enabled by default when analytics.enabled = true)")
 	noRecord := fs.Bool("no-record", false, "Disable local runs.jsonl telemetry for this invocation")
 	format := fs.String("format", "text", "Output format: text | agent | json | sarif | gitlab-codequality | github-review | markdown")
+	eventFlag := fs.String("event", "", "Override GitHub review event (COMMENT | REQUEST_CHANGES | APPROVE) when --format github-review")
 	args = reorderFlags(args, map[string]bool{
-		"base": true, "stage": true, "mode": true, "history": true, "format": true, "ingest": true, "ingest-scope": true,
+		"base": true, "stage": true, "mode": true, "history": true, "format": true, "event": true, "ingest": true, "ingest-scope": true,
 	})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
@@ -75,6 +76,10 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	} else if err := validateFormat(*format, "text", "agent", "json", "sarif", "gitlab-codequality", "github-review"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	if ev := strings.ToUpper(strings.TrimSpace(*eventFlag)); ev != "" && ev != "COMMENT" && ev != "REQUEST_CHANGES" && ev != "APPROVE" {
+		fmt.Fprintf(os.Stderr, "loup check: invalid --event %q (allowed: COMMENT, REQUEST_CHANGES, APPROVE)\n", *eventFlag)
 		return model.ExitRuntimeError
 	}
 	if (*fixFlag || *fixExternalFlag) && (*ciFlag || *stagedFlag || fs.NArg() > 0) {
@@ -425,6 +430,14 @@ func cmdCheck(ctx context.Context, args []string) int {
 
 	if *explainFlag {
 		printCheckExplain(os.Stderr, rep, diffBase, headRef, supersededRules)
+	}
+	if *format == "github-review" {
+		pkt := buildReviewPacket(repo.TopLevel, changes, rep, nil, nil, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, false)
+		if err := renderGitHubReviewReportWithOpts(rep, *eventFlag, pkt); err != nil {
+			fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		return rep.ExitCode
 	}
 	if err := renderReportWithOpts(rep, *format, *advisoriesFlag); err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)

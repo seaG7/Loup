@@ -33,23 +33,26 @@ func RenderFlow(g *graph.Graph, query, format string) string {
 
 	var nodes []string
 	nodeSet := make(map[string]bool)
-	addNode := func(lbl string) {
-		if lbl != "" && !nodeSet[lbl] && len(nodes) < 10 {
+	// Reserve up to 2 of the 10 diagram slots for SQL tables so database sinks never get crowded out!
+	tableReserve := min(2, len(flow.Tables))
+	nonTableCap := 10 - tableReserve
+	addNode := func(lbl string, limit int) {
+		if lbl != "" && !nodeSet[lbl] && len(nodes) < limit {
 			nodeSet[lbl] = true
 			nodes = append(nodes, lbl)
 		}
 	}
 	for _, rn := range flow.EntryRoutes {
-		addNode(rn)
+		addNode(rn, nonTableCap)
 	}
 	for _, hf := range flow.HandlerFiles {
-		addNode(hf)
+		addNode(hf, nonTableCap)
 	}
 	for _, d := range flow.Domains {
-		addNode(d)
+		addNode(d, nonTableCap)
 	}
 	for _, tb := range flow.Tables {
-		addNode(tb)
+		addNode(tb, 10)
 	}
 
 	if format == "mermaid" {

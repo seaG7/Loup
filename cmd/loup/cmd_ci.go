@@ -41,14 +41,19 @@ func cmdCI(ctx context.Context, args []string) int {
 	ingestScope := fs.String("ingest-scope", "diff", "External finding scope: diff | file | repo")
 	adaptersFlag := fs.Bool("adapters", false, "Execute BaseRef-trusted [[adapters]] commands (opt-in; also via LOUP_ALLOW_ADAPTERS=1)")
 	format := fs.String("format", "text", "Output format: text | agent | json | sarif | gitlab-codequality | github-review")
+	eventFlag := fs.String("event", "", "Override GitHub review event (COMMENT | REQUEST_CHANGES | APPROVE) when --format github-review")
 	args = reorderFlags(args, map[string]bool{
-		"base": true, "stage": true, "mode": true, "summary-out": true, "sarif-out": true, "review-out": true, "fix-packet-out": true, "receipt-out": true, "changed-tests-out": true, "map-out": true, "format": true, "ingest": true, "ingest-scope": true,
+		"base": true, "stage": true, "mode": true, "summary-out": true, "sarif-out": true, "review-out": true, "fix-packet-out": true, "receipt-out": true, "changed-tests-out": true, "map-out": true, "format": true, "event": true, "ingest": true, "ingest-scope": true,
 	})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
 	if err := validateFormat(*format, "text", "agent", "json", "sarif", "gitlab-codequality", "github-review"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	if ev := strings.ToUpper(strings.TrimSpace(*eventFlag)); ev != "" && ev != "COMMENT" && ev != "REQUEST_CHANGES" && ev != "APPROVE" {
+		fmt.Fprintf(os.Stderr, "loup ci: invalid --event %q (allowed: COMMENT, REQUEST_CHANGES, APPROVE)\n", *eventFlag)
 		return model.ExitRuntimeError
 	}
 	// Never corrupt structured JSON/SARIF/GitLab stdout with GitHub ::error:: workflow commands!
@@ -204,9 +209,14 @@ func cmdCI(ctx context.Context, args []string) int {
 		}
 		emptyPkt := review.BuildWithOptions(nil, nil, nil, nil, nil, review.BuildOptions{RepoRoot: repo.TopLevel})
 		emitCISinks(emptyRep, emptyPkt, sinks, baseSHA, headSHA, policySHA, nil)
-		emitCISinglePassExtras(sinks, repo.TopLevel, cfg, nil, nil, nil, nil, nil, customRules)
+		emitCISinglePassExtras(sinks, repo, cfg, nil, emptyRep, nil, nil, nil, nil, customRules)
 		if *format == "text" {
 			fmt.Println("loup ci: PASS (0 files changed)")
+		} else if *format == "github-review" {
+			if err := renderGitHubReviewReportWithOpts(emptyRep, *eventFlag, emptyPkt); err != nil {
+				fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
+				return model.ExitRuntimeError
+			}
 		} else if err := renderCIReport(emptyRep, *format); err != nil {
 			fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
 			return model.ExitRuntimeError
@@ -226,9 +236,14 @@ func cmdCI(ctx context.Context, args []string) int {
 		}
 		emptyPkt := review.BuildWithOptions(nil, nil, nil, nil, g, review.BuildOptions{RepoRoot: repo.TopLevel})
 		emitCISinks(emptyRep, emptyPkt, sinks, baseSHA, headSHA, policySHA, nil)
-		emitCISinglePassExtras(sinks, repo.TopLevel, cfg, nil, g, files, workingFiles, nil, customRules)
+		emitCISinglePassExtras(sinks, repo, cfg, nil, emptyRep, g, files, workingFiles, nil, customRules)
 		if *format == "text" {
 			fmt.Println("loup ci: PASS (0 files changed)")
+		} else if *format == "github-review" {
+			if err := renderGitHubReviewReportWithOpts(emptyRep, *eventFlag, emptyPkt); err != nil {
+				fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
+				return model.ExitRuntimeError
+			}
 		} else if err := renderCIReport(emptyRep, *format); err != nil {
 			fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
 			return model.ExitRuntimeError
@@ -286,7 +301,7 @@ func cmdCI(ctx context.Context, args []string) int {
 
 	// 5. Write bounded Step Summary + all requested multi-sink artifacts BEFORE exiting non-zero!
 	emitCISinks(rep, pkt, sinks, baseSHA, headSHA, policySHA, adaptersRun)
-	emitCISinglePassExtras(sinks, repo.TopLevel, trustedCfg, changes, g, files, workingFiles, kbNotes, customRules)
+	emitCISinglePassExtras(sinks, repo, trustedCfg, changes, rep, g, files, workingFiles, kbNotes, customRules)
 
 	// 6. Emit native GitHub ::error:: annotations (up to 10 blockers + truncation warning, strictly on text format!)
 	if emitAnnotations {
@@ -301,6 +316,13 @@ func cmdCI(ctx context.Context, args []string) int {
 		})
 	}
 
+	if *format == "github-review" {
+		if err := renderGitHubReviewReportWithOpts(rep, *eventFlag, pkt); err != nil {
+			fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
+			return model.ExitRuntimeError
+		}
+		return rep.ExitCode
+	}
 	if err := renderCIReport(rep, *format); err != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
 		return model.ExitRuntimeError

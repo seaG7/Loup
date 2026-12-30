@@ -123,6 +123,9 @@ function renderTreemap(){
   const tiles = squarifyLayout(items, 20, 52, cw, ch);
   const tileCenter = Object.create(null);
   const coArcEls = [];
+  const q = state.query.trim().toLowerCase();
+  let matchCnt = 0;
+  let firstMatchPt = null;
 
   function setHoverDomain(domID){
     coArcEls.forEach(item => {
@@ -137,8 +140,13 @@ function renderTreemap(){
     const n = t.node;
     tileCenter[n.id] = {x: t.x + t.w / 2, y: t.y + t.h / 2};
     const isSel = state.selectedID === n.id;
+    const matchSearch = !q || n.id.toLowerCase().includes(q) || (n.files || []).some(f => f.path.toLowerCase().includes(q) || (f.top_symbols || []).some(s => s.toLowerCase().includes(q)));
+    if (q && matchSearch) {
+      matchCnt++;
+      if (!firstMatchPt) firstMatchPt = [t.x + t.w / 2, t.y + t.h / 2];
+    }
     const fillCol = treemapTileColor(n, colorMode);
-    const g = svgEl("g", {class:"node-g"});
+    const g = svgEl("g", {class:"node-g" + ((!matchSearch && !isSel) ? " node-dim" : "")});
     const pad = 3;
     const rw = Math.max(4, t.w - pad * 2);
     const rh = Math.max(4, t.h - pad * 2);
@@ -254,5 +262,6 @@ function renderTreemap(){
     coArcEls.push({cc, g: ag});
   });
   setHoverDomain(null);
+  updateSearchMatchCount(matchCnt, firstMatchPt);
   renderMinimap();
 }

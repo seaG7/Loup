@@ -32,12 +32,14 @@ const state = {
   pathEdges: null,
   selectedEdge: null,
   selectedCoChange: null,
+  selectedCycleIdx: -1,
   selectedFile: null,
   drillDomain: null,
   collapsedSubs: Object.create(null),
   flowID: "",
   flowStepIdx: -1,
   query: "",
+  firstSearchMatch: null,
   paletteOpen: false,
   paletteIdx: 0,
   tx: 0, ty: 0, scale: 1,
@@ -58,6 +60,8 @@ const treemapBar = document.getElementById("treemapBar");
 const minimapWrap = document.getElementById("minimapWrap");
 const minimapSvg = document.getElementById("minimap");
 const searchBox = document.getElementById("searchBox");
+const searchCount = document.getElementById("searchCount");
+const appRoot = document.getElementById("app");
 const hopSlider = document.getElementById("hopSlider");
 const hopVal = document.getElementById("hopVal");
 const paletteMask = document.getElementById("paletteMask");
@@ -100,10 +104,27 @@ function clearSelection(){
   state.selectedID = null;
   state.selectedEdge = null;
   state.selectedCoChange = null;
+  state.selectedCycleIdx = -1;
   state.selectedFile = null;
   state.pathTargetID = null;
   state.pathNodes = null;
   state.pathEdges = null;
+}
+
+function panToPoint(cx, cy){
+  const rect = stage.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  state.tx = Math.round(rect.width / 2 - cx * state.scale);
+  state.ty = Math.round(rect.height / 2 - cy * state.scale);
+  applyTransform();
+}
+
+function updateSearchMatchCount(matches, firstPt){
+  state.firstSearchMatch = firstPt || null;
+  if (!searchCount) return;
+  const q = state.query.trim();
+  if (!q) { searchCount.textContent = ""; return; }
+  searchCount.textContent = matches + (matches === 1 ? " match" : " matches");
 }
 
 function copyText(text){
@@ -126,12 +147,13 @@ function buildIDELink(relPath, line){
   if (/[\x00-\x1f]/.test(cleanRoot)) return null;
   const full = cleanRoot + "/" + cleanRel.replace(/^\/+/, "");
   const encoded = full.split("/").map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg)) ? seg : encodeURIComponent(seg)).join("/");
+  const pathPart = encoded.startsWith("/") ? encoded : "/" + encoded;
   const ln = Math.max(1, Number(line) || 1);
   const ide = IR.ide || "vscode";
-  if (ide === "cursor") return "cursor://file/" + encoded + ":" + ln;
-  if (ide === "zed") return "zed://file/" + encoded + ":" + ln;
+  if (ide === "cursor") return "cursor://file" + pathPart + ":" + ln;
+  if (ide === "zed") return "zed://file" + pathPart + ":" + ln;
   if (ide === "idea") return "idea://open?file=" + encodeURIComponent(full) + "&line=" + ln;
-  return "vscode://file/" + encoded + ":" + ln;
+  return "vscode://file" + pathPart + ":" + ln;
 }
 
 // Converts orthogonal polyline waypoints into rounded 6px SVG path commands.
@@ -297,6 +319,7 @@ function restoreFromHash(){
   state.selectedFile = null;
   state.selectedEdge = null;
   state.selectedCoChange = null;
+  state.selectedCycleIdx = -1;
   state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null;
   state.focusDir = "all";
   state.focusHops = 1;
@@ -450,8 +473,12 @@ function renderLegend(){
   });
   if (state.lens === "health" && !IR.has_git_metrics) {
     legend.appendChild(el("span", "muted", "Git history not cached — run: loup map --refresh-metrics"));
+  } else if (state.lens === "health" && IR.metrics_cached_from) {
+    legend.appendChild(el("span", "muted", "Git metrics: " + IR.metrics_cached_from + " (run loup map --refresh-metrics)"));
   }
-  if (IR.symbol_edges_trimmed) {
+  if (IR.degraded_notice) {
+    legend.appendChild(el("span", "muted", IR.degraded_notice));
+  } else if (IR.symbol_edges_trimmed) {
     legend.appendChild(el("span", "muted", "Symbol edges trimmed for size budget"));
   }
 }
@@ -460,11 +487,14 @@ function render(){
   updateControls();
   syncURLHash();
   const mp = document.getElementById("metricsPanel");
-  if (state.lens === "metrics") {
+  const isMetrics = state.lens === "metrics";
+  if (appRoot) appRoot.classList.toggle("metrics-full", isMetrics);
+  if (isMetrics) {
     svg.style.display = "none";
     legend.style.display = "none";
     minimapWrap.style.display = "none";
     mp.style.display = "block";
+    updateSearchMatchCount(0, null);
     renderMetricsPanel();
     renderInspector();
     return;
@@ -529,6 +559,40 @@ function triggerDownload(url, filename){
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
 }
 function downloadSVG(){ triggerDownload("data:image/svg+xml;base64," + utf8ToBase64(serializeStandaloneSVG()), "loup-map.svg"); }
+function exportMermaidText(){
+  const escMmd = s => String(s || "").replace(/[\r\n]+/g, " ").replace(/"/g, "#quot;").replace(/\[/g, "&#91;").replace(/\]/g, "&#93;");
+  const lines = ["flowchart TD"];
+  const idMap = Object.create(null);
+  let nextID = 1;
+  const reg = lbl => {
+    if (idMap[lbl]) return idMap[lbl];
+    const id = "n" + (nextID++);
+    idMap[lbl] = id;
+    lines.push("    " + id + "[\"" + escMmd(lbl) + "\"]");
+    return id;
+  };
+  if (state.drillDomain && nodeByID[state.drillDomain]) {
+    const dom = nodeByID[state.drillDomain];
+    (dom.files || []).forEach(f => reg(f.path));
+    (dom.internal_edges || []).forEach(([u, v]) => {
+      if (idMap[u] && idMap[v]) lines.push("    " + idMap[u] + " --> " + idMap[v]);
+    });
+    return lines.join("\n") + "\n";
+  }
+  const hidden = (overviewCache && overviewCache.hiddenByFilter) || Object.create(null);
+  const visNodes = allNodes.filter(n => !hidden[n.id]);
+  visNodes.forEach(n => reg(n.id));
+  const minW = Math.max(1, state.minWeight || 1);
+  const srcEdges = state.showTransitive ? (IR.all_edges || []) : (IR.edges || []);
+  srcEdges.forEach(e => {
+    if (hidden[e.from] || hidden[e.to]) return;
+    if ((e.weight || 1) < minW && !e.is_cycle) return;
+    const u = idMap[e.from], v = idMap[e.to];
+    if (!u || !v) return;
+    lines.push(e.is_cycle ? ("    " + u + " -.->|cycle| " + v) : ("    " + u + " --> " + v));
+  });
+  return lines.join("\n") + "\n";
+}
 function downloadPNG(){
   try {
     const img = new Image();
@@ -567,9 +631,9 @@ stage.addEventListener("wheel", ev => {
   zoomAt(ev.deltaY < 0 ? 1.12 : 0.89, ev.clientX - rect.left, ev.clientY - rect.top);
 }, {passive:false});
 svg.addEventListener("click", () => {
-  if (!didDrag && (state.selectedID || state.selectedEdge || state.selectedFile || state.selectedCoChange || state.pathTargetID)) {
+  if (!didDrag && (state.selectedID || state.selectedEdge || state.selectedFile || state.selectedCoChange || state.pathTargetID || state.selectedCycleIdx >= 0)) {
     if (state.drillDomain) state.selectedFile = null;
-    else { state.selectedID = null; state.selectedFile = null; state.selectedEdge = null; state.selectedCoChange = null; state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null; }
+    else clearSelection();
     render();
   }
   didDrag = false;
@@ -624,6 +688,17 @@ document.getElementById("btnPalette").addEventListener("click", openPalette);
 document.getElementById("btnZoomIn").addEventListener("click", () => { const r = stage.getBoundingClientRect(); zoomAt(1.2, r.width / 2, r.height / 2); });
 document.getElementById("btnZoomOut").addEventListener("click", () => { const r = stage.getBoundingClientRect(); zoomAt(1 / 1.2, r.width / 2, r.height / 2); });
 document.getElementById("btnFit").addEventListener("click", fitView);
+document.getElementById("btnMermaid").addEventListener("click", ev => {
+  const mmd = exportMermaidText();
+  if (ev.shiftKey) {
+    triggerDownload("data:text/plain;charset=utf-8;base64," + utf8ToBase64(mmd), "loup-map.mmd");
+    return;
+  }
+  copyText(mmd);
+  const b = document.getElementById("btnMermaid");
+  b.textContent = "Copied!";
+  setTimeout(() => { b.textContent = "Mermaid"; }, 1200);
+});
 document.getElementById("btnSVG").addEventListener("click", downloadSVG);
 document.getElementById("btnPNG").addEventListener("click", downloadPNG);
 document.getElementById("btnTheme").addEventListener("click", () => {
@@ -634,6 +709,12 @@ document.getElementById("btnTheme").addEventListener("click", () => {
 });
 flowSelect.addEventListener("change", () => { state.flowID = flowSelect.value; state.flowStepIdx = state.flowID ? 0 : -1; render(); });
 searchBox.addEventListener("input", () => { state.query = searchBox.value; render(); });
+searchBox.addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && state.firstSearchMatch) {
+    ev.preventDefault();
+    panToPoint(state.firstSearchMatch[0], state.firstSearchMatch[1]);
+  }
+});
 paletteMask.addEventListener("click", ev => { if (ev.target === paletteMask) closePalette(); });
 paletteInput.addEventListener("input", () => { state.paletteIdx = 0; renderPaletteList(); });
 paletteInput.addEventListener("keydown", ev => {
@@ -649,7 +730,7 @@ window.addEventListener("keydown", ev => {
   if (ev.key === "Escape") {
     if (state.paletteOpen) { closePalette(); return; }
     if (state.pathTargetID) { state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null; render(); return; }
-    if (state.selectedEdge || state.selectedCoChange) { state.selectedEdge = null; state.selectedCoChange = null; render(); return; }
+    if (state.selectedEdge || state.selectedCoChange || state.selectedCycleIdx >= 0) { state.selectedEdge = null; state.selectedCoChange = null; state.selectedCycleIdx = -1; render(); return; }
     if (state.selectedFile) { state.selectedFile = null; render(); return; }
     if (state.drillDomain) { state.drillDomain = null; overviewCache = null; render(); fitView(); return; }
     if (state.selectedID) { state.selectedID = null; render(); return; }

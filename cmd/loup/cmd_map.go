@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +34,7 @@ func cmdView(ctx context.Context, args []string) int {
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD instead of working tree for --diff")
 	_ = fs.Bool("compact", false, "Compact dense ASCII layout (default)")
 	mermaidELK := fs.Bool("mermaid-elk", false, "Opt-in Mermaid v11 ELK layout frontmatter for >=12-node graphs (default false)")
+	plainFlag := fs.Bool("plain", false, "Force 7-bit ASCII glyphs (auto-enabled on non-UTF-8 Windows consoles)")
 	reachesFlag := fs.String("reaches", "", "Show reverse transitive dependency slice reaching <target>")
 	depsOfFlag := fs.String("deps-of", "", "Show forward transitive dependency slice from <source>")
 	pathFlag := fs.Bool("path", false, "Show shortest dependency path between two positional targets <from> <to>")
@@ -101,17 +104,17 @@ func cmdView(ctx context.Context, args []string) int {
 	}
 
 	if *reachesFlag != "" {
-		return emitView(view.RenderReaches(g, *reachesFlag, fmtMode))
+		return emitView(view.RenderReachesWithOpts(g, *reachesFlag, fmtMode, *plainFlag))
 	}
 	if *depsOfFlag != "" {
-		return emitView(view.RenderDepsOf(g, *depsOfFlag, fmtMode))
+		return emitView(view.RenderDepsOfWithOpts(g, *depsOfFlag, fmtMode, *plainFlag))
 	}
 	if *pathFlag {
 		if len(posArgs) < 2 {
 			fmt.Fprintln(os.Stderr, "loup map --path requires two arguments: <from> <to>")
 			return model.ExitRuntimeError
 		}
-		return emitView(view.RenderShortestPath(g, posArgs[0], posArgs[1], fmtMode))
+		return emitView(view.RenderShortestPathWithOpts(g, posArgs[0], posArgs[1], fmtMode, *plainFlag))
 	}
 	if *flowQuery != "" {
 		return emitView(view.RenderFlow(g, *flowQuery, fmtMode))
@@ -163,6 +166,7 @@ func cmdView(ctx context.Context, args []string) int {
 		MaxNodes: cfg.View.MaxNodes,
 		MaxEdges: cfg.View.MaxEdges,
 		UseELK:   *mermaidELK,
+		Plain:    *plainFlag,
 	}))
 }
 
@@ -173,6 +177,16 @@ func cmdMap(ctx context.Context, args []string) int {
 	if viewArgs, ok := routeMapToViewArgs(args); ok {
 		return cmdView(ctx, viewArgs)
 	}
+	// Normalize bare `--diff` (at end of args or followed by another flag) to `--diff=working` for HTML mode!
+	normArgs := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "--diff" || args[i] == "-diff") && (i+1 >= len(args) || strings.HasPrefix(args[i+1], "-")) {
+			normArgs = append(normArgs, "--diff=working")
+			continue
+		}
+		normArgs = append(normArgs, args[i])
+	}
+	args = normArgs
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
 	formatFlag := fs.String("format", "html", "Output format: html | mermaid | ascii")
 	_ = fs.Bool("ascii", false, "Shorthand for --format ascii")
@@ -363,19 +377,20 @@ func cmdMap(ctx context.Context, args []string) int {
 		}
 	}
 
-	// Decoupled git-history analytics: by default read strictly from analytics-cache.json (<5ms, 0 git log spawns!).
-	// Pass --refresh-metrics to compute & cache 14d rework, churn hotspots, bus factor, and hidden co-changes.
+	// Decoupled git-history analytics with Stale-While-Revalidate:
+	//  - Always compute zero-git AST clones so AST Clones lens & Metrics never flash zeros!
+	//  - By default read analytics-cache.json (<5ms, 0 git log spawns) and keep showing the previous
+	//    snapshot with `cached from <sha7>, N commits ago` when HEAD moved.
+	//  - Pass --refresh-metrics to refresh Changesets/Hotspots/Knowledge in a SINGLE git log pass + Survival.
 	headSHA, _ := repo.HeadSHA(ctx)
 	var surv *analytics.SurvivalReport
 	var ent *analytics.EntropyReport
 	var hotspots *analytics.HotspotReport
 	var knowledge *analytics.KnowledgeReport
 	var hasGitMetrics bool
+	var metricsCachedFrom string
 	if *refreshMetrics {
-		surv, _ = analytics.ComputeCodeSurvivalCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, 104, 50, g)
-		ent, _ = analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
-		hotspots = analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
-		knowledge = analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
+		surv, ent, hotspots, knowledge = analytics.RefreshAnalyticsSinglePass(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions())
 		hasGitMetrics = surv != nil || hotspots != nil || knowledge != nil
 	} else {
 		snap := analytics.LoadAnalyticsSnapshot(repo.CacheDir(), headSHA)
@@ -383,10 +398,21 @@ func cmdMap(ctx context.Context, args []string) int {
 		hotspots = snap.Hotspots
 		knowledge = snap.Knowledge
 		hasGitMetrics = snap.HasGitMetrics
-		if snap.HasGitMetrics {
-			ent = analytics.ComputeStructuralEntropyFromCache(files, g, snap.Changesets, analytics.DefaultCoChangeOptions())
-		} else {
-			fmt.Fprintln(os.Stderr, "loup map: structural map built (run 'loup map --refresh-metrics' to populate churn/rework/clones/bus-factor history)")
+		ent = analytics.ComputeStructuralEntropyFromCache(files, g, snap.Changesets, analytics.DefaultCoChangeOptions())
+		if !snap.HasGitMetrics {
+			fmt.Fprintln(os.Stderr, "loup map: structural map built (run 'loup map --refresh-metrics' to populate churn/rework/bus-factor history)")
+		} else if snap.Stale && snap.CachedHeadSHA != "" {
+			sha7 := snap.CachedHeadSHA
+			if len(sha7) > 7 {
+				sha7 = sha7[:7]
+			}
+			commitsAgo := countCommitsBetweenFast(ctx, repo.TopLevel, snap.CachedHeadSHA, headSHA)
+			if commitsAgo > 0 {
+				metricsCachedFrom = fmt.Sprintf("cached from %s, %d commit(s) ago", sha7, commitsAgo)
+			} else {
+				metricsCachedFrom = fmt.Sprintf("cached from %s", sha7)
+			}
+			fmt.Fprintf(os.Stderr, "loup map: showing cached git metrics (%s; run 'loup map --refresh-metrics' to update)\n", metricsCachedFrom)
 		}
 	}
 
@@ -469,29 +495,30 @@ func cmdMap(ctx context.Context, args []string) int {
 		}
 	}
 	ir := mapgen.BuildIR(mapgen.Input{
-		RepoName:        filepath.Base(repo.TopLevel),
-		RepoRoot:        repo.TopLevel,
-		NoAbsPaths:      *noAbsPaths,
-		IDE:             *ideFlag,
-		Scope:           *scopeFlag,
-		MaxDomains:      *maxDomains,
-		Graph:           headGraph,
-		BaseGraph:       baseGraph,
-		Files:           headFiles,
-		Notes:           notes,
-		Rules:           activeRules,
-		Config:          cfg,
-		Codeowners:      co,
-		ChangedFiles:    changedFiles,
-		ImpactedTests:   impactedTests,
-		SigDeltas:       sigDeltas,
-		ReworkByDomain:  reworkByDom,
-		BusFactorByDom:  busByDom,
-		ChurnByFile:     churnByFile,
-		CloneCountByDom: cloneCountByDom,
-		HasGitMetrics:   hasGitMetrics,
-		HiddenCoChange:  coArcs,
-		Health:          studioHealth,
+		RepoName:          filepath.Base(repo.TopLevel),
+		RepoRoot:          repo.TopLevel,
+		NoAbsPaths:        *noAbsPaths,
+		IDE:               *ideFlag,
+		Scope:             *scopeFlag,
+		MaxDomains:        *maxDomains,
+		Graph:             headGraph,
+		BaseGraph:         baseGraph,
+		Files:             headFiles,
+		Notes:             notes,
+		Rules:             activeRules,
+		Config:            cfg,
+		Codeowners:        co,
+		ChangedFiles:      changedFiles,
+		ImpactedTests:     impactedTests,
+		SigDeltas:         sigDeltas,
+		ReworkByDomain:    reworkByDom,
+		BusFactorByDom:    busByDom,
+		ChurnByFile:       churnByFile,
+		CloneCountByDom:   cloneCountByDom,
+		HasGitMetrics:     hasGitMetrics,
+		MetricsCachedFrom: metricsCachedFrom,
+		HiddenCoChange:    coArcs,
+		Health:            studioHealth,
 	})
 
 	outPath := strings.TrimSpace(*outFlag)
@@ -752,21 +779,50 @@ func diffExportedSignatures(bf, hf *astcore.FileFacts) []string {
 	return out
 }
 
+func countCommitsBetweenFast(ctx context.Context, repoRoot, fromSHA, toSHA string) int {
+	if repoRoot == "" || fromSHA == "" || toSHA == "" || fromSHA == toSHA {
+		return 0
+	}
+	cmd := gitrepo.NewCommand(ctx, repoRoot, "--no-optional-locks", "rev-list", "--count", fromSHA+".."+toSHA)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return -1
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
 func routeMapToViewArgs(args []string) ([]string, bool) {
 	isView := false
+	hasFormat := false
+	hasMermaidELK := false
 	hasDiff := false
-	out := make([]string, 0, len(args)+2)
+	out := make([]string, 0, len(args)+4)
 	var scopePos string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch a {
 		case "--ascii", "-ascii":
 			isView = true
+			hasFormat = true
 			out = append(out, "--format", "ascii")
 		case "--mermaid", "-mermaid":
 			isView = true
+			hasFormat = true
 			out = append(out, "--format", "mermaid")
+		case "--mermaid-elk", "-mermaid-elk":
+			isView = true
+			hasMermaidELK = true
+			out = append(out, "--mermaid-elk")
+		case "--plain", "-plain":
+			isView = true
+			out = append(out, "--plain")
 		case "--format", "-format":
+			hasFormat = true
 			if i+1 < len(args) {
 				v := strings.ToLower(strings.TrimSpace(args[i+1]))
 				if v == "ascii" || v == "mermaid" {
@@ -798,6 +854,7 @@ func routeMapToViewArgs(args []string) ([]string, bool) {
 			out = append(out, a)
 		default:
 			if strings.HasPrefix(a, "--format=") || strings.HasPrefix(a, "-format=") {
+				hasFormat = true
 				_, v, _ := strings.Cut(a, "=")
 				if vl := strings.ToLower(strings.TrimSpace(v)); vl == "ascii" || vl == "mermaid" {
 					isView = true
@@ -824,6 +881,9 @@ func routeMapToViewArgs(args []string) ([]string, bool) {
 				out = append(out, a)
 			}
 		}
+	}
+	if hasMermaidELK && !hasFormat {
+		out = append([]string{"--format", "mermaid"}, out...)
 	}
 	if scopePos != "" && !hasDiff {
 		out = append(out, scopePos)

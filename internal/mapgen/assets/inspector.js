@@ -131,6 +131,14 @@ function renderInspector(){
     [["Weight", e.weight || 1], ["Cycle Edge", e.is_cycle ? "Yes" : "No"], ["Transitive", e.transitive ? "Yes" : "No"]].forEach(([k, v]) => {
       const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
     });
+    const evList = IR.edge_evidence && IR.edge_evidence[e.from + " -> " + e.to];
+    if (evList && evList.length) {
+      const evSec = el("div", "sec");
+      evSec.appendChild(el("h3", null, "Edge Evidence (Top Imports / Calls)"));
+      evList.forEach(item => evSec.appendChild(el("div", "item mono", item)));
+      inspector.appendChild(s);
+      inspector.appendChild(evSec);
+    }
     if (!isCollapsedCard(e.from) && !isCollapsedCard(e.to)) {
       const toml = "[[rules]]\nid = \"NO_" + e.from.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "_TO_" + e.to.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase() + "\"\nkind = \"boundary_deny\"\nseverity = \"blocker\"\nscope = [\"" + domainRuleGlob(e.from) + "\"]\ndeny_targets = [\"" + domainRuleGlob(e.to) + "\"]\nmessage = \"Keep " + escToml(e.from) + " decoupled from " + escToml(e.to) + "\"";
       const btn = el("button", null, "Copy boundary_deny TOML");
@@ -138,7 +146,7 @@ function renderInspector(){
       btn.addEventListener("click", () => { copyText(toml); btn.textContent = "Copied TOML!"; setTimeout(() => { btn.textContent = "Copy boundary_deny TOML"; }, 1400); });
       s.appendChild(btn);
     }
-    inspector.appendChild(s);
+    if (!evList || !evList.length) inspector.appendChild(s);
     return;
   }
 
@@ -148,11 +156,45 @@ function renderInspector(){
     [["Domains", allNodes.length], ["Primary Edges", (IR.edges || []).length], ["Cycles (SCC)", (IR.cycles || []).length], ["Hidden Co-Changes", (IR.co_changes || []).length], ["Indexed Flows", (IR.flows || []).length]].forEach(([k, v]) => {
       const r = el("div", "kv"); r.appendChild(el("span", "muted", k)); r.appendChild(el("strong", null, v)); s.appendChild(r);
     });
-    if (IR.symbol_edges_trimmed) {
+    if (IR.degraded_notice) {
+      s.appendChild(el("span", "badge warn", IR.degraded_notice));
+    } else if (IR.symbol_edges_trimmed) {
       s.appendChild(el("span", "badge", "Symbol edges trimmed (large-repo cap)"));
     }
-    s.appendChild(el("p", "muted", "Click domain to focus, Shift+Click two domains for path finder, click edge for boundary_deny TOML, double-click to drill down, or press / for Command Palette."));
+    s.appendChild(el("p", "muted", "Click domain to focus, Shift+Click two domains for path finder, click edge for evidence + boundary_deny TOML, double-click to drill down, or press / for Command Palette."));
     inspector.appendChild(s);
+
+    if (IR.cycles && IR.cycles.length) {
+      const cycSec = el("div", "sec");
+      cycSec.appendChild(el("h3", null, "Cycle Explorer (" + IR.cycles.length + " SCC)"));
+      IR.cycles.forEach((cyc, idx) => {
+        const isAct = state.selectedCycleIdx === idx;
+        const row = el("div", "item mono cycle-row" + (isAct ? " active" : ""), "#" + (idx + 1) + ": " + cyc.join(" <-> "));
+        row.addEventListener("click", () => {
+          state.selectedID = null;
+          state.selectedEdge = null;
+          state.selectedCoChange = null;
+          state.pathTargetID = null; state.pathNodes = null; state.pathEdges = null;
+          if (state.drillDomain || (state.lens === "health" && state.healthView === "treemap")) {
+            state.drillDomain = null;
+            state.healthView = "graph";
+            overviewCache = null;
+          }
+          state.selectedCycleIdx = isAct ? -1 : idx;
+          render();
+          if (state.selectedCycleIdx >= 0) {
+            const pts = cyc.map(id => nodeByID[id]).filter(Boolean);
+            if (pts.length) {
+              const cx = pts.reduce((a, m) => a + m.x + m.w / 2, 0) / pts.length;
+              const cy = pts.reduce((a, m) => a + m.y + m.h / 2, 0) / pts.length;
+              panToPoint(cx, cy);
+            }
+          }
+        });
+        cycSec.appendChild(row);
+      });
+      inspector.appendChild(cycSec);
+    }
 
     if (IR.changed_files && IR.changed_files.length) {
       const cs = el("div", "sec");

@@ -185,6 +185,29 @@ func (g *Graph) TraceExecutionFlow(query string) ExecutionFlow {
 		}
 	}
 
+	// Precompute call-weighted file transitions (EdgeCalls / EdgeExtends) so TraceExecutionFlow
+	// follows real execution call chains first, unifying CLI `--flow` with Map Studio `buildFlowsForMap`!
+	callFileOut := make(map[uint32]map[uint32]int)
+	for _, e := range g.Edges {
+		if e.Kind != model.EdgeCalls && e.Kind != model.EdgeExtends {
+			continue
+		}
+		u := g.Nodes[e.From]
+		v := g.Nodes[e.To]
+		if u.File == "" || v.File == "" || astcore.IsTestFile(u.File) || astcore.IsTestFile(v.File) {
+			continue
+		}
+		ufid, okU := g.FileNodeID(u.File)
+		vfid, okV := g.FileNodeID(v.File)
+		if !okU || !okV || ufid == vfid {
+			continue
+		}
+		if callFileOut[ufid] == nil {
+			callFileOut[ufid] = make(map[uint32]int)
+		}
+		callFileOut[ufid][vfid]++
+	}
+
 	type qItem struct {
 		id          uint32
 		hop         int
@@ -214,12 +237,40 @@ func (g *Graph) TraceExecutionFlow(query string) ExecutionFlow {
 		if cur.hop >= 2 {
 			continue
 		}
-		outEdges := g.OutEdges(cur.id, model.EdgeImports)
-		slices.SortFunc(outEdges, func(a, b model.Edge) int {
-			return cmp.Compare(g.Nodes[a.To].File, g.Nodes[b.To].File)
-		})
-		for _, e := range outEdges {
-			dn := g.Nodes[e.To]
+		// Prefer real call targets (ranked by call count desc) before falling back to raw imports.
+		var nextIDs []uint32
+		if callTargets := callFileOut[cur.id]; len(callTargets) > 0 {
+			type tgt struct {
+				id uint32
+				w  int
+			}
+			ranked := make([]tgt, 0, len(callTargets))
+			for vid, w := range callTargets {
+				ranked = append(ranked, tgt{id: vid, w: w})
+			}
+			slices.SortFunc(ranked, func(a, b tgt) int {
+				if c := cmp.Compare(b.w, a.w); c != 0 {
+					return c
+				}
+				return cmp.Compare(g.Nodes[a.id].File, g.Nodes[b.id].File)
+			})
+			for _, t := range ranked {
+				nextIDs = append(nextIDs, t.id)
+			}
+		}
+		if len(nextIDs) == 0 {
+			outEdges := g.OutEdges(cur.id, model.EdgeImports)
+			slices.SortFunc(outEdges, func(a, b model.Edge) int {
+				return cmp.Compare(g.Nodes[a.To].File, g.Nodes[b.To].File)
+			})
+			for _, e := range outEdges {
+				if g.Nodes[e.To].Kind == model.NodeFile {
+					nextIDs = append(nextIDs, e.To)
+				}
+			}
+		}
+		for _, toID := range nextIDs {
+			dn := g.Nodes[toID]
 			if dn.Kind != model.NodeFile {
 				continue
 			}
@@ -232,9 +283,9 @@ func (g *Graph) TraceExecutionFlow(query string) ExecutionFlow {
 				addEdge(cur.anchorLabel, dn.Domain)
 				nextAnchor = dn.Domain
 			}
-			if !visited[e.To] {
-				visited[e.To] = true
-				queue = append(queue, qItem{id: e.To, hop: cur.hop + 1, anchorLabel: nextAnchor})
+			if !visited[toID] {
+				visited[toID] = true
+				queue = append(queue, qItem{id: toID, hop: cur.hop + 1, anchorLabel: nextAnchor})
 			}
 		}
 	}

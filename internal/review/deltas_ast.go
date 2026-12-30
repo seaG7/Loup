@@ -18,12 +18,11 @@ import (
 
 // SymbolWalkthroughEntry summarizes one added, modified, or removed symbol inside a reviewed file.
 type SymbolWalkthroughEntry struct {
-	Action      string `json:"action"` // added | modified | removed
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	Line        int    `json:"line,omitzero"`
-	Callers     int    `json:"callers,omitzero"`
-	HealthDelta string `json:"health_delta,omitzero"` // e.g. "9.2 -> 6.8"
+	Action  string `json:"action"` // added | modified | removed
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Line    int    `json:"line,omitzero"`
+	Callers int    `json:"callers,omitzero"`
 }
 
 // PRSplitGroup proposes one clean, non-overlapping sub-PR when BehavioralLOC > 400.
@@ -36,6 +35,7 @@ type PRSplitGroup struct {
 
 var (
 	astConcurrencyRe = model.NewLazyRegexp(`\b(?:go\s+[A-Za-z_]\w*|sync\.(?:Mutex|RWMutex|WaitGroup|Once|Map)|make\s*\(\s*chan\b|Promise\.all|new\s+Worker\b|asyncio\.create_task|threading\.Thread|tokio::spawn|std::thread::spawn)\b`)
+	astSyncGuardRe   = model.NewLazyRegexp(`(?:\bsync\.(?:Mutex|RWMutex)\b|(?:^|[^A-Za-z0-9_])(?:Lock|RLock|TryLock|WithTimeout|WithDeadline)\s*\(|\bthreading\.Lock\b|\basyncio\.Lock\b|\bAbortSignal\.timeout\b)`)
 	astSideEffectRe  = model.NewLazyRegexp(`\b(?:os\.(?:WriteFile|Remove|RemoveAll|Rename)|fs\.(?:writeFile|writeFileSync|unlink|rmSync)|http\.(?:Post|Do|Get)|fetch\s*\(|exec\.Command|subprocess\.|db\.(?:Exec|ExecContext)|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b`)
 	astGuardStmtRe   = model.NewLazyRegexp(`(?m)^\s*(?:if\s+[^\{\n]+(?:return|throw|raise|panic|continue|break)|guard\s+|assert\s+)`)
 )
@@ -173,8 +173,65 @@ func computeASTBehavioralDeltas(changes []gitrepo.FileChange, baseFacts, headFac
 		if hC.sideEffects > bC.sideEffects {
 			add(norm, max(1, hC.firstSELine), "side_effect_added", fmt.Sprintf("External I/O / mutation side-effects increased (%d -> %d)", bC.sideEffects, hC.sideEffects))
 		}
+
+		// Per-function CST sync/timeout guard check using line numbers already collected from the
+		// single full-file CST walk (zero broken snippet re-parsing & zero duplicate file-level entries!).
+		fnSyncEmitted := false
+		bf := baseFacts[ch.Path]
+		if bf == nil {
+			bf = baseFacts[norm]
+		}
+		hf := headFacts[ch.Path]
+		if hf == nil {
+			hf = headFacts[norm]
+		}
+		if bf != nil && hf != nil {
+			qualSym := func(s astcore.SymbolDecl) string {
+				if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+					return s.ParentSym + "." + s.Name
+				}
+				return s.Name
+			}
+			baseFns := make(map[string]astcore.SymbolDecl)
+			for _, s := range bf.Symbols {
+				if astcore.IsFuncOrMethodKind(s.Kind) {
+					baseFns[qualSym(s)] = s
+				}
+			}
+			for _, hs := range hf.Symbols {
+				if !astcore.IsFuncOrMethodKind(hs.Kind) {
+					continue
+				}
+				qn := qualSym(hs)
+				bs, ok := baseFns[qn]
+				if !ok {
+					continue
+				}
+				bFN := countLinesInRange(bC.syncGuardLines, bs.StartLine, bs.EndLine)
+				hFN := countLinesInRange(hC.syncGuardLines, hs.StartLine, hs.EndLine)
+				if bFN > hFN {
+					add(norm, hs.StartLine, "sync_or_timeout_removed", fmt.Sprintf("`%s`: lock/timeout guards decreased (%d -> %d)", qn, bFN, hFN))
+					fnSyncEmitted = true
+				}
+			}
+		}
+		if !fnSyncEmitted && bC.syncGuards > hC.syncGuards {
+			headLineCount := max(1, strings.Count(hStr, "\n")+1)
+			sgLine := min(max(1, firstDroppedGuardLine(bC.syncGuardLines, hC.syncGuardLines)), headLineCount)
+			add(norm, sgLine, "sync_or_timeout_removed", fmt.Sprintf("Lock/timeout synchronization guards decreased (%d -> %d)", bC.syncGuards, hC.syncGuards))
+		}
 	}
 	return out
+}
+
+func countLinesInRange(lines []int, startLine, endLine int) int {
+	n := 0
+	for _, ln := range lines {
+		if ln >= startLine && ln <= endLine {
+			n++
+		}
+	}
+	return n
 }
 
 func firstDroppedGuardLine(baseLines, headLines []int) int {
@@ -194,12 +251,14 @@ func firstDroppedGuardLine(baseLines, headLines []int) int {
 }
 
 type cstBehaviorCounts struct {
-	guards        int
-	guardLines    []int
-	concurrency   int
-	sideEffects   int
-	firstConcLine int
-	firstSELine   int
+	guards         int
+	guardLines     []int
+	syncGuards     int
+	syncGuardLines []int
+	concurrency    int
+	sideEffects    int
+	firstConcLine  int
+	firstSELine    int
 }
 
 func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
@@ -212,6 +271,7 @@ func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
 		// Fallback for non-CST text files
 		s := string(src)
 		c.guards = len(astGuardStmtRe.FindAllString(s, -1))
+		c.syncGuards = len(astSyncGuardRe.FindAllString(s, -1))
 		c.concurrency = len(astConcurrencyRe.FindAllString(s, -1))
 		c.sideEffects = len(astSideEffectRe.FindAllString(s, -1))
 		return c
@@ -265,6 +325,10 @@ func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
 						c.firstConcLine = ln
 					}
 				}
+				if astSyncGuardRe.MatchString(ft + "(") {
+					c.syncGuards++
+					c.syncGuardLines = append(c.syncGuardLines, ln)
+				}
 				if astSideEffectRe.MatchString(ft) || astSideEffectRe.MatchString(ft+"(") {
 					c.sideEffects++
 					if c.firstSELine == 0 {
@@ -273,11 +337,16 @@ func countBehavioralCST(relPath string, src []byte) cstBehaviorCounts {
 				}
 			}
 		case "type_identifier", "qualified_type":
-			if astConcurrencyRe.MatchString(n.Text(raw)) {
+			tt := n.Text(raw)
+			if astConcurrencyRe.MatchString(tt) {
 				c.concurrency++
 				if c.firstConcLine == 0 {
 					c.firstConcLine = ln
 				}
+			}
+			if astSyncGuardRe.MatchString(tt) {
+				c.syncGuards++
+				c.syncGuardLines = append(c.syncGuardLines, ln)
 			}
 		}
 		return gts.WalkContinue
@@ -343,22 +412,34 @@ func buildPRSplitSuggestions(items []Item, numStat map[string]int, behavioralLOC
 	return groups
 }
 
-// computeDeliveryRiskScore produces a CodeScene-style 1..10 deterministic delivery risk score
-// combining behavioral batch size, blocker count, contract/behavioral deltas, and touched hotspots.
+// computeDeliveryRiskScore produces a CodeScene-style 1..10 deterministic delivery risk score.
 func computeDeliveryRiskScore(pkt *Packet, changes []gitrepo.FileChange, hotspotByFile map[string]float64) int {
+	score, _ := computeDeliveryRiskScoreWithReasons(pkt, changes, hotspotByFile)
+	return score
+}
+
+// computeDeliveryRiskScoreWithReasons computes the 1..10 deterministic delivery risk score
+// alongside explicit human-readable reasons explaining every contributing factor.
+func computeDeliveryRiskScoreWithReasons(pkt *Packet, changes []gitrepo.FileChange, hotspotByFile map[string]float64) (int, []string) {
 	if pkt == nil {
-		return 1
+		return 1, nil
 	}
 	score := 1
+	var reasons []string
 	if pkt.BehavioralLOC > 400 {
 		score += 3
+		reasons = append(reasons, fmt.Sprintf("+3 large batch (%d behavioral LOC > 400)", pkt.BehavioralLOC))
 	} else if pkt.BehavioralLOC > 150 {
 		score += 2
+		reasons = append(reasons, fmt.Sprintf("+2 medium-large batch (%d behavioral LOC > 150)", pkt.BehavioralLOC))
 	} else if pkt.BehavioralLOC > 50 {
 		score++
+		reasons = append(reasons, fmt.Sprintf("+1 non-trivial diff (%d behavioral LOC > 50)", pkt.BehavioralLOC))
 	}
 	if len(pkt.Blockers) > 0 {
-		score += min(3, len(pkt.Blockers))
+		pts := min(3, len(pkt.Blockers))
+		score += pts
+		reasons = append(reasons, fmt.Sprintf("+%d verification blocker(s) (%d)", pts, len(pkt.Blockers)))
 	}
 	nonAdditiveSurface := 0
 	for _, sd := range pkt.SurfaceDelta {
@@ -367,10 +448,13 @@ func computeDeliveryRiskScore(pkt *Packet, changes []gitrepo.FileChange, hotspot
 		}
 	}
 	if nonAdditiveSurface > 0 {
-		score += min(2, nonAdditiveSurface)
+		pts := min(2, nonAdditiveSurface)
+		score += pts
+		reasons = append(reasons, fmt.Sprintf("+%d breaking contract/schema delta(s) (%d)", pts, nonAdditiveSurface))
 	}
 	if len(pkt.BehavioralDeltas) > 0 {
 		score++
+		reasons = append(reasons, fmt.Sprintf("+1 behavioral shift(s) (%d)", len(pkt.BehavioralDeltas)))
 	}
 	maxHot := 0.0
 	for _, ch := range changes {
@@ -380,14 +464,16 @@ func computeDeliveryRiskScore(pkt *Packet, changes []gitrepo.FileChange, hotspot
 	}
 	if maxHot >= 15.0 {
 		score += 2
+		reasons = append(reasons, fmt.Sprintf("+2 high-churn hotspot touched (score %.1f)", maxHot))
 	} else if maxHot >= 5.0 {
 		score++
+		reasons = append(reasons, fmt.Sprintf("+1 warm hotspot touched (score %.1f)", maxHot))
 	}
 	if score < 1 {
-		return 1
+		score = 1
 	}
 	if score > 10 {
-		return 10
+		score = 10
 	}
-	return score
+	return score, reasons
 }

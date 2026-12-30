@@ -47,19 +47,21 @@ type Options struct {
 
 // LayoutNode holds deterministic coordinates and role metadata for a laid-out vertex.
 type LayoutNode struct {
-	ID        string   `json:"id"`
-	Label     string   `json:"label"`
-	Role      NodeRole `json:"role"`
-	Subsystem string   `json:"subsystem,omitempty"`
-	Layer     int      `json:"layer"`
-	Order     int      `json:"order"`
-	X         float64  `json:"x"`
-	Y         float64  `json:"y"`
-	W         float64  `json:"w"`
-	H         float64  `json:"h"`
-	InDegree  int      `json:"in_degree"`
-	OutDegree int      `json:"out_degree"`
-	InCycle   bool     `json:"in_cycle,omitzero"`
+	ID          string   `json:"id"`
+	Label       string   `json:"label"`
+	Role        NodeRole `json:"role"`
+	Subsystem   string   `json:"subsystem,omitempty"`
+	Layer       int      `json:"layer"`        // Logical topological rank (-1 roots, 0..K-1 core, K shared foundations)
+	LogicalRank int      `json:"logical_rank"` // Explicit alias for topological rank (mirrors Layer)
+	VisualRow   int      `json:"visual_row"`   // Physical wrapped visual row (0..totalRows-1)
+	Order       int      `json:"order"`
+	X           float64  `json:"x"`
+	Y           float64  `json:"y"`
+	W           float64  `json:"w"`
+	H           float64  `json:"h"`
+	InDegree    int      `json:"in_degree"`
+	OutDegree   int      `json:"out_degree"`
+	InCycle     bool     `json:"in_cycle,omitzero"`
 }
 
 // LayoutEdge holds routing metadata and classification flags for a directed edge.
@@ -161,7 +163,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 			rawOut[pair[0]]++
 			rawIn[pair[1]]++
 		}
-		isProtectedRoot := func(id string) bool {
+		isProtectedCandidate := func(id string) bool {
 			if rawIn[id] == 0 && rawOut[id] >= 3 {
 				return true
 			}
@@ -172,8 +174,29 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		for _, n := range nodeMap {
 			ranked = append(ranked, n)
 		}
+		// Cap protected roots at maxDomains/3 so 40+ apps/* never crowd out core packages/* into `other (+N)`!
+		maxProtected := max(1, maxDomains/3)
+		var rootCands []InputNode
+		for _, n := range ranked {
+			if isProtectedCandidate(n.ID) {
+				rootCands = append(rootCands, n)
+			}
+		}
+		slices.SortFunc(rootCands, func(a, b InputNode) int {
+			if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(deg[b.ID], deg[a.ID]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ID, b.ID)
+		})
+		protectedSet := make(map[string]bool, min(len(rootCands), maxProtected))
+		for _, n := range rootCands[:min(len(rootCands), maxProtected)] {
+			protectedSet[n.ID] = true
+		}
 		slices.SortFunc(ranked, func(a, b InputNode) int {
-			pa, pb := isProtectedRoot(a.ID), isProtectedRoot(b.ID)
+			pa, pb := protectedSet[a.ID], protectedSet[b.ID]
 			if pa != pb {
 				if pa {
 					return -1
@@ -357,7 +380,30 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 			break
 		}
 	}
-	layers = wrapWideLayers(orderedLayers, maxPerRow)
+	// Separate LogicalRank (true topological rank 0..len(orderedLayers)-1) from VisualRow (wrapped physical row)!
+	type wrappedRow struct {
+		logicalRank int
+		ids         []string
+	}
+	wrappedCore := make([]wrappedRow, 0, len(orderedLayers))
+	logicalRankOf := make(map[string]int, len(coreIDs))
+	for lr, row := range orderedLayers {
+		if len(row) == 0 {
+			continue
+		}
+		for _, id := range row {
+			logicalRankOf[id] = lr
+		}
+		for start := 0; start < len(row); start += maxPerRow {
+			end := min(len(row), start+maxPerRow)
+			wrappedCore = append(wrappedCore, wrappedRow{logicalRank: lr, ids: slices.Clone(row[start:end])})
+		}
+	}
+	numLogicalRanks := len(orderedLayers)
+	layers = make([][]string, len(wrappedCore))
+	for i, wr := range wrappedCore {
+		layers[i] = wr.ids
+	}
 
 	// Precompute dynamic side-gutter width BEFORE finalizing padX & canvasW so bus tracks never wrap/collide!
 	allEdgeKeys := make([][2]string, 0, len(edgeMap))
@@ -371,26 +417,45 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		return cmp.Compare(a[1], b[1])
 	})
 
-	layerOf := make(map[string]int, totalN)
+	// Assign contiguous physical VisualRow indices across CompositionRoots -> WrappedCore -> SharedFoundations.
+	visualRowOf := make(map[string]int, totalN)
 	posFracOf := make(map[string]float64, totalN)
-	for i, id := range compRootIDs {
-		layerOf[id] = -1
-		posFracOf[id] = (float64(i%maxPerRow) + 0.5) / float64(min(len(compRootIDs), maxPerRow))
-	}
-	for li, row := range layers {
-		for ord, id := range row {
-			layerOf[id] = li
-			posFracOf[id] = (float64(ord) + 0.5) / float64(max(1, len(row)))
+	nextRow := 0
+	var compRootRows [][]string
+	for start := 0; start < len(compRootIDs); start += maxPerRow {
+		chunk := compRootIDs[start:min(len(compRootIDs), start+maxPerRow)]
+		compRootRows = append(compRootRows, chunk)
+		for i, id := range chunk {
+			visualRowOf[id] = nextRow
+			posFracOf[id] = (float64(i) + 0.5) / float64(max(1, len(chunk)))
 		}
+		nextRow++
 	}
-	for i, id := range sharedIDs {
-		layerOf[id] = len(layers)
-		posFracOf[id] = (float64(i%maxPerRow) + 0.5) / float64(min(len(sharedIDs), maxPerRow))
+	coreRowStart := nextRow
+	for _, wr := range wrappedCore {
+		for ord, id := range wr.ids {
+			visualRowOf[id] = nextRow
+			posFracOf[id] = (float64(ord) + 0.5) / float64(max(1, len(wr.ids)))
+		}
+		nextRow++
 	}
+	sharedRowStart := nextRow
+	var sharedRows [][]string
+	for start := 0; start < len(sharedIDs); start += maxPerRow {
+		chunk := sharedIDs[start:min(len(sharedIDs), start+maxPerRow)]
+		sharedRows = append(sharedRows, chunk)
+		for i, id := range chunk {
+			visualRowOf[id] = nextRow
+			posFracOf[id] = (float64(i) + 0.5) / float64(max(1, len(chunk)))
+		}
+		nextRow++
+	}
+	totalVisualRows := nextRow
+
 	leftBusCount, rightBusCount := 0, 0
 	for _, pair := range allEdgeKeys {
-		lu, lv := layerOf[pair[0]], layerOf[pair[1]]
-		if lu != lv && absInt(lu-lv) > 1 {
+		ru, rv := visualRowOf[pair[0]], visualRowOf[pair[1]]
+		if ru != rv && absInt(ru-rv) > 1 {
 			if (posFracOf[pair[0]]+posFracOf[pair[1]])/2 < 0.5 {
 				leftBusCount++
 			} else {
@@ -416,47 +481,34 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		maxCols = min(len(sharedIDs), maxPerRow)
 	}
 	canvasW := padX*2 + float64(maxCols)*cardW + float64(max(0, maxCols-1))*gapX
-	curY := padY
 
+	// Phase 1: Assign X coordinates and VisualRow/LogicalRank (Y coordinates finalized AFTER Left-Edge channel sizing!).
 	posMap := make(map[string]LayoutNode, totalN)
-	placeBand := func(ids []string, role NodeRole, layerIdx int) []LayoutNode {
-		if len(ids) == 0 {
-			return nil
-		}
-		var out []LayoutNode
-		for start := 0; start < len(ids); start += maxPerRow {
-			end := min(len(ids), start+maxPerRow)
-			chunk := ids[start:end]
-			rowW := float64(len(chunk))*cardW + float64(max(0, len(chunk)-1))*gapX
-			startX := (canvasW - rowW) / 2
-			for i, id := range chunk {
-				n := nodeMap[id]
-				ln := LayoutNode{
-					ID:        id,
-					Label:     n.Label,
-					Role:      role,
-					Subsystem: n.Subsystem,
-					Layer:     layerIdx,
-					Order:     i,
-					X:         roundTenth(startX + float64(i)*(cardW+gapX)),
-					Y:         roundTenth(curY),
-					W:         roundTenth(cardW),
-					H:         roundTenth(cardH),
-					InDegree:  inDeg[id],
-					OutDegree: outDeg[id],
-					InCycle:   inCycleNode[id],
-				}
-				out = append(out, ln)
-				posMap[id] = ln
+	compRoots := make([]LayoutNode, 0, len(compRootIDs))
+	for ri, chunk := range compRootRows {
+		rowW := float64(len(chunk))*cardW + float64(max(0, len(chunk)-1))*gapX
+		startX := (canvasW - rowW) / 2
+		for i, id := range chunk {
+			n := nodeMap[id]
+			ln := LayoutNode{
+				ID:          id,
+				Label:       n.Label,
+				Role:        RoleCompositionRoot,
+				Subsystem:   n.Subsystem,
+				Layer:       -1,
+				LogicalRank: -1,
+				VisualRow:   ri,
+				Order:       i,
+				X:           roundTenth(startX + float64(i)*(cardW+gapX)),
+				W:           roundTenth(cardW),
+				H:           roundTenth(cardH),
+				InDegree:    inDeg[id],
+				OutDegree:   outDeg[id],
+				InCycle:     inCycleNode[id],
 			}
-			curY += cardH + gapY*0.75
+			compRoots = append(compRoots, ln)
+			posMap[id] = ln
 		}
-		return out
-	}
-
-	compRoots := placeBand(compRootIDs, RoleCompositionRoot, -1)
-	if len(compRoots) > 0 {
-		curY += dockGapY - gapY*0.75
 	}
 
 	var bkX map[string]float64
@@ -466,12 +518,14 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		bkX = assignBKCoordinates(layers, primaryDAG, nil, cardW, gapX, padX, canvasW)
 	}
 	coreLayoutNodes := make([]LayoutNode, 0, len(coreIDs))
-	for layerIdx, row := range layers {
+	for wi, wr := range wrappedCore {
+		row := wr.ids
 		if len(row) == 0 {
 			continue
 		}
 		rowW := float64(len(row))*cardW + float64(max(0, len(row)-1))*gapX
 		startX := (canvasW - rowW) / 2
+		vRow := coreRowStart + wi
 		for ord, id := range row {
 			n := nodeMap[id]
 			nx := roundTenth(startX + float64(ord)*(cardW+gapX))
@@ -479,31 +533,53 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 				nx = roundTenth(aligned)
 			}
 			ln := LayoutNode{
-				ID:        id,
-				Label:     n.Label,
-				Role:      RoleNormal,
-				Subsystem: n.Subsystem,
-				Layer:     layerIdx,
-				Order:     ord,
-				X:         nx,
-				Y:         roundTenth(curY),
-				W:         roundTenth(cardW),
-				H:         roundTenth(cardH),
-				InDegree:  inDeg[id],
-				OutDegree: outDeg[id],
-				InCycle:   inCycleNode[id],
+				ID:          id,
+				Label:       n.Label,
+				Role:        RoleNormal,
+				Subsystem:   n.Subsystem,
+				Layer:       wr.logicalRank,
+				LogicalRank: wr.logicalRank,
+				VisualRow:   vRow,
+				Order:       ord,
+				X:           nx,
+				W:           roundTenth(cardW),
+				H:           roundTenth(cardH),
+				InDegree:    inDeg[id],
+				OutDegree:   outDeg[id],
+				InCycle:     inCycleNode[id],
 			}
 			coreLayoutNodes = append(coreLayoutNodes, ln)
 			posMap[id] = ln
 		}
-		curY += cardH + gapY
 	}
 
-	if len(sharedIDs) > 0 {
-		curY += dockGapY - gapY
+	sharedFoundations := make([]LayoutNode, 0, len(sharedIDs))
+	for ri, chunk := range sharedRows {
+		rowW := float64(len(chunk))*cardW + float64(max(0, len(chunk)-1))*gapX
+		startX := (canvasW - rowW) / 2
+		vRow := sharedRowStart + ri
+		for i, id := range chunk {
+			n := nodeMap[id]
+			ln := LayoutNode{
+				ID:          id,
+				Label:       n.Label,
+				Role:        RoleSharedFoundation,
+				Subsystem:   n.Subsystem,
+				Layer:       numLogicalRanks,
+				LogicalRank: numLogicalRanks,
+				VisualRow:   vRow,
+				Order:       i,
+				X:           roundTenth(startX + float64(i)*(cardW+gapX)),
+				W:           roundTenth(cardW),
+				H:           roundTenth(cardH),
+				InDegree:    inDeg[id],
+				OutDegree:   outDeg[id],
+				InCycle:     inCycleNode[id],
+			}
+			sharedFoundations = append(sharedFoundations, ln)
+			posMap[id] = ln
+		}
 	}
-	sharedFoundations := placeBand(sharedIDs, RoleSharedFoundation, len(layers))
-	canvasH := math.Round(curY + padY)
 
 	var primaryOut, allOut []LayoutEdge
 	for _, pair := range allEdgeKeys {
@@ -530,8 +606,56 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		allOut = append(allOut, le)
 	}
 
-	// Stage 6: True Orthogonal Polyline Routing + Left-Edge Channel Assignment (coordinated bus arms + dedicated U-ports!)
-	allOut = routeEdgesOrthogonal(allOut, posMap, canvasW, padX)
+	// Stage 6: Two-Phase Orthogonal Channel Sizing + Left-Edge Assignment BEFORE finalizing Y coordinates!
+	// Every inter-row corridor grows dynamically to max(baseGapY, 20 + tracks*8) keyed strictly by gapIdx!
+	baseGapY := make([]float64, totalVisualRows)
+	for r := range totalVisualRows {
+		switch {
+		case r < coreRowStart-1:
+			baseGapY[r] = gapY * 0.75
+		case coreRowStart > 0 && r == coreRowStart-1:
+			baseGapY[r] = max(dockGapY, gapY*0.75)
+		case r >= sharedRowStart:
+			baseGapY[r] = gapY * 0.75
+		case len(sharedRows) > 0 && r == sharedRowStart-1:
+			baseGapY[r] = max(dockGapY, gapY)
+		default:
+			baseGapY[r] = gapY
+		}
+	}
+	plan := planOrthogonalChannels(allOut, posMap, canvasW, padX)
+
+	rowY := make([]float64, totalVisualRows)
+	curY := padY
+	for r := range totalVisualRows {
+		rowY[r] = roundTenth(curY)
+		tracks := plan.trackCount[r]
+		effGap := baseGapY[r]
+		if tracks > 0 {
+			effGap = max(effGap, 20.0+float64(tracks)*orthoTrackPitch)
+		}
+		if r < totalVisualRows-1 {
+			curY += cardH + effGap
+		} else {
+			curY += cardH + max(padY, 20.0+float64(tracks)*orthoTrackPitch)
+		}
+	}
+	canvasH := math.Round(curY)
+
+	for i := range compRoots {
+		compRoots[i].Y = rowY[compRoots[i].VisualRow]
+		posMap[compRoots[i].ID] = compRoots[i]
+	}
+	for i := range coreLayoutNodes {
+		coreLayoutNodes[i].Y = rowY[coreLayoutNodes[i].VisualRow]
+		posMap[coreLayoutNodes[i].ID] = coreLayoutNodes[i]
+	}
+	for i := range sharedFoundations {
+		sharedFoundations[i].Y = rowY[sharedFoundations[i].VisualRow]
+		posMap[sharedFoundations[i].ID] = sharedFoundations[i]
+	}
+
+	allOut = emitOrthogonalPolylines(allOut, posMap, plan, rowY, cardH)
 	for _, le := range allOut {
 		if coreSet[le.From] && coreSet[le.To] && !le.Transitive {
 			primaryOut = append(primaryOut, le)

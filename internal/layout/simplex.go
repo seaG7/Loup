@@ -205,12 +205,33 @@ func assignTightSpanLayers(nodes []string, dagEdges []InputEdge) [][]string {
 			}
 		}
 
-		// 3. Pivot-capped Network Simplex iterations
+		// 3. Pivot-capped Network Simplex iterations using Gansner low/lim post-order DFS
+		//    and subtree-balance cut values (O(N + E) per pivot instead of O(N * E) per-edge BFS!).
 		maxPivots := max(64, 4*n)
 		treeAdj := make([][]int, n)
-		rebuildTreeAdj := func() {
+		// Net weighted balance per vertex: inWeight(v) - outWeight(v).
+		// By telescoping cancellation on internal edges, for any vertex subset S:
+		//   sum_{v in S} balance[v] == W(V\S -> S) - W(S -> V\S).
+		nodeBalance := make([]int, n)
+		for _, e := range edges {
+			nodeBalance[e.u] -= e.w
+			nodeBalance[e.v] += e.w
+		}
+		low := make([]int, n)
+		lim := make([]int, n)
+		parent := make([]int, n)
+		parentEdge := make([]int, n)
+		subBal := make([]int, n)
+		compID := make([]int, n)
+		postOrder := make([]int, 0, n)
+		visited := make([]bool, n)
+
+		for range maxPivots {
 			for i := range n {
 				treeAdj[i] = treeAdj[i][:0]
+				parent[i] = -1
+				parentEdge[i] = -1
+				visited[i] = false
 			}
 			for ei, ok := range inTree {
 				if ok {
@@ -219,68 +240,91 @@ func assignTightSpanLayers(nodes []string, dagEdges []InputEdge) [][]string {
 					treeAdj[e.v] = append(treeAdj[e.v], ei)
 				}
 			}
-		}
+			// Post-order DFS across spanning forest assigning Gansner [low[u], lim[u]] intervals & component IDs.
+			postOrder = postOrder[:0]
+			counter := 0
+			curComp := 0
+			var dfs func(u int)
+			dfs = func(u int) {
+				visited[u] = true
+				compID[u] = curComp
+				low[u] = counter + 1
+				bal := nodeBalance[u]
+				for _, tei := range treeAdj[u] {
+					te := edges[tei]
+					nb := te.v
+					if nb == u {
+						nb = te.u
+					}
+					if !visited[nb] {
+						parent[nb] = u
+						parentEdge[nb] = tei
+						dfs(nb)
+						bal += subBal[nb]
+					}
+				}
+				counter++
+				lim[u] = counter
+				subBal[u] = bal
+				postOrder = append(postOrder, u)
+			}
+			for i := range n {
+				if !visited[i] {
+					curComp++
+					dfs(i)
+				}
+			}
 
-		inHeadSide := make([]bool, n)
-		var bfsBuf []int
-		for range maxPivots {
-			rebuildTreeAdj()
+			// Select deterministic lowest-edge-index tree edge with negative cut value.
 			leaveEI := -1
-			var leaveHeadSide []bool
-			for ei, ok := range inTree {
-				if !ok {
+			leaveChild := -1
+			headIsSubtree := false
+			for _, u := range postOrder {
+				ei := parentEdge[u]
+				if ei < 0 {
 					continue
 				}
-				// Partition component by removing tree edge ei: BFS from edges[ei].v without crossing ei
-				clear(inHeadSide)
 				e := edges[ei]
-				inHeadSide[e.v] = true
-				bfsBuf = append(bfsBuf[:0], e.v)
-				for head := 0; head < len(bfsBuf); head++ {
-					x := bfsBuf[head]
-					for _, tei := range treeAdj[x] {
-						if tei == ei {
-							continue
-						}
-						te := edges[tei]
-						nb := te.v
-						if nb == x {
-							nb = te.u
-						}
-						if !inHeadSide[nb] {
-							inHeadSide[nb] = true
-							bfsBuf = append(bfsBuf, nb)
-						}
-					}
+				var cutVal int
+				var childIsHead bool
+				if u == e.v {
+					// subtree(u) == headSide => cutVal = W(tail->head) - W(head->tail) = subBal[u]
+					cutVal = subBal[u]
+					childIsHead = true
+				} else {
+					// subtree(u) == tailSide => cutVal = W(tail->head) - W(head->tail) = -subBal[u]
+					cutVal = -subBal[u]
+					childIsHead = false
 				}
-				// Cut value = W(tailSide -> headSide) - W(headSide -> tailSide)
-				cutVal := 0
-				for _, allE := range edges {
-					uHead := inHeadSide[allE.u]
-					vHead := inHeadSide[allE.v]
-					if !uHead && vHead {
-						cutVal += allE.w
-					} else if uHead && !vHead {
-						cutVal -= allE.w
-					}
-				}
-				if cutVal < 0 {
+				if cutVal < 0 && (leaveEI < 0 || ei < leaveEI) {
 					leaveEI = ei
-					leaveHeadSide = slices.Clone(inHeadSide)
-					break
+					leaveChild = u
+					headIsSubtree = childIsHead
 				}
 			}
 			if leaveEI < 0 {
 				break // Optimal spanning tree!
 			}
-			// Find entering non-tree edge going headSide -> tailSide with minimum slack
+			lo, hi := low[leaveChild], lim[leaveChild]
+			leaveComp := compID[leaveChild]
+			inHead := func(x int) bool {
+				if compID[x] != leaveComp {
+					return false
+				}
+				inSub := lim[x] >= lo && lim[x] <= hi
+				if headIsSubtree {
+					return inSub
+				}
+				return !inSub
+			}
+			// Find entering non-tree edge going headSide -> tailSide (strictly inside leaveComp!) with minimum slack.
 			enterEI := -1
 			minSlack := int(1e9)
 			for ei, e := range edges {
-				if inTree[ei] {
+				if inTree[ei] || compID[e.u] != leaveComp || compID[e.v] != leaveComp {
 					continue
 				}
-				if leaveHeadSide[e.u] && !leaveHeadSide[e.v] {
+				if inHead(e.u) && !inHead(e.v) {
 					slack := (rank[e.v] - rank[e.u]) - 1
 					if slack < minSlack {
 						minSlack = slack
@@ -295,7 +339,7 @@ func assignTightSpanLayers(nodes []string, dagEdges []InputEdge) [][]string {
 			inTree[enterEI] = true
 			if minSlack > 0 {
 				for u := range n {
-					if leaveHeadSide[u] {
+					if inHead(u) {
 						rank[u] += minSlack
 					}
 				}

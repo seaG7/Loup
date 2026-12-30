@@ -253,17 +253,147 @@ func buildFlowSteps(seedDoms []string, allowedDoms map[string]bool, domAdj map[s
 	return steps
 }
 
-// capMapIRSize enforces the strict map JSON payload cap via deterministic progressive shedding.
+// buildEdgeEvidence collects up to 5 concrete cross-domain imports/calls per domain edge
+// (`"from -> to"` -> `["a.go:Foo -> b.go:Bar", ...]`) so clicking any edge in Map Studio v4
+// explains *why* the dependency exists!
+func buildEdgeEvidence(g *graph.Graph, edges []layout.LayoutEdge) map[string][]string {
+	if g == nil || len(edges) == 0 {
+		return nil
+	}
+	want := make(map[[2]string]bool, len(edges))
+	for _, e := range edges {
+		if e.From != "" && e.To != "" && e.From != e.To {
+			want[[2]string{e.From, e.To}] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	type evItem struct {
+		priority int // 0 = symbol call/extends, 1 = file import
+		label    string
+	}
+	byPair := make(map[[2]string][]evItem)
+	seen := make(map[[2]string]map[string]bool)
+	addEv := func(pair [2]string, prio int, lbl string) {
+		if !want[pair] || lbl == "" {
+			return
+		}
+		if seen[pair] == nil {
+			seen[pair] = make(map[string]bool)
+		}
+		if seen[pair][lbl] {
+			return
+		}
+		seen[pair][lbl] = true
+		byPair[pair] = append(byPair[pair], evItem{priority: prio, label: lbl})
+	}
+	for _, e := range g.Edges {
+		u := g.Nodes[e.From]
+		v := g.Nodes[e.To]
+		if u.File == "" || v.File == "" || astcore.IsTestFile(u.File) || astcore.IsTestFile(v.File) {
+			continue
+		}
+		switch e.Kind {
+		case model.EdgeCalls, model.EdgeExtends:
+			du := g.FileDomain(u.File)
+			dv := g.FileDomain(v.File)
+			if du != "" && dv != "" && du != dv {
+				arrow := " -> "
+				if e.Kind == model.EdgeExtends {
+					arrow = " extends "
+				}
+				lbl := path.Base(u.File) + ":" + u.Name + arrow + path.Base(v.File) + ":" + v.Name
+				addEv([2]string{du, dv}, 0, lbl)
+			}
+		case model.EdgeImports, model.EdgeTypeImports:
+			if u.Kind != model.NodeFile || v.Kind != model.NodeFile {
+				continue
+			}
+			du := u.Domain
+			if du == "" {
+				du = g.FileDomain(u.File)
+			}
+			dv := v.Domain
+			if dv == "" {
+				dv = g.FileDomain(v.File)
+			}
+			if du != "" && dv != "" && du != dv {
+				lbl := u.File + " -> " + v.File
+				addEv([2]string{du, dv}, 1, lbl)
+			}
+		}
+	}
+	if len(byPair) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(byPair))
+	for pair, items := range byPair {
+		slices.SortFunc(items, func(a, b evItem) int {
+			if c := cmp.Compare(a.priority, b.priority); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.label, b.label)
+		})
+		n := min(len(items), 5)
+		list := make([]string, n)
+		for i := range n {
+			list[i] = items[i].label
+		}
+		out[pair[0]+" -> "+pair[1]] = list
+	}
+	return out
+}
+
+// estimateMapIRBytes provides an O(N) incremental size estimate so capMapIRSize avoids
+// up to 9 redundant full json.Marshal passes on large repositories.
+func estimateMapIRBytes(ir *MapIR) int {
+	est := 512 + len(ir.RepoName) + len(ir.RepoRoot) + len(ir.DegradedNotice) + len(ir.MetricsCachedFrom)
+	est += (len(ir.Edges) + len(ir.AllEdges)) * 120
+	est += len(ir.ChangedFiles)*48 + len(ir.ImpactedTests)*48 + len(ir.CoChanges)*110 + len(ir.Flows)*180 + len(ir.Subsystems)*80
+	for k, evs := range ir.EdgeEvidence {
+		est += len(k) + 16
+		for _, s := range evs {
+			est += len(s) + 6
+		}
+	}
+	countCards := func(cards []DomainCard) {
+		for i := range cards {
+			c := &cards[i]
+			est += 220 + len(c.ID) + len(c.Label) + len(c.Summary) + len(c.Owner)
+			est += len(c.SymbolEdges) * 105
+			est += len(c.InternalEdges)*64 + len(c.ExtInEdges)*56 + len(c.ExtOutEdges)*56
+			est += len(c.KBNotes)*96 + len(c.SigDeltas)*64 + len(c.Rules)*24
+			for j := range c.Files {
+				f := &c.Files[j]
+				est += 110 + len(f.Path) + len(f.TopSymbols)*20 + len(f.Routes)*28 + len(f.Tables)*16
+			}
+		}
+	}
+	countCards(ir.Nodes)
+	countCards(ir.CompositionRoots)
+	countCards(ir.SharedFoundations)
+	if ir.Health != nil {
+		est += 1024 + len(ir.Health.RuleHealth)*96 + len(ir.Health.WeeklyTrend)*64
+	}
+	return est
+}
+
+// capMapIRSize enforces the strict map JSON payload cap via deterministic incremental shedding
+// (estimating bytes before marshaling to avoid repeated full json.Marshal passes) and sets
+// an explicit DegradedNotice whenever detail is shed.
 func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = maxMapIRBytes
 	}
-	raw, err := json.Marshal(ir)
-	if err != nil {
-		return nil, fmt.Errorf("marshal map IR: %w", err)
-	}
-	if len(raw) <= maxBytes {
-		return raw, nil
+	if estimateMapIRBytes(&ir) <= maxBytes*3/2 {
+		raw, err := json.Marshal(ir)
+		if err != nil {
+			return nil, fmt.Errorf("marshal map IR: %w", err)
+		}
+		if len(raw) <= maxBytes {
+			return raw, nil
+		}
 	}
 
 	// Copy card slices before progressive mutation so caller's slices are untouched.
@@ -279,16 +409,19 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 	allCardSlices := func() [][]DomainCard {
 		return [][]DomainCard{ir.Nodes, ir.CompositionRoots, ir.SharedFoundations}
 	}
-
-	// Stage 1: progressively trim SymbolEdges (48 -> 24 -> 12, keeping intra-domain edges first!).
-	// Skip 48/24 intermediate marshals when initial payload already exceeds 1.5x cap!
-	caps := []int{48, 24, 12}
-	if len(raw) > maxBytes*3 {
-		caps = []int{12}
-	} else if len(raw) > maxBytes*2 {
-		caps = []int{24, 12}
+	tryMarshalIfFits := func() ([]byte, bool, error) {
+		if estimateMapIRBytes(&ir) > maxBytes*3/2 {
+			return nil, false, nil
+		}
+		raw, err := json.Marshal(ir)
+		if err != nil {
+			return nil, false, fmt.Errorf("marshal map IR: %w", err)
+		}
+		return raw, len(raw) <= maxBytes, nil
 	}
-	for _, capN := range caps {
+
+	// Stage 1: progressively trim SymbolEdges (48 -> 24 -> 12 -> untouched-only -> all).
+	for _, capN := range []int{48, 24, 12} {
 		trimmedAny := false
 		for _, sl := range allCardSlices() {
 			for i := range sl {
@@ -300,8 +433,9 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			}
 		}
 		if trimmedAny {
-			if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-				return raw, nil
+			ir.DegradedNotice = fmt.Sprintf("Trimmed symbol call edges (cap %d/domain) to stay within offline size budget.", capN)
+			if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+				return raw, err
 			}
 		}
 	}
@@ -313,8 +447,11 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			}
 		}
 	}
-	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-		return raw, nil
+	if ir.SymbolEdgesTrimmed {
+		ir.DegradedNotice = "Omitted untouched-domain symbol call edges to stay within offline size budget."
+	}
+	if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+		return raw, err
 	}
 	for _, sl := range allCardSlices() {
 		for i := range sl {
@@ -324,11 +461,21 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			}
 		}
 	}
-	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-		return raw, nil
+	if ir.SymbolEdgesTrimmed {
+		ir.DegradedNotice = "Omitted symbol call edges to stay within offline size budget."
+	}
+	if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+		return raw, err
 	}
 
-	// Stage 2: trim TopSymbols & cap Files to top 15 + InternalEdges to 25.
+	// Stage 2: trim TopSymbols & cap Files to top 15 + InternalEdges to 25 + EdgeEvidence to 2.
+	if len(ir.EdgeEvidence) > 0 {
+		trimmedEv := make(map[string][]string, len(ir.EdgeEvidence))
+		for k, v := range ir.EdgeEvidence {
+			trimmedEv[k] = v[:min(len(v), 2)]
+		}
+		ir.EdgeEvidence = trimmedEv
+	}
 	for _, sl := range allCardSlices() {
 		for i := range sl {
 			if len(sl[i].InternalEdges) > 25 {
@@ -354,11 +501,13 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			}
 		}
 	}
-	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-		return raw, nil
+	ir.DegradedNotice = "Trimmed file lists (top 15/domain) and symbol previews to stay within offline size budget."
+	if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+		return raw, err
 	}
 
-	// Stage 3: shed remaining file detail & KB summaries so JSON ALWAYS fits <= maxBytes.
+	// Stage 3: shed remaining file detail, EdgeEvidence & KB summaries.
+	ir.EdgeEvidence = nil
 	for _, sl := range allCardSlices() {
 		for i := range sl {
 			sl[i].InternalEdges = nil
@@ -382,8 +531,9 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			}
 		}
 	}
-	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-		return raw, nil
+	ir.DegradedNotice = "Trimmed edge evidence, drill-down edges, and file metadata to stay within offline size budget."
+	if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+		return raw, err
 	}
 
 	// Stage 4: shed non-essential metadata slices (remaining Files, KBNotes, SigDeltas, Rules, Flows, CoChanges).
@@ -404,8 +554,9 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 			sl[i].Summary = ""
 		}
 	}
-	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-		return raw, nil
+	ir.DegradedNotice = "Domain-only overview mode: drill-down files and flows shed to fit offline size budget."
+	if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+		return raw, err
 	}
 
 	// Stage 5: drop transitive/non-primary edges from AllEdges, ChangedFiles & Health detail.
@@ -414,8 +565,9 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 	ir.DiffRemovedEdges = nil
 	ir.ChangedFiles = nil
 	ir.Health = nil
-	if raw, err = json.Marshal(ir); err == nil && len(raw) <= maxBytes {
-		return raw, nil
+	ir.DegradedNotice = "Minimal overview mode: transitive edges and metrics shed to fit offline size budget."
+	if raw, ok, err := tryMarshalIfFits(); err != nil || ok {
+		return raw, err
 	}
 
 	// Stage 6: simplify edge polylines to 2 endpoints, then cap edges if still over budget.
@@ -430,13 +582,15 @@ func capMapIRSize(ir MapIR, maxBytes int) ([]byte, error) {
 	}
 	ir.Edges = simplifyEdges(ir.Edges)
 	ir.AllEdges = ir.Edges
-	raw, err = json.Marshal(ir)
+	ir.DegradedNotice = "Simplified edge geometry to fit offline size budget."
+	raw, err := json.Marshal(ir)
 	if err != nil {
 		return nil, fmt.Errorf("marshal capped map IR: %w", err)
 	}
 	if len(raw) > maxBytes {
 		ir.Edges = nil
 		ir.AllEdges = nil
+		ir.DegradedNotice = "Node-only fallback: edges omitted to fit offline size budget."
 		raw, err = json.Marshal(ir)
 		if err != nil {
 			return nil, fmt.Errorf("marshal minimal map IR: %w", err)

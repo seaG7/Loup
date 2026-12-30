@@ -76,10 +76,11 @@ type BuildOptions struct {
 
 // Packet is the self-contained deterministic Commit Review Packet ($0 LLM, works on ANY commit/range!).
 type Packet struct {
-	Risk               model.RiskSummary  `json:"risk,omitzero"`
-	DeliveryRisk       int                `json:"delivery_risk,omitzero"` // 1 (safe) .. 10 (high delivery risk)
-	HumanReviewTier    string             `json:"human_review_tier,omitzero"`    // routine | quick-scan | recommended (informational only; never blocks CI)
-	HumanReviewReasons []string           `json:"human_review_reasons,omitzero"`
+	Risk                model.RiskSummary     `json:"risk,omitzero"`
+	DeliveryRisk        int                   `json:"delivery_risk,omitzero"` // 1 (safe) .. 10 (high delivery risk)
+	DeliveryRiskReasons []string              `json:"delivery_risk_reasons,omitzero"`
+	HumanReviewTier     string                `json:"human_review_tier,omitzero"` // routine | quick-scan | recommended (informational only; never blocks CI)
+	HumanReviewReasons  []string              `json:"human_review_reasons,omitzero"`
 	BehavioralLOC      int                `json:"behavioral_loc,omitzero"`
 	MechanicalLOC      int                `json:"mechanical_loc,omitzero"`
 	BatchWarning       string             `json:"batch_warning,omitzero"`
@@ -162,7 +163,9 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 		bf := baseFacts[ch.Path]
 		hf := headFacts[ch.Path]
 
-		deltas := computeSurfaceDelta(ch, bf, hf, g)
+		bRaw := opts.BaseRawByPath[ch.Path]
+		hRaw := opts.HeadRawByPath[ch.Path]
+		deltas := computeSurfaceDeltaWithRaw(ch, bf, hf, g, bRaw, hRaw)
 		if len(deltas) > 0 {
 			for _, d := range deltas {
 				if isBreakingSurfaceDelta(d) {
@@ -181,7 +184,7 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 			}
 		}
 
-		bucket, reason := classifyChange(ch, len(deltas) > 0, findingFiles[ch.Path])
+		bucket, reason := classifyChange(ch, len(deltas) > 0, findingFiles[ch.Path], len(bRaw) > 0 || len(hRaw) > 0)
 		if loc := opts.NumStatByFile[ch.Path]; loc > 0 {
 			if bucket == BucketMechanical || bucket == BucketTestsDocs {
 				pkt.MechanicalLOC += loc
@@ -226,12 +229,7 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 		BucketTestsDocs:  2,
 		BucketMechanical: 3,
 	}
-	slices.SortFunc(pkt.Items, func(a, b Item) int {
-		if c := cmp.Compare(bucketRank[a.Bucket], bucketRank[b.Bucket]); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Path, b.Path)
-	})
+	sortReviewItemsTopologically(pkt.Items, bucketRank, g)
 
 	if g != nil && len(changedPaths) > 0 {
 		hops := 1
@@ -258,7 +256,7 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 	if astDeltas := computeASTBehavioralDeltas(changes, baseFacts, headFacts, opts.BaseRawByPath, opts.HeadRawByPath); len(astDeltas) > 0 {
 		pkt.BehavioralDeltas = append(pkt.BehavioralDeltas, astDeltas...)
 	}
-	pkt.DeliveryRisk = computeDeliveryRiskScore(pkt, changes, opts.HotspotScoreByFile)
+	pkt.DeliveryRisk, pkt.DeliveryRiskReasons = computeDeliveryRiskScoreWithReasons(pkt, changes, opts.HotspotScoreByFile)
 	pkt.HumanReviewTier, pkt.HumanReviewReasons = computeHumanReviewTriage(pkt)
 	pkt.SplitSuggestions = buildPRSplitSuggestions(pkt.Items, opts.NumStatByFile, pkt.BehavioralLOC, g)
 	return pkt
@@ -295,11 +293,22 @@ func isGoTopLevelStructSig(sig string) bool {
 }
 
 func isBreakingSurfaceDelta(d SurfaceDeltaItem) bool {
-	if d.Kind == "schema" || d.Action == "removed" {
+	if d.Kind == "schema" {
+		// Adding a brand-new additive TABLE or INDEX or OpenAPI PATH is informational; dropping or changing existing schema is breaking!
+		if d.Action == "added" && (strings.HasPrefix(d.Name, "TABLE ") || strings.HasPrefix(d.Name, "INDEX ") || strings.HasPrefix(d.Name, "PATH ")) {
+			return false
+		}
+		return true
+	}
+	if d.Action == "removed" {
 		return true
 	}
 	if d.Action != "changed" {
 		return false
+	}
+	// Adding OR changing ANY method on an exported Go interface is ALWAYS breaking (breaks all external implementors!).
+	if isGoTopLevelInterfaceSig(d.BeforeSig) || isGoTopLevelInterfaceSig(d.AfterSig) {
+		return true
 	}
 	// Exempt ONLY additive Go top-level struct changes (`type Foo struct { ... }`) where all
 	// existing exported fields remain intact with the same type; deleting or retyping an exported
@@ -307,7 +316,148 @@ func isBreakingSurfaceDelta(d SurfaceDeltaItem) bool {
 	if isGoTopLevelStructSig(d.BeforeSig) && isGoTopLevelStructSig(d.AfterSig) {
 		return !isAdditiveGoStructChange(d.BeforeSig, d.AfterSig)
 	}
+	// Exempt ONLY optional-only additive TypeScript interface changes (`prop?: T` added, all existing members unchanged)!
+	if isTSInterfaceSig(d.BeforeSig) && isTSInterfaceSig(d.AfterSig) {
+		return !isOptionalAdditiveTSInterfaceChange(d.BeforeSig, d.AfterSig)
+	}
 	return true
+}
+
+func isGoTopLevelInterfaceSig(sig string) bool {
+	s := strings.TrimSpace(sig)
+	if !strings.HasPrefix(s, "type ") {
+		return false
+	}
+	return strings.Contains(s, " interface{}") || strings.Contains(s, " interface {") || strings.Contains(s, " interface{")
+}
+
+func isTSInterfaceSig(sig string) bool {
+	s := strings.TrimSpace(sig)
+	return (strings.HasPrefix(s, "interface ") || strings.HasPrefix(s, "export interface ")) && strings.Contains(s, "{") && strings.HasSuffix(s, "}")
+}
+
+// isOptionalAdditiveTSInterfaceChange returns true ONLY when every member in beforeSig is preserved
+// identically in afterSig AND every newly added member is an optional property (`name?: Type`).
+// Adding a required property, removing a property, or retyping any member returns false (breaking!).
+func isOptionalAdditiveTSInterfaceChange(beforeSig, afterSig string) bool {
+	lbB := strings.IndexByte(beforeSig, '{')
+	lbA := strings.IndexByte(afterSig, '{')
+	if lbB < 0 || lbA < 0 {
+		return false
+	}
+	if strings.TrimSpace(beforeSig[:lbB]) != strings.TrimSpace(afterSig[:lbA]) {
+		return false
+	}
+	if strings.Contains(beforeSig, "+more[h:") || strings.Contains(afterSig, "+more[h:") {
+		return false
+	}
+	parseMembers := func(sig string, lb int) map[string]int {
+		rb := strings.LastIndexByte(sig, '}')
+		if rb <= lb {
+			return nil
+		}
+		body := strings.TrimSpace(sig[lb+1 : rb])
+		out := make(map[string]int)
+		if body == "" {
+			return out
+		}
+		for _, part := range splitTopLevelSemicolon(body) {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			// Key by full canonical member signature (multiset) so overloaded methods
+			// (`parse(x: string): number; parse(x: number): string`) never collide or hide deletions!
+			out[p]++
+		}
+		return out
+	}
+	bMem := parseMembers(beforeSig, lbB)
+	aMem := parseMembers(afterSig, lbA)
+	if bMem == nil || aMem == nil {
+		return false
+	}
+	for m, bCnt := range bMem {
+		if aMem[m] < bCnt {
+			return false
+		}
+	}
+	for m, aCnt := range aMem {
+		if aCnt <= bMem[m] {
+			continue
+		}
+		// Every newly added member MUST be an optional property (`readonly? prop?: Type`), NEVER a required property or method!
+		colonIdx := strings.IndexByte(m, ':')
+		parenIdx := strings.IndexByte(m, '(')
+		if colonIdx <= 0 || (parenIdx > 0 && parenIdx < colonIdx) {
+			return false
+		}
+		lhs := strings.TrimSpace(m[:colonIdx])
+		if !strings.HasSuffix(lhs, "?") {
+			return false
+		}
+	}
+	return true
+}
+
+func splitTopLevelSemicolon(s string) []string {
+	var out []string
+	depthBrace, depthParen, depthBrack, depthAngle := 0, 0, 0, 0
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '{':
+			depthBrace++
+		case '}':
+			if depthBrace > 0 {
+				depthBrace--
+			}
+		case '(':
+			depthParen++
+		case ')':
+			if depthParen > 0 {
+				depthParen--
+			}
+		case '[':
+			depthBrack++
+		case ']':
+			if depthBrack > 0 {
+				depthBrack--
+			}
+		case '<':
+			depthAngle++
+		case '>':
+			if i > 0 && s[i-1] == '=' {
+				continue // ignore `=>` arrow token
+			}
+			if depthAngle > 0 {
+				depthAngle--
+			}
+		case ';':
+			if depthBrace == 0 && depthParen == 0 && depthBrack == 0 && depthAngle == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if start < len(s) {
+		out = append(out, s[start:])
+	}
+	return out
 }
 
 func isAdditiveGoStructChange(beforeSig, afterSig string) bool {
@@ -320,11 +470,16 @@ func isAdditiveGoStructChange(beforeSig, afterSig string) bool {
 	if strings.TrimSpace(beforeSig[:lbB]) != strings.TrimSpace(afterSig[:lbA]) {
 		return false
 	}
-	// Truncated signatures (`+more`) cannot safely prove additive-only if `+more` disappears or changes.
+	// Truncated signatures (`+more` or `+more[h:...]`) cannot safely prove additive-only if tail digest changed!
 	bHasMore := strings.Contains(beforeSig, "+more")
 	aHasMore := strings.Contains(afterSig, "+more")
-	if bHasMore && !aHasMore {
-		return false
+	if bHasMore {
+		// Extract tail markers (`+more[h:xxxx]`) and fail closed whenever tail digest differs or disappears.
+		bIdx := strings.Index(beforeSig, "+more")
+		aIdx := strings.Index(afterSig, "+more")
+		if !aHasMore || strings.TrimSpace(beforeSig[bIdx:]) != strings.TrimSpace(afterSig[aIdx:]) {
+			return false
+		}
 	}
 	cleanStructBody := func(sig string, lb int) (string, bool) {
 		rb := strings.LastIndexByte(sig, '}')
@@ -332,8 +487,10 @@ func isAdditiveGoStructChange(beforeSig, afterSig string) bool {
 			return "", false
 		}
 		body := strings.TrimSpace(sig[lb+1 : rb])
-		// Strip trailing `; +more` or `+more` synthetic summary marker before go/parser.ParseExpr.
-		body = strings.TrimSpace(strings.TrimSuffix(body, "+more"))
+		// Strip trailing `; +more...` or `+more...` synthetic summary marker before go/parser.ParseExpr.
+		if idx := strings.Index(body, "+more"); idx >= 0 {
+			body = strings.TrimSpace(body[:idx])
+		}
 		body = strings.TrimSpace(strings.TrimSuffix(body, ";"))
 		return "struct { " + body + " }", true
 	}
@@ -659,13 +816,16 @@ func matchReviewKBNotes(notes []model.KBNote, changedPaths []string, g *graph.Gr
 	return out
 }
 
-func classifyChange(ch gitrepo.FileChange, hasSurfaceDelta, hasBlocker bool) (Bucket, string) {
+func classifyChange(ch gitrepo.FileChange, hasSurfaceDelta, hasBlocker, hasRawSchemaCheck bool) (Bucket, string) {
 	lower := strings.ToLower(ch.Path)
 	if hasBlocker {
 		return BucketContract, "verification blocker finding"
 	}
-	if hasSurfaceDelta || isSchemaFile(lower) {
+	if hasSurfaceDelta || (isSchemaFile(lower) && !hasRawSchemaCheck) {
 		return BucketContract, "public contract / schema change"
+	}
+	if isSchemaFile(lower) && hasRawSchemaCheck {
+		return BucketTestsDocs, "schema comments / documentation only"
 	}
 	// Pure rename (identical blob OID) => mechanical; rename with edits (-M40%) => core logic!
 	if ch.Kind == gitrepo.ChangeRenamed && ch.OldOID != "" && ch.OldOID == ch.NewOID {
@@ -684,6 +844,10 @@ func classifyChange(ch gitrepo.FileChange, hasSurfaceDelta, hasBlocker bool) (Bu
 }
 
 func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *graph.Graph) []SurfaceDeltaItem {
+	return computeSurfaceDeltaWithRaw(ch, bf, hf, g, nil, nil)
+}
+
+func computeSurfaceDeltaWithRaw(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *graph.Graph, baseRaw, headRaw []byte) []SurfaceDeltaItem {
 	// CRITICAL FIX: never treat Go TestXxx exports in *_test.go as public contract changes!
 	if astcore.IsTestFile(ch.Path) {
 		return nil
@@ -691,13 +855,7 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 
 	var out []SurfaceDeltaItem
 	if isSchemaFile(strings.ToLower(ch.Path)) {
-		action := "changed"
-		if ch.Kind == gitrepo.ChangeAdded {
-			action = "added"
-		} else if ch.Kind == gitrepo.ChangeDeleted {
-			action = "removed"
-		}
-		out = append(out, SurfaceDeltaItem{Kind: "schema", Action: action, Name: ch.Path, File: ch.Path})
+		out = append(out, computeSchemaSurfaceDeltas(ch, baseRaw, headRaw)...)
 	}
 
 	qualSymName := func(s astcore.SymbolDecl) string {
@@ -730,12 +888,17 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 			}
 		}
 	}
+	isGoFile := strings.HasSuffix(strings.ToLower(ch.Path), ".go")
 	for k, hs := range headExp {
 		qName := qualSymName(hs)
 		bs, existed := baseExp[k]
 		if !existed {
 			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "added", Name: qName, File: ch.Path, AfterSig: hs.Signature})
 		} else if bs.Signature != hs.Signature {
+			// Skip formatting/param-name-only diffs on Go functions via canonical go/format comparison!
+			if isGoFile && astcore.IsFuncOrMethodKind(hs.Kind) && canonicalGoFuncSig(bs.Signature) == canonicalGoFuncSig(hs.Signature) {
+				continue
+			}
 			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "changed", Name: qName, File: ch.Path, BeforeSig: bs.Signature, AfterSig: hs.Signature, Callers: symCallerCount(qName)})
 		}
 	}
@@ -746,6 +909,45 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 			// Note: if the removed symbol is absent from HEAD's graph, do NOT inflate Callers with
 			// unrelated file-level importers; UntouchedCallers already performs identifier-verified lookup!
 			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "removed", Name: qName, File: ch.Path, BeforeSig: bs.Signature, Callers: c})
+		}
+	}
+
+	// TS/JS barrel re-export contract deltas (`export { Foo } from "./x"`, `export * from "./y"`).
+	collectReExports := func(ff *astcore.FileFacts) map[string]string {
+		m := make(map[string]string)
+		if ff == nil {
+			return m
+		}
+		for _, imp := range ff.Imports {
+			for _, b := range imp.Bindings {
+				if !b.IsReExport {
+					continue
+				}
+				name := cmp.Or(b.LocalName, b.ImportedName)
+				if name == "" {
+					continue
+				}
+				if name == "*" {
+					m["* from "+imp.Target] = "export * from " + imp.Target
+				} else {
+					m[name] = "export { " + name + " } from " + imp.Target
+				}
+			}
+		}
+		return m
+	}
+	baseReExp := collectReExports(bf)
+	headReExp := collectReExports(hf)
+	for name, hSig := range headReExp {
+		if bSig, ok := baseReExp[name]; !ok {
+			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "added", Name: name, File: ch.Path, AfterSig: hSig})
+		} else if bSig != hSig {
+			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "changed", Name: name, File: ch.Path, BeforeSig: bSig, AfterSig: hSig, Callers: symCallerCount(name)})
+		}
+	}
+	for name, bSig := range baseReExp {
+		if _, ok := headReExp[name]; !ok {
+			out = append(out, SurfaceDeltaItem{Kind: "export", Action: "removed", Name: name, File: ch.Path, BeforeSig: bSig, Callers: symCallerCount(name)})
 		}
 	}
 
@@ -786,7 +988,101 @@ func computeSurfaceDelta(ch gitrepo.FileChange, bf, hf *astcore.FileFacts, g *gr
 func isSchemaFile(lower string) bool {
 	return strings.HasSuffix(lower, ".sql") || strings.HasSuffix(lower, ".proto") ||
 		strings.HasSuffix(lower, ".graphql") || strings.HasSuffix(lower, ".prisma") ||
-		strings.Contains(lower, "openapi")
+		strings.Contains(lower, "openapi") || strings.Contains(lower, "swagger")
+}
+
+// canonicalGoFuncSig parses a Go function/method signature via go/parser + go/format and strips
+// receiver/parameter/return identifier names so reformatting or parameter renames yield 0 FPs!
+func canonicalGoFuncSig(sig string) string {
+	s := strings.TrimSpace(sig)
+	if !strings.HasPrefix(s, "func ") && !strings.HasPrefix(s, "func(") {
+		return s
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", "package p\n"+s+"\n", 0)
+	if err != nil || len(file.Decls) == 0 {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	fn, ok := file.Decls[0].(*ast.FuncDecl)
+	if !ok {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	stripFieldNames := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		var expanded []*ast.Field
+		for _, f := range fl.List {
+			n := max(1, len(f.Names))
+			for range n {
+				expanded = append(expanded, &ast.Field{Type: f.Type})
+			}
+		}
+		fl.List = expanded
+	}
+	stripFieldNames(fn.Recv)
+	stripFieldNames(fn.Type.Params)
+	stripFieldNames(fn.Type.Results)
+	var buf bytes.Buffer
+	if format.Node(&buf, fset, fn) == nil && buf.Len() > 0 {
+		return strings.Join(strings.Fields(buf.String()), " ")
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func isHighPriorityInfraPath(p string) bool {
+	l := strings.ToLower(p)
+	if strings.HasPrefix(l, ".github/workflows/") || strings.HasPrefix(l, ".gitlab-ci") {
+		return true
+	}
+	for _, seg := range []string{"/auth/", "/security/", "/migrations/", "/migration/", "/config/", "/infra/"} {
+		if strings.Contains("/"+l, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// sortReviewItemsTopologically sorts review items by bucket, lifting CI/auth/infra paths first
+// within contract/core buckets and ordering upstream providers before their downstream consumers!
+func sortReviewItemsTopologically(items []Item, bucketRank map[Bucket]int, g *graph.Graph) {
+	if len(items) <= 1 {
+		return
+	}
+	inDiff := make(map[string]bool, len(items))
+	for _, it := range items {
+		inDiff[it.Path] = true
+	}
+	// Count how many OTHER changed files in this diff depend on each file (higher = upstream provider -> read first!).
+	diffOutDeps := make(map[string]int, len(items))
+	if g != nil {
+		for _, it := range items {
+			for _, dep := range g.DirectDependents(it.Path) {
+				if dep != it.Path && inDiff[dep] {
+					diffOutDeps[it.Path]++
+				}
+			}
+		}
+	}
+	slices.SortFunc(items, func(a, b Item) int {
+		if c := cmp.Compare(bucketRank[a.Bucket], bucketRank[b.Bucket]); c != 0 {
+			return c
+		}
+		if a.Bucket == BucketContract || a.Bucket == BucketCoreLogic {
+			aPrio := isHighPriorityInfraPath(a.Path)
+			bPrio := isHighPriorityInfraPath(b.Path)
+			if aPrio != bPrio {
+				if aPrio {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(diffOutDeps[b.Path], diffOutDeps[a.Path]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
 }
 
 func actionMark(a string) string {

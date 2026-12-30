@@ -354,7 +354,7 @@ func capReviewOutput(s string, budgetTokens int) string {
 	if budgetTokens <= 0 {
 		return s
 	}
-	maxChars := max(1200, budgetTokens*4)
+	maxChars := max(120, budgetTokens*4)
 	if len(s) <= maxChars {
 		return s
 	}
@@ -365,19 +365,24 @@ func capReviewOutput(s string, budgetTokens int) string {
 	return s[:cut] + fmt.Sprintf("\n... (review truncated to ~%d token budget; pass --budget 0 for full output)\n", budgetTokens)
 }
 
-// capMarkdownOutput truncates Markdown to `budgetTokens` while closing any open fenced code block
-// and any open <details> block so appended $GITHUB_STEP_SUMMARY output never corrupts GFM rendering.
-func capMarkdownOutput(s string, budgetTokens int) string {
-	if budgetTokens <= 0 {
+// CapMarkdownBytes truncates Markdown to at most maxBytes on a UTF-8 + newline boundary
+// while closing any open fenced code blocks and `<details>` blocks (safe for $GITHUB_STEP_SUMMARY!).
+func CapMarkdownBytes(s string, maxBytes int, notice string) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	maxChars := max(1200, budgetTokens*4)
-	if len(s) <= maxChars {
+	reserve := len(notice) + 64
+	if maxBytes <= reserve {
+		cut := snapUTF8Boundary(s, maxBytes)
+		return s[:cut]
+	}
+	limit := maxBytes - reserve
+	if limit >= len(s) {
 		return s
 	}
-	cut := strings.LastIndexByte(s[:maxChars], '\n')
-	if cut < maxChars/2 {
-		cut = snapUTF8Boundary(s, maxChars)
+	cut := strings.LastIndexByte(s[:limit], '\n')
+	if cut < limit/2 {
+		cut = snapUTF8Boundary(s, limit)
 	}
 	head := s[:cut]
 	var openFence string
@@ -398,7 +403,7 @@ func capMarkdownOutput(s string, budgetTokens int) string {
 			openFence = strings.Repeat("`", n)
 			continue
 		}
-		if strings.Contains(tr, "<details>") {
+		if strings.Contains(tr, "<details>") || strings.Contains(tr, "<details ") {
 			openDetails++
 		}
 		if strings.Contains(tr, "</details>") && openDetails > 0 {
@@ -412,8 +417,28 @@ func capMarkdownOutput(s string, budgetTokens int) string {
 	for range openDetails {
 		tail.WriteString("\n\n</details>")
 	}
-	fmt.Fprintf(&tail, "\n\n_... (review truncated to ~%d token budget; pass `--budget 0` for full output)_\n", budgetTokens)
-	return head + tail.String()
+	tail.WriteString(notice)
+	out := head + tail.String()
+	if len(out) > maxBytes {
+		avail := max(0, maxBytes-tail.Len())
+		head = s[:snapUTF8Boundary(s, min(len(head), avail))]
+		out = head + tail.String()
+		if len(out) > maxBytes {
+			return out[:snapUTF8Boundary(out, maxBytes)]
+		}
+	}
+	return out
+}
+
+// capMarkdownOutput truncates Markdown to `budgetTokens` while closing any open fenced code block
+// and any open <details> block so appended $GITHUB_STEP_SUMMARY output never corrupts GFM rendering.
+func capMarkdownOutput(s string, budgetTokens int) string {
+	if budgetTokens <= 0 {
+		return s
+	}
+	maxChars := max(120, budgetTokens*4)
+	notice := fmt.Sprintf("\n\n_... (review truncated to ~%d token budget; pass `--budget 0` for full output)_\n", budgetTokens)
+	return CapMarkdownBytes(s, maxChars, notice)
 }
 
 func snapUTF8Boundary(s string, idx int) int {
@@ -495,11 +520,18 @@ func (p *Packet) formatHeaderMeta(markdown bool) string {
 		}
 	}
 	if p.DeliveryRisk > 0 {
+		dr := fmt.Sprintf("Delivery Risk: %d/10", p.DeliveryRisk)
 		if markdown {
-			meta = append(meta, fmt.Sprintf("**Delivery Risk:** `%d/10`", p.DeliveryRisk))
-		} else {
-			meta = append(meta, fmt.Sprintf("Delivery Risk: %d/10", p.DeliveryRisk))
+			dr = fmt.Sprintf("**Delivery Risk:** `%d/10`", p.DeliveryRisk)
 		}
+		if len(p.DeliveryRiskReasons) > 0 {
+			joined := strings.Join(p.DeliveryRiskReasons, ", ")
+			if markdown {
+				joined = mdEscapeInline(joined)
+			}
+			dr += " (" + joined + ")"
+		}
+		meta = append(meta, dr)
 	}
 	if p.HumanReviewTier != "" {
 		triage := "Triage: " + p.HumanReviewTier

@@ -1,17 +1,21 @@
 package analytics
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 )
 
@@ -30,8 +34,8 @@ type analyticsCacheDisk struct {
 	Knowledge     *KnowledgeReport           `json:"knowledge,omitempty"`
 }
 
-func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
-	if cacheDir == "" || headSHA == "" {
+func loadAnalyticsCacheAny(cacheDir string) *analyticsCacheDisk {
+	if cacheDir == "" {
 		return nil
 	}
 	raw, err := os.ReadFile(filepath.Join(cacheDir, analyticsCacheFile))
@@ -42,7 +46,7 @@ func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return nil
 	}
-	if disk.SchemaVersion != analyticsCacheSchemaVersion || disk.HeadSHA != headSHA {
+	if disk.SchemaVersion != analyticsCacheSchemaVersion || disk.HeadSHA == "" {
 		return nil
 	}
 	if disk.Survival == nil {
@@ -52,6 +56,17 @@ func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
 		disk.Changesets = make(map[int][]Changeset)
 	}
 	return &disk
+}
+
+func loadAnalyticsCache(cacheDir, headSHA string) *analyticsCacheDisk {
+	if headSHA == "" {
+		return nil
+	}
+	disk := loadAnalyticsCacheAny(cacheDir)
+	if disk == nil || disk.HeadSHA != headSHA {
+		return nil
+	}
+	return disk
 }
 
 func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
@@ -279,22 +294,31 @@ func ComputeKnowledgeDistributionCachedWithGraph(ctx context.Context, repoRoot, 
 }
 
 // AnalyticsSnapshot holds cached git-history analytics read strictly from disk (ZERO git-log spawns).
+// Uses Stale-While-Revalidate semantics: when HEAD advances past the last cached commit, the previous
+// snapshot is still returned with Stale=true and CachedHeadSHA populated so maps never flash empty zeros.
 type AnalyticsSnapshot struct {
 	Survival      *SurvivalReport
 	Changesets    []Changeset
 	Hotspots      *HotspotReport
 	Knowledge     *KnowledgeReport
 	HasGitMetrics bool
+	Stale         bool
+	CachedHeadSHA string
+	CommitsAgo    int
 }
 
 // LoadAnalyticsSnapshot reads cached survival/changesets/hotspots/knowledge from `<cacheDir>/analytics-cache.json`
-// for `headSHA` in <5ms without spawning any `git log` subprocess.
+// in <5ms without spawning any `git log` subprocess. Falls back to Stale-While-Revalidate when HEAD moved.
 func LoadAnalyticsSnapshot(cacheDir, headSHA string) AnalyticsSnapshot {
-	disk := loadAnalyticsCache(cacheDir, headSHA)
+	disk := loadAnalyticsCacheAny(cacheDir)
 	if disk == nil {
 		return AnalyticsSnapshot{}
 	}
-	var snap AnalyticsSnapshot
+	snap := AnalyticsSnapshot{
+		CachedHeadSHA: disk.HeadSHA,
+		Stale:         headSHA != "" && disk.HeadSHA != headSHA,
+		CommitsAgo:    -1,
+	}
 	if s, ok := disk.Survival["104:50"]; ok && s != nil {
 		snap.Survival = s
 	} else {
@@ -328,7 +352,322 @@ func LoadAnalyticsSnapshot(cacheDir, headSHA string) AnalyticsSnapshot {
 	snap.Hotspots = disk.Hotspots
 	snap.Knowledge = disk.Knowledge
 	snap.HasGitMetrics = snap.Survival != nil || len(snap.Changesets) > 0 || snap.Hotspots != nil || snap.Knowledge != nil
+	if !snap.HasGitMetrics {
+		return AnalyticsSnapshot{}
+	}
 	return snap
+}
+
+// RefreshAnalyticsSinglePass populates Changesets (300 commits), Hotspots (90d decay churn),
+// Knowledge (180d bus factor / islands / bottlenecks), and Survival (14d rework) into analytics-cache.json,
+// unifying the 3 file-history scans into a SINGLE `git log --name-status` pass instead of 3 separate spawns!
+func RefreshAnalyticsSinglePass(
+	ctx context.Context,
+	repoRoot, cacheDir, headSHA string,
+	files []*astcore.FileFacts,
+	g *graph.Graph,
+	opts CoChangeOptions,
+) (*SurvivalReport, *EntropyReport, *HotspotReport, *KnowledgeReport) {
+	maxChangesets := cmp.Or(opts.MaxCommits, 300)
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil &&
+		disk.Hotspots != nil && disk.Knowledge != nil && len(disk.Changesets[maxChangesets]) > 0 {
+		surv, _ := ComputeCodeSurvivalCachedWithGraph(ctx, repoRoot, cacheDir, headSHA, 104, 50, g)
+		ent := ComputeStructuralEntropyFromCache(files, g, disk.Changesets[maxChangesets], opts)
+		return surv, ent, disk.Hotspots, disk.Knowledge
+	}
+
+	changesets, rawChurn90, decayChurn90, knAccum := scanGitHistorySinglePass(ctx, repoRoot, maxChangesets, g, nil)
+	hotspots := buildHotspotsFromChurn(files, g, rawChurn90, decayChurn90)
+	// Re-score knowledge islands/bottlenecks now that hotspots are computed (zero extra git spawn!).
+	kn := finalizeKnowledgeWithHotspots(knAccum, hotspots, g)
+	ent := ComputeStructuralEntropyFromCache(files, g, changesets, opts)
+	surv, _ := ComputeCodeSurvivalCachedWithGraph(ctx, repoRoot, cacheDir, headSHA, 104, 50, g)
+
+	if cacheDir != "" && headSHA != "" {
+		disk := &analyticsCacheDisk{
+			SchemaVersion: analyticsCacheSchemaVersion,
+			HeadSHA:       headSHA,
+			Survival:      map[string]*SurvivalReport{},
+			Changesets:    map[int][]Changeset{maxChangesets: changesets},
+			Hotspots:      hotspots,
+			Knowledge:     kn,
+		}
+		if hotspots != nil {
+			disk.HotspotScores = hotspots.HotspotScoreByFile
+		}
+		if surv != nil {
+			disk.Survival["104:50"] = surv
+		}
+		saveAnalyticsCache(cacheDir, disk)
+	}
+	return surv, ent, hotspots, kn
+}
+
+type rawKnowledgeAccum struct {
+	repoAuthors    map[string]int
+	domAuthors     map[string]map[string]int
+	fileAuthors    map[string]map[string]int
+	fileAuthors30d map[string]map[string]int
+	fileCommits30d map[string]int
+}
+
+func scanGitHistorySinglePass(
+	ctx context.Context,
+	repoRoot string,
+	maxChangesets int,
+	g *graph.Graph,
+	nowOverride *time.Time,
+) ([]Changeset, map[string]int, map[string]float64, *rawKnowledgeAccum) {
+	rawChurn90 := make(map[string]int)
+	decayChurn90 := make(map[string]float64)
+	ka := &rawKnowledgeAccum{
+		repoAuthors:    make(map[string]int),
+		domAuthors:     make(map[string]map[string]int),
+		fileAuthors:    make(map[string]map[string]int),
+		fileAuthors30d: make(map[string]map[string]int),
+		fileCommits30d: make(map[string]int),
+	}
+	if repoRoot == "" {
+		return nil, rawChurn90, decayChurn90, ka
+	}
+	cmd := gitrepo.NewCommand(ctx, repoRoot,
+		"--no-optional-locks",
+		"-c", "core.quotepath=false",
+		"log", "--use-mailmap", "--first-parent", "-m", "-M40%", "-n800",
+		"--name-status", "--format=LOUP_HIST\x1f%H\x1f%at\x1f%aN",
+	)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return nil, rawChurn90, decayChurn90, ka
+	}
+
+	now := time.Now().UTC()
+	if nowOverride != nil {
+		now = *nowOverride
+	}
+	cutoff90d := now.Add(-90 * 24 * time.Hour)
+	cutoff180d := now.Add(-180 * 24 * time.Hour)
+	cutoff30d := now.Add(-30 * 24 * time.Hour)
+	domainOf := func(fp string) string {
+		if g != nil {
+			return g.FileDomain(fp)
+		}
+		return graph.InferDomain(fp)
+	}
+
+	alias := make(map[string]string)
+	resolve := func(p string) string {
+		for range 8 {
+			nxt, ok := alias[p]
+			if !ok || nxt == p {
+				break
+			}
+			p = nxt
+		}
+		return p
+	}
+
+	var changesets []Changeset
+	var curSHA, curAuthor string
+	var curTS time.Time
+	var curAllFiles []string
+	var curCodeFiles []string
+	skipBot := false
+
+	flush := func() {
+		if curSHA == "" {
+			curAllFiles = curAllFiles[:0]
+			curCodeFiles = curCodeFiles[:0]
+			return
+		}
+		if len(changesets) < maxChangesets && len(curAllFiles) > 0 {
+			seen := make(map[string]bool, len(curAllFiles))
+			uniq := make([]string, 0, len(curAllFiles))
+			for _, f := range curAllFiles {
+				if f != "" && !seen[f] {
+					seen[f] = true
+					uniq = append(uniq, f)
+				}
+			}
+			changesets = append(changesets, Changeset{Author: curAuthor, Files: uniq})
+		}
+		if !skipBot && len(curAllFiles) > 0 && len(curAllFiles) <= DefaultMaxChangesetFiles {
+			if !curTS.Before(cutoff90d) {
+				ageDays := max(0.0, now.Sub(curTS).Hours()/24.0)
+				w := math.Exp(-ageDays / 30.0)
+				seen := make(map[string]bool, len(curAllFiles))
+				for _, p := range curAllFiles {
+					if p != "" && !seen[p] {
+						seen[p] = true
+						rawChurn90[p]++
+						decayChurn90[p] += w
+					}
+				}
+			}
+			if curAuthor != "" && !curTS.Before(cutoff180d) && len(curCodeFiles) > 0 && len(curCodeFiles) <= DefaultMaxChangesetFiles {
+				ka.repoAuthors[curAuthor]++
+				seenDom := make(map[string]bool)
+				seenFile := make(map[string]bool, len(curCodeFiles))
+				for _, fp := range curCodeFiles {
+					if fp == "" || seenFile[fp] {
+						continue
+					}
+					seenFile[fp] = true
+					dom := domainOf(fp)
+					if !seenDom[dom] {
+						seenDom[dom] = true
+						if ka.domAuthors[dom] == nil {
+							ka.domAuthors[dom] = make(map[string]int)
+						}
+						ka.domAuthors[dom][curAuthor]++
+					}
+					if ka.fileAuthors[fp] == nil {
+						ka.fileAuthors[fp] = make(map[string]int)
+					}
+					ka.fileAuthors[fp][curAuthor]++
+					if !curTS.Before(cutoff30d) {
+						if ka.fileAuthors30d[fp] == nil {
+							ka.fileAuthors30d[fp] = make(map[string]int)
+						}
+						ka.fileAuthors30d[fp][curAuthor]++
+						ka.fileCommits30d[fp]++
+					}
+				}
+			}
+		}
+		curAllFiles = curAllFiles[:0]
+		curCodeFiles = curCodeFiles[:0]
+	}
+
+	for line := range strings.SplitSeq(out.String(), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		if hdr, ok := strings.CutPrefix(line, "LOUP_HIST\x1f"); ok {
+			flush()
+			parts := strings.SplitN(hdr, "\x1f", 3)
+			curSHA = strings.TrimSpace(parts[0])
+			var tsSec int64
+			if len(parts) > 1 {
+				tsSec, _ = strconv.ParseInt(parts[1], 10, 64)
+			}
+			curTS = time.Unix(tsSec, 0).UTC()
+			curAuthor = ""
+			if len(parts) > 2 {
+				curAuthor = strings.TrimSpace(parts[2])
+			}
+			skipBot = isBotAuthor(curAuthor)
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 2 {
+			continue
+		}
+		st := fields[0]
+		var fp string
+		if (strings.HasPrefix(st, "R") || strings.HasPrefix(st, "C")) && len(fields) >= 3 {
+			oldP := filepath.ToSlash(fields[1])
+			newP := filepath.ToSlash(fields[2])
+			fp = resolve(newP)
+			if strings.HasPrefix(st, "R") && oldP != newP {
+				alias[oldP] = fp
+			}
+		} else {
+			fp = resolve(filepath.ToSlash(fields[1]))
+		}
+		if fp == "" {
+			continue
+		}
+		curAllFiles = append(curAllFiles, fp)
+		if !astcore.IsTestFile(fp) && !isGeneratedOrLockFile(fp) {
+			curCodeFiles = append(curCodeFiles, fp)
+		}
+	}
+	flush()
+	return changesets, rawChurn90, decayChurn90, ka
+}
+
+func finalizeKnowledgeWithHotspots(ka *rawKnowledgeAccum, hotspots *HotspotReport, g *graph.Graph) *KnowledgeReport {
+	rep := &KnowledgeReport{
+		BusFactorByDomain: make(map[string]int),
+	}
+	if ka == nil {
+		return rep
+	}
+	domainOf := func(fp string) string {
+		if g != nil {
+			return g.FileDomain(fp)
+		}
+		return graph.InferDomain(fp)
+	}
+	rep.BusFactor = computeBusFactor(ka.repoAuthors)
+	for d, m := range ka.domAuthors {
+		rep.BusFactorByDomain[d] = computeBusFactor(m)
+	}
+	for fp, am := range ka.fileAuthors {
+		total, topCnt := 0, 0
+		topAuthor := ""
+		for a, cnt := range am {
+			total += cnt
+			if cnt > topCnt || (cnt == topCnt && a < topAuthor) {
+				topAuthor = a
+				topCnt = cnt
+			}
+		}
+		if total < 4 {
+			continue
+		}
+		share := float64(topCnt) / float64(total)
+		hScore := 0.0
+		if hotspots != nil {
+			hScore = hotspots.HotspotScoreByFile[fp]
+		}
+		if share >= 0.85 && hScore >= 3.0 {
+			rep.KnowledgeIslands = append(rep.KnowledgeIslands, KnowledgeIsland{
+				Path:          fp,
+				Domain:        domainOf(fp),
+				PrimaryAuthor: topAuthor,
+				OwnerShare:    math.Round(share*1000) / 1000,
+				HotspotScore:  hScore,
+			})
+		}
+	}
+	slices.SortFunc(rep.KnowledgeIslands, func(a, b KnowledgeIsland) int {
+		if c := cmp.Compare(b.HotspotScore, a.HotspotScore); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	if len(rep.KnowledgeIslands) > 10 {
+		rep.KnowledgeIslands = rep.KnowledgeIslands[:10]
+	}
+	for fp, am := range ka.fileAuthors30d {
+		if len(am) >= 4 {
+			if hotspots != nil && len(hotspots.HotspotScoreByFile) > 0 {
+				if _, exists := hotspots.HotspotScoreByFile[fp]; !exists {
+					continue
+				}
+			}
+			rep.Bottlenecks = append(rep.Bottlenecks, CoordinationBottleneck{
+				Path:               fp,
+				Domain:             domainOf(fp),
+				DistinctAuthors30d: len(am),
+				Commits30d:         ka.fileCommits30d[fp],
+			})
+		}
+	}
+	slices.SortFunc(rep.Bottlenecks, func(a, b CoordinationBottleneck) int {
+		if c := cmp.Compare(b.DistinctAuthors30d, a.DistinctAuthors30d); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	if len(rep.Bottlenecks) > 10 {
+		rep.Bottlenecks = rep.Bottlenecks[:10]
+	}
+	return rep
 }
 
 // ComputeStructuralEntropyFromCache computes pure AST LSH clone metrics plus hidden co-changes

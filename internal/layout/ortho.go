@@ -8,12 +8,35 @@ import (
 
 const orthoTrackPitch = 8.0
 
-// orthoInterval represents one horizontal trunk segment inside an inter-layer channel for Left-Edge track assignment.
+// orthoInterval represents one horizontal trunk segment inside an inter-row channel for Left-Edge track assignment.
 // segKey encodes `edgeIdx*2` (primary / bus-exit segment) or `edgeIdx*2+1` (bus-entry segment).
 type orthoInterval struct {
 	segKey int
 	x1     float64
 	x2     float64
+}
+
+type orthoEdgeMeta struct {
+	from, to LayoutNode
+	sameRow  bool
+	downward bool
+	useBus   bool
+}
+
+type orthoEdgeGeom struct {
+	meta     orthoEdgeMeta
+	fx, tx   float64
+	sideX    float64
+	chanGap  int
+	exitGap  int
+	enterGap int
+	hasChan  bool
+}
+
+type orthoPlan struct {
+	geoms      []orthoEdgeGeom
+	trackOf    map[int]int
+	trackCount map[int]int // keyed strictly by physical gapIdx (corridor immediately below VisualRow == gapIdx)
 }
 
 func roundTenth(v float64) float64 {
@@ -28,16 +51,19 @@ func roundPts(pts [][2]float64) [][2]float64 {
 	return pts
 }
 
-// routeEdgesOrthogonal assigns every layout edge deterministic orthogonal polyline waypoints using:
-//  1. Physical card-side port allocation (top edge vs bottom edge; dedicated bottom ports for same-row U-channels!)
-//  2. Dynamic side-gutter bus routing for multi-layer jumps (`abs(fn.Layer - tn.Layer) > 1`)
-//  3. Unified Left-Edge Channel Assignment (`8px` pitch) coordinating BOTH adjacent-layer trunks AND bus exit/entry arms!
-func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canvasW, padX float64) []LayoutEdge {
+// planOrthogonalChannels runs BEFORE Y-coordinates are finalized:
+//  1. Allocates card-side ports (top vs bottom; dedicated bottom ports for same-row U-channels)
+//  2. Classifies multi-row bus jumps strictly by `abs(VisualRow_from - VisualRow_to) > 1`
+//     (so adjacent-row 1-hop edges NEVER get forced into side gutters when a row gap grows!)
+//  3. Assigns every horizontal trunk and bus exit/entry arm into Left-Edge channels keyed strictly by `gapIdx`.
+func planOrthogonalChannels(edges []LayoutEdge, posMap map[string]LayoutNode, canvasW, padX float64) orthoPlan {
 	if len(edges) == 0 {
-		return edges
+		return orthoPlan{
+			trackOf:    make(map[int]int),
+			trackCount: make(map[int]int),
+		}
 	}
 
-	// 1. Classify edge attachment sides (top vs bottom) per node so same-row U-channels NEVER share ports with downward edges!
 	type portSlot struct {
 		edgeIdx int
 		isFrom  bool
@@ -48,26 +74,18 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 	topPorts := make(map[string][]portSlot, len(posMap))
 	botPorts := make(map[string][]portSlot, len(posMap))
 
-	type edgeMeta struct {
-		from, to LayoutNode
-		sameRow  bool
-		downward bool
-		useBus   bool
-	}
-	metas := make([]edgeMeta, len(edges))
+	metas := make([]orthoEdgeMeta, len(edges))
 	for i, e := range edges {
 		fn := posMap[e.From]
 		tn := posMap[e.To]
-		sameRow := math.Abs(fn.Y-tn.Y) < 4
-		downward := tn.Y > fn.Y
-		vertGap := math.Abs(tn.Y - fn.Y)
-		useBus := !sameRow && (absInt(fn.Layer-tn.Layer) > 1 || vertGap > fn.H+96)
-		metas[i] = edgeMeta{from: fn, to: tn, sameRow: sameRow, downward: downward, useBus: useBus}
+		sameRow := fn.VisualRow == tn.VisualRow
+		downward := tn.VisualRow > fn.VisualRow
+		useBus := !sameRow && absInt(fn.VisualRow-tn.VisualRow) > 1
+		metas[i] = orthoEdgeMeta{from: fn, to: tn, sameRow: sameRow, downward: downward, useBus: useBus}
 
 		fcx := fn.X + fn.W/2
 		tcx := tn.X + tn.W/2
 		if sameRow {
-			// Same-row U-channel attaches strictly to bottom edge of BOTH endpoints
 			botPorts[e.From] = append(botPorts[e.From], portSlot{edgeIdx: i, isFrom: true, otherX: tcx, sameRow: true, otherID: e.To})
 			botPorts[e.To] = append(botPorts[e.To], portSlot{edgeIdx: i, isFrom: false, otherX: fcx, sameRow: true, otherID: e.From})
 		} else if downward {
@@ -120,50 +138,14 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 	assignSideX(topPorts)
 	assignSideX(botPorts)
 
-	// 2. Assign side-gutter X slots for bus edges and register ALL horizontal segments
-	//    (adjacent-layer trunks, same-row U-channels, AND bus exit/entry arms!) into one unified Left-Edge channel allocator!
+	// Strictly key channel buckets by physical gapIdx (corridor immediately below VisualRow == gapIdx).
 	channelBuckets := make(map[int][]orthoInterval)
-	type chanBounds struct {
-		minY float64
-		maxY float64
-	}
-	bucketBounds := make(map[int]chanBounds)
-	addBucket := func(segKey int, x1, x2, minY, maxY float64) int {
-		if maxY < minY {
-			mid := (minY + maxY) / 2
-			minY, maxY = mid, mid
-		}
-		cKey := int(math.Round(minY / 16.0))
+	addBucket := func(gapIdx, segKey int, x1, x2 float64) {
 		lo, hi := min(x1, x2), max(x1, x2)
-		channelBuckets[cKey] = append(channelBuckets[cKey], orthoInterval{segKey: segKey, x1: lo, x2: hi})
-		if cur, ok := bucketBounds[cKey]; !ok {
-			bucketBounds[cKey] = chanBounds{minY: minY, maxY: maxY}
-		} else {
-			nMin := max(cur.minY, minY)
-			nMax := min(cur.maxY, maxY)
-			if nMax >= nMin {
-				bucketBounds[cKey] = chanBounds{minY: nMin, maxY: nMax}
-			}
-		}
-		return cKey
+		channelBuckets[gapIdx] = append(channelBuckets[gapIdx], orthoInterval{segKey: segKey, x1: lo, x2: hi})
 	}
 
-	type edgeGeom struct {
-		meta      edgeMeta
-		fx, tx    float64
-		sideX     float64
-		chanKey   int
-		chanMinY  float64
-		chanMaxY  float64
-		exitKey   int
-		exitMinY  float64
-		exitMaxY  float64
-		enterKey  int
-		enterMinY float64
-		enterMaxY float64
-	}
-	geoms := make([]edgeGeom, len(edges))
-
+	geoms := make([]orthoEdgeGeom, len(edges))
 	leftSlot := 0
 	rightSlot := 0
 	const gutterStep = 6.0
@@ -177,7 +159,7 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 		fn, tn := m.from, m.to
 		fx, tx := math.Round(fromPortX[i]), math.Round(toPortX[i])
 
-		g := edgeGeom{meta: m, fx: fx, tx: tx}
+		g := orthoEdgeGeom{meta: m, fx: fx, tx: tx}
 		if m.useBus {
 			if (fx+tx)/2 < canvasW/2 {
 				span := max(1.0, gutterMaxLeft-gutterMinLeft)
@@ -193,40 +175,33 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 				rightSlot++
 			}
 			if m.downward {
-				g.exitMinY = fn.Y + fn.H + 10
-				g.exitMaxY = fn.Y + fn.H + 46
-				g.enterMinY = tn.Y - 46
-				g.enterMaxY = tn.Y - 10
+				g.exitGap = fn.VisualRow
+				g.enterGap = tn.VisualRow - 1
 			} else {
-				g.exitMinY = fn.Y - 46
-				g.exitMaxY = fn.Y - 10
-				g.enterMinY = tn.Y + tn.H + 10
-				g.enterMaxY = tn.Y + tn.H + 46
+				g.exitGap = fn.VisualRow - 1
+				g.enterGap = tn.VisualRow
 			}
-			g.exitKey = addBucket(i*2, fx, g.sideX, g.exitMinY, g.exitMaxY)
-			g.enterKey = addBucket(i*2+1, tx, g.sideX, g.enterMinY, g.enterMaxY)
+			addBucket(g.exitGap, i*2, fx, g.sideX)
+			addBucket(g.enterGap, i*2+1, tx, g.sideX)
 		} else {
 			if m.sameRow {
-				g.chanMinY = fn.Y + fn.H + 10
-				g.chanMaxY = fn.Y + fn.H + 46
+				g.chanGap = fn.VisualRow
 			} else if m.downward {
-				g.chanMinY = fn.Y + fn.H + 10
-				g.chanMaxY = tn.Y - 10
+				g.chanGap = fn.VisualRow
 			} else {
-				g.chanMinY = tn.Y + tn.H + 10
-				g.chanMaxY = fn.Y - 10
+				g.chanGap = tn.VisualRow
 			}
 			if math.Abs(fx-tx) > 4 || m.sameRow {
-				g.chanKey = addBucket(i*2, fx, tx, g.chanMinY, g.chanMaxY)
+				g.hasChan = true
+				addBucket(g.chanGap, i*2, fx, tx)
 			}
 		}
 		geoms[i] = g
 	}
 
-	// 3. Greedy Left-Edge Channel Assignment per horizontal channel: non-overlapping [x1, x2] share the same track!
 	trackOf := make(map[int]int, len(edges)*2)
 	trackCount := make(map[int]int, len(channelBuckets))
-	for cKey, items := range channelBuckets {
+	for gapIdx, items := range channelBuckets {
 		slices.SortFunc(items, func(a, b orthoInterval) int {
 			if c := cmp.Compare(a.x1, b.x1); c != 0 {
 				return c
@@ -252,38 +227,57 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 			}
 			trackOf[it.segKey] = placed
 		}
-		trackCount[cKey] = len(trackEnds)
+		trackCount[gapIdx] = len(trackEnds)
 	}
 
-	resolveTrackY := func(cKey, segKey int, fallbackMin, fallbackMax float64) float64 {
-		cb := bucketBounds[cKey]
-		if cb.maxY == 0 && cb.minY == 0 {
-			cb = chanBounds{minY: fallbackMin, maxY: fallbackMax}
+	return orthoPlan{
+		geoms:      geoms,
+		trackOf:    trackOf,
+		trackCount: trackCount,
+	}
+}
+
+// emitOrthogonalPolylines converts a pre-sized orthoPlan into crisp orthogonal polylines using
+// finalized dynamic rowY coordinates so every horizontal track has >= orthoTrackPitch vertical clearance.
+func emitOrthogonalPolylines(edges []LayoutEdge, posMap map[string]LayoutNode, plan orthoPlan, rowY []float64, cardH float64) []LayoutEdge {
+	if len(edges) == 0 {
+		return edges
+	}
+	resolveTrackY := func(gapIdx, segKey int) float64 {
+		if len(rowY) == 0 {
+			return 0
 		}
-		tracks := max(1, trackCount[cKey])
-		tIdx := trackOf[segKey]
-		spanH := max(0.0, cb.maxY-cb.minY)
+		gapIdx = max(0, min(gapIdx, len(rowY)-1))
+		tracks := max(1, plan.trackCount[gapIdx])
+		tIdx := plan.trackOf[segKey]
+		minY := rowY[gapIdx] + cardH + 10.0
+		var maxY float64
+		if gapIdx+1 < len(rowY) {
+			maxY = rowY[gapIdx+1] - 10.0
+		} else {
+			maxY = minY + float64(max(0, tracks-1))*orthoTrackPitch
+		}
+		spanH := max(0.0, maxY-minY)
 		usedH := float64(tracks-1) * orthoTrackPitch
 		if usedH <= spanH {
-			startY := cb.minY + (spanH-usedH)/2.0
+			startY := minY + (spanH-usedH)/2.0
 			return math.Round(startY + float64(tIdx)*orthoTrackPitch)
 		}
 		frac := float64(tIdx+1) / float64(tracks+1)
-		return math.Round(cb.minY + spanH*frac)
+		return math.Round(minY + spanH*frac)
 	}
 
-	// 4. Emit crisp orthogonal polylines
 	out := slices.Clone(edges)
 	for i := range out {
-		g := geoms[i]
-		fn, tn := g.meta.from, g.meta.to
+		g := plan.geoms[i]
+		fn := posMap[out[i].From]
+		tn := posMap[out[i].To]
 		fx, tx := g.fx, g.tx
 
-		// Case 1: Same-row horizontal connection -> crisp bottom U-channel with dedicated bottom ports
 		if g.meta.sameRow {
 			fy := roundTenth(fn.Y + fn.H)
 			ty := roundTenth(tn.Y + tn.H)
-			trackY := resolveTrackY(g.chanKey, i*2, g.chanMinY, g.chanMaxY)
+			trackY := resolveTrackY(g.chanGap, i*2)
 			out[i].Points = roundPts([][2]float64{
 				{fx, fy},
 				{fx, trackY},
@@ -293,7 +287,6 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 			continue
 		}
 
-		// Case 2: Multi-layer long-span edge -> dynamic side-gutter bus with Left-Edge coordinated exit/entry arms!
 		if g.meta.useBus {
 			fy := roundTenth(fn.Y + fn.H)
 			ty := roundTenth(tn.Y)
@@ -301,8 +294,8 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 				fy = roundTenth(fn.Y)
 				ty = roundTenth(tn.Y + tn.H)
 			}
-			exitY := resolveTrackY(g.exitKey, i*2, g.exitMinY, g.exitMaxY)
-			enterY := resolveTrackY(g.enterKey, i*2+1, g.enterMinY, g.enterMaxY)
+			exitY := resolveTrackY(g.exitGap, i*2)
+			enterY := resolveTrackY(g.enterGap, i*2+1)
 			out[i].Points = roundPts([][2]float64{
 				{fx, fy},
 				{fx, exitY},
@@ -314,21 +307,20 @@ func routeEdgesOrthogonal(edges []LayoutEdge, posMap map[string]LayoutNode, canv
 			continue
 		}
 
-		// Case 3: Standard adjacent-layer orthogonal polyline
 		fy := roundTenth(fn.Y + fn.H)
 		ty := roundTenth(tn.Y)
 		if !g.meta.downward {
 			fy = roundTenth(fn.Y)
 			ty = roundTenth(tn.Y + tn.H)
 		}
-		if math.Abs(fx-tx) <= 4 {
+		if !g.hasChan {
 			midX := math.Round((fx + tx) / 2)
 			out[i].Points = roundPts([][2]float64{
 				{midX, fy},
 				{midX, ty},
 			})
 		} else {
-			trackY := resolveTrackY(g.chanKey, i*2, g.chanMinY, g.chanMaxY)
+			trackY := resolveTrackY(g.chanGap, i*2)
 			out[i].Points = roundPts([][2]float64{
 				{fx, fy},
 				{fx, trackY},

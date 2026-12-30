@@ -56,6 +56,19 @@ func ComputeHotspots(ctx context.Context, repoRoot string, files []*astcore.File
 
 // ComputeHotspotsWithGraph uses `g.FileDomain` (preserving Unity `.asmdef` & monorepo domains) when `g != nil`.
 func ComputeHotspotsWithGraph(ctx context.Context, repoRoot string, files []*astcore.FileFacts, g *graph.Graph) *HotspotReport {
+	if len(files) == 0 {
+		return &HotspotReport{
+			RepoCodeHealth:     10.0,
+			RepoHealthTier:     "green",
+			HotspotScoreByFile: make(map[string]float64),
+			Churn90dByFile:     make(map[string]int),
+		}
+	}
+	rawChurn, decayChurn := computeDecayChurn90d(ctx, repoRoot, time.Now().UTC())
+	return buildHotspotsFromChurn(files, g, rawChurn, decayChurn)
+}
+
+func buildHotspotsFromChurn(files []*astcore.FileFacts, g *graph.Graph, rawChurn map[string]int, decayChurn map[string]float64) *HotspotReport {
 	rep := &HotspotReport{
 		RepoCodeHealth:     10.0,
 		RepoHealthTier:     "green",
@@ -65,8 +78,6 @@ func ComputeHotspotsWithGraph(ctx context.Context, repoRoot string, files []*ast
 	if len(files) == 0 {
 		return rep
 	}
-
-	rawChurn, decayChurn := computeDecayChurn90d(ctx, repoRoot, time.Now().UTC())
 
 	domWeighted := make(map[string]float64)
 	domWeight := make(map[string]float64)

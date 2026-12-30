@@ -204,6 +204,7 @@ function buildOverviewDOM(){
     const g = svgEl("g", {transform:"translate(" + n.x + "," + n.y + ")", class:"node-g"});
     const rect = svgEl("rect", {width:n.w, height:n.h, rx:10, ry:10, fill:cssVar("--card"), filter:"url(#card-shadow)"});
     g.appendChild(rect);
+    g.appendChild(svgEl("title", null, n.id + " | " + n.file_count + " files | " + n.total_loc + " LOC | in:" + n.in_degree + " out:" + n.out_degree + (n.summary ? (" — " + n.summary) : "")));
     const hasKB = !!(n.kb_notes && n.kb_notes.length);
     g.appendChild(svgEl("text", {x:12, y:24, fill:cssVar("--fg"), "font-size":"13", "font-weight":"600", "font-family":"ui-monospace,monospace"}, trunc(n.label, 22)));
     g.appendChild(svgEl("text", {x:12, y:43, fill:cssVar("--muted"), "font-size":"11"}, n.file_count + " files | " + n.total_loc + " LOC"));
@@ -216,6 +217,7 @@ function buildOverviewDOM(){
       ev.stopPropagation();
       state.selectedEdge = null;
       state.selectedCoChange = null;
+      state.selectedCycleIdx = -1;
       if (ev.shiftKey && state.selectedID && state.selectedID !== n.id) {
         state.pathTargetID = n.id;
         const p = findShortestDomainPath(state.selectedID, n.id);
@@ -253,8 +255,9 @@ function updateOverviewStyles(){
   const flowObj = activeFlowObj();
   const flowSet = flowObj ? new Set(flowObj.domains || []) : null;
   const activeStep = (flowObj && flowObj.steps && state.flowStepIdx >= 0) ? flowObj.steps[state.flowStepIdx] : null;
-  const focusInfo = state.pathNodes ? null : computeFocusSet();
-  const focusSet = state.pathNodes || (focusInfo ? focusInfo.nodes : null);
+  const activeCycle = (state.selectedCycleIdx >= 0 && IR.cycles && IR.cycles[state.selectedCycleIdx]) ? new Set(IR.cycles[state.selectedCycleIdx]) : null;
+  const focusInfo = (state.pathNodes || activeCycle) ? null : computeFocusSet();
+  const focusSet = activeCycle || state.pathNodes || (focusInfo ? focusInfo.nodes : null);
   const q = state.query.trim().toLowerCase();
 
   c.diffRemG.style.display = state.lens === "diff" ? "" : "none";
@@ -301,10 +304,11 @@ function updateOverviewStyles(){
       const upEdge = ut !== undefined && uf !== undefined && uf === ut + 1;
       dirMatch = state.focusDir === "down" ? downEdge : (state.focusDir === "up" ? upEdge : (downEdge || upEdge));
     }
-    const inFocus = focusSet && focusSet.has(e.from) && focusSet.has(e.to) && (state.pathNodes ? inPath : dirMatch);
+    const inCycleSel = activeCycle && activeCycle.has(e.from) && activeCycle.has(e.to) && e.is_cycle;
+    const inFocus = focusSet && focusSet.has(e.from) && focusSet.has(e.to) && (activeCycle ? inCycleSel : (state.pathNodes ? inPath : dirMatch));
     const inFlow = flowSet && flowSet.has(e.from) && flowSet.has(e.to);
     const isActiveStep = activeStep && activeStep.from === e.from && activeStep.to === e.to;
-    const passesWeight = (e.weight || 1) >= minW || e.is_cycle || isSelEdge || inPath || isActiveStep || (state.lens === "diff" && rec.isDiffAdd);
+    const passesWeight = (e.weight || 1) >= minW || e.is_cycle || isSelEdge || inPath || inCycleSel || isActiveStep || (state.lens === "diff" && rec.isDiffAdd);
     const show = passesWeight && (state.showTransitive || rec.isPrimary || isSelEdge || inPath || inFocus || inFlow || (state.lens === "diff" && rec.isDiffAdd));
     rec.path.style.display = show ? "" : "none";
     rec.hit.style.display = show ? "" : "none";
@@ -366,6 +370,8 @@ function updateOverviewStyles(){
     rec.path.classList.toggle("edge-hi", hi);
   });
 
+  let matchCnt = 0;
+  let firstMatchPt = null;
   c.nodeRecords.forEach(rec => {
     const n = rec.node;
     if (hiddenByFilter[n.id]) {
@@ -373,9 +379,13 @@ function updateOverviewStyles(){
       return;
     }
     rec.g.style.display = "";
-    const isSelected = state.selectedID === n.id || state.pathTargetID === n.id;
+    const isSelected = state.selectedID === n.id || state.pathTargetID === n.id || (activeCycle && activeCycle.has(n.id));
     const isSelEdgeEnd = state.selectedEdge && (state.selectedEdge.from === n.id || state.selectedEdge.to === n.id);
     const matchSearch = !q || n.id.toLowerCase().includes(q) || (n.files || []).some(f => f.path.toLowerCase().includes(q) || (f.top_symbols || []).some(s => s.toLowerCase().includes(q)));
+    if (q && matchSearch) {
+      matchCnt++;
+      if (!firstMatchPt) firstMatchPt = [n.x + n.w / 2, n.y + n.h / 2];
+    }
     const diffDim = state.lens === "diff" && IR.has_diff && !n.diff_status;
     const dim = (focusSet && !focusSet.has(n.id)) || (flowSet && !flowSet.has(n.id)) || !matchSearch || diffDim;
     rec.g.classList.toggle("node-dim", !!dim && !isSelected && !isSelEdgeEnd);
@@ -420,6 +430,7 @@ function updateOverviewStyles(){
       c.flowBadgeG.appendChild(pg);
     });
   }
+  updateSearchMatchCount(matchCnt, firstMatchPt);
   applyTransform();
   renderMinimap();
 }

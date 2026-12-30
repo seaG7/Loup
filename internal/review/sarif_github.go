@@ -198,10 +198,22 @@ func BuildGitHubInlineReview(findings []model.Finding, risk model.RiskSummary, f
 	return BuildGitHubInlineReviewScoped(findings, risk, filesChecked, rawMap, nil)
 }
 
+// GitHubReviewOptions controls optional enrichment and event override for GitHub inline PR reviews.
+type GitHubReviewOptions struct {
+	EventOverride string  // Optional: "COMMENT" to never emit REQUEST_CHANGES
+	Packet        *Packet // Optional: surfaces HumanReviewTier + SurfaceDelta summary in review body
+}
+
 // BuildGitHubInlineReviewScoped formats active findings into a GitHub Pull Request Review payload,
 // strictly checking right-side diff hunk membership (`addedLinesByPath` with ±3 context lines) so
 // GitHub's PR Review API NEVER rejects out-of-hunk lines with HTTP 422!
 func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSummary, filesChecked int, rawMap map[string][]byte, addedLinesByPath map[string]map[int]bool) GitHubReviewPayload {
+	return BuildGitHubInlineReviewWithOptions(findings, risk, filesChecked, rawMap, addedLinesByPath, GitHubReviewOptions{})
+}
+
+// BuildGitHubInlineReviewWithOptions builds a GitHub Pull Request Review payload with optional
+// HumanReviewTier/SurfaceDelta body enrichment and explicit `--event COMMENT` override.
+func BuildGitHubInlineReviewWithOptions(findings []model.Finding, risk model.RiskSummary, filesChecked int, rawMap map[string][]byte, addedLinesByPath map[string]map[int]bool, opts GitHubReviewOptions) GitHubReviewPayload {
 	lineInDiffHunk := func(normPath string, line int) bool {
 		if addedLinesByPath == nil {
 			return true
@@ -210,6 +222,7 @@ func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSumm
 		if !ok || len(lines) == 0 {
 			return false
 		}
+		// Match exact added/modified line or immediate 3-line unified diff context around a real hunk line.
 		for d := -3; d <= 3; d++ {
 			if lines[line+d] {
 				return true
@@ -270,9 +283,35 @@ func BuildGitHubInlineReviewScoped(findings []model.Finding, risk model.RiskSumm
 	if blockers > 0 {
 		event = "REQUEST_CHANGES"
 	}
+	switch strings.ToUpper(strings.TrimSpace(opts.EventOverride)) {
+	case "COMMENT":
+		event = "COMMENT"
+	case "REQUEST_CHANGES":
+		event = "REQUEST_CHANGES"
+	case "APPROVE":
+		event = "APPROVE"
+	}
 	var body strings.Builder
 	fmt.Fprintf(&body, "Loup Verification Gate: **%d blocker(s)**, **%d advisory** across %d file(s) (Risk: %s %d/100).",
 		blockers, advisories, filesChecked, strings.ToUpper(risk.Tier), risk.Score)
+	if opts.Packet != nil {
+		if opts.Packet.HumanReviewTier != "" {
+			fmt.Fprintf(&body, "\n\n**Human Review Tier:** `%s`", opts.Packet.HumanReviewTier)
+			if len(opts.Packet.HumanReviewReasons) > 0 {
+				fmt.Fprintf(&body, " (%s)", strings.Join(opts.Packet.HumanReviewReasons, "; "))
+			}
+		}
+		if len(opts.Packet.SurfaceDelta) > 0 {
+			limit := min(8, len(opts.Packet.SurfaceDelta))
+			body.WriteString("\n\n### External Surface Delta\n")
+			for _, d := range opts.Packet.SurfaceDelta[:limit] {
+				fmt.Fprintf(&body, "- `%s` **%s** `%s` (`%s`)\n", actionMark(d.Action), d.Kind, d.Name, d.File)
+			}
+			if len(opts.Packet.SurfaceDelta) > limit {
+				fmt.Fprintf(&body, "- _(+%d more surface delta(s))_\n", len(opts.Packet.SurfaceDelta)-limit)
+			}
+		}
+	}
 	if len(outOfDiffNotes) > 0 {
 		body.WriteString("\n\n### Cross-File / Overflow Blockers\n")
 		body.WriteString(strings.Join(outOfDiffNotes, "\n"))

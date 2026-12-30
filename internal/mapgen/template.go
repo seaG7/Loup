@@ -107,12 +107,14 @@ __LOUP_STYLE_CSS__
     </div>
     <select id="flowSelect" title="Trace execution flow"><option value="">Flow Tracer: All</option></select>
     <input id="searchBox" type="search" placeholder="Filter graph...">
+    <span id="searchCount" class="muted mono"></span>
     <button id="btnPalette" title="Command Palette (/ or Ctrl+K)">Cmd+K</button>
     <button id="toggleTrans" title="Toggle transitive edges">Transitive: Off</button>
     <div class="spacer"></div>
     <button id="btnZoomIn" title="Zoom in">+</button>
     <button id="btnZoomOut" title="Zoom out">-</button>
     <button id="btnFit" title="Fit to screen">Fit</button>
+    <button id="btnMermaid" title="Copy Mermaid flowchart (Shift+Click to download .mmd)">Mermaid</button>
     <button id="btnSVG" title="Download SVG">SVG</button>
     <button id="btnPNG" title="Download PNG (offline)">PNG</button>
     <button id="btnTheme" title="Toggle Dark/Light">Theme</button>
