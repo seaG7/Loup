@@ -74,7 +74,7 @@ func LoadDocsCache(cacheDir string, kbDirs []string) *DocsCache {
 	if err != nil {
 		return empty
 	}
-	dec, err := zstd.NewReader(nil)
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
 	if err != nil {
 		return empty
 	}

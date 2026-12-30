@@ -225,7 +225,7 @@ func cmdCI(ctx context.Context, args []string) int {
 	}
 
 	parser := verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
-	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg})
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg, SkipJITWarm: true})
 
 	if len(changes) == 0 && !repoWideIngest {
 		emptyRep := &verify.Report{

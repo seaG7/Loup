@@ -286,11 +286,24 @@ func (c Config) Validate() error {
 	if err := validateRepoRelDir("verify.baseline_path", c.Verify.BaselinePath); err != nil {
 		return err
 	}
+	if c.Docs.StartupTokenBudget < 0 {
+		return fmt.Errorf("docs.startup_token_budget must be >= 0, got %d", c.Docs.StartupTokenBudget)
+	}
+	for _, pc := range c.Verify.ProtectedConfigs {
+		if err := validateRepoRelDir("verify.protected_configs", pc); err != nil {
+			return err
+		}
+	}
 	for name, sc := range c.Scopes {
 		switch sc.Enforcement {
 		case "", "blocker", "advisory":
 		default:
 			return fmt.Errorf("invalid scope %q enforcement %q (expected blocker | advisory)", name, sc.Enforcement)
+		}
+		for _, sp := range sc.Paths {
+			if err := validateRepoRelDir("scopes."+name+".paths", sp); err != nil {
+				return err
+			}
 		}
 	}
 	if c.View.MaxNodes < 3 || c.View.MaxNodes > 50 {
@@ -365,7 +378,8 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 		return
 	}
 	var local localOverridesSchema
-	if toml.Unmarshal(raw, &local) != nil {
+	if uErr := toml.Unmarshal(raw, &local); uErr != nil {
+		fmt.Fprintf(os.Stderr, "loup: warning: ignoring malformed %s: %v\n", filepath.Join(cacheDir, "local.toml"), uErr)
 		return
 	}
 	if local.View.MaxNodes > 0 {
@@ -374,20 +388,23 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if local.View.MaxEdges > 0 {
 		cfg.View.MaxEdges = min(150, max(3, local.View.MaxEdges))
 	}
-	if local.Analytics.Enabled != nil {
+	// Monotonic non-downgrade: local.toml may enable analytics/jit_context, but cannot silently
+	// disable them when committed loup.toml already enabled them!
+	if local.Analytics.Enabled != nil && (*local.Analytics.Enabled || !cfg.Analytics.Enabled) {
 		cfg.Analytics.Enabled = *local.Analytics.Enabled
 	}
-	if local.Hooks.Profile == "minimal" || local.Hooks.Profile == "standard" || local.Hooks.Profile == "full" {
+	prof := strings.ToLower(strings.TrimSpace(local.Hooks.Profile))
+	if prof == "minimal" || prof == "standard" || prof == "full" {
 		// Monotonic non-downgrade: local.toml may upgrade hook depth (or set it when uncommitted),
 		// but can NEVER weaken a committed team loup.toml profile (e.g. full -> minimal)!
-		if cfg.Hooks.Profile == "" || hookProfileRank(local.Hooks.Profile) >= hookProfileRank(cfg.Hooks.Profile) {
-			cfg.Hooks.Profile = local.Hooks.Profile
+		if cfg.Hooks.Profile == "" || hookProfileRank(prof) >= hookProfileRank(cfg.Hooks.Profile) {
+			cfg.Hooks.Profile = prof
 		}
 	}
 	if local.Hooks.AutoWrap != nil {
 		cfg.Hooks.AutoWrap = *local.Hooks.AutoWrap
 	}
-	if local.Hooks.JITContext != nil {
+	if local.Hooks.JITContext != nil && (*local.Hooks.JITContext || !cfg.Hooks.JITContext) {
 		cfg.Hooks.JITContext = *local.Hooks.JITContext
 	}
 	if local.Hooks.JITHeuristics != nil {

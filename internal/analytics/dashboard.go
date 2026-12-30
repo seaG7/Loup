@@ -276,6 +276,7 @@ type GainSummary struct {
 	LocalCheckPassed    int                `json:"local_check_passed,omitzero"`
 	CICheckRuns         int                `json:"ci_check_runs,omitzero"`
 	CICheckPassed       int                `json:"ci_check_passed,omitzero"`
+	CacheSamples        int                `json:"cache_samples,omitzero"`
 	CacheHitPct         float64            `json:"cache_hit_pct,omitzero"`
 	CacheHitByKind      map[string]float64 `json:"cache_hit_by_kind,omitzero"`
 	AvgDurationBySource map[string]int     `json:"avg_dur_ms,omitzero"`
@@ -305,6 +306,11 @@ func BuildGainSummaryWithOptions(events []model.CommitRunEvent, trace HookTraceS
 // and an optional rolling `verdictTrace` (when non-nil) for ROI Verdict hook-health checks so old
 // pre-fix timeouts do not permanently poison the verdict.
 func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookTraceSummary, verdictTrace *HookTraceSummary, days, stopP95BudgetMs int) GainSummary {
+	return BuildGainSummaryWithAgg(events, trace, verdictTrace, nil, days, stopP95BudgetMs)
+}
+
+// BuildGainSummaryWithAgg reuses a pre-computed *RunMetrics when available (avoiding double AggregateRuns in --health).
+func BuildGainSummaryWithAgg(events []model.CommitRunEvent, trace HookTraceSummary, verdictTrace *HookTraceSummary, preAgg *RunMetrics, days, stopP95BudgetMs int) GainSummary {
 	byCls := make(map[string]*GainClassRow)
 	var sum GainSummary
 	sum.WindowDays = days
@@ -425,7 +431,15 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 		sum.RecallByClass = recallByClass
 	}
 	if totalCacheHits+totalCacheMisses > 0 {
-		sum.CacheHitPct = float64(totalCacheHits) * 100 / float64(totalCacheHits+totalCacheMisses)
+		sum.CacheSamples = totalCacheHits + totalCacheMisses
+		sum.CacheHitPct = float64(totalCacheHits) * 100 / float64(sum.CacheSamples)
+	}
+	traceLoopBreaks := 0
+	for _, ph := range trace.ByPhase {
+		traceLoopBreaks += ph.LoopBreak
+	}
+	if traceLoopBreaks > sum.LoopBreaks {
+		sum.LoopBreaks = traceLoopBreaks
 	}
 	if len(cacheByKind) > 0 {
 		sum.CacheHitByKind = make(map[string]float64, len(cacheByKind))
@@ -453,7 +467,9 @@ func BuildGainSummaryWithVerdictTrace(events []model.CommitRunEvent, trace HookT
 	populateGainHookStats(&sum, trace, hookLatUs, phaseDursUs)
 	sum.ROIVerdict = computeGainROIVerdictWithTrace(sum, verdictTrace)
 
-	if len(events) > 0 {
+	if preAgg != nil {
+		sum.TopRules = activeRuleHealthRows(preAgg.RuleHealth, 8)
+	} else if len(events) > 0 {
 		agg := AggregateRuns(events, nil, time.Now().UTC())
 		sum.TopRules = activeRuleHealthRows(agg.RuleHealth, 8)
 	}
@@ -585,7 +601,7 @@ func FormatGainSummaryCLI(s GainSummary) string {
 		fmt.Fprintf(&b, "  Check Pass Rate:   CI %d/%d (%.0f%%)\n",
 			s.CICheckPassed, s.CICheckRuns, float64(s.CICheckPassed)*100/float64(s.CICheckRuns))
 	}
-	if s.CacheHitPct > 0 {
+	if s.CacheSamples > 0 || s.CacheHitPct > 0 {
 		kindStr := ""
 		if len(s.CacheHitByKind) > 0 {
 			var parts []string

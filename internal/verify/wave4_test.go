@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,13 +71,28 @@ func TestWave4LockfileTamperingAndOptInPhantomPackages(t *testing.T) {
 	basePkg := []byte(`{"dependencies":{"real-pkg":"^1.0.0"}}`)
 	headPkg := []byte(`{"dependencies":{"real-pkg":"^1.0.0","hallucinated-slopsquat-pkg":"^1.0.0","flaky-500-pkg":"^1.0.0","local-ws":"workspace:*"}}`)
 
+	httpProber := func(c *http.Client) RegistryProber {
+		return func(ctx context.Context, targetURL string) (int, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				return 0, err
+			}
+			resp, err := c.Do(req)
+			if err != nil {
+				return 0, err
+			}
+			defer resp.Body.Close()
+			return resp.StatusCode, nil
+		}
+	}
+
 	// Offline mode MUST make 0 HTTP calls!
-	if fs := CheckPhantomPackages(t.Context(), "package.json", basePkg, headPkg, true, srv.Client(), ep); len(fs) != 0 || hits.Load() != 0 {
+	if fs := CheckPhantomPackages(t.Context(), "package.json", basePkg, headPkg, true, httpProber(srv.Client()), ep); len(fs) != 0 || hits.Load() != 0 {
 		t.Fatalf("offline mode must make 0 HTTP requests, got fs=%+v hits=%d", fs, hits.Load())
 	}
 
 	// Online opt-in mode MUST flag ONLY the confirmed 404 (not 500 or workspace:*)!
-	fs := CheckPhantomPackages(t.Context(), "package.json", basePkg, headPkg, false, srv.Client(), ep)
+	fs := CheckPhantomPackages(t.Context(), "package.json", basePkg, headPkg, false, httpProber(srv.Client()), ep)
 	if len(fs) != 1 || fs[0].RuleID != "PHANTOM_PACKAGE_404" || !strings.Contains(fs[0].Message, "hallucinated-slopsquat-pkg") {
 		t.Fatalf("expected 1 PHANTOM_PACKAGE_404 for hallucinated-slopsquat-pkg, got %+v", fs)
 	}
@@ -130,11 +146,25 @@ func TestWave4RedTeamRegressionsLockfilesSilentAndSSRF(t *testing.T) {
 	}))
 	defer srv.Close()
 	ep := RegistryEndpoints{GoProxy: srv.URL}
-	if ProbeSinglePackage404(t.Context(), "go", "a.b/../../secret?x=1#", false, srv.Client(), ep) || hits.Load() != 0 {
+	httpProber := func(c *http.Client) RegistryProber {
+		return func(ctx context.Context, targetURL string) (int, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				return 0, err
+			}
+			resp, err := c.Do(req)
+			if err != nil {
+				return 0, err
+			}
+			defer resp.Body.Close()
+			return resp.StatusCode, nil
+		}
+	}
+	if ProbeSinglePackage404(t.Context(), "go", "a.b/../../secret?x=1#", false, httpProber(srv.Client()), ep) || hits.Load() != 0 {
 		t.Fatalf("Go proxy path traversal was not rejected before HTTP request! hits=%d", hits.Load())
 	}
 	t.Setenv("LOUP_OFFLINE", "1")
-	if ProbeSinglePackage404(t.Context(), "npm", "evil-pkg", false, srv.Client(), RegistryEndpoints{NPM: srv.URL}) || hits.Load() != 0 {
+	if ProbeSinglePackage404(t.Context(), "npm", "evil-pkg", false, httpProber(srv.Client()), RegistryEndpoints{NPM: srv.URL}) || hits.Load() != 0 {
 		t.Fatalf("LOUP_OFFLINE=1 env kill-switch was bypassed! hits=%d", hits.Load())
 	}
 }

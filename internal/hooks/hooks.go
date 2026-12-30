@@ -88,18 +88,14 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				return wrapPreBlock(cmdClass, dec)
 			}
 		}
-		if cfg.Verify.PhantomPackageCheck && !cfg.IsOffline() {
+		// Never spawn curl.exe inside PreToolUse (keeps PreToolUse p95 strictly <= 25ms on Windows;
+		// full registry probing runs in `loup check` / `loup ci`, while injected test probers still work!).
+		if cfg.Verify.PhantomPackageCheck && !cfg.IsOffline() && prober != nil {
 			privReg := verify.LoadTrustedPrivateRegistries(ctx, repo, "HEAD", "")
-			probe := prober
-			if probe == nil {
-				probe = func(pCtx context.Context, ecosystem, pkg string, pr verify.PrivateRegistryConfig) bool {
-					return verify.ProbeSinglePackage404WithPrivate(pCtx, ecosystem, pkg, cfg.IsOffline(), nil, verify.DefaultRegistryEndpoints(), pr)
-				}
-			}
 			for _, pi := range pkgInstallPatterns {
 				for _, m := range pi.re.FindAllStringSubmatch(cmdStr, -1) {
 					for _, pkg := range extractInstallPkgNames(pi.ecosystem, m[1]) {
-						if probe(ctx, pi.ecosystem, pkg, privReg) {
+						if prober(ctx, pi.ecosystem, pkg, privReg) {
 							return wrapPreBlock(cmdClass, Decision{
 								Blocked: true,
 								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).\n  fix: %s", pi.ecosystem, pkg, verify.FormatBlockerAction("PHANTOM_PACKAGE_404", "", true)),

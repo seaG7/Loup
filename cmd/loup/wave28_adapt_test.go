@@ -141,7 +141,7 @@ func TestWave28StatsHealthWindowAdaptAndColdContextNotice(t *testing.T) {
 		t.Fatalf("dry-run adapt must not create advisory-demoted.json")
 	}
 
-	// 5. `loup stats --adapt --apply` writes ONLY advisory-demoted.json + local.toml (never mutates loup.toml!)
+	// 5. `loup stats --adapt --apply` writes ONLY advisory-demoted.json (never mutates loup.toml or masks slow Stop with 3000ms timeout!)
 	origTOML, _ := os.ReadFile(filepath.Join(dir, "loup.toml"))
 	outApply, code := w28CaptureStdout(func() int {
 		return run(context.Background(), []string{"stats", "--adapt", "--apply", "--format", "json"})
@@ -153,16 +153,27 @@ func TestWave28StatsHealthWindowAdaptAndColdContextNotice(t *testing.T) {
 	if err := json.Unmarshal([]byte(outApply), &appRep); err != nil {
 		t.Fatal(err)
 	}
-	if appRep.AppliedCount < 2 {
-		t.Fatalf("expected >=2 applied adapt actions, got %+v", appRep)
+	if appRep.AppliedCount < 1 {
+		t.Fatalf("expected >=1 applied adapt action (demote_noisy_advisory), got %+v", appRep)
+	}
+	hasStopDiag := false
+	for _, rec := range appRep.Recommendations {
+		if rec.Kind == "diagnose_slow_stop" {
+			hasStopDiag = true
+		}
+		if rec.Kind == "raise_stop_timeout" {
+			t.Errorf("Wave 39 must NOT blindly mask slow Stop hooks with raise_stop_timeout: %+v", rec)
+		}
+	}
+	if !hasStopDiag {
+		t.Errorf("expected diagnose_slow_stop recommendation for Stop timeout, got %+v", appRep.Recommendations)
 	}
 	afterTOML, _ := os.ReadFile(filepath.Join(dir, "loup.toml"))
 	if string(afterTOML) != string(origTOML) {
 		t.Fatalf("loup.toml MUST NEVER be mutated by --adapt --apply")
 	}
-	localTOML, err := os.ReadFile(filepath.Join(repo.CacheDir(), "local.toml"))
-	if err != nil || !strings.Contains(string(localTOML), "stop_timeout_ms =") {
-		t.Fatalf("expected local.toml stop_timeout_ms written, err=%v content=%q", err, string(localTOML))
+	if _, err := os.Stat(filepath.Join(runsDir, model.DemotedAdvisoriesFileName)); err != nil {
+		t.Fatalf("expected advisory-demoted.json written by --adapt --apply: %v", err)
 	}
 
 	// 6. Clean-tree guard for `.loup/rules/` write rejects dirty Go edits & glob-metacharacter paths & unique IDs

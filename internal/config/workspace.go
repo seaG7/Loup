@@ -1,8 +1,8 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -66,7 +66,6 @@ func DiscoverWorkspace(repoRoot string) WorkspaceTopology {
 	visitedDirs := 0
 
 	var units []WorkspaceUnit
-	unitRoots := make(map[string]Archetype)
 
 	for len(queue) > 0 && visitedDirs < workspaceMaxDirs {
 		cur := queue[0]
@@ -88,7 +87,6 @@ func DiscoverWorkspace(repoRoot string) WorkspaceTopology {
 		// Detect unit at this directory
 		if u, ok := detectUnitAtDir(repoRoot, cur.rel, entries); ok {
 			units = append(units, u)
-			unitRoots[cur.rel] = u.Kind
 			// Never descend inside a detected game-engine unit (Assets/, Packages/, Content/, Source/ are internal)
 			if u.Kind == ArchetypeUnity || u.Kind == ArchetypeGodot || u.Kind == ArchetypeUnreal {
 				continue
@@ -129,26 +127,6 @@ func DiscoverWorkspace(repoRoot string) WorkspaceTopology {
 	slices.SortFunc(units, func(a, b WorkspaceUnit) int {
 		return strings.Compare(a.Root, b.Root)
 	})
-
-	// Drop redundant child units nested under a root backend/frontend if root is NOT a workspace root
-	// unless there is a distinct engine unit (e.g. client/Unity alongside root go.mod) or >= 2 sub-units.
-	if len(units) > 1 && !isWorkspaceRoot {
-		if rootKind, hasRoot := unitRoots[""]; hasRoot && rootKind != ArchetypeMonorepo {
-			hasDistinctChild := false
-			for _, u := range units {
-				if u.Root != "" && u.Kind != rootKind {
-					hasDistinctChild = true
-					break
-				}
-			}
-			if !hasDistinctChild && len(units) == 2 && strings.Count(units[1].Root, "/") >= 1 {
-				// Keep single root unit when child is just a nested sub-manifest (e.g. examples/demo/go.mod)
-				if isExampleOrTestRoot(units[1].Root) {
-					units = units[:1]
-				}
-			}
-		}
-	}
 
 	var allExcludes []string
 	var allVendored []string
@@ -386,7 +364,8 @@ func detectUnitAtDir(repoRoot, relDir string, entries []os.DirEntry) (WorkspaceU
 		l := strings.ToLower(e.Name())
 		if strings.HasPrefix(l, "next.config.") || strings.HasPrefix(l, "vite.config.") ||
 			strings.HasPrefix(l, "nuxt.config.") || strings.HasPrefix(l, "svelte.config.") ||
-			strings.HasPrefix(l, "astro.config.") || l == "angular.json" {
+			strings.HasPrefix(l, "astro.config.") || strings.HasPrefix(l, "webpack.config.") ||
+			strings.HasPrefix(l, "rspack.config.") || strings.HasPrefix(l, "remix.config.") || l == "angular.json" {
 			return WorkspaceUnit{
 				Root:             relDir,
 				Kind:             ArchetypeWebFrontend,
@@ -417,7 +396,7 @@ func detectUnitAtDir(repoRoot, relDir string, entries []os.DirEntry) (WorkspaceU
 	}
 
 	kind := ArchetypeBackend
-	if hasDir("cmd") && !hasDir("services") && !hasDir("apps") {
+	if hasDir("cmd") && !hasDir("services") && !hasDir("apps") && !looksLikeGoService(absDir) {
 		kind = ArchetypeCLIBot
 	}
 	return WorkspaceUnit{
@@ -441,8 +420,13 @@ func hasWorkspaceRootMarker(repoRoot string) bool {
 		return true
 	}
 	if hasFile("package.json") {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil && strings.Contains(string(raw), `"workspaces"`) {
-			return true
+		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil {
+			var pkg struct {
+				Workspaces any `json:"workspaces"`
+			}
+			if json.Unmarshal(raw, &pkg) == nil && isNonEmptyWorkspacesField(pkg.Workspaces) {
+				return true
+			}
 		}
 	}
 	if hasFile("Cargo.toml") {
@@ -468,33 +452,68 @@ func hasWorkspaceRootMarker(repoRoot string) bool {
 	return false
 }
 
-// hasLocalUnityAsmdefPackage reports whether `<unityDir>/Packages/com.*` contains local studio `.asmdef` files.
+// isNonEmptyWorkspacesField checks npm/yarn/bun `"workspaces"` shapes:
+// either a non-empty array (`["packages/*"]`) or an object with a non-empty `"packages"` array.
+func isNonEmptyWorkspacesField(v any) bool {
+	switch ws := v.(type) {
+	case []any:
+		return len(ws) > 0
+	case map[string]any:
+		if pkgs, ok := ws["packages"].([]any); ok && len(pkgs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikeGoService returns true for standard Go backend services (`cmd/server`, `cmd/api`,
+// `cmd/worker`, `cmd/daemon`, `migrations/`, `proto/`) so they stay `ArchetypeBackend` instead of `cli-bot`.
+func looksLikeGoService(absDir string) bool {
+	for _, marker := range []string{"cmd/server", "cmd/api", "cmd/worker", "cmd/daemon", "migrations", "proto"} {
+		if fi, err := os.Lstat(filepath.Join(absDir, filepath.FromSlash(marker))); err == nil && fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLocalUnityAsmdefPackage reports whether `<unityDir>/Packages/<pkg>/**` (bounded depth 4)
+// contains local studio `.asmdef` files.
 func hasLocalUnityAsmdefPackage(unityAbsDir string) bool {
 	pkgsDir := filepath.Join(unityAbsDir, "Packages")
 	entries, err := os.ReadDir(pkgsDir)
 	if err != nil {
 		return false
 	}
+	type item struct {
+		dir   string
+		depth int
+	}
+	var q []item
 	for _, e := range entries {
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		subEntries, err := os.ReadDir(filepath.Join(pkgsDir, e.Name()))
+		q = append(q, item{dir: filepath.Join(pkgsDir, e.Name()), depth: 1})
+	}
+	visited := 0
+	for len(q) > 0 && visited < 128 {
+		cur := q[0]
+		q = q[1:]
+		visited++
+		subs, err := os.ReadDir(cur.dir)
 		if err != nil {
 			continue
 		}
-		for _, se := range subEntries {
+		for _, se := range subs {
+			if se.Type()&os.ModeSymlink != 0 {
+				continue
+			}
 			if !se.IsDir() && strings.HasSuffix(strings.ToLower(se.Name()), ".asmdef") {
 				return true
 			}
-			if se.IsDir() && (strings.EqualFold(se.Name(), "Runtime") || strings.EqualFold(se.Name(), "Editor")) {
-				if rEntries, rErr := os.ReadDir(filepath.Join(pkgsDir, e.Name(), se.Name())); rErr == nil {
-					for _, re := range rEntries {
-						if !re.IsDir() && strings.HasSuffix(strings.ToLower(re.Name()), ".asmdef") {
-							return true
-						}
-					}
-				}
+			if se.IsDir() && cur.depth < 4 && !IsEngineCacheDirName(se.Name()) {
+				q = append(q, item{dir: filepath.Join(cur.dir, se.Name()), depth: cur.depth + 1})
 			}
 		}
 	}
@@ -509,6 +528,7 @@ func hasAnyStackManifestEntries(entries []os.DirEntry) bool {
 		low := strings.ToLower(e.Name())
 		switch low {
 		case "go.mod", "package.json", "cargo.toml", "pyproject.toml", "requirements.txt",
+			"setup.py", "setup.cfg", "pipfile", "deno.json", "deno.jsonc",
 			"pom.xml", "build.gradle", "build.gradle.kts", "composer.json", "gemfile",
 			"mix.exs", "pubspec.yaml", "package.swift", "build.zig", "cmakelists.txt", "meson.build":
 			return true
@@ -548,7 +568,7 @@ func detectStacksInDir(absDir string, entries []os.DirEntry) []string {
 	if hasAny(".golangci.yml", ".golangci.yaml", ".golangci.toml") {
 		stacks = append(stacks, "golangci-lint")
 	}
-	if hasAny("package.json", "pnpm-workspace.yaml", "tsconfig.json") {
+	if hasAny("package.json", "pnpm-workspace.yaml", "tsconfig.json", "deno.json", "deno.jsonc") {
 		stacks = append(stacks, "node/ts")
 	}
 	if hasAny("biome.json", "biome.jsonc") {
@@ -557,7 +577,7 @@ func detectStacksInDir(absDir string, entries []os.DirEntry) []string {
 	if hasAny("eslint.config.js", "eslint.config.mjs", "eslint.config.ts", ".eslintrc.json") {
 		stacks = append(stacks, "eslint")
 	}
-	if hasAny("pyproject.toml", "uv.lock", "requirements.txt") {
+	if hasAny("pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg", "pipfile") {
 		stacks = append(stacks, "python")
 	}
 	if hasAny("ruff.toml", ".ruff.toml") {
@@ -608,14 +628,6 @@ func isInternalCodeTreeDir(low string, depth int) bool {
 		return true
 	}
 	return false
-}
-
-func isExampleOrTestRoot(rel string) bool {
-	first := strings.ToLower(path.Clean(rel))
-	if idx := strings.IndexByte(first, '/'); idx > 0 {
-		first = first[:idx]
-	}
-	return first == "examples" || first == "samples" || first == "testdata" || first == "eval" || first == "docs"
 }
 
 func appendUniqueStrings(dst []string, items ...string) []string {

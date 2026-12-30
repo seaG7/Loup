@@ -18,6 +18,9 @@ type WorkingSnapshot struct {
 	Files        []string
 	BlobOIDs     map[string]string
 	DirtyMap     map[string]bool
+	Untracked    []string
+	HeadSHA      string
+	Branch       string
 	HasUntracked bool
 	DirtyErr     error
 }
@@ -45,7 +48,7 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 			"--no-optional-locks",
 			"-c", "core.quotepath=false",
 			"-c", "status.renames=false",
-			"status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
+			"status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
 		)
 	}()
 	wg.Wait()
@@ -61,9 +64,10 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 	var dirtyMap map[string]bool
 	var dirtyErr error
 
+	var headSHA, branch string
 	if statusErr == nil {
 		dirtyMap = make(map[string]bool)
-		parsePorcelainWorkingStatus(r.TopLevel, rawStatus, deleted, &others, dirtyMap)
+		headSHA, branch = parsePorcelainV2WorkingStatus(r.TopLevel, rawStatus, deleted, &others, dirtyMap)
 		var expErr error
 		others, expErr = r.expandUntrackedEntries(ctx, others)
 		if expErr != nil {
@@ -126,6 +130,7 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 			out = append(out, p)
 		}
 	}
+	var untrackedFiles []string
 	for _, p := range others {
 		if _, dup := seen[p]; dup {
 			continue
@@ -135,13 +140,18 @@ func (r *Repo) ListWorkingSnapshot(ctx context.Context) (*WorkingSnapshot, error
 		}
 		seen[p] = struct{}{}
 		out = append(out, p)
+		untrackedFiles = append(untrackedFiles, p)
 	}
 	slices.Sort(out)
+	slices.Sort(untrackedFiles)
 	return &WorkingSnapshot{
 		Files:        out,
 		BlobOIDs:     blobOIDs,
 		DirtyMap:     dirtyMap,
-		HasUntracked: len(others) > 0,
+		Untracked:    untrackedFiles,
+		HeadSHA:      headSHA,
+		Branch:       branch,
+		HasUntracked: len(untrackedFiles) > 0,
 		DirtyErr:     dirtyErr,
 	}, nil
 }
@@ -424,6 +434,120 @@ func isUnambiguousUntrackedCacheDir(relDir string) bool {
 		}
 	}
 	return false
+}
+
+// skipNSpaces returns the slice immediately after the n-th ASCII space in b, preserving
+// any subsequent spaces/tabs inside filenames verbatim.
+func skipNSpaces(b []byte, n int) ([]byte, bool) {
+	pos := 0
+	for range n {
+		idx := bytes.IndexByte(b[pos:], ' ')
+		if idx < 0 {
+			return nil, false
+		}
+		pos += idx + 1
+	}
+	return b[pos:], true
+}
+
+// parsePorcelainV2WorkingStatus decodes `git status --porcelain=v2 --branch --untracked-files=normal -z`.
+// Returns (headSHA, branch) from `# branch.oid` / `# branch.head` headers and populates deleted/others/dirty.
+func parsePorcelainV2WorkingStatus(repoRoot string, raw []byte, deleted map[string]bool, others *[]string, dirty map[string]bool) (string, string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var headSHA, branch string
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 2 {
+			continue
+		}
+		switch {
+		case bytes.HasPrefix(tok, []byte("# branch.oid ")):
+			val := strings.TrimSpace(string(tok[len("# branch.oid "):]))
+			if val != "" && val != "(initial)" {
+				headSHA = val
+			}
+		case bytes.HasPrefix(tok, []byte("# branch.head ")):
+			val := strings.TrimSpace(string(tok[len("# branch.head "):]))
+			if val != "" && val != "(detached)" {
+				branch = val
+			}
+		case tok[0] == '?' && tok[1] == ' ':
+			p := strings.ReplaceAll(filepath.ToSlash(string(tok[2:])), `\`, "/")
+			if p != "" {
+				*others = append(*others, p)
+			}
+		case tok[0] == '!' && tok[1] == ' ':
+			continue
+		case tok[0] == '1' && tok[1] == ' ':
+			// 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path> (8 spaces before <path>)
+			if len(tok) < 4 {
+				continue
+			}
+			x, y := tok[2], tok[3]
+			pathBytes, ok := skipNSpaces(tok, 8)
+			if !ok {
+				continue
+			}
+			p := strings.ReplaceAll(filepath.ToSlash(string(pathBytes)), `\`, "/")
+			if p == "" {
+				continue
+			}
+			dirty[p] = true
+			if x == 'D' || y == 'D' || x == 'T' || y == 'T' {
+				info, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(p)))
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+					deleted[p] = true
+				}
+			}
+		case tok[0] == '2' && tok[1] == ' ':
+			// 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0 (9 spaces before <path>)
+			if len(tok) < 4 {
+				continue
+			}
+			x, y := tok[2], tok[3]
+			pathBytes, ok := skipNSpaces(tok, 9)
+			var p string
+			if ok {
+				p = strings.ReplaceAll(filepath.ToSlash(string(pathBytes)), `\`, "/")
+			}
+			var orig string
+			if i+1 < len(tokens) {
+				i++
+				orig = strings.ReplaceAll(filepath.ToSlash(string(tokens[i])), `\`, "/")
+			}
+			if p != "" {
+				dirty[p] = true
+				if x == 'D' || y == 'D' || x == 'T' || y == 'T' {
+					info, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(p)))
+					if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+						deleted[p] = true
+					}
+				}
+			}
+			if orig != "" {
+				dirty[orig] = true
+			}
+		case tok[0] == 'u' && tok[1] == ' ':
+			// u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path> (10 spaces before <path>)
+			pathBytes, ok := skipNSpaces(tok, 10)
+			if !ok {
+				continue
+			}
+			p := strings.ReplaceAll(filepath.ToSlash(string(pathBytes)), `\`, "/")
+			if p == "" {
+				continue
+			}
+			dirty[p] = true
+			info, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(p)))
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+				deleted[p] = true
+			}
+		}
+	}
+	return headSHA, branch
 }
 
 // parsePorcelainWorkingStatus decodes `git status --porcelain=v1 --untracked-files=normal -z` records.

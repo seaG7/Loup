@@ -4,19 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
 	"encoding/xml"
-	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"net/http"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -43,8 +38,6 @@ var (
 	failHeaderRe    = model.NewLazyRegexp(`^FAIL\s+\S+`)
 	jsTestTimeRe    = model.NewLazyRegexp(`\s*(?:\(\s*\d+(?:\.\d+)?\s*m?s\s*\)|\d+(?:\.\d+)?\s*m?s)$`)
 	pytestSummaryRe = model.NewLazyRegexp(`^=+\s*short test summary info\s*=+$`)
-	ownerRepoRe     = model.NewLazyRegexp(`^[\w.-]+/[\w.-]+$`)
-	runIDRe         = model.NewLazyRegexp(`^\d+$`)
 )
 
 // StripANSI removes CSI (including private/SGR) and OSC (e.g. OSC 8 hyperlinks) terminal escape sequences.
@@ -862,100 +855,6 @@ func escapeGoSubtestRegex(testName string) string {
 		parts[i] = "^" + regexp.QuoteMeta(strings.ReplaceAll(p, "'", "")) + "$"
 	}
 	return strings.Join(parts, "/")
-}
-
-// FetchFailedGitHubRunLogs fetches failed job logs directly via GitHub REST API (16 MB/job, 32 MB total cap).
-func FetchFailedGitHubRunLogs(ctx context.Context, ownerRepo, runID, token string, offline bool) ([]byte, error) {
-	if offline {
-		return nil, errors.New("network egress disabled (offline mode / LOUP_OFFLINE=1)")
-	}
-	if !ownerRepoRe.MatchString(ownerRepo) {
-		return nil, fmt.Errorf("invalid owner/repo %q", ownerRepo)
-	}
-	if !runIDRe.MatchString(runID) {
-		return nil, fmt.Errorf("invalid run ID %q", runID)
-	}
-
-	client := &http.Client{Timeout: 20 * time.Second}
-	jobsURL := fmt.Sprintf("https://api.github.com/repos/%s/actions/runs/%s/jobs?per_page=100", ownerRepo, runID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jobsURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch github jobs: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github jobs API returned HTTP %d", resp.StatusCode)
-	}
-
-	var payload struct {
-		Jobs []struct {
-			ID         int64  `json:"id"`
-			Name       string `json:"name"`
-			Conclusion string `json:"conclusion"`
-		} `json:"jobs"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-
-	const maxTotalBytes = 32 * 1024 * 1024
-	var combined bytes.Buffer
-	var fetchErrs []error
-	for _, job := range payload.Jobs {
-		if job.Conclusion != "failure" && job.Conclusion != "timed_out" {
-			continue
-		}
-		if combined.Len() >= maxTotalBytes {
-			break
-		}
-		logBytes, err := fetchSingleJobLog(ctx, client, ownerRepo, job.ID, token)
-		if err != nil {
-			fetchErrs = append(fetchErrs, fmt.Errorf("job %s: %w", job.Name, err))
-			continue
-		}
-		fmt.Fprintf(&combined, "=== JOB: %s ===\n", job.Name)
-		remaining := maxTotalBytes - combined.Len()
-		if remaining <= 0 {
-			break
-		}
-		if len(logBytes) > remaining {
-			logBytes = logBytes[:remaining]
-		}
-		combined.Write(logBytes)
-		combined.WriteByte('\n')
-	}
-	if combined.Len() == 0 && len(fetchErrs) > 0 {
-		return nil, errors.Join(fetchErrs...)
-	}
-	return combined.Bytes(), nil
-}
-
-func fetchSingleJobLog(ctx context.Context, client *http.Client, ownerRepo string, jobID int64, token string) ([]byte, error) {
-	logURL := fmt.Sprintf("https://api.github.com/repos/%s/actions/jobs/%d/logs", ownerRepo, jobID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 }
 
 // FormatText renders the LogDx-CI Repair Brief cleanly within the default 3000-token budget.

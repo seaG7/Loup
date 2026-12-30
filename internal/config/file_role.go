@@ -50,14 +50,6 @@ func ClassifyFileRole(relPath string) FileRole {
 		return RoleAsset
 	}
 
-	// Loup's own auto-generated OpenCode hook bridge & third-party browser SDK bundles
-	if low == ".opencode/plugins/loup-hook.js" || strings.HasSuffix(low, "/.opencode/plugins/loup-hook.js") {
-		return RoleGenerated
-	}
-	if base == "telegram-web-app.js" {
-		return RoleVendored
-	}
-
 	// 2. Universal third-party/vendored directory segments (strictly safe across Go, C/C++, iOS, JS, Python, Rust)
 	padded := "/" + low
 	for _, seg := range []string{

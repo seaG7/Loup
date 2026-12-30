@@ -279,6 +279,59 @@ func resolveLooseOrPackedRef(gitDir, commonDir, ref string) (string, bool) {
 	return "", true
 }
 
+// resolveRemoteHeadFast reads `<commonDir>/refs/remotes/origin/HEAD` in pure Go (zero git spawns!)
+// returning e.g. `"origin/main"` when the symbolic ref is present and valid.
+func resolveRemoteHeadFast(gitDir, commonDir string) (string, bool) {
+	if gitDir == "" {
+		return "", false
+	}
+	if commonDir == "" {
+		commonDir = gitDir
+	}
+	if _, err := os.Stat(filepath.Join(commonDir, "reftable")); err == nil {
+		return "", false
+	}
+	for _, base := range []string{gitDir, commonDir} {
+		raw, err := os.ReadFile(filepath.Join(base, "refs", "remotes", "origin", "HEAD"))
+		if err != nil {
+			continue
+		}
+		line := strings.TrimSpace(string(raw))
+		if ref, ok := strings.CutPrefix(line, "ref:"); ok {
+			ref = strings.TrimSpace(ref)
+			if short, ok := strings.CutPrefix(ref, "refs/remotes/"); ok && short != "" {
+				return short, true
+			}
+		}
+		return "", false
+	}
+	return "", false
+}
+
+// refExistsFast checks whether a local branch (`refs/heads/<ref>`) or remote tracking branch
+// (`refs/remotes/<ref>`) exists in loose or packed refs purely in Go (0 git spawns).
+func refExistsFast(gitDir, commonDir, ref string) bool {
+	if gitDir == "" || ref == "" || strings.Contains(ref, "..") || strings.ContainsAny(ref, "\\\x00~^:") {
+		return false
+	}
+	if commonDir == "" {
+		commonDir = gitDir
+	}
+	if _, err := os.Stat(filepath.Join(commonDir, "reftable")); err == nil {
+		return false
+	}
+	candidates := []string{ref}
+	if !strings.HasPrefix(ref, "refs/") {
+		candidates = []string{"refs/heads/" + ref, "refs/remotes/" + ref}
+	}
+	for _, c := range candidates {
+		if sha, ok := resolveLooseOrPackedRef(gitDir, commonDir, c); ok && sha != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func isHexSHA(s string) bool {
 	if len(s) != 40 && len(s) != 64 {
 		return false

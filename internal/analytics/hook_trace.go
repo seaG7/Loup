@@ -548,14 +548,17 @@ func LoadHookTrace(cacheDir string, cutoff time.Time) HookTraceSummary {
 }
 
 func trimHookTraceFile(cacheDir, tracePath string, keepLines int) {
-	raw, err := os.ReadFile(tracePath)
-	if err != nil {
-		return
-	}
-	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
-	if len(lines) <= keepLines {
-		return
-	}
-	kept := strings.Join(lines[len(lines)-keepLines:], "\n") + "\n"
-	_ = model.AtomicWriteFile(tracePath, []byte(kept), 0o600)
+	lockPath := filepath.Join(cacheDir, "hook-trace.lock")
+	_ = model.WithFileLock(lockPath, 5*time.Second, 20, 15*time.Millisecond, func() error {
+		raw, err := os.ReadFile(tracePath)
+		if err != nil {
+			return nil
+		}
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		if len(lines) <= keepLines {
+			return nil
+		}
+		kept := strings.Join(lines[len(lines)-keepLines:], "\n") + "\n"
+		return model.AtomicWriteFile(tracePath, []byte(kept), 0o600)
+	})
 }

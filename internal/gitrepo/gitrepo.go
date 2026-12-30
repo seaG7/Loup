@@ -185,6 +185,16 @@ func (r *Repo) resolveLocalOrOrigin(ctx context.Context, ref string) string {
 	if ref == "" {
 		return ""
 	}
+	if r != nil {
+		if refExistsFast(r.GitDir, r.CommonDir, ref) {
+			return ref
+		}
+		if !strings.HasPrefix(ref, "origin/") && !strings.HasPrefix(ref, "refs/") {
+			if refExistsFast(r.GitDir, r.CommonDir, "origin/"+ref) {
+				return "origin/" + ref
+			}
+		}
+	}
 	if _, err := r.git(ctx, "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
 		return ref
 	}
@@ -220,6 +230,15 @@ func (r *Repo) ResolveDefaultBranch(ctx context.Context, explicitBase, configDef
 		os.Getenv("CI_DEFAULT_BRANCH"),
 	); ci != "" {
 		return r.resolveLocalOrOrigin(ctx, ci)
+	}
+	if r != nil {
+		if ref, ok := resolveRemoteHeadFast(r.GitDir, r.CommonDir); ok && ref != "" {
+			local := strings.TrimPrefix(ref, "origin/")
+			if refExistsFast(r.GitDir, r.CommonDir, local) {
+				return local
+			}
+			return ref
+		}
 	}
 	if out, err := r.git(ctx, "--no-optional-locks", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
 		ref := strings.TrimSpace(out)
@@ -281,16 +300,22 @@ const EmptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 // Runs `git diff --raw -z -M40%` in parallel with `--untracked-files=normal` status expansion so
 // `OldOID`/`NewOID` and rename detection remain exact without crawling `node_modules/` / `Library/`.
 func (r *Repo) DiffWorkingTree(ctx context.Context, baseRef string) ([]FileChange, error) {
-	return r.diffWorkingTreeImpl(ctx, baseRef, true)
+	return r.diffWorkingTreeImpl(ctx, baseRef, true, nil, false)
+}
+
+// DiffWorkingTreeWithUntracked reuses already-discovered untracked paths from WorkingSnapshot
+// so callers that already ran ListWorkingSnapshot avoid spawning a second `git status`.
+func (r *Repo) DiffWorkingTreeWithUntracked(ctx context.Context, baseRef string, knownUntracked []string) ([]FileChange, error) {
+	return r.diffWorkingTreeImpl(ctx, baseRef, true, knownUntracked, true)
 }
 
 // diffWorkingTreeSlow is the fallback path used by DiffWorkingTreeFast when `git status` errors
 // (prevents infinite recursion between DiffWorkingTree and DiffWorkingTreeFast).
 func (r *Repo) diffWorkingTreeSlow(ctx context.Context, baseRef string) ([]FileChange, error) {
-	return r.diffWorkingTreeImpl(ctx, baseRef, false)
+	return r.diffWorkingTreeImpl(ctx, baseRef, false, nil, false)
 }
 
-func (r *Repo) diffWorkingTreeImpl(ctx context.Context, baseRef string, fastUntracked bool) ([]FileChange, error) {
+func (r *Repo) diffWorkingTreeImpl(ctx context.Context, baseRef string, fastUntracked bool, knownUntracked []string, hasKnownUntracked bool) ([]FileChange, error) {
 	if strings.HasPrefix(baseRef, "-") {
 		return nil, fmt.Errorf("invalid git ref starting with '-'")
 	}
@@ -300,7 +325,7 @@ func (r *Repo) diffWorkingTreeImpl(ctx context.Context, baseRef string, fastUntr
 		untracked  []string
 		wg         sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		raw, diffErr = r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", baseRef)
@@ -308,20 +333,25 @@ func (r *Repo) diffWorkingTreeImpl(ctx context.Context, baseRef string, fastUntr
 			raw, diffErr = r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "-c", "diff.renameLimit=10000", "diff", "--raw", "-z", "-M40%", EmptyTreeSHA)
 		}
 	}()
-	go func() {
-		defer wg.Done()
-		if fastUntracked {
-			untracked, _ = r.listUntrackedFast(ctx)
-			return
-		}
-		if rawU, uErr := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); uErr == nil && len(rawU) > 0 {
-			for entry := range bytes.SplitSeq(rawU, []byte{0}) {
-				if len(entry) > 0 {
-					untracked = append(untracked, filepath.ToSlash(string(entry)))
+	if hasKnownUntracked {
+		untracked = knownUntracked
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if fastUntracked {
+				untracked, _ = r.listUntrackedFast(ctx)
+				return
+			}
+			if rawU, uErr := r.gitBytes(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); uErr == nil && len(rawU) > 0 {
+				for entry := range bytes.SplitSeq(rawU, []byte{0}) {
+					if len(entry) > 0 {
+						untracked = append(untracked, filepath.ToSlash(string(entry)))
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 	wg.Wait()
 	if diffErr != nil {
 		return nil, fmt.Errorf("git diff working tree against %s: %w", baseRef, diffErr)

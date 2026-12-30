@@ -21,31 +21,11 @@ import (
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-// AdaptRecommendation describes one telemetry-backed self-tuning action.
-// SECURITY INVARIANT: AdvisoryOnly is ALWAYS true; `--adapt` NEVER weakens any Blocker rule
-// and NEVER rewrites committed `loup.toml` (only prints copy-paste snippets for `loup.toml` edits!).
-type AdaptRecommendation struct {
-	ID              string  `json:"id"`
-	Kind            string  `json:"kind"` // demote_noisy_advisory | enable_fsmonitor | raise_stop_timeout | co_change_guard | dead_custom_rule
-	Target          string  `json:"target"`
-	AdvisoryOnly    bool    `json:"advisory_only"`
-	SafeAutoApply   bool    `json:"safe_auto_apply"`
-	Applied         bool    `json:"applied,omitzero"`
-	SkippedReason   string  `json:"skipped_reason,omitzero"`
-	Summary         string  `json:"summary"`
-	Snippet         string  `json:"snippet,omitzero"`
-	BacktestHits    int     `json:"backtest_hits,omitzero"`
-	BacktestCommits int     `json:"backtest_commits,omitzero"`
-	NoiseRatePct    float64 `json:"noise_rate_pct,omitzero"`
-}
-
-// AdaptReport is the deterministic output of `loup stats --adapt [--apply]`.
-type AdaptReport struct {
-	Mode            string                `json:"mode"` // dry-run | applied
-	Recommendations []AdaptRecommendation `json:"recommendations"`
-	AppliedCount    int                   `json:"applied_count,omitzero"`
-	SkippedCount    int                   `json:"skipped_count,omitzero"`
-}
+// Type aliases preserve CLI test compatibility while keeping adaptation logic in Layer-6 `internal/analytics`.
+type (
+	AdaptRecommendation = analytics.AdaptRecommendation
+	AdaptReport         = analytics.AdaptReport
+)
 
 func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, apply bool, format string, traceCutoff time.Time) int {
 	now := time.Now().UTC()
@@ -75,125 +55,43 @@ func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, a
 		}
 	}
 	runM := analytics.AggregateRuns(events, customIDs, now)
-	trace := analytics.LoadHookTraceRolling(runsDir, 14, 200)
+	var trace analytics.HookTraceSummary
 	if !traceCutoff.IsZero() {
 		trace = analytics.LoadHookTrace(runsDir, traceCutoff)
+	} else {
+		trace = analytics.LoadHookTraceRolling(runsDir, 14, 200)
 	}
+	trackedFiles, _ := repo.ListIndexFiles(ctx)
+	largeRepo := len(trackedFiles) >= 5000 || isLargeGitIndex(repo)
+	stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, largeRepo)
+	gain := analytics.BuildGainSummaryWithAgg(events, trace, nil, runM, 0, stopBudgetMs)
 
-	rep := AdaptReport{Mode: "dry-run"}
-	if apply {
-		rep.Mode = "applied"
-	}
-
-	// 1. Advisory-only noisy rule demotion (strictly North Star §7: 30d advisory fires >= 20, fix < 10% or ovr > 25%; NEVER weakens Blockers!)
 	alreadyDemoted := make(map[string]bool)
 	for _, id := range analytics.LoadDemotedAdvisoryRules(runsDir) {
 		alreadyDemoted[id] = true
 	}
-	var demoteCandidates []analytics.RuleHealth
-	for _, rh := range runM.RuleHealth {
-		if rh.AutoDemote && !alreadyDemoted[rh.RuleID] {
-			demoteCandidates = append(demoteCandidates, rh)
-		}
-	}
-	var demoteSyncErr error
-	if apply && len(demoteCandidates) > 0 {
-		_, demoteSyncErr = analytics.SyncDemotedAdvisories(runsDir, runM.RuleHealth, now)
-	}
-	for _, rh := range demoteCandidates {
-		rec := AdaptRecommendation{
-			ID:            "demote:" + rh.RuleID,
-			Kind:          "demote_noisy_advisory",
-			Target:        filepath.ToSlash(filepath.Join(runsDir, model.DemotedAdvisoriesFileName)),
-			AdvisoryOnly:  true,
-			SafeAutoApply: true,
-			Summary:       fmt.Sprintf("Demote noisy advisory `%s` (30d fires=%d, fixed=%d, overridden=%d; Blocker findings unaffected)", rh.RuleID, rh.AdvisoryFired30d, rh.AdvisoryFixed30d, rh.AdvisoryOverridden30d),
-		}
-		if apply {
-			if demoteSyncErr != nil {
-				rec.SkippedReason = demoteSyncErr.Error()
-				rep.SkippedCount++
-			} else {
-				rec.Applied = true
-				rep.AppliedCount++
-			}
-		}
-		rep.Recommendations = append(rep.Recommendations, rec)
-	}
 
-	// 2. Large-repo Git fsmonitor recommendation (safe local git config on Windows/macOS >= 5000 tracked files)
-	trackedFiles, _ := repo.ListIndexFiles(ctx)
-	largeRepo := len(trackedFiles) >= 5000 || isLargeGitIndex(repo)
+	hasFsmonitorGap := false
 	if largeRepo && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") {
-		docItems := setup.RunDoctorWithTrackedCount(repo.TopLevel, cfg, nil, len(trackedFiles))
-		for _, it := range docItems {
+		for _, it := range setup.RunDoctorWithTrackedCount(repo.TopLevel, cfg, nil, len(trackedFiles)) {
 			if it.Check == "git_fsmonitor" && it.Status == "GAP" {
-				rec := AdaptRecommendation{
-					ID:            "git:core.fsmonitor",
-					Kind:          "enable_fsmonitor",
-					Target:        ".git/config",
-					AdvisoryOnly:  true,
-					SafeAutoApply: true,
-					Summary:       fmt.Sprintf("Enable `git config core.fsmonitor true` for %d-file repository to cut status & Stop hook latency", len(trackedFiles)),
-					Snippet:       "git config core.fsmonitor true",
-				}
-				if apply {
-					if err := gitrepo.NewCommand(ctx, repo.TopLevel, "config", "core.fsmonitor", "true").Run(); err != nil {
-						rec.SkippedReason = err.Error()
-						rep.SkippedCount++
-					} else {
-						rec.Applied = true
-						rep.AppliedCount++
-					}
-				}
-				rep.Recommendations = append(rep.Recommendations, rec)
+				hasFsmonitorGap = true
+				break
 			}
 		}
 	}
 
-	// 3. Stop hook timeout tuning (safe local.toml write; NEVER rewrites committed loup.toml!)
-	stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, largeRepo)
-	stopTimeoutRateHigh := trace.StopCalls > 0 && trace.StopTimeouts > 0 && trace.StopTimeouts*100 >= trace.StopCalls
-	if stopTimeoutRateHigh || (trace.StopCalls >= 5 && trace.StopP95Ms > stopBudgetMs) {
-		targetMs := max(stopBudgetMs*2, trace.StopP95Ms*2)
-		if runtime.GOOS == "windows" {
-			targetMs = min(3000, max(1200, targetMs))
-		} else {
-			targetMs = min(2000, max(600, targetMs))
-		}
-		if cfg.Hooks.StopTimeoutMs < targetMs {
-			rec := AdaptRecommendation{
-				ID:            "hooks:stop_timeout_ms",
-				Kind:          "raise_stop_timeout",
-				Target:        filepath.ToSlash(filepath.Join(repo.CacheDir(), "local.toml")),
-				AdvisoryOnly:  true,
-				SafeAutoApply: true,
-				Summary:       fmt.Sprintf("Raise local `hooks.stop_timeout_ms = %d` (Stop p95=%dms, timeouts=%d/%d)", targetMs, trace.StopP95Ms, trace.StopTimeouts, trace.StopCalls),
-				Snippet:       fmt.Sprintf("[hooks]\nstop_timeout_ms = %d", targetMs),
-			}
-			if apply {
-				if wErr := setLocalStopTimeoutMs(repo.CacheDir(), targetMs); wErr != nil {
-					rec.SkippedReason = wErr.Error()
-					rep.SkippedCount++
-				} else {
-					rec.Applied = true
-					rep.AppliedCount++
-				}
-			}
-			rep.Recommendations = append(rep.Recommendations, rec)
-		}
-	}
-
-	// 4. Backtested hidden co-change guard candidates (strict <5% noise gate via verify.BacktestRules;
-	//    --apply writes `.loup/rules/cochange-auto.toml` ONLY when working tree has 0 uncommitted code/test edits!)
+	// Fast cached hidden co-change mining (ComputeHiddenCoChangesCached — ZERO full-repo AST LSH clone scan!).
+	var coChangeCandidates []analytics.CoChangeAdaptCandidate
+	var approvedSpecsByID = make(map[string]model.RuleSpec)
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, g, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true, SkipSave: true})
+	_, g, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true, SkipSave: true})
 	headSHA, _ := repo.HeadSHA(ctx)
-	if ent, eErr := analytics.ComputeStructuralEntropyCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g, analytics.DefaultCoChangeOptions()); eErr == nil && ent != nil && len(ent.HiddenCoChanges) > 0 {
+	if pairs, _, _, cErr := analytics.ComputeHiddenCoChangesCached(ctx, repo.TopLevel, repo.CacheDir(), headSHA, g, analytics.DefaultCoChangeOptions()); cErr == nil && len(pairs) > 0 {
 		var candSpecs []model.RuleSpec
 		var candPairs []analytics.CoChangePair
 		batchIDs := make(map[string]bool)
-		for _, cc := range ent.HiddenCoChanges {
+		for _, cc := range pairs {
 			if cc.ConditionalP < 0.70 || cc.Lift < 2.0 || cc.SharedCommits < 4 {
 				continue
 			}
@@ -225,8 +123,6 @@ func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, a
 		}
 		if len(candSpecs) > 0 {
 			if btRes, bErr := verify.BacktestRules(ctx, repo, g, candSpecs, 50); bErr == nil {
-				var approvedSpecs []model.RuleSpec
-				var approvedRecIdx []int
 				for i, bt := range btRes {
 					if bt == nil || bt.CommitsChecked < 10 {
 						continue
@@ -236,63 +132,36 @@ func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, a
 						continue
 					}
 					sp := candSpecs[i]
-					cc := candPairs[i]
-					rec := AdaptRecommendation{
-						ID:              sp.ID,
-						Kind:            "co_change_guard",
-						Target:          ".loup/rules/cochange-auto.toml",
-						AdvisoryOnly:    true,
-						SafeAutoApply:   true,
-						Summary:         fmt.Sprintf("Add advisory co_change_guard `%s` (%s <-> %s | P=%.0f%% lift=%.1fx | backtest %.1f%% noise over %d commits)", sp.ID, cc.FileA, cc.FileB, cc.ConditionalP*100, cc.Lift, noisePct, bt.CommitsChecked),
-						Snippet:         renderCoChangeRuleTOML(sp),
+					approvedSpecsByID[sp.ID] = sp
+					coChangeCandidates = append(coChangeCandidates, analytics.CoChangeAdaptCandidate{
+						Spec:            sp,
+						Pair:            candPairs[i],
 						BacktestHits:    bt.Hits,
 						BacktestCommits: bt.CommitsChecked,
 						NoiseRatePct:    noisePct,
-					}
-					approvedSpecs = append(approvedSpecs, sp)
-					approvedRecIdx = append(approvedRecIdx, len(rep.Recommendations))
-					rep.Recommendations = append(rep.Recommendations, rec)
-				}
-				if apply && len(approvedSpecs) > 0 {
-					if dirtyReason := checkWorkingTreeCleanForRuleWrite(ctx, repo); dirtyReason != "" {
-						for _, idx := range approvedRecIdx {
-							rep.Recommendations[idx].SkippedReason = dirtyReason
-							rep.SkippedCount++
-						}
-					} else if writtenIDs, wErr := appendAutoCoChangeRules(repo.TopLevel, approvedSpecs); wErr != nil {
-						for _, idx := range approvedRecIdx {
-							rep.Recommendations[idx].SkippedReason = wErr.Error()
-							rep.SkippedCount++
-						}
-					} else {
-						for _, idx := range approvedRecIdx {
-							if writtenIDs[rep.Recommendations[idx].ID] {
-								rep.Recommendations[idx].Applied = true
-								rep.AppliedCount++
-							} else {
-								rep.Recommendations[idx].SkippedReason = "rule ID already present in .loup/rules/cochange-auto.toml"
-								rep.SkippedCount++
-							}
-						}
-					}
+						Snippet:         renderCoChangeRuleTOML(sp),
+					})
 				}
 			}
 		}
 	}
 
-	// 5. Dead >90d custom rules: copy-paste `loup.toml` snippet ONLY (NEVER rewrites loup.toml!)
-	for _, rh := range runM.RuleHealth {
-		if rh.DeadFor90Days && strings.HasPrefix(rh.RuleID, "CUSTOM:") {
-			rep.Recommendations = append(rep.Recommendations, AdaptRecommendation{
-				ID:            "dead:" + rh.RuleID,
-				Kind:          "dead_custom_rule",
-				Target:        "loup.toml (manual snippet)",
-				AdvisoryOnly:  true,
-				SafeAutoApply: false,
-				Summary:       fmt.Sprintf("Custom rule `%s` has not fired in >90 days — review or prune manually", rh.RuleID),
-				Snippet:       fmt.Sprintf("# In loup.toml [verify] (review before adding):\n# disabled_rules = [%q]", rh.RuleID),
-			})
-		}
+	rep := analytics.BuildAdaptRecommendations(analytics.AdaptInput{
+		RunsDir:            runsDir,
+		GOOS:               runtime.GOOS,
+		TrackedFiles:       len(trackedFiles),
+		LargeRepo:          largeRepo,
+		HasFsmonitorGap:    hasFsmonitorGap,
+		StopBudgetMs:       stopBudgetMs,
+		RunMetrics:         runM,
+		Gain:               gain,
+		Trace:              trace,
+		AlreadyDemoted:     alreadyDemoted,
+		CoChangeCandidates: coChangeCandidates,
+	})
+	if apply {
+		rep.Mode = "applied"
+		applyAdaptRecommendations(ctx, repo, runsDir, runM, approvedSpecsByID, &rep, now)
 	}
 
 	if format == "json" {
@@ -305,54 +174,90 @@ func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, a
 	return model.ExitOK
 }
 
-func (r AdaptReport) FormatCLI() string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "=== LOUP SELF-ADAPT [%s] (%d recommendation(s), applied=%d, skipped=%d) ===\n",
-		r.Mode, len(r.Recommendations), r.AppliedCount, r.SkippedCount)
-	if len(r.Recommendations) == 0 {
-		b.WriteString("  No tuning actions needed (all advisory rules, hook budgets, and co-change guards are nominal).\n")
-		return b.String()
-	}
-	for _, rec := range r.Recommendations {
-		tag := "PREVIEW"
-		if rec.Applied {
-			tag = "APPLIED"
-		} else if rec.SkippedReason != "" {
-			tag = "SKIPPED"
-		} else if !rec.SafeAutoApply {
-			tag = "SNIPPET"
+func applyAdaptRecommendations(
+	ctx context.Context,
+	repo *gitrepo.Repo,
+	runsDir string,
+	runM *analytics.RunMetrics,
+	approvedSpecsByID map[string]model.RuleSpec,
+	rep *AdaptReport,
+	now time.Time,
+) {
+	needDemote := false
+	var coChangeIdxs []int
+	var coChangeSpecs []model.RuleSpec
+	for i := range rep.Recommendations {
+		rec := &rep.Recommendations[i]
+		if !rec.SafeAutoApply {
+			continue
 		}
-		fmt.Fprintf(&b, "  [%-7s] (%s) %s\n", tag, rec.Kind, rec.Summary)
-		fmt.Fprintf(&b, "            target: %s\n", rec.Target)
-		if rec.SkippedReason != "" {
-			fmt.Fprintf(&b, "            reason: %s\n", rec.SkippedReason)
-		}
-		if rec.Snippet != "" && !rec.Applied {
-			for ln := range strings.SplitSeq(strings.TrimSpace(rec.Snippet), "\n") {
-				fmt.Fprintf(&b, "            | %s\n", ln)
+		switch rec.Kind {
+		case "demote_noisy_advisory":
+			needDemote = true
+		case "co_change_guard":
+			if sp, ok := approvedSpecsByID[rec.ID]; ok {
+				coChangeIdxs = append(coChangeIdxs, i)
+				coChangeSpecs = append(coChangeSpecs, sp)
 			}
 		}
 	}
-	if r.Mode == "dry-run" {
-		hasApplyable := false
-		for _, rec := range r.Recommendations {
-			if rec.SafeAutoApply {
-				hasApplyable = true
-				break
+	var demoteErr error
+	if needDemote && runM != nil {
+		_, demoteErr = analytics.SyncDemotedAdvisories(runsDir, runM.RuleHealth, now)
+	}
+	for i := range rep.Recommendations {
+		rec := &rep.Recommendations[i]
+		if !rec.SafeAutoApply {
+			continue
+		}
+		switch rec.Kind {
+		case "demote_noisy_advisory":
+			if demoteErr != nil {
+				rec.SkippedReason = demoteErr.Error()
+				rep.SkippedCount++
+			} else {
+				rec.Applied = true
+				rep.AppliedCount++
+			}
+		case "enable_fsmonitor":
+			if err := gitrepo.NewCommand(ctx, repo.TopLevel, "config", "core.fsmonitor", "true").Run(); err != nil {
+				rec.SkippedReason = err.Error()
+				rep.SkippedCount++
+			} else {
+				rec.Applied = true
+				rep.AppliedCount++
 			}
 		}
-		if hasApplyable {
-			b.WriteString("\nRun `loup stats --adapt --apply` to apply safe local/advisory recommendations.\n")
+	}
+	if len(coChangeSpecs) > 0 {
+		if dirtyReason := checkWorkingTreeCleanForRuleWrite(ctx, repo); dirtyReason != "" {
+			for _, idx := range coChangeIdxs {
+				rep.Recommendations[idx].SkippedReason = dirtyReason
+				rep.SkippedCount++
+			}
+		} else if writtenIDs, wErr := appendAutoCoChangeRules(repo.TopLevel, coChangeSpecs); wErr != nil {
+			for _, idx := range coChangeIdxs {
+				rep.Recommendations[idx].SkippedReason = wErr.Error()
+				rep.SkippedCount++
+			}
+		} else {
+			for _, idx := range coChangeIdxs {
+				if writtenIDs[rep.Recommendations[idx].ID] {
+					rep.Recommendations[idx].Applied = true
+					rep.AppliedCount++
+				} else {
+					rep.Recommendations[idx].SkippedReason = "rule ID already present in .loup/rules/cochange-auto.toml"
+					rep.SkippedCount++
+				}
+			}
 		}
 	}
-	return b.String()
 }
 
 func isEligibleAutoCoChangeFile(rel string) bool {
 	if rel == "" || astcore.IsTestFile(rel) || isNonCodeDocOrConfigPath(rel) {
 		return false
 	}
-	// Reject glob metacharacters (`app/[id]/page.tsx`, `{a,b}`, `*`, `?`, `!`) that MatchAnyGlob would misinterpret as patterns!
 	if strings.ContainsAny(rel, "*?[]{}") || strings.HasPrefix(rel, "!") {
 		return false
 	}
@@ -413,7 +318,6 @@ func checkWorkingTreeCleanForRuleWrite(ctx context.Context, repo *gitrepo.Repo) 
 			return fmt.Sprintf("working tree has uncommitted code/test edit (%s) — commit or stash first to avoid RULE_TAMPERING_IN_CODE_COMMIT", ch.Path)
 		}
 	}
-	// Also check staged-only Git index changes (catches changes staged and then reverted in working tree!).
 	if staged, sErr := repo.DiffStaged(ctx, "HEAD"); sErr == nil {
 		for _, ch := range staged {
 			if !verify.IsPolicyFile(ch.Path) {
@@ -452,67 +356,4 @@ func appendAutoCoChangeRules(repoRoot string, specs []model.RuleSpec) (map[strin
 		return written, nil
 	}
 	return written, model.AtomicWriteFile(dst, []byte(b.String()), 0o644)
-}
-
-func stripTOMLHeaderComment(s string) string {
-	inQuote := byte(0)
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inQuote == 0 {
-			if c == '"' || c == '\'' {
-				inQuote = c
-			} else if c == '#' {
-				return strings.TrimSpace(s[:i])
-			}
-		} else if c == inQuote && (i == 0 || s[i-1] != '\\') {
-			inQuote = 0
-		}
-	}
-	return strings.TrimSpace(s)
-}
-
-// setLocalStopTimeoutMs surgically updates `stop_timeout_ms` under `[hooks]` in `<cacheDir>/local.toml`
-// without clobbering sibling keys or touching committed `loup.toml`.
-func setLocalStopTimeoutMs(cacheDir string, ms int) error {
-	if cacheDir == "" || ms <= 0 {
-		return nil
-	}
-	localPath := filepath.Join(cacheDir, "local.toml")
-	raw, err := os.ReadFile(localPath)
-	if err != nil {
-		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-			return err
-		}
-		return model.AtomicWriteFile(localPath, []byte(fmt.Sprintf("[hooks]\nstop_timeout_ms = %d\n", ms)), 0o644)
-	}
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	inHooks := false
-	replaced := false
-	hooksIdx := -1
-	for i, ln := range lines {
-		t := stripTOMLHeaderComment(strings.TrimSpace(ln))
-		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
-			inHooks = strings.EqualFold(t, "[hooks]")
-			if inHooks {
-				hooksIdx = i
-			}
-			continue
-		}
-		if inHooks && strings.HasPrefix(t, "stop_timeout_ms") {
-			if eq := strings.IndexByte(t, '='); eq > 0 && strings.TrimSpace(t[:eq]) == "stop_timeout_ms" {
-				lines[i] = fmt.Sprintf("stop_timeout_ms = %d", ms)
-				replaced = true
-				break
-			}
-		}
-	}
-	if !replaced {
-		if hooksIdx >= 0 {
-			lines = append(lines[:hooksIdx+1], append([]string{fmt.Sprintf("stop_timeout_ms = %d", ms)}, lines[hooksIdx+1:]...)...)
-		} else {
-			lines = append(lines, "", "[hooks]", fmt.Sprintf("stop_timeout_ms = %d", ms))
-		}
-	}
-	out := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
-	return model.AtomicWriteFile(localPath, []byte(out), 0o644)
 }

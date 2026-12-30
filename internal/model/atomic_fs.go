@@ -94,7 +94,7 @@ func AtomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	}
 	f, err := os.CreateTemp(dir, ".loup-atomic-*.tmp")
 	if err != nil {
-		return os.WriteFile(target, data, perm)
+		return err
 	}
 	tmp := f.Name()
 	_ = os.Chmod(tmp, perm)
@@ -107,13 +107,6 @@ func AtomicWriteFile(target string, data []byte, perm os.FileMode) error {
 		}
 		return cErr
 	}
-	if err := RenameWithRetry(tmp, target); err == nil {
-		return nil
-	} else {
-		// Final fallback: direct overwrite when rename was blocked by a transient reader handle.
-		if wErr := os.WriteFile(target, data, perm); wErr == nil {
-			return nil
-		}
-		return err
-	}
+	// Strictly atomic via Layer-0 RenameWithRetry (zero non-atomic truncation fallback that could corrupt CBOR/JSON caches!).
+	return RenameWithRetry(tmp, target)
 }

@@ -145,7 +145,7 @@ func cmdStats(ctx context.Context, args []string) int {
 			verdictTrace = &rt
 		}
 		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, isLargeGitIndex(repo))
-		gain := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, winDays, stopBudgetMs)
+		gain := analytics.BuildGainSummaryWithAgg(events, trace, verdictTrace, runM, winDays, stopBudgetMs)
 		health := analytics.BuildHealthReport(events, trace, verdictTrace, runM, gain, analytics.LoadDemotedAdvisoryRules(runsDir), windowLabel)
 		if *format == "json" {
 			if err := writeJSON(health); err != nil {
@@ -216,7 +216,9 @@ func cmdStats(ctx context.Context, args []string) int {
 			dst = filepath.Join(repo.TopLevel, ".loup", "analytics-artifact.jsonl")
 		}
 		if allEvs, rErr := loadRepoRunEvents(repo); rErr == nil {
-			if winDays > 0 {
+			if !traceCutoff.IsZero() {
+				allEvs = analytics.FilterEventsSince(allEvs, traceCutoff)
+			} else if winDays > 0 {
 				allEvs = analytics.FilterEventsByDays(allEvs, winDays, time.Now().UTC())
 			}
 			var buf bytes.Buffer
@@ -319,7 +321,7 @@ func buildFullAnalyticsReportWithCutoff(ctx context.Context, repo *gitrepo.Repo,
 		verdictTrace = &rt
 	}
 	stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, len(files) > 50000 || isLargeGitIndex(repo))
-	gain := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, runWindowDays, stopBudgetMs)
+	gain := analytics.BuildGainSummaryWithAgg(events, trace, verdictTrace, runM, runWindowDays, stopBudgetMs)
 	hotspots := analytics.ComputeHotspotsCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, files, g)
 	knowledge := analytics.ComputeKnowledgeDistributionCachedWithGraph(ctx, repo.TopLevel, repo.CacheDir(), headSHA, hotspots, g)
 
@@ -405,7 +407,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 	}()
 	go func() {
 		defer docWG.Done()
-		runtimeItems = inspectDoctorRuntimeStatus(ctx, repo.TopLevel)
+		runtimeItems = inspectDoctorRuntimeStatus(ctx, repo)
 	}()
 	docWG.Wait()
 
@@ -519,7 +521,8 @@ func cmdDoctor(ctx context.Context, args []string) int {
 
 // inspectDoctorRuntimeStatus performs strictly read-only runtime diagnostics:
 // binary size, optional index.scip presence, and Windows OS spawn latency (with Defender hint >100ms).
-func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.DoctorItem {
+func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo) []setup.DoctorItem {
+	repoRoot := repo.TopLevel
 	var out []setup.DoctorItem
 	exe, exeErr := os.Executable()
 	isTestBin := exeErr == nil && (strings.HasSuffix(strings.ToLower(exe), ".test") || strings.HasSuffix(strings.ToLower(exe), ".test.exe"))
@@ -542,7 +545,7 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 	}
 
 	// Read-only live hook-trace.tsv health summary (NEW-3: 0 disk writes, worktree-aware sharedRunsDir + stats-window!)
-	if repo, _, oErr := gitrepo.OpenFast(ctx, repoRoot); oErr == nil && repo != nil {
+	if repo != nil {
 		runsDir := sharedRunsDir(repo)
 		tracePath := filepath.Join(runsDir, analytics.HookTraceFileName)
 		if _, sErr := os.Stat(tracePath); sErr == nil {
@@ -566,7 +569,7 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repoRoot string) []setup.Do
 	}
 
 	headSHA := ""
-	if repo, _, oErr := gitrepo.OpenFast(ctx, repoRoot); oErr == nil && repo != nil {
+	if repo != nil {
 		headSHA, _ = repo.HeadSHA(ctx)
 	}
 	scipCount, staleSCIPUnits := graph.InspectSCIPFreshness(repoRoot, headSHA)

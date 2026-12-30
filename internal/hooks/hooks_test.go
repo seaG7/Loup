@@ -115,7 +115,19 @@ func TestHookPrePostStopLatencyAndLoopSafety(t *testing.T) {
 	cfgOnline.Verify.PhantomPackageCheck = true
 	ep := verify.RegistryEndpoints{NPM: srv.URL, PyPI: srv.URL, Crates: srv.URL, GoProxy: srv.URL}
 	prober := func(pCtx context.Context, ecosystem, pkg string, privReg verify.PrivateRegistryConfig) bool {
-		return verify.ProbeSinglePackage404WithPrivate(pCtx, ecosystem, pkg, false, srv.Client(), ep, privReg)
+		httpP := func(ctx context.Context, targetURL string) (int, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				return 0, err
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				return 0, err
+			}
+			defer resp.Body.Close()
+			return resp.StatusCode, nil
+		}
+		return verify.ProbeSinglePackage404WithPrivate(pCtx, ecosystem, pkg, false, httpP, ep, privReg)
 	}
 	decSlop := HandlePre(ctx, repo, cfgOnline, Event{ToolName: "Bash", ToolInput: map[string]any{"command": "npm install fake-ghost-pkg"}}, prober)
 	if !decSlop.Blocked || !strings.Contains(decSlop.Message, "PHANTOM_PACKAGE_404") {

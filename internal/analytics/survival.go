@@ -60,6 +60,7 @@ type SurvivalReport struct {
 type hunkCommit struct {
 	sha     string
 	author  string
+	email   string
 	ts      time.Time
 	files   map[string][]lineChange
 	renames map[string]string // newPath -> oldPath
@@ -84,7 +85,10 @@ func ComputeCodeSurvival(ctx context.Context, repoRoot string, lookbackDays, min
 func ComputeCodeSurvivalWithGraph(ctx context.Context, repoRoot string, lookbackDays, minCommits int, g *graph.Graph) (*SurvivalReport, error) {
 	lookbackDays = cmp.Or(lookbackDays, 104)
 
-	cmd := gitrepo.NewCommand(ctx, repoRoot,
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := gitrepo.NewCommand(runCtx, repoRoot,
 		"--no-optional-locks",
 		"-c", "core.quotepath=false",
 		"log",
@@ -94,23 +98,32 @@ func ComputeCodeSurvivalWithGraph(ctx context.Context, repoRoot string, lookback
 		"-m",
 		"--reverse", // chronological order: track line births -> subsequent 14d rewrites in O(N)!
 		"-p", "-U0", "-w", "--ignore-all-space", "-M40%",
-		"--format=LOUP_COMMIT\x1f%H\x1f%aI\x1f%an",
+		"--format=LOUP_COMMIT\x1f%H\x1f%aI\x1f%an\x1f%ae",
 		"--", ".",
-		":(exclude)*.lock", ":(exclude)package-lock.json", ":(exclude)pnpm-lock.yaml",
-		":(exclude)go.sum", ":(exclude)*.min.js", ":(exclude)*.min.css",
+		":(glob,exclude)**/*.lock", ":(glob,exclude)**/package-lock.json", ":(glob,exclude)**/pnpm-lock.yaml",
+		":(glob,exclude)**/go.sum", ":(glob,exclude)**/*.min.js", ":(glob,exclude)**/*.min.css",
+		":(glob,exclude)**/vendor/**", ":(glob,exclude)**/node_modules/**", ":(glob,exclude)**/*.meta",
+		":(glob,exclude)**/*.prefab", ":(glob,exclude)**/*.unity", ":(glob,exclude)**/*.pb.go",
 	)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("git log survival pipe: %w", err)
-	}
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("git log survival start: %w", err)
-	}
 
-	commits, parseErr := parseSinglePassLogReader(stdout)
-	waitErr := cmd.Wait()
+	var commits []hunkCommit
+	var parseErr error
+	doneParse := make(chan struct{})
+	go func() {
+		defer close(doneParse)
+		commits, parseErr = parseSinglePassLogReader(pr)
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+
+	waitErr := gitrepo.RunCmdWithTreeKill(runCtx, cmd)
+	_ = pw.Close()
+	<-doneParse
+	_ = pr.Close()
+
 	if waitErr != nil {
 		lowErr := strings.ToLower(stderr.String())
 		if strings.Contains(lowErr, "does not have any commits yet") || strings.Contains(lowErr, "ambiguous argument") {
@@ -152,7 +165,7 @@ func EvaluateSurvivalFromCommitsWithGraph(commits []hunkCommit, minCommits, look
 	fileRewritten := make(map[string]int)
 
 	for _, c := range commits {
-		if isBotAuthor(c.author) {
+		if isBotAuthor(c.author) || isBotAuthor(c.email) {
 			rep.BotCommitsSkipped++
 			continue
 		}
@@ -220,51 +233,95 @@ func EvaluateSurvivalFromCommitsWithGraph(commits []hunkCommit, minCommits, look
 			}
 
 			// 2. Apply all commit hunks (in pre-commit old coordinates) against existing births,
-			//    crediting deletions/rewrites and shifting surviving births into post-commit coordinates.
+			//    crediting deletions/rewrites and splitting surviving births cleanly around interior hunks
+			//    so newly inserted middle lines are never misattributed to older births!
 			var kept []*lineBirth
 			for _, b := range prevBirths {
-				shiftStart, shiftEnd := 0, 0
+				// First compute credit & track surviving old-coordinate sub-intervals of [b.lineStart, b.lineEnd].
+				type seg struct{ lo, hi int }
+				surviving := []seg{{lo: b.lineStart, hi: b.lineEnd}}
 				for _, h := range hunks {
-					if h.oldCnt > 0 {
-						delStart := h.oldStart
-						delEnd := h.oldStart + h.oldCnt - 1
-						if b.rewritten < b.count {
-							if ov := overlapLen(delStart, delEnd, b.lineStart, b.lineEnd); ov > 0 {
-								credit := min(ov, b.count-b.rewritten)
-								b.rewritten += credit
-								modRewritten[b.domain] += credit
-								fileRewritten[file] += credit
-							}
-						}
-						delta := h.newCnt - h.oldCnt
-						if delEnd < b.lineStart {
-							shiftStart += delta
-						} else if delStart <= b.lineStart && delEnd >= b.lineStart {
-							// Head-overlap deletion: surviving prefix starts right after the replacement lines.
-							shiftStart += (delStart + h.newCnt) - b.lineStart
-						}
-						if delEnd < b.lineEnd {
-							shiftEnd += delta
-						} else if delStart <= b.lineEnd && delEnd >= b.lineEnd {
-							// Clamp tail deletion so b.lineEnd shrinks cleanly!
-							shiftEnd -= (b.lineEnd - max(b.lineStart, delStart) + 1)
-						}
-					} else if h.newCnt > 0 {
-						// Pure insertion after oldStart (oldStart == 0 means before line 1).
-						if h.oldStart < b.lineStart {
-							shiftStart += h.newCnt
-						}
-						if h.oldStart < b.lineEnd {
-							shiftEnd += h.newCnt
+					if h.oldCnt <= 0 {
+						continue
+					}
+					delStart := h.oldStart
+					delEnd := h.oldStart + h.oldCnt - 1
+					if b.rewritten < b.count {
+						if ov := overlapLen(delStart, delEnd, b.lineStart, b.lineEnd); ov > 0 {
+							credit := min(ov, b.count-b.rewritten)
+							b.rewritten += credit
+							modRewritten[b.domain] += credit
+							fileRewritten[file] += credit
 						}
 					}
+					var nextSegs []seg
+					for _, s := range surviving {
+						if delEnd < s.lo || delStart > s.hi {
+							nextSegs = append(nextSegs, s)
+							continue
+						}
+						if delStart > s.lo {
+							nextSegs = append(nextSegs, seg{lo: s.lo, hi: delStart - 1})
+						}
+						if delEnd < s.hi {
+							nextSegs = append(nextSegs, seg{lo: delEnd + 1, hi: s.hi})
+						}
+					}
+					surviving = nextSegs
 				}
-				if b.rewritten >= b.count {
+				if b.rewritten >= b.count || len(surviving) == 0 {
 					continue
 				}
-				b.lineStart = max(1, b.lineStart+shiftStart)
-				b.lineEnd = max(b.lineStart, b.lineEnd+shiftEnd)
-				kept = append(kept, b)
+				// Also split surviving intervals around pure interior insertions so new lines aren't enclosed!
+				for _, h := range hunks {
+					if h.oldCnt == 0 && h.newCnt > 0 {
+						var nextSegs []seg
+						for _, s := range surviving {
+							if h.oldStart >= s.lo && h.oldStart < s.hi {
+								nextSegs = append(nextSegs, seg{lo: s.lo, hi: h.oldStart})
+								nextSegs = append(nextSegs, seg{lo: h.oldStart + 1, hi: s.hi})
+							} else {
+								nextSegs = append(nextSegs, s)
+							}
+						}
+						surviving = nextSegs
+					}
+				}
+				// Map each surviving old-coordinate line strictly into post-commit coordinates.
+				shiftPoint := func(oldLine int) int {
+					sh := 0
+					for _, h := range hunks {
+						if h.oldCnt > 0 {
+							delEnd := h.oldStart + h.oldCnt - 1
+							if delEnd < oldLine {
+								sh += h.newCnt - h.oldCnt
+							}
+						} else if h.newCnt > 0 {
+							if h.oldStart < oldLine {
+								sh += h.newCnt
+							}
+						}
+					}
+					return max(1, oldLine+sh)
+				}
+				remaining := b.count - b.rewritten
+				for _, s := range surviving {
+					if remaining <= 0 {
+						break
+					}
+					segLen := s.hi - s.lo + 1
+					segCount := min(segLen, remaining)
+					remaining -= segCount
+					newLo := shiftPoint(s.lo)
+					newHi := max(newLo, shiftPoint(s.hi))
+					kept = append(kept, &lineBirth{
+						ts:        b.ts,
+						domain:    b.domain,
+						lineStart: newLo,
+						lineEnd:   newHi,
+						count:     segCount,
+					})
+				}
 			}
 
 			// 3. Record newly added lines in post-commit coordinates.
@@ -385,10 +442,15 @@ func parseSinglePassLogReader(r io.Reader) ([]hunkCommit, error) {
 				continue
 			}
 			ts, _ := time.Parse(time.RFC3339, parts[1])
+			email := ""
+			if len(parts) >= 4 {
+				email = parts[3]
+			}
 			cur = &hunkCommit{
 				sha:     parts[0],
 				ts:      ts,
 				author:  parts[2],
+				email:   email,
 				files:   make(map[string][]lineChange),
 				renames: make(map[string]string),
 			}
@@ -511,7 +573,13 @@ func isGeneratedOrVendorSurvivalPath(rel string) bool {
 }
 
 func isBotAuthor(name string) bool {
-	l := strings.ToLower(name)
+	l := strings.ToLower(strings.TrimSpace(name))
+	if l == "" {
+		return false
+	}
 	return strings.Contains(l, "[bot]") || strings.Contains(l, "dependabot") ||
-		strings.Contains(l, "renovate") || strings.Contains(l, "github-actions")
+		strings.Contains(l, "renovate") || strings.Contains(l, "github-actions") ||
+		strings.Contains(l, "snyk-bot") || strings.Contains(l, "mergify") ||
+		strings.Contains(l, "pre-commit-ci") || strings.Contains(l, "release-please") ||
+		strings.Contains(l, "codecov") || strings.HasSuffix(l, "-bot")
 }

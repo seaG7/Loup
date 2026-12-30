@@ -1,14 +1,16 @@
 package verify
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -265,15 +267,19 @@ func mergePyProjectRegistries(cfg *PrivateRegistryConfig, raw []byte) {
 	}
 }
 
+// RegistryProber performs a read-only public registry status probe returning the HTTP status code.
+// Production uses zero-net/http `curl`; unit tests inject an `httptest`-backed prober.
+type RegistryProber func(ctx context.Context, targetURL string) (statusCode int, err error)
+
 // CheckPhantomPackages checks ONLY newly added manifest dependencies against official package registries
 // to stop AI slopsquatting (hallucinated non-existent packages -> HTTP 404).
 // STRICTLY OPT-IN (only called when verify.phantom_package_check = true) and FAIL-CLOSED when offline / LOUP_OFFLINE=1!
-func CheckPhantomPackages(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, client *http.Client, endpoints RegistryEndpoints) []model.Finding {
-	return CheckPhantomPackagesWithPrivate(ctx, path, baseSrc, headSrc, offline, client, endpoints, PrivateRegistryConfig{})
+func CheckPhantomPackages(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, prober RegistryProber, endpoints RegistryEndpoints) []model.Finding {
+	return CheckPhantomPackagesWithPrivate(ctx, path, baseSrc, headSrc, offline, prober, endpoints, PrivateRegistryConfig{})
 }
 
 // CheckPhantomPackagesWithPrivate honors trusted BaseRef `.npmrc` and `.cargo/config.toml` private registry overrides.
-func CheckPhantomPackagesWithPrivate(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, client *http.Client, endpoints RegistryEndpoints, priv PrivateRegistryConfig) []model.Finding {
+func CheckPhantomPackagesWithPrivate(ctx context.Context, path string, baseSrc, headSrc []byte, offline bool, prober RegistryProber, endpoints RegistryEndpoints, priv PrivateRegistryConfig) []model.Finding {
 	if offline || isOfflineEnv() || len(headSrc) == 0 {
 		return nil
 	}
@@ -282,8 +288,8 @@ func CheckPhantomPackagesWithPrivate(ctx context.Context, path string, baseSrc, 
 		return nil
 	}
 	endpoints = fillEndpoints(endpoints)
-	if client == nil {
-		client = &http.Client{Timeout: 4 * time.Second}
+	if prober == nil {
+		prober = defaultCurlRegistryProber
 	}
 
 	if len(addedPkgs) > 25 {
@@ -304,7 +310,7 @@ func CheckPhantomPackagesWithPrivate(ctx context.Context, path string, baseSrc, 
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			found404[idx] = probePackageNotFound(pctx, client, endpoints, ecosystem, name)
+			found404[idx] = probePackageNotFound(pctx, prober, endpoints, ecosystem, name)
 		}(i, pkg)
 	}
 	wg.Wait()
@@ -326,24 +332,58 @@ func CheckPhantomPackagesWithPrivate(ctx context.Context, path string, baseSrc, 
 	return findings
 }
 
-// ProbeSinglePackage404 checks a single package name (used by `loup hook pre` on install commands when opt-in enabled).
-func ProbeSinglePackage404(ctx context.Context, ecosystem, pkg string, offline bool, client *http.Client, endpoints RegistryEndpoints) bool {
-	return ProbeSinglePackage404WithPrivate(ctx, ecosystem, pkg, offline, client, endpoints, PrivateRegistryConfig{})
+// ProbeSinglePackage404 checks a single package name against official registries when opt-in enabled.
+func ProbeSinglePackage404(ctx context.Context, ecosystem, pkg string, offline bool, prober RegistryProber, endpoints RegistryEndpoints) bool {
+	return ProbeSinglePackage404WithPrivate(ctx, ecosystem, pkg, offline, prober, endpoints, PrivateRegistryConfig{})
 }
 
 // ProbeSinglePackage404WithPrivate checks a single package while honoring HEAD-trusted private registry configs.
-func ProbeSinglePackage404WithPrivate(ctx context.Context, ecosystem, pkg string, offline bool, client *http.Client, endpoints RegistryEndpoints, priv PrivateRegistryConfig) bool {
+func ProbeSinglePackage404WithPrivate(ctx context.Context, ecosystem, pkg string, offline bool, prober RegistryProber, endpoints RegistryEndpoints, priv PrivateRegistryConfig) bool {
 	if offline || isOfflineEnv() || pkg == "" || priv.skipsPackage(ecosystem, pkg) {
 		return false
 	}
 	endpoints = fillEndpoints(endpoints)
-	if client == nil {
-		client = &http.Client{Timeout: 3 * time.Second}
+	if prober == nil {
+		prober = defaultCurlRegistryProber
 	}
-	return probePackageNotFound(ctx, client, endpoints, ecosystem, pkg)
+	return probePackageNotFound(ctx, prober, endpoints, ecosystem, pkg)
 }
 
-func probePackageNotFound(ctx context.Context, client *http.Client, ep RegistryEndpoints, ecosystem, pkg string) bool {
+func defaultCurlRegistryProber(ctx context.Context, targetURL string) (int, error) {
+	if (!strings.HasPrefix(targetURL, "https://") && !strings.HasPrefix(targetURL, "http://")) ||
+		strings.ContainsAny(targetURL, "\r\n\x00 \t") {
+		return 0, fmt.Errorf("invalid registry probe URL %q", targetURL)
+	}
+	curlPath, err := exec.LookPath("curl")
+	if err != nil {
+		return 0, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	args := []string{
+		"-sS", "-g", "-L", "--max-redirs", "5",
+		"--proto", "=http,https", "--proto-redir", "=http,https",
+		"-o", os.DevNull, "-w", "%{http_code}", "--max-time", "4",
+		"-A", "loup-slopsquat-check/1",
+	}
+	if strings.Contains(targetURL, "registry.npmjs.org/") {
+		args = append(args, "-H", "Accept: application/vnd.npm.install-v1+json")
+	}
+	args = append(args, "--", targetURL)
+	cmd := exec.CommandContext(reqCtx, curlPath, args...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return 0, err
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil {
+		return 0, err
+	}
+	return code, nil
+}
+
+func probePackageNotFound(ctx context.Context, prober RegistryProber, ep RegistryEndpoints, ecosystem, pkg string) bool {
 	var targetURL string
 	switch ecosystem {
 	case "npm":
@@ -375,17 +415,11 @@ func probePackageNotFound(ctx context.Context, client *http.Client, ep RegistryE
 		return false
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	code, err := prober(ctx, targetURL)
 	if err != nil {
 		return false
 	}
-	req.Header.Set("User-Agent", "loup-slopsquat-check/0.3")
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusNotFound
+	return code == 404
 }
 
 func isGoPrivateMod(modPath string) bool {

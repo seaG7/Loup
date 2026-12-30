@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -226,6 +227,8 @@ type repoGitSnapshot struct {
 	takenAt      time.Time
 	blobOIDs     map[string]string
 	dirtyMap     map[string]bool
+	untracked    []string
+	headSHA      string
 	hasUntracked bool
 	dirtyErr     error
 }
@@ -360,18 +363,19 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 		}
 		graphT0 := time.Now()
 		specHash := astcore.ParserSpecHash(parser)
-		fastHeadSHA := ""
-		if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
-			fastHeadSHA = sha
-		}
 		var snapOIDs map[string]string
 		var snapDirty map[string]bool
+		var fastHeadSHA string
 		lastSnapMu.Lock()
 		if lastSnap != nil && lastSnap.repoRoot == repo.TopLevel && lastSnap.dirtyErr == nil {
 			snapOIDs = lastSnap.blobOIDs
 			snapDirty = lastSnap.dirtyMap
+			fastHeadSHA = lastSnap.headSHA
 		}
 		lastSnapMu.Unlock()
+		if fastHeadSHA == "" {
+			fastHeadSHA, _ = repo.HeadSHA(ctx)
+		}
 		graphFP := graph.ComputeGraphFingerprintWithSnapshot(repo.TopLevel, specHash, fastHeadSHA, opts.PreindexedFiles, &effectiveCfg, opts.PreindexedPaths, snapOIDs, snapDirty)
 		g, graphCacheHit := graph.LoadGraphCache(repo.CacheDir(), graphFP, repo.TopLevel, opts.PreindexedFiles)
 		if !graphCacheHit || g == nil {
@@ -415,6 +419,8 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 			takenAt:      time.Now(),
 			blobOIDs:     blobOIDs,
 			dirtyMap:     dirtyMap,
+			untracked:    snap.Untracked,
+			headSHA:      snap.HeadSHA,
 			hasUntracked: snap.HasUntracked,
 			dirtyErr:     dirtyErr,
 		}
@@ -541,6 +547,11 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 		}
 		close(jobCh)
 
+		openRoot, rootErr := os.OpenRoot(repo.TopLevel)
+		if rootErr == nil {
+			defer openRoot.Close()
+		}
+
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Add(1)
@@ -561,9 +572,24 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 						if rErr != nil || len(raw) > 4*1024*1024 || ctx.Err() != nil {
 							continue
 						}
+					} else if openRoot != nil {
+						// Single syscall path via os.OpenRoot (blocks symlink escapes + eliminates separate Lstat!)
+						f, oErr := openRoot.Open(filepath.FromSlash(j.rel))
+						if oErr != nil {
+							continue
+						}
+						info, sErr := f.Stat()
+						if sErr != nil || !info.Mode().IsRegular() || info.Size() > 4*1024*1024 {
+							_ = f.Close()
+							continue
+						}
+						raw, rErr = io.ReadAll(io.LimitReader(f, 4*1024*1024+1))
+						_ = f.Close()
+						if rErr != nil || len(raw) > 4*1024*1024 || ctx.Err() != nil {
+							continue
+						}
 					} else {
 						fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel))
-						// Guard against symlinks escaping repoRoot and 50MB minified bundles / SQL dumps!
 						if info, sErr := os.Lstat(fullPath); sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 4*1024*1024 {
 							continue
 						}
@@ -643,9 +669,9 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 	}
 	graphT0 := time.Now()
 	specHash := astcore.ParserSpecHash(parser)
-	fastHeadSHA := ""
-	if _, sha, fErr := gitrepo.OpenFast(ctx, repo.TopLevel); fErr == nil {
-		fastHeadSHA = sha
+	fastHeadSHA := snap.HeadSHA
+	if fastHeadSHA == "" {
+		fastHeadSHA, _ = repo.HeadSHA(ctx)
 	}
 	var snapOIDs map[string]string
 	var snapDirty map[string]bool
@@ -771,7 +797,11 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 		// 0-commit repository (HEAD absent): degrade gracefully to empty-tree working-tree diff!
 		if headSHA == "" {
 			fmt.Fprintln(os.Stderr, "loup: warning: repository has 0 commits (HEAD absent); checking working tree against empty tree.")
-			changes, err = repo.DiffWorkingTree(ctx, gitrepo.EmptyTreeSHA)
+			if snap, ok := peekCachedRepoSnapshot(repo.TopLevel); ok && snap.dirtyErr == nil {
+				changes, err = repo.DiffWorkingTreeWithUntracked(ctx, gitrepo.EmptyTreeSHA, snap.untracked)
+			} else {
+				changes, err = repo.DiffWorkingTree(ctx, gitrepo.EmptyTreeSHA)
+			}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "loup: %v\n", err)
 				return nil, "", "", "", model.ExitRuntimeError
@@ -817,7 +847,11 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 		if headSHA == "" {
 			diffBase = gitrepo.EmptyTreeSHA
 		}
-		changes, err = repo.DiffWorkingTree(ctx, diffBase)
+		if snap, ok := peekCachedRepoSnapshot(repo.TopLevel); ok && snap.dirtyErr == nil {
+			changes, err = repo.DiffWorkingTreeWithUntracked(ctx, diffBase, snap.untracked)
+		} else {
+			changes, err = repo.DiffWorkingTree(ctx, diffBase)
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup: %v\n", err)

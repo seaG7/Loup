@@ -140,6 +140,7 @@ type HealthReport struct {
 	StopCalls          int                   `json:"stop_calls,omitzero"`
 	TimeoutReasons     map[string]int        `json:"timeout_reasons,omitzero"`
 	SlowReasons        map[string]int        `json:"slow_reasons,omitzero"`
+	CacheSamples       int                   `json:"cache_samples,omitzero"`
 	CacheHitPct        float64               `json:"cache_hit_pct,omitzero"`
 	CacheHitByKind     map[string]float64    `json:"cache_hit_by_kind,omitzero"`
 	CommandLatencies   []CommandLatencyStats `json:"command_latencies,omitzero"`
@@ -205,6 +206,7 @@ func BuildHealthReport(
 		StopCalls:          evalTrace.StopCalls,
 		TimeoutReasons:     evalTrace.TimeoutReasons,
 		SlowReasons:        evalTrace.SlowReasons,
+		CacheSamples:       gain.CacheSamples,
 		CacheHitPct:        gain.CacheHitPct,
 		CacheHitByKind:     gain.CacheHitByKind,
 		CtxTruncatedCount:  gain.CtxTruncatedCount,
@@ -334,7 +336,7 @@ func (r HealthReport) FormatCLI() string {
 	if len(r.SlowReasons) > 0 {
 		fmt.Fprintf(&b, "  Slow Hook Reasons: %s\n", formatTopCountMap(r.SlowReasons, 5))
 	}
-	if r.CacheHitPct > 0 || len(r.CacheHitByKind) > 0 {
+	if r.CacheSamples > 0 || r.CacheHitPct > 0 || len(r.CacheHitByKind) > 0 {
 		var parts []string
 		for _, k := range []string{"facts", "graph", "docs"} {
 			if v, ok := r.CacheHitByKind[k]; ok {

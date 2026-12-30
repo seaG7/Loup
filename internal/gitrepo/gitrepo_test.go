@@ -108,6 +108,54 @@ func TestCodeownersParsingAndLastMatchWins(t *testing.T) {
 	}
 }
 
+func TestPorcelainV2WorkingStatusWithSpacesAndUntrackedReuse(t *testing.T) {
+	dir := initTestRepo(t)
+	ctx := t.Context()
+
+	spaced := filepath.Join(dir, "my dir", "hello world.go")
+	if err := os.MkdirAll(filepath.Dir(spaced), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(spaced, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-m", "init")
+
+	if err := os.WriteFile(spaced, []byte("package x\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untrackedFile := filepath.Join(dir, "my dir", "new file.go")
+	if err := os.WriteFile(untrackedFile, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	snap, err := repo.ListWorkingSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("ListWorkingSnapshot: %v", err)
+	}
+	if snap.HeadSHA == "" || snap.Branch != "trunk" {
+		t.Fatalf("expected HeadSHA and Branch=trunk from porcelain v2, got head=%q branch=%q", snap.HeadSHA, snap.Branch)
+	}
+	if !snap.DirtyMap["my dir/hello world.go"] {
+		t.Fatalf("expected spaced path in DirtyMap, got %+v", snap.DirtyMap)
+	}
+	if !slices.Contains(snap.Untracked, "my dir/new file.go") {
+		t.Fatalf("expected spaced untracked path in Untracked, got %+v", snap.Untracked)
+	}
+	changes, err := repo.DiffWorkingTreeWithUntracked(ctx, "HEAD", snap.Untracked)
+	if err != nil {
+		t.Fatalf("DiffWorkingTreeWithUntracked: %v", err)
+	}
+	if len(changes) != 2 {
+		t.Fatalf("expected 2 changes, got %+v", changes)
+	}
+}
+
 func mustGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "git", args...)

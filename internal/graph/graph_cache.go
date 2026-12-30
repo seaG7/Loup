@@ -336,6 +336,8 @@ func isGraphManifestRelPath(rel string) bool {
 		return depth <= 4
 	case base == "jsconfig.json" || (strings.HasPrefix(low, "tsconfig") && strings.HasSuffix(low, ".json")):
 		return depth <= 6
+	case strings.HasSuffix(low, ".asmdef") || strings.HasSuffix(low, ".asmref") || strings.HasSuffix(low, ".asmdef.meta"):
+		return depth <= 8
 	}
 	return false
 }
@@ -396,6 +398,8 @@ func collectGraphManifestPaths(repoRoot string, topo config.WorkspaceTopology) [
 				addRel(rel)
 			}
 		case base == "jsconfig.json" || (strings.HasPrefix(low, "tsconfig") && strings.HasSuffix(low, ".json")):
+			addRel(rel)
+		case strings.HasSuffix(low, ".asmdef") || strings.HasSuffix(low, ".asmref") || strings.HasSuffix(low, ".asmdef.meta"):
 			addRel(rel)
 		}
 		return nil

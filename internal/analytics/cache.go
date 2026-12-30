@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
@@ -21,17 +24,46 @@ import (
 
 const (
 	analyticsCacheFile          = "analytics-cache.json"
-	analyticsCacheSchemaVersion = 2
+	analyticsCacheSchemaVersion = 4
 )
 
 type analyticsCacheDisk struct {
 	SchemaVersion int                        `json:"schema_version"`
 	HeadSHA       string                     `json:"head_sha"`
+	DomainsHash   string                     `json:"domains_hash,omitempty"`
 	Survival      map[string]*SurvivalReport `json:"survival,omitempty"`
 	Changesets    map[int][]Changeset        `json:"changesets,omitempty"`
+	HasChurn90    bool                       `json:"has_churn_90,omitempty"`
+	RawChurn90    map[string]int             `json:"raw_churn_90,omitempty"`
+	DecayChurn90  map[string]float64         `json:"decay_churn_90,omitempty"`
 	HotspotScores map[string]float64         `json:"hotspot_scores,omitempty"`
 	Hotspots      *HotspotReport             `json:"hotspots,omitempty"`
 	Knowledge     *KnowledgeReport           `json:"knowledge,omitempty"`
+}
+
+// computeDomainsConfigHash hashes the parsed `[domains]` table of loup.toml (if present) via
+// canonical JSON encoding so inline comments, formatting, or inline tables never misparse,
+// and changing domain groupings cleanly invalidates all domain-keyed analytics sections.
+func computeDomainsConfigHash(repoRoot string) string {
+	if repoRoot == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "loup.toml"))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var doc struct {
+		Domains map[string]any `toml:"domains"`
+	}
+	if err := toml.Unmarshal(raw, &doc); err != nil || len(doc.Domains) == 0 {
+		return ""
+	}
+	canon, err := json.Marshal(doc.Domains)
+	if err != nil || len(canon) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:8])
 }
 
 func loadAnalyticsCacheAny(cacheDir string) *analyticsCacheDisk {
@@ -73,24 +105,18 @@ func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
 	if cacheDir == "" || disk == nil || disk.HeadSHA == "" {
 		return
 	}
-	// Atomic merge-on-write: re-read existing disk cache for the same HeadSHA so concurrent processes never drop each other's entries!
+	// Atomic merge-on-write: re-read existing disk cache for the same HeadSHA so concurrent processes
+	// never drop each other's entries! Domain-independent sections (Changesets, RawChurn90, DecayChurn90,
+	// HotspotScores) always merge across DomainsHash changes; domain-keyed sections (Survival, Hotspots,
+	// Knowledge) merge only when DomainsHash matches.
 	if cur := loadAnalyticsCache(cacheDir, disk.HeadSHA); cur != nil {
+		if !disk.HasChurn90 && cur.HasChurn90 {
+			disk.HasChurn90 = true
+			disk.RawChurn90 = cur.RawChurn90
+			disk.DecayChurn90 = cur.DecayChurn90
+		}
 		if len(disk.HotspotScores) == 0 && len(cur.HotspotScores) > 0 {
 			disk.HotspotScores = cur.HotspotScores
-		}
-		if disk.Hotspots == nil && cur.Hotspots != nil {
-			disk.Hotspots = cur.Hotspots
-		}
-		if disk.Knowledge == nil && cur.Knowledge != nil {
-			disk.Knowledge = cur.Knowledge
-		}
-		if len(cur.Survival) > 0 && disk.Survival == nil {
-			disk.Survival = make(map[string]*SurvivalReport, len(cur.Survival))
-		}
-		for k, v := range cur.Survival {
-			if _, exists := disk.Survival[k]; !exists {
-				disk.Survival[k] = v
-			}
 		}
 		if len(cur.Changesets) > 0 && disk.Changesets == nil {
 			disk.Changesets = make(map[int][]Changeset, len(cur.Changesets))
@@ -98,6 +124,22 @@ func saveAnalyticsCache(cacheDir string, disk *analyticsCacheDisk) {
 		for k, v := range cur.Changesets {
 			if _, exists := disk.Changesets[k]; !exists {
 				disk.Changesets[k] = v
+			}
+		}
+		if cur.DomainsHash == disk.DomainsHash {
+			if disk.Hotspots == nil && cur.Hotspots != nil {
+				disk.Hotspots = cur.Hotspots
+			}
+			if disk.Knowledge == nil && cur.Knowledge != nil {
+				disk.Knowledge = cur.Knowledge
+			}
+			if len(cur.Survival) > 0 && disk.Survival == nil {
+				disk.Survival = make(map[string]*SurvivalReport, len(cur.Survival))
+			}
+			for k, v := range cur.Survival {
+				if _, exists := disk.Survival[k]; !exists {
+					disk.Survival[k] = v
+				}
 			}
 		}
 	}
@@ -144,7 +186,8 @@ func ComputeCodeSurvivalCached(ctx context.Context, repoRoot, cacheDir, headSHA 
 func ComputeCodeSurvivalCachedWithGraph(ctx context.Context, repoRoot, cacheDir, headSHA string, lookbackDays, minCommits int, g *graph.Graph) (*SurvivalReport, error) {
 	lookbackDays = cmp.Or(lookbackDays, 104)
 	key := fmt.Sprintf("%d:%d", lookbackDays, minCommits)
-	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil {
+	domHash := computeDomainsConfigHash(repoRoot)
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.DomainsHash == domHash {
 		if rep, ok := disk.Survival[key]; ok && rep != nil {
 			return rep, nil
 		}
@@ -154,16 +197,11 @@ func ComputeCodeSurvivalCachedWithGraph(ctx context.Context, repoRoot, cacheDir,
 		return nil, err
 	}
 	if cacheDir != "" && headSHA != "" {
-		disk := loadAnalyticsCache(cacheDir, headSHA)
-		if disk == nil {
-			disk = &analyticsCacheDisk{
-				HeadSHA:    headSHA,
-				Survival:   make(map[string]*SurvivalReport),
-				Changesets: make(map[int][]Changeset),
-			}
-		}
-		disk.Survival[key] = rep
-		saveAnalyticsCache(cacheDir, disk)
+		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
+			HeadSHA:     headSHA,
+			DomainsHash: domHash,
+			Survival:    map[string]*SurvivalReport{key: rep},
+		})
 	}
 	return rep, nil
 }
@@ -180,16 +218,12 @@ func fetchGitChangesetsCached(ctx context.Context, repoRoot, cacheDir, headSHA s
 		return nil, err
 	}
 	if cacheDir != "" && headSHA != "" {
-		disk := loadAnalyticsCache(cacheDir, headSHA)
-		if disk == nil {
-			disk = &analyticsCacheDisk{
-				HeadSHA:    headSHA,
-				Survival:   make(map[string]*SurvivalReport),
-				Changesets: make(map[int][]Changeset),
-			}
-		}
-		disk.Changesets[maxCommits] = cs
-		saveAnalyticsCache(cacheDir, disk)
+		domHash := computeDomainsConfigHash(repoRoot)
+		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
+			HeadSHA:     headSHA,
+			DomainsHash: domHash,
+			Changesets:  map[int][]Changeset{maxCommits: cs},
+		})
 	}
 	return cs, nil
 }
@@ -242,9 +276,14 @@ func SaveCachedHotspotScores(cacheDir, headSHA string, scores map[string]float64
 	if cacheDir == "" || headSHA == "" || len(scores) == 0 {
 		return
 	}
+	domHash := ""
+	if cur := loadAnalyticsCache(cacheDir, headSHA); cur != nil {
+		domHash = cur.DomainsHash
+	}
 	saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
 		SchemaVersion: analyticsCacheSchemaVersion,
 		HeadSHA:       headSHA,
+		DomainsHash:   domHash,
 		HotspotScores: scores,
 	})
 }
@@ -256,15 +295,23 @@ func ComputeHotspotsCached(ctx context.Context, repoRoot, cacheDir, headSHA stri
 }
 
 // ComputeHotspotsCachedWithGraph preserves Unity `.asmdef` & monorepo domains via `g.FileDomain` on cache miss.
+// Separates immutable HEAD-SHA git churn from live working-tree AST CodeHealth so dirty working-tree edits
+// are NEVER frozen into the cache under clean HeadSHA, and invalidates cleanly on `loup.toml [domains]` changes!
 func ComputeHotspotsCachedWithGraph(ctx context.Context, repoRoot, cacheDir, headSHA string, files []*astcore.FileFacts, g *graph.Graph) *HotspotReport {
-	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.Hotspots != nil {
-		return disk.Hotspots
+	domHash := computeDomainsConfigHash(repoRoot)
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.DomainsHash == domHash && disk.HasChurn90 {
+		return buildHotspotsFromChurn(files, g, disk.RawChurn90, disk.DecayChurn90)
 	}
-	hs := ComputeHotspotsWithGraph(ctx, repoRoot, files, g)
+	rawChurn, decayChurn := computeDecayChurn90d(ctx, repoRoot, time.Now().UTC())
+	hs := buildHotspotsFromChurn(files, g, rawChurn, decayChurn)
 	if hs != nil && cacheDir != "" && headSHA != "" {
 		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
 			SchemaVersion: analyticsCacheSchemaVersion,
 			HeadSHA:       headSHA,
+			DomainsHash:   domHash,
+			HasChurn90:    true,
+			RawChurn90:    rawChurn,
+			DecayChurn90:  decayChurn,
 			HotspotScores: hs.HotspotScoreByFile,
 			Hotspots:      hs,
 		})
@@ -279,7 +326,8 @@ func ComputeKnowledgeDistributionCached(ctx context.Context, repoRoot, cacheDir,
 
 // ComputeKnowledgeDistributionCachedWithGraph preserves Unity `.asmdef` & monorepo domains via `g.FileDomain` on cache miss.
 func ComputeKnowledgeDistributionCachedWithGraph(ctx context.Context, repoRoot, cacheDir, headSHA string, hotspots *HotspotReport, g *graph.Graph) *KnowledgeReport {
-	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.Knowledge != nil {
+	domHash := computeDomainsConfigHash(repoRoot)
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.DomainsHash == domHash && disk.Knowledge != nil {
 		return disk.Knowledge
 	}
 	kn := ComputeKnowledgeDistributionWithGraph(ctx, repoRoot, hotspots, g)
@@ -287,6 +335,7 @@ func ComputeKnowledgeDistributionCachedWithGraph(ctx context.Context, repoRoot, 
 		saveAnalyticsCache(cacheDir, &analyticsCacheDisk{
 			SchemaVersion: analyticsCacheSchemaVersion,
 			HeadSHA:       headSHA,
+			DomainsHash:   domHash,
 			Knowledge:     kn,
 		})
 	}
@@ -369,11 +418,13 @@ func RefreshAnalyticsSinglePass(
 	opts CoChangeOptions,
 ) (*SurvivalReport, *EntropyReport, *HotspotReport, *KnowledgeReport) {
 	maxChangesets := cmp.Or(opts.MaxCommits, 300)
-	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil &&
-		disk.Hotspots != nil && disk.Knowledge != nil && len(disk.Changesets[maxChangesets]) > 0 {
+	domHash := computeDomainsConfigHash(repoRoot)
+	if disk := loadAnalyticsCache(cacheDir, headSHA); disk != nil && disk.DomainsHash == domHash &&
+		disk.Knowledge != nil && len(disk.Changesets[maxChangesets]) > 0 && disk.HasChurn90 {
 		surv, _ := ComputeCodeSurvivalCachedWithGraph(ctx, repoRoot, cacheDir, headSHA, 104, 50, g)
 		ent := ComputeStructuralEntropyFromCache(files, g, disk.Changesets[maxChangesets], opts)
-		return surv, ent, disk.Hotspots, disk.Knowledge
+		hs := buildHotspotsFromChurn(files, g, disk.RawChurn90, disk.DecayChurn90)
+		return surv, ent, hs, disk.Knowledge
 	}
 
 	changesets, rawChurn90, decayChurn90, knAccum := scanGitHistorySinglePass(ctx, repoRoot, maxChangesets, g, nil)
@@ -387,8 +438,12 @@ func RefreshAnalyticsSinglePass(
 		disk := &analyticsCacheDisk{
 			SchemaVersion: analyticsCacheSchemaVersion,
 			HeadSHA:       headSHA,
+			DomainsHash:   domHash,
 			Survival:      map[string]*SurvivalReport{},
 			Changesets:    map[int][]Changeset{maxChangesets: changesets},
+			HasChurn90:    true,
+			RawChurn90:    rawChurn90,
+			DecayChurn90:  decayChurn90,
 			Hotspots:      hotspots,
 			Knowledge:     kn,
 		}
