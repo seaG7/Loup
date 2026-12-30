@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,9 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
@@ -26,8 +23,8 @@ import (
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
+	"github.com/seaG7/Loup/internal/index"
 	"github.com/seaG7/Loup/internal/model"
-	"github.com/seaG7/Loup/internal/rules"
 )
 
 var version = "0.3.0-dev"
@@ -222,126 +219,48 @@ func loadRepoRunEvents(repo *gitrepo.Repo) ([]model.CommitRunEvent, error) {
 	return events, nil
 }
 
-type repoGitSnapshot struct {
-	repoRoot     string
-	takenAt      time.Time
-	blobOIDs     map[string]string
-	dirtyMap     map[string]bool
-	untracked    []string
-	headSHA      string
-	hasUntracked bool
-	dirtyErr     error
-}
-
-var (
-	lastSnapMu sync.Mutex
-	lastSnap   *repoGitSnapshot
+type (
+	repoGitSnapshot = index.RepoSnapshot
+	indexOpts       = index.Options
 )
 
-// peekCachedRepoSnapshot reads a fresh (<5s) repo snapshot without clearing it so callers like
-// `cmdMap` can share the snapshot taken by `indexRepo` with `indexDocs` in the same CLI invocation.
+var defaultIndexSession = index.NewSession()
+
 func peekCachedRepoSnapshot(repoRoot string) (*repoGitSnapshot, bool) {
-	lastSnapMu.Lock()
-	defer lastSnapMu.Unlock()
-	if lastSnap != nil && lastSnap.repoRoot == repoRoot && time.Since(lastSnap.takenAt) <= 5*time.Second {
-		return lastSnap, true
-	}
-	return nil, false
+	return defaultIndexSession.PeekSnapshot(repoRoot)
 }
 
-// getCachedRepoSnapshot consumes a fresh (<5s) repo snapshot at most once so subsequent writes
-// or long-lived MCP sessions never observe a stale snapshot!
 func getCachedRepoSnapshot(repoRoot string) (*repoGitSnapshot, bool) {
-	lastSnapMu.Lock()
-	defer lastSnapMu.Unlock()
-	if lastSnap != nil && lastSnap.repoRoot == repoRoot && time.Since(lastSnap.takenAt) <= 5*time.Second {
-		snap := lastSnap
-		lastSnap = nil
-		return snap, true
-	}
-	lastSnap = nil
-	return nil, false
+	return defaultIndexSession.ConsumeSnapshot(repoRoot)
 }
 
 func invalidateRepoSnapshot() {
-	lastSnapMu.Lock()
-	lastSnap = nil
-	lastSnapMu.Unlock()
+	defaultIndexSession.InvalidateSnapshot()
 }
-
-type indexOpts struct {
-	SkipSave        bool
-	SkipGraph       bool
-	SkipJITWarm     bool                 // true on read-only commands (`ctx`, `review`, `test`, `map`, `stats`) to avoid blocking on PageRank/JIT warming!
-	TrustedConfig   *config.Config       // SECURITY P0: BaseRef-trusted config (prevents untrusted working-tree exclude_paths from blinding verify/CI!)
-	StagedOnly      bool                 // SECURITY P0: overlay Git index `:0:<path>` blobs for all dirty paths & prune untracked/staged-deleted files!
-	PreindexedFiles []*astcore.FileFacts // Optional reuse from an earlier SkipGraph pass in the same command (avoids double indexing!)
-	PreindexedPaths []string
-	PreindexedCache *graph.FactsCache
-}
-
-var (
-	lastIndexCacheMu      sync.Mutex
-	lastIndexCacheByKind  map[string]model.CacheKindStat
-	lastIndexPhaseMs      map[string]int
-)
 
 func resetIndexTelemetry() {
-	lastIndexCacheMu.Lock()
-	lastIndexCacheByKind = nil
-	lastIndexPhaseMs = nil
-	lastIndexCacheMu.Unlock()
+	defaultIndexSession.ResetTelemetry()
 }
 
 func recordIndexCacheStats(hits, misses int) {
-	recordCacheKindStats("facts", hits, misses)
+	defaultIndexSession.RecordCacheStats("facts", hits, misses)
 }
 
 func recordCacheKindStats(kind string, hits, misses int) {
-	if kind == "" || (hits == 0 && misses == 0) {
-		return
-	}
-	lastIndexCacheMu.Lock()
-	if lastIndexCacheByKind == nil {
-		lastIndexCacheByKind = make(map[string]model.CacheKindStat, 3)
-	}
-	cur := lastIndexCacheByKind[kind]
-	cur.Hits += hits
-	cur.Misses += misses
-	lastIndexCacheByKind[kind] = cur
-	lastIndexCacheMu.Unlock()
+	defaultIndexSession.RecordCacheStats(kind, hits, misses)
 }
 
 func recordIndexPhaseMs(phase string, ms int) {
-	if phase == "" || ms <= 0 {
-		return
-	}
-	lastIndexCacheMu.Lock()
-	if lastIndexPhaseMs == nil {
-		lastIndexPhaseMs = make(map[string]int, 4)
-	}
-	lastIndexPhaseMs[phase] += ms
-	lastIndexCacheMu.Unlock()
+	defaultIndexSession.RecordPhaseMs(phase, ms)
 }
 
 func consumeLastIndexCacheStats() (int, int) {
-	h, m, _, _ := consumeLastIndexTelemetry()
+	h, m, _, _ := defaultIndexSession.ConsumeTelemetry()
 	return h, m
 }
 
 func consumeLastIndexTelemetry() (int, int, map[string]model.CacheKindStat, map[string]int) {
-	lastIndexCacheMu.Lock()
-	byKind := lastIndexCacheByKind
-	phases := lastIndexPhaseMs
-	lastIndexCacheByKind = nil
-	lastIndexPhaseMs = nil
-	lastIndexCacheMu.Unlock()
-	totalH, totalM := 0, 0
-	for _, st := range byKind {
-		totalH += st.Hits
-		totalM += st.Misses
-	}
-	return totalH, totalM, byKind, phases
+	return defaultIndexSession.ConsumeTelemetry()
 }
 
 func indexRepo(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser) ([]*astcore.FileFacts, *graph.Graph, []string) {
@@ -354,359 +273,21 @@ func indexRepoWithOpts(ctx context.Context, repo *gitrepo.Repo, parser astcore.P
 }
 
 func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, opts indexOpts) ([]*astcore.FileFacts, *graph.Graph, []string, *graph.FactsCache) {
-	if opts.PreindexedFiles != nil && !opts.SkipGraph {
-		var effectiveCfg config.Config
-		if opts.TrustedConfig != nil {
-			effectiveCfg = *opts.TrustedConfig
-		} else {
-			effectiveCfg, _ = config.Load(repo.TopLevel)
-		}
-		graphT0 := time.Now()
-		specHash := astcore.ParserSpecHash(parser)
-		var snapOIDs map[string]string
-		var snapDirty map[string]bool
-		var fastHeadSHA string
-		lastSnapMu.Lock()
-		if lastSnap != nil && lastSnap.repoRoot == repo.TopLevel && lastSnap.dirtyErr == nil {
-			snapOIDs = lastSnap.blobOIDs
-			snapDirty = lastSnap.dirtyMap
-			fastHeadSHA = lastSnap.headSHA
-		}
-		lastSnapMu.Unlock()
-		if fastHeadSHA == "" {
-			fastHeadSHA, _ = repo.HeadSHA(ctx)
-		}
-		graphFP := graph.ComputeGraphFingerprintWithSnapshot(repo.TopLevel, specHash, fastHeadSHA, opts.PreindexedFiles, &effectiveCfg, opts.PreindexedPaths, snapOIDs, snapDirty)
-		g, graphCacheHit := graph.LoadGraphCache(repo.CacheDir(), graphFP, repo.TopLevel, opts.PreindexedFiles)
-		if !graphCacheHit || g == nil {
-			g = graph.Build(repo.TopLevel, opts.PreindexedFiles)
-			if !opts.SkipSave && ctx.Err() == nil {
-				_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
+	if opts.OnIndexed == nil && !opts.SkipJITWarm && !opts.SkipSave {
+		opts.OnIndexed = func(cbCtx context.Context, g *graph.Graph, files []*astcore.FileFacts, paths []string, dirty, graphCacheHit bool, fastHeadSHA string) {
+			if dirty && !graphCacheHit {
+				_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
 			}
-		}
-		recordIndexPhaseMs("graph", int(time.Since(graphT0).Milliseconds()))
-		gHit, gMiss := 0, 1
-		if graphCacheHit {
-			gHit, gMiss = 1, 0
-		}
-		recordCacheKindStats("graph", gHit, gMiss)
-		return opts.PreindexedFiles, g, opts.PreindexedPaths, opts.PreindexedCache
-	}
-	resetIndexTelemetry()
-	// Single 2-command parallel round-trip (`ls-files --stage -z` + `status --porcelain=v1 -z`)
-	// returns working files, blob OIDs, and dirty map together (eliminates 5.5s `ls-files -d -o`!).
-	gitT0 := time.Now()
-	snap, err := repo.ListWorkingSnapshot(ctx)
-	recordIndexPhaseMs("git", int(time.Since(gitT0).Milliseconds()))
-	if err != nil {
-		invalidateRepoSnapshot()
-		return nil, graph.Build(repo.TopLevel, nil), nil, nil
-	}
-	paths := snap.Files
-	blobOIDs := snap.BlobOIDs
-	dirtyMap := snap.DirtyMap
-	dirtyErr := snap.DirtyErr
-	if opts.StagedOnly {
-		opts.SkipSave = true
-		if idxPaths, idxErr := repo.ListIndexFiles(ctx); idxErr == nil {
-			paths = idxPaths
-		}
-	}
-	if !opts.StagedOnly {
-		lastSnapMu.Lock()
-		lastSnap = &repoGitSnapshot{
-			repoRoot:     repo.TopLevel,
-			takenAt:      time.Now(),
-			blobOIDs:     blobOIDs,
-			dirtyMap:     dirtyMap,
-			untracked:    snap.Untracked,
-			headSHA:      snap.HeadSHA,
-			hasUntracked: snap.HasUntracked,
-			dirtyErr:     dirtyErr,
-		}
-		lastSnapMu.Unlock()
-	}
-	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
-	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
-
-	type parseJob struct {
-		idx       int
-		rel       string
-		oid       string // non-empty when clean tracked file or staged index blob OID
-		fromIndex bool   // true => read `:0:<rel>` from staged Git index instead of working tree!
-	}
-
-	arch := config.DetectArchetype(repo.TopLevel)
-	var excludeGlobs []string
-	excludeGlobs = append(excludeGlobs, arch.DefaultExcludeGlobs...)
-	excludeGlobs = append(excludeGlobs, arch.DefaultVendoredGlobs...)
-	var includeGlobs []string
-	var userExcludeGlobs []string
-	var effectiveCfg *config.Config
-	if opts.TrustedConfig != nil {
-		effectiveCfg = opts.TrustedConfig
-		userExcludeGlobs = opts.TrustedConfig.Git.ExcludePaths
-		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
-		includeGlobs = opts.TrustedConfig.Git.IncludePaths
-	} else if loadedCfg, cErr := config.Load(repo.TopLevel); cErr == nil {
-		effectiveCfg = &loadedCfg
-		userExcludeGlobs = loadedCfg.Git.ExcludePaths
-		excludeGlobs = append(excludeGlobs, userExcludeGlobs...)
-		includeGlobs = loadedCfg.Git.IncludePaths
-	}
-
-	excludeSet := rules.CompileGlobSet(excludeGlobs)
-	userExcludeSet := rules.CompileGlobSet(userExcludeGlobs)
-	includeSet := rules.CompileGlobSet(includeGlobs)
-
-	supported := make([]string, 0, min(len(paths), 4096))
-	for _, rel := range paths {
-		// Fast-path extension/asset filter FIRST (skips 100k .meta/.png/.vox assets in O(1) before globs!).
-		if _, ok := parser.Supports(rel); !ok {
-			continue
-		}
-		if excludeSet != nil && excludeSet.Match(rel) {
-			continue
-		}
-		if config.IsVendoredPath(rel) && !userExcludeSet.HasNegationMatch(rel) {
-			continue
-		}
-		if includeSet != nil && !includeSet.Match(rel) {
-			continue
-		}
-		supported = append(supported, rel)
-	}
-
-	results := make([]*astcore.FileFacts, len(supported))
-	activeKeys := make(map[string]bool, len(supported))
-	var jobs []parseJob
-
-	var stagedBatchSpecs []string
-	for i, rel := range supported {
-		if opts.StagedOnly {
-			// In --staged mode, `blobOIDs[rel]` from `ls-files --stage` IS the exact staged index blob OID!
-			// Reuse cache when OID hits; otherwise batch-read `:0:<rel>` from the Git index (never disk working tree!).
-			if oid, ok := blobOIDs[rel]; ok && oid != "" {
-				key := graph.BlobCacheKey(rel, oid)
-				activeKeys[key] = true
-				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
-					if cached.BlobOID == "" {
-						cached.BlobOID = oid
-					}
-					results[i] = cached
-					continue
+			if fastHeadSHA != "" {
+				headCfg := hooks.LoadHeadConfigCached(cbCtx, repo, fastHeadSHA)
+				if hooks.IsHeadJITCacheStaleFull(repo.CacheDir(), fastHeadSHA, headCfg.Docs.KBDirs) {
+					hooks.WarmHeadJITCacheWithFiles(cbCtx, repo, fastHeadSHA, headCfg.Docs.KBDirs, files)
 				}
-				if dirtyMap[rel] || dirtyErr != nil {
-					stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
-					jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid, fromIndex: true})
-					continue
-				}
-				jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid})
-				continue
-			}
-			stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
-			jobs = append(jobs, parseJob{idx: i, rel: rel, fromIndex: true})
-			continue
-		}
-		if canUseBlobOID && !dirtyMap[rel] {
-			if oid, ok := blobOIDs[rel]; ok && oid != "" {
-				key := graph.BlobCacheKey(rel, oid)
-				activeKeys[key] = true
-				if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
-					if cached.BlobOID == "" {
-						cached.BlobOID = oid
-					}
-					results[i] = cached
-					continue
-				}
-				jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid})
-				continue
+				hooks.PruneCacheDir(repo.CacheDir(), fastHeadSHA)
 			}
 		}
-		jobs = append(jobs, parseJob{idx: i, rel: rel})
 	}
-	var stagedBlobs map[string][]byte
-	if len(stagedBatchSpecs) > 0 {
-		stagedBlobs, _ = repo.BatchShowFiles(ctx, stagedBatchSpecs)
-	}
-
-	dirty := false
-	newEntries := make(map[string]*astcore.FileFacts)
-	parseT0 := time.Now()
-	if len(jobs) > 0 {
-		type parseOut struct {
-			idx   int
-			key   string
-			facts *astcore.FileFacts
-		}
-		workers := max(1, min(runtime.GOMAXPROCS(0), len(jobs)))
-		jobCh := make(chan parseJob, len(jobs))
-		outCh := make(chan parseOut, len(jobs))
-		for _, j := range jobs {
-			jobCh <- j
-		}
-		close(jobCh)
-
-		openRoot, rootErr := os.OpenRoot(repo.TopLevel)
-		if rootErr == nil {
-			defer openRoot.Close()
-		}
-
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range jobCh {
-					if ctx.Err() != nil {
-						return
-					}
-					var raw []byte
-					var rErr error
-					if j.fromIndex {
-						if b, hit := stagedBlobs[":0:"+j.rel]; hit {
-							raw = b
-						} else {
-							raw, rErr = repo.ShowStagedFile(ctx, j.rel)
-						}
-						if rErr != nil || len(raw) > 4*1024*1024 || ctx.Err() != nil {
-							continue
-						}
-					} else if openRoot != nil {
-						// Single syscall path via os.OpenRoot (blocks symlink escapes + eliminates separate Lstat!)
-						f, oErr := openRoot.Open(filepath.FromSlash(j.rel))
-						if oErr != nil {
-							continue
-						}
-						info, sErr := f.Stat()
-						if sErr != nil || !info.Mode().IsRegular() || info.Size() > 4*1024*1024 {
-							_ = f.Close()
-							continue
-						}
-						raw, rErr = io.ReadAll(io.LimitReader(f, 4*1024*1024+1))
-						_ = f.Close()
-						if rErr != nil || len(raw) > 4*1024*1024 || ctx.Err() != nil {
-							continue
-						}
-					} else {
-						fullPath := filepath.Join(repo.TopLevel, filepath.FromSlash(j.rel))
-						if info, sErr := os.Lstat(fullPath); sErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 4*1024*1024 {
-							continue
-						}
-						raw, rErr = os.ReadFile(fullPath)
-						if rErr != nil || ctx.Err() != nil {
-							continue
-						}
-					}
-					norm := gitrepo.NormalizeLF(raw)
-					key := ""
-					if j.oid != "" {
-						key = graph.BlobCacheKey(j.rel, j.oid)
-					} else {
-						key = graph.CacheKey(j.rel, norm)
-					}
-					if cached, hit := cache.ByContentKey[key]; hit && cached != nil {
-						outCh <- parseOut{idx: j.idx, key: key, facts: cached}
-						continue
-					}
-					facts, pErr := parser.ParseFile(j.rel, norm)
-					if pErr != nil || facts == nil {
-						continue
-					}
-					if j.oid != "" {
-						facts.BlobOID = j.oid
-					}
-					outCh <- parseOut{idx: j.idx, key: key, facts: facts}
-				}
-			}()
-		}
-		wg.Wait()
-		close(outCh)
-
-		if ctx.Err() != nil {
-			// Cooperative timeout: abort cleanly WITHOUT saving a partial cache, returning an empty non-nil Graph!
-			invalidateRepoSnapshot()
-			return nil, graph.Build(repo.TopLevel, nil), paths, nil
-		}
-		for r := range outCh {
-			activeKeys[r.key] = true
-			if _, existed := cache.ByContentKey[r.key]; !existed {
-				cache.ByContentKey[r.key] = r.facts
-				newEntries[r.key] = r.facts
-				dirty = true
-			}
-			results[r.idx] = r.facts
-		}
-		recordIndexPhaseMs("parse", int(time.Since(parseT0).Milliseconds()))
-	}
-
-	if ctx.Err() != nil {
-		invalidateRepoSnapshot()
-		return nil, graph.Build(repo.TopLevel, nil), paths, nil
-	}
-	files := make([]*astcore.FileFacts, 0, len(supported))
-	for _, f := range results {
-		if f != nil {
-			files = append(files, f)
-		}
-	}
-	if !opts.SkipSave {
-		budget := max(256, len(activeKeys)/4)
-		needsPrune := len(cache.ByContentKey) > len(activeKeys)+budget
-		if dirty && !needsPrune && len(newEntries) > 0 && len(newEntries) <= 64 && len(cache.ByContentKey) >= 64 {
-			if err := cache.AppendDelta(repo.CacheDir(), newEntries); err != nil {
-				cache.PruneHysteresis(activeKeys)
-				_ = cache.Save(repo.CacheDir())
-			}
-		} else if dirty || needsPrune {
-			cache.PruneHysteresis(activeKeys)
-			_ = cache.Save(repo.CacheDir())
-		}
-	}
-	recordCacheKindStats("facts", max(0, len(supported)-len(jobs)), len(jobs))
-	if opts.SkipGraph {
-		return files, nil, paths, cache
-	}
-	graphT0 := time.Now()
-	specHash := astcore.ParserSpecHash(parser)
-	fastHeadSHA := snap.HeadSHA
-	if fastHeadSHA == "" {
-		fastHeadSHA, _ = repo.HeadSHA(ctx)
-	}
-	var snapOIDs map[string]string
-	var snapDirty map[string]bool
-	if canUseBlobOID {
-		snapOIDs = blobOIDs
-		snapDirty = dirtyMap
-	}
-	graphFP := graph.ComputeGraphFingerprintWithSnapshot(repo.TopLevel, specHash, fastHeadSHA, files, effectiveCfg, paths, snapOIDs, snapDirty)
-	g, graphCacheHit := graph.LoadGraphCache(repo.CacheDir(), graphFP, repo.TopLevel, files)
-	if !graphCacheHit || g == nil {
-		g = graph.Build(repo.TopLevel, files)
-		if !opts.SkipSave && ctx.Err() == nil {
-			_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
-		}
-	}
-	recordIndexPhaseMs("graph", int(time.Since(graphT0).Milliseconds()))
-	gHit := 0
-	gMiss := 1
-	if graphCacheHit {
-		gHit, gMiss = 1, 0
-	}
-	recordCacheKindStats("graph", gHit, gMiss)
-	if !opts.SkipJITWarm && !opts.SkipSave && ctx.Err() == nil {
-		if dirty && !graphCacheHit {
-			_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
-		}
-		if fastHeadSHA != "" {
-			headCfg := hooks.LoadHeadConfigCached(ctx, repo, fastHeadSHA)
-			if hooks.IsHeadJITCacheStaleFull(repo.CacheDir(), fastHeadSHA, headCfg.Docs.KBDirs) {
-				hooks.WarmHeadJITCacheWithFiles(ctx, repo, fastHeadSHA, headCfg.Docs.KBDirs, files)
-			}
-			hooks.PruneCacheDir(repo.CacheDir(), fastHeadSHA)
-		}
-	}
-	return files, g, paths, cache
+	return defaultIndexSession.IndexRepo(ctx, repo, parser, opts)
 }
 
 // gitBlobOID computes the exact Git SHA-1 blob object ID in pure Go (0 git forks!)
@@ -797,8 +378,8 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 		// 0-commit repository (HEAD absent): degrade gracefully to empty-tree working-tree diff!
 		if headSHA == "" {
 			fmt.Fprintln(os.Stderr, "loup: warning: repository has 0 commits (HEAD absent); checking working tree against empty tree.")
-			if snap, ok := peekCachedRepoSnapshot(repo.TopLevel); ok && snap.dirtyErr == nil {
-				changes, err = repo.DiffWorkingTreeWithUntracked(ctx, gitrepo.EmptyTreeSHA, snap.untracked)
+			if snap, ok := peekCachedRepoSnapshot(repo.TopLevel); ok && snap.DirtyErr == nil {
+				changes, err = repo.DiffWorkingTreeWithUntracked(ctx, gitrepo.EmptyTreeSHA, snap.Untracked)
 			} else {
 				changes, err = repo.DiffWorkingTree(ctx, gitrepo.EmptyTreeSHA)
 			}
@@ -847,8 +428,8 @@ func resolveDiffChanges(ctx context.Context, repo *gitrepo.Repo, cfg config.Conf
 		if headSHA == "" {
 			diffBase = gitrepo.EmptyTreeSHA
 		}
-		if snap, ok := peekCachedRepoSnapshot(repo.TopLevel); ok && snap.dirtyErr == nil {
-			changes, err = repo.DiffWorkingTreeWithUntracked(ctx, diffBase, snap.untracked)
+		if snap, ok := peekCachedRepoSnapshot(repo.TopLevel); ok && snap.DirtyErr == nil {
+			changes, err = repo.DiffWorkingTreeWithUntracked(ctx, diffBase, snap.Untracked)
 		} else {
 			changes, err = repo.DiffWorkingTree(ctx, diffBase)
 		}

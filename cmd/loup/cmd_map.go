@@ -370,7 +370,7 @@ func cmdMap(ctx context.Context, args []string) int {
 	} else {
 		// Reuse indexRepo's working-tree snapshot (captured before indexDocs consumes it)
 		// to skip redundant git diff/status on clean repositories!
-		if !hasMapSnap || mapSnap.dirtyErr != nil || len(mapSnap.dirtyMap) > 0 || mapSnap.hasUntracked {
+		if !hasMapSnap || mapSnap.DirtyErr != nil || len(mapSnap.DirtyMap) > 0 || mapSnap.HasUntracked {
 			if dirty, dErr := repo.DiffWorkingTreeFast(ctx); dErr == nil && len(dirty) > 0 {
 				collectDiffSignals(dirty, "HEAD", "")
 			}

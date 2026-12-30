@@ -5,7 +5,7 @@ summary: "Keep CI blockers strictly high-precision, never let review triage bloc
 status: active
 applies_to:
   paths: ["internal/verify/**", "internal/review/**"]
-  symbols: ["internal/review/review.go#computeHumanReviewTriage"]
+  symbols: ["internal/review/review_triage.go#computeHumanReviewTriage"]
 tags: ["verify", "review", "calibration", "anti-noise"]
 ---
 # Verifier & Review Calibration Rules

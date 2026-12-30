@@ -1,6 +1,7 @@
 package printegrity
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,8 +13,8 @@ import (
 	"github.com/seaG7/Loup/internal/verify"
 )
 
-// TestEvalWave4PolyglotAndOfflineRegression verifies Wave 2+4 polyglot recall across
-// Rust, Java, C#, Python, silent fallbacks, lockfile tampering, and strict LOUP_OFFLINE=1 fail-closed.
+// TestEvalWave4PolyglotAndOfflineRegression verifies Core-3 (Go, TypeScript/JS, Python) test anti-cheat,
+// TLS downgrade, silent fallbacks, lockfile tampering, and strict LOUP_OFFLINE=1 fail-closed.
 func TestEvalWave4PolyglotAndOfflineRegression(t *testing.T) {
 	p := astcore.NewParser()
 
@@ -82,7 +83,19 @@ func TestEvalWave4PolyglotAndOfflineRegression(t *testing.T) {
 	}))
 	defer srv.Close()
 	ep := verify.RegistryEndpoints{NPM: srv.URL, PyPI: srv.URL, Crates: srv.URL, GoProxy: srv.URL}
-	_ = verify.CheckPhantomPackages(t.Context(), "package.json", []byte(`{}`), []byte(`{"dependencies":{"evil-pkg":"1.0.0"}}`), true, srv.Client(), ep)
+	prober := func(ctx context.Context, targetURL string) (int, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return 0, err
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			return 0, err
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+	_ = verify.CheckPhantomPackages(t.Context(), "package.json", []byte(`{}`), []byte(`{"dependencies":{"evil-pkg":"1.0.0"}}`), true, prober, ep)
 	if egressCount.Load() != 0 {
 		t.Fatalf("LOUP_OFFLINE violated: made %d HTTP request(s)", egressCount.Load())
 	}

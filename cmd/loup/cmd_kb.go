@@ -60,7 +60,7 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 	var dirtyMap map[string]bool
 	var dirtyErr error
 	if snap, ok := getCachedRepoSnapshot(repo.TopLevel); ok {
-		blobOIDs, dirtyMap, dirtyErr = snap.blobOIDs, snap.dirtyMap, snap.dirtyErr
+		blobOIDs, dirtyMap, dirtyErr = snap.BlobOIDs, snap.DirtyMap, snap.DirtyErr
 	} else {
 		blobOIDs, _ = repo.ListBlobOIDs(ctx)
 		dirtyMap, dirtyErr = repo.DirtyPaths(ctx)

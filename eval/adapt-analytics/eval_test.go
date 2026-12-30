@@ -224,3 +224,42 @@ func TestEvalAdaptAnalyticsStrictGates(t *testing.T) {
 	t.Logf("eval/adapt-analytics PASS: hidden_pairs=%d, real_git_rework=%d, lsh_clones=%d/%d, dashboard=%d bytes",
 		len(pairs), survRep.Modules[0].RewrittenIn14d, entRep.ClonedFunctions, entRep.TotalFunctions, len(rawHTML))
 }
+
+// TestEvalAdaptRecommendationsWave40 directly exercises analytics.BuildAdaptRecommendations
+// (`loup stats --adapt`) across slow-stop root-cause diagnosis, pre-hook latency, wrap inflation,
+// high recall class, and stale memory anchors, asserting zero `raise_stop_timeout` crutches.
+func TestEvalAdaptRecommendationsWave40(t *testing.T) {
+	trace := analytics.HookTraceSummary{
+		PreCalls:    12,
+		PreP95Ms:    38,
+		StopCalls:   12,
+		StopP95Ms:   420,
+		SlowReasons: map[string]int{"diff": 7},
+		ByPhase:     []analytics.HookPhaseStats{{Phase: "pre", Calls: 12, LoopBreak: 1}},
+	}
+	gain := analytics.GainSummary{
+		WrapInflations:      3,
+		WrapInflationTokens: 640,
+		RecallByClass:       map[string]int{"vitest": 900},
+	}
+	rep := analytics.BuildAdaptRecommendations(analytics.AdaptInput{
+		RunsDir:      t.TempDir(),
+		GOOS:         "windows",
+		StopBudgetMs: 150,
+		RunMetrics:   &analytics.RunMetrics{MemoryStaleCount: 2},
+		Gain:         gain,
+		Trace:        trace,
+	})
+	seen := make(map[string]bool, len(rep.Recommendations))
+	for _, rec := range rep.Recommendations {
+		seen[rec.Kind] = true
+	}
+	for _, want := range []string{"diagnose_slow_stop", "pre_hook_latency", "wrap_inflation", "high_recall_class", "stale_memory"} {
+		if !seen[want] {
+			t.Fatalf("missing expected adapt recommendation %q; got %+v", want, rep.Recommendations)
+		}
+	}
+	if seen["raise_stop_timeout"] {
+		t.Fatalf("must never recommend raise_stop_timeout crutch: %+v", rep.Recommendations)
+	}
+}

@@ -15,7 +15,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 )
 
-// TestEval_CtxTaskPrecisionAndKBCap verifies deterministic $0-LLM context economics for `loup ctx --task`:
+// TestEval_CtxTaskPrecisionAndKBCap verifies deterministic $0-LLM context economics for targeted `loup ctx`:
 // targeted KB notes outrank broad `*` globs, broad notes are omitted, and KB tokens stay <= 15% of budget.
 func TestEval_CtxTaskPrecisionAndKBCap(t *testing.T) {
 	dir := t.TempDir()
@@ -53,13 +53,13 @@ func TestEval_CtxTaskPrecisionAndKBCap(t *testing.T) {
 		DocsPreloaded: true,
 	})
 	if !strings.Contains(out, "internal/billing/invoice.go") {
-		t.Fatalf("expected --task brief to surface internal/billing/invoice.go, got:\n%s", out)
+		t.Fatalf("expected targeted ctx brief to surface internal/billing/invoice.go, got:\n%s", out)
 	}
 	if !strings.Contains(out, "Billing Invariants") {
-		t.Fatalf("expected targeted KB note Billing Invariants in --task brief, got:\n%s", out)
+		t.Fatalf("expected targeted KB note Billing Invariants in ctx brief, got:\n%s", out)
 	}
 	if strings.Contains(out, "Global Noise") {
-		t.Fatalf("broad */**/**/* KB note must not pollute --task brief even after g.AttachDocs:\n%s", out)
+		t.Fatalf("broad */**/**/* KB note must not pollute ctx brief even after g.AttachDocs:\n%s", out)
 	}
 	if idxBill, idxInt := strings.Index(out, "Billing Invariants"), strings.Index(out, "Internal Guide"); idxInt >= 0 && idxInt < idxBill {
 		t.Fatalf("expected exact-file Billing Invariants to outrank 1-segment internal/** note:\n%s", out)
