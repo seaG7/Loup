@@ -2,10 +2,8 @@ package graph
 
 import (
 	"cmp"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -551,35 +549,5 @@ func SaveGraphCache(cacheDir, fingerprint string, g *Graph) error {
 }
 
 func withGraphLock(cacheDir string, fn func() error) error {
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return err
-	}
-	lockPath := filepath.Join(cacheDir, graphLockFileName)
-	var nonceBuf [8]byte
-	_, _ = rand.Read(nonceBuf[:])
-	nonce := strconv.Itoa(os.Getpid()) + ":" + strconv.FormatInt(time.Now().UnixNano(), 10) + ":" + hex.EncodeToString(nonceBuf[:])
-	acquired := false
-	for range 30 {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = f.WriteString(nonce)
-			_ = f.Close()
-			acquired = true
-			break
-		}
-		if info, sErr := os.Stat(lockPath); sErr == nil && time.Since(info.ModTime()) > graphLockStale {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !acquired {
-		return fmt.Errorf("graph cache lock busy (%s)", lockPath)
-	}
-	defer func() {
-		if raw, err := os.ReadFile(lockPath); err == nil && string(raw) == nonce {
-			_ = os.Remove(lockPath)
-		}
-	}()
-	return fn()
+	return model.WithFileLock(filepath.Join(cacheDir, graphLockFileName), graphLockStale, 30, 25*time.Millisecond, fn)
 }

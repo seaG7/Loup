@@ -110,22 +110,20 @@ func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []strin
 		}
 		return model.KBNote{}, false
 	}
+	graphDirect := make(map[string]bool)
+	graphDep := make(map[string]bool)
 	if g != nil && len(matchedPaths) > 0 {
-		seenDirectNote := make(map[string]bool)
 		for _, mp := range matchedPaths {
 			for _, docRef := range g.DocsForFile(mp) {
-				if n, ok := lookupDocNote(docRef); ok && n.Status != "deprecated" && n.Status != "superseded" && !seenDirectNote[n.File] {
-					seenDirectNote[n.File] = true
-					scores[n.File] += 4.0
+				if n, ok := lookupDocNote(docRef); ok && n.Status != "deprecated" && n.Status != "superseded" {
+					graphDirect[n.File] = true
 				}
 			}
 		}
-		seenDepNote := make(map[string]bool)
 		for _, dep := range collectUniqueDeps(g, matchedPaths) {
 			for _, docRef := range g.DocsForFile(dep) {
-				if n, ok := lookupDocNote(docRef); ok && n.Status == "active" && !seenDepNote[n.File] {
-					seenDepNote[n.File] = true
-					scores[n.File] += 1.5 // 1-hop imported contract invariant (capped once per note!)
+				if n, ok := lookupDocNote(docRef); ok && n.Status == "active" {
+					graphDep[n.File] = true
 				}
 			}
 		}
@@ -200,12 +198,20 @@ func selectRelevantKBNotes(g *graph.Graph, notes []model.KBNote, targets []strin
 				break
 			}
 		}
+		// Single unified scoring between `ctx` and `ctx --diff`: only apply `g.DocsForFile` direct fallback
+		// when AppliesPaths/AppliesSyms did NOT already score the note (eliminates double scoring!).
+		if bestPathScore == 0 && bestSymScore == 0 && graphDirect[n.File] {
+			bestPathScore = 4.0
+		}
 		s += bestPathScore + bestSymScore + bestAnchorScore
 		if s > 0 {
 			if n.Status == "active" {
 				s *= 1.25
 			}
 			scores[n.File] += s
+		}
+		if graphDep[n.File] {
+			scores[n.File] += 1.5
 		}
 	}
 

@@ -87,11 +87,11 @@ func normalizeMemoryAnchor(raw string) (string, bool) {
 	return cleaned + "#" + symPart, true
 }
 
-// NormalizeTypeOnlySignature normalizes a symbol signature by stripping comments, collapsing whitespace,
-// and dropping Go/TS/Python parameter names so harmless parameter renames NEVER trigger false staleness!
+// NormalizeTypeOnlySignature normalizes a symbol signature by stripping comments (string-safely!),
+// collapsing whitespace, and dropping Go/TS/Python parameter names so harmless parameter renames
+// NEVER trigger false staleness and default string literals like `sep="#"` or `sep=")"` never corrupt parsing!
 func NormalizeTypeOnlySignature(sig string) string {
-	s := anchorBlockCommentRe.ReplaceAllString(sig, " ")
-	s = anchorLineCommentRe.ReplaceAllString(s, " ")
+	s := stripSignatureCommentsSafe(sig)
 	s = strings.TrimSpace(anchorSpaceRe.ReplaceAllString(s, " "))
 	if s == "" {
 		return ""
@@ -138,9 +138,135 @@ func NormalizeTypeOnlySignature(sig string) string {
 	return s[:openIdx+1] + normParams + ")" + tail
 }
 
+// stripSignatureCommentsSafe strips `/* ... */`, `// ...`, and Python `# ...` comments ONLY outside quoted strings
+// (supporting triple-quoted `"""..."""`/`'''...'''` literals!) while preserving JS/TS `#private` member identifiers!
+func stripSignatureCommentsSafe(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	trimmed := strings.TrimSpace(s)
+	isPythonSig := strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "async def ") || strings.HasPrefix(trimmed, "class ") || strings.HasPrefix(trimmed, "@")
+	var quote byte
+	triple := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if triple {
+				if c == quote && i+2 < len(s) && s[i+1] == quote && s[i+2] == quote {
+					b.WriteString(s[i : i+3])
+					i += 2
+					quote = 0
+					triple = false
+					continue
+				}
+				b.WriteByte(c)
+				if c == '\\' && i+1 < len(s) {
+					i++
+					b.WriteByte(s[i])
+				}
+				continue
+			}
+			b.WriteByte(c)
+			if c == '\\' && quote != '`' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if (c == '"' || c == '\'') && i+2 < len(s) && s[i+1] == c && s[i+2] == c {
+			quote = c
+			triple = true
+			b.WriteString(s[i : i+3])
+			i += 2
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			triple = false
+			b.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+			b.WriteByte(' ')
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
+			b.WriteByte(' ')
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '#' {
+			// Preserve JS/TS `#privateMethod(...)` / `#privateField` in non-Python signatures!
+			if !isPythonSig && i+1 < len(s) && isIdentStartByte(s[i+1]) {
+				b.WriteByte(c)
+				continue
+			}
+			b.WriteByte(' ')
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isIdentStartByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+func advanceSigQuote(s string, i int, quote *byte, triple *bool) int {
+	c := s[i]
+	if *quote != 0 {
+		if *triple {
+			if c == *quote && i+2 < len(s) && s[i+1] == *quote && s[i+2] == *quote {
+				*quote = 0
+				*triple = false
+				return i + 2
+			}
+			if c == '\\' && i+1 < len(s) {
+				return i + 1
+			}
+			return i
+		}
+		if c == '\\' && *quote != '`' && i+1 < len(s) {
+			return i + 1
+		}
+		if c == *quote {
+			*quote = 0
+		}
+		return i
+	}
+	if (c == '"' || c == '\'') && i+2 < len(s) && s[i+1] == c && s[i+2] == c {
+		*quote = c
+		*triple = true
+		return i + 2
+	}
+	if c == '"' || c == '\'' || c == '`' {
+		*quote = c
+		*triple = false
+	}
+	return i
+}
+
 func findMatchingParen(s string, openIdx int) int {
 	depth := 0
+	var quote byte
+	triple := false
 	for i := openIdx; i < len(s); i++ {
+		if quote != 0 || s[i] == '"' || s[i] == '\'' || s[i] == '`' {
+			i = advanceSigQuote(s, i, &quote, &triple)
+			continue
+		}
 		switch s[i] {
 		case '(':
 			depth++
@@ -158,7 +284,13 @@ func splitTopLevelCommas(s string) []string {
 	var parts []string
 	depth := 0
 	start := 0
+	var quote byte
+	triple := false
 	for i := 0; i < len(s); i++ {
+		if quote != 0 || s[i] == '"' || s[i] == '\'' || s[i] == '`' {
+			i = advanceSigQuote(s, i, &quote, &triple)
+			continue
+		}
 		switch s[i] {
 		case '(', '[', '<', '{':
 			depth++
@@ -262,7 +394,13 @@ func normalizeNestedFnType(typ string) string {
 
 func findTopLevelDefaultEq(s string) int {
 	depth := 0
+	var quote byte
+	triple := false
 	for i := 0; i < len(s); i++ {
+		if quote != 0 || s[i] == '"' || s[i] == '\'' || s[i] == '`' {
+			i = advanceSigQuote(s, i, &quote, &triple)
+			continue
+		}
 		switch s[i] {
 		case '(', '[', '<', '{':
 			depth++

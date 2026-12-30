@@ -31,9 +31,9 @@ func TestWave30_P1A2_SafeStemmerAndUnifiedTokenizer(t *testing.T) {
 		}
 	}
 
-	// Unified BM25 tokenizer splits acronyms (`HTTPServer`), stems consistently, AND keeps KB technical terms (`go`, `struct`)!
+	// Unified BM25 tokenizer splits acronyms (`HTTPServer`), stems consistently (incl. silent-e `routes`->`rout`), AND keeps KB technical terms (`go`, `struct`)!
 	toks := tokenizeBM25("HTTPServer go struct routes validation")
-	for _, want := range []string{"http", "server", "go", "struct", "route", "validat"} {
+	for _, want := range []string{"http", "server", "go", "struct", "rout", "validat"} {
 		if !slices.Contains(toks, want) {
 			t.Fatalf("expected %q in tokenizeBM25 output, got %v", want, toks)
 		}

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/seaG7/Loup/internal/model"
 )
@@ -187,35 +188,75 @@ func TokenizeStemmed(s string) []string {
 func tokenizeSplitStem(s string, isStop func(string) bool) []string {
 	var out []string
 	var cur strings.Builder
-	flush := func() {
-		if cur.Len() >= 2 {
-			tok := stemToken(strings.ToLower(cur.String()))
-			if len(tok) >= 2 && (isStop == nil || !isStop(tok)) {
-				out = append(out, tok)
+	var identParts []string
+	flushPart := func() {
+		if cur.Len() > 0 {
+			rawPart := cur.String()
+			identParts = append(identParts, rawPart)
+			if utf8.RuneCountInString(rawPart) >= 2 && (isStop == nil || !isStop(rawPart)) {
+				tok := stemToken(rawPart)
+				if utf8.RuneCountInString(tok) >= 2 && (isStop == nil || !isStop(tok)) {
+					out = append(out, tok)
+				}
+			}
+			cur.Reset()
+		}
+	}
+	flushIdent := func() {
+		flushPart()
+		// When a multi-part CamelCase or snake_case identifier splits into >=2 subtokens
+		// (e.g. `SymbolBlastRadius`, `GraphCache`, `symbol_blast_radius`), ALSO index the
+		// stemmed joined full identifier (`symbolblastradius`, `graphcach`) so lowercase
+		// exact identifier queries hit reliably!
+		if len(identParts) >= 2 {
+			joined := stemToken(strings.Join(identParts, ""))
+			if rLen := utf8.RuneCountInString(joined); rLen >= 4 && rLen <= 64 && (isStop == nil || !isStop(joined)) {
+				out = append(out, joined)
 			}
 		}
-		cur.Reset()
+		identParts = identParts[:0]
 	}
 	runes := []rune(s)
 	for i, r := range runes {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			if i > 0 && unicode.IsUpper(r) {
 				if unicode.IsLower(runes[i-1]) || (unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) {
-					flush()
+					flushPart()
 				}
 			}
 			cur.WriteRune(unicode.ToLower(r))
+		} else if r == '_' {
+			flushPart()
 		} else {
-			flush()
+			flushIdent()
 		}
 	}
-	flush()
+	flushIdent()
 	return out
 }
 
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIVowel(c byte) bool {
+	switch c {
+	case 'a', 'e', 'i', 'o', 'u', 'y':
+		return true
+	}
+	return false
+}
+
 func stemToken(w string) string {
-	n := len(w)
-	if n <= 4 {
+	// Count length by runes (never bytes!) and only apply English suffix rules to pure-ASCII words
+	// so Cyrillic/CJK/Unicode tokens are never corrupted by byte-length slicing.
+	n := utf8.RuneCountInString(w)
+	if n <= 4 || !isPureASCII(w) {
 		return w
 	}
 	switch {
@@ -242,9 +283,16 @@ func stemToken(w string) string {
 		}
 		return base
 	case (strings.HasSuffix(w, "sses") || strings.HasSuffix(w, "shes") || strings.HasSuffix(w, "xes") || strings.HasSuffix(w, "zes") ||
-		strings.HasSuffix(w, "tches") || strings.HasSuffix(w, "nches") || strings.HasSuffix(w, "rches")) && n > 5:
+		strings.HasSuffix(w, "ches")) && n > 5:
 		return w[:n-2]
 	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && !strings.HasSuffix(w, "us") && !strings.HasSuffix(w, "is") && n > 4:
+		w = w[:n-1]
+		n--
+	}
+	// Silent-`e` canonicalization (`cache`/`cached`/`caching`/`caches` -> `cach`, `parse`/`parsed`/`parsing` -> `pars`,
+	// `route`/`routed`/`routing` -> `rout`, `handle`/`handled`/`handling` -> `handl`): strip trailing `e` after a consonant
+	// on >=5-letter words (preserving `ee`/`ie`/`oe`/`ue`/`ye` like `queue`, `tree`, `true`, `issue`).
+	if n >= 5 && w[n-1] == 'e' && !isASCIIVowel(w[n-2]) {
 		return w[:n-1]
 	}
 	return w

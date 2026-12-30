@@ -237,6 +237,43 @@ func ParseKBNote(relPath string, src []byte, kbDirs []string) (model.KBNote, boo
 	return note, true
 }
 
+// FindDuplicateKBIDs reports case-insensitive duplicate KB note IDs across active KB files,
+// exempting intentional cross-agent native rule mirroring (e.g. `.claude/rules/*.md` <-> `.agents/rules/*.md`).
+func FindDuplicateKBIDs(notes []model.KBNote) map[string][]string {
+	byID := make(map[string][]string, len(notes))
+	for _, n := range notes {
+		if st := strings.ToLower(strings.TrimSpace(n.Status)); st != "" && st != "active" {
+			continue
+		}
+		id := strings.ToLower(strings.TrimSpace(n.ID))
+		if id == "" {
+			continue
+		}
+		if !slices.Contains(byID[id], n.File) {
+			byID[id] = append(byID[id], n.File)
+		}
+	}
+	dups := make(map[string][]string)
+	for id, files := range byID {
+		if len(files) <= 1 {
+			continue
+		}
+		allNativeRules := true
+		for _, f := range files {
+			if !IsNativeAgentRulePath(f) {
+				allNativeRules = false
+				break
+			}
+		}
+		if allNativeRules {
+			continue
+		}
+		slices.Sort(files)
+		dups[id] = files
+	}
+	return dups
+}
+
 // ComputeBacklinks populates note.Backlinks in memory in O(N) from forward Links (zero stale cache entries!).
 func ComputeBacklinks(notes []model.KBNote) {
 	byKey := make(map[string]int, len(notes)*3)

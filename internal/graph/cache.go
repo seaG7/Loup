@@ -2,7 +2,6 @@ package graph
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -64,38 +63,7 @@ func BlobCacheKey(relPath, blobOID string) string {
 }
 
 func withFactsLock(cacheDir string, fn func() error) error {
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return err
-	}
-	lockPath := filepath.Join(cacheDir, factsLockFileName)
-	var nonceBuf [8]byte
-	_, _ = rand.Read(nonceBuf[:])
-	nonce := fmt.Sprintf("%d:%d:%s", os.Getpid(), time.Now().UnixNano(), hex.EncodeToString(nonceBuf[:]))
-	acquired := false
-	for range 50 {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = f.WriteString(nonce)
-			_ = f.Close()
-			acquired = true
-			break
-		}
-		if info, sErr := os.Stat(lockPath); sErr == nil && time.Since(info.ModTime()) > factsLockStale {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if !acquired {
-		return fmt.Errorf("facts cache lock busy (%s)", lockPath)
-	}
-	defer func() {
-		// Verify lock ownership nonce before unlinking so a slow writer never deletes a successor's lock!
-		if raw, err := os.ReadFile(lockPath); err == nil && string(raw) == nonce {
-			_ = os.Remove(lockPath)
-		}
-	}()
-	return fn()
+	return model.WithFileLock(filepath.Join(cacheDir, factsLockFileName), factsLockStale, 50, 30*time.Millisecond, fn)
 }
 
 // LoadFactsCache loads <cacheDir>/facts.cbor.zst, silently rebuilding on schema mismatch.
@@ -338,23 +306,8 @@ func (c *FactsCache) Save(cacheDir string) error {
 			return err
 		}
 
-		delays := []time.Duration{5 * time.Millisecond, 15 * time.Millisecond, 30 * time.Millisecond, 50 * time.Millisecond, 80 * time.Millisecond}
-		var lastErr error
-		renamed := false
-		for i := range len(delays) + 1 {
-			if err := os.Rename(tmp, target); err == nil {
-				renamed = true
-				break
-			} else {
-				lastErr = err
-			}
-			if i < len(delays) {
-				time.Sleep(delays[i])
-			}
-		}
-		if !renamed {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("atomic rename facts cache: %w", lastErr)
+		if err := model.RenameWithRetry(tmp, target); err != nil {
+			return fmt.Errorf("atomic rename facts cache: %w", err)
 		}
 
 		// Only unlink delta sidecar if it existed before save and its (Size, ModTime) remained untouched.

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -209,102 +209,130 @@ func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRe
 	memoryWriteMu.Lock()
 	defer memoryWriteMu.Unlock()
 
-	existing := LoadMemoryRecords(repoRoot)
-	normNew := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(rec.Text, "")))
-	for _, e := range existing {
-		baseText := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(e.Text, "")))
-		if strings.EqualFold(e.Scope, rec.Scope) && baseText == normNew {
-			// Merge any new AST anchors / hashes into ALL active JSONL copies of this record
-			// (matching DeduplicateActiveMemories semantics) using symlink-safe os.OpenRoot reads!
-			if merged, changed := mergeRecordAnchors(e, rec); changed {
-				loupDir := filepath.Join(repoRoot, ".loup")
-				if info, lErr := os.Lstat(loupDir); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
-					return model.MemoryRecord{}, false, errors.New("refused symlink at .loup")
-				}
-				fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
-				if info, lErr := os.Lstat(fullPath); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
-					return model.MemoryRecord{}, false, errors.New("refused symlink at .loup/memory.jsonl")
-				}
-				var rawJSONL []byte
-				if rt, oErr := os.OpenRoot(repoRoot); oErr == nil {
-					rawJSONL, _ = rt.ReadFile(MemoryJSONLRelPath)
-					_ = rt.Close()
-				}
-				allJSONL := ParseMemoryJSONL(rawJSONL)
-				updated := false
-				for i := range allJSONL {
-					if allJSONL[i].ID == merged.ID && allJSONL[i].Status != "decayed" && allJSONL[i].Status != "superseded" {
-						allJSONL[i] = merged
-						updated = true
+	var outRec model.MemoryRecord
+	var outDup bool
+	err := withMemoryFileLock(repoRoot, func() error {
+		existing := LoadMemoryRecords(repoRoot)
+		normNew := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(rec.Text, "")))
+		for _, e := range existing {
+			baseText := strings.ToLower(strings.TrimSpace(legacyAddedDateRe.ReplaceAllString(e.Text, "")))
+			if strings.EqualFold(e.Scope, rec.Scope) && baseText == normNew {
+				// Merge any new AST anchors / hashes into ALL active JSONL copies of this record
+				// (matching DeduplicateActiveMemories semantics) using symlink-safe os.OpenRoot reads!
+				if merged, changed := mergeRecordAnchors(e, rec); changed {
+					loupDir := filepath.Join(repoRoot, ".loup")
+					if info, lErr := os.Lstat(loupDir); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+						return errors.New("refused symlink at .loup")
 					}
+					fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+					if info, lErr := os.Lstat(fullPath); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+						return errors.New("refused symlink at .loup/memory.jsonl")
+					}
+					var rawJSONL []byte
+					if rt, oErr := os.OpenRoot(repoRoot); oErr == nil {
+						rawJSONL, _ = rt.ReadFile(MemoryJSONLRelPath)
+						_ = rt.Close()
+					}
+					allJSONL := ParseMemoryJSONL(rawJSONL)
+					updated := false
+					for i := range allJSONL {
+						if allJSONL[i].ID == merged.ID && allJSONL[i].Status != "decayed" && allJSONL[i].Status != "superseded" {
+							allJSONL[i] = merged
+							updated = true
+						}
+					}
+					if !updated {
+						allJSONL = append(allJSONL, merged)
+					}
+					if wErr := writeMemoryJSONLUnlocked(repoRoot, allJSONL); wErr != nil {
+						return wErr
+					}
+					outRec, outDup = merged, true
+					return nil
 				}
-				if !updated {
-					allJSONL = append(allJSONL, merged)
-				}
-				if wErr := writeMemoryJSONLUnlocked(repoRoot, allJSONL); wErr != nil {
-					return model.MemoryRecord{}, false, wErr
-				}
-				return merged, true, nil
-			}
-			return e, true, nil
-		}
-	}
-	if len(existing) >= MaxMemoryRecords {
-		return model.MemoryRecord{}, false, fmt.Errorf("memory cap reached (%d records); run `loup kb prune` first", MaxMemoryRecords)
-	}
-
-	// Reject symlinks on `.loup` or `.loup/memory.jsonl` and confine write strictly to repoRoot!
-	loupDir := filepath.Join(repoRoot, ".loup")
-	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return model.MemoryRecord{}, false, errors.New("refused symlink at .loup")
-	}
-	if err := os.MkdirAll(loupDir, 0o755); err != nil {
-		return model.MemoryRecord{}, false, err
-	}
-	fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
-	if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return model.MemoryRecord{}, false, errors.New("refused symlink at .loup/memory.jsonl")
-	}
-
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return model.MemoryRecord{}, false, err
-	}
-	defer root.Close()
-
-	// Ensure a missing trailing newline on a hand-edited JSONL file never concatenates two JSON objects!
-	needLeadingNL := false
-	if existingFile, rErr := root.Open(MemoryJSONLRelPath); rErr == nil {
-		if st, sErr := existingFile.Stat(); sErr == nil && st.Size() > 0 {
-			var last [1]byte
-			if n, _ := existingFile.ReadAt(last[:], st.Size()-1); n == 1 && last[0] != '\n' {
-				needLeadingNL = true
+				outRec, outDup = e, true
+				return nil
 			}
 		}
-		_ = existingFile.Close()
-	}
+		if len(existing) >= MaxMemoryRecords {
+			return fmt.Errorf("memory cap reached (%d records); run `loup kb prune` first", MaxMemoryRecords)
+		}
 
-	encoded, err := json.Marshal(rec)
-	if err != nil {
-		return model.MemoryRecord{}, false, err
-	}
-	payload := make([]byte, 0, len(encoded)+2)
-	if needLeadingNL {
+		// Reject symlinks on `.loup` or `.loup/memory.jsonl` and confine write strictly to repoRoot!
+		loupDir := filepath.Join(repoRoot, ".loup")
+		if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refused symlink at .loup")
+		}
+		if err := os.MkdirAll(loupDir, 0o755); err != nil {
+			return err
+		}
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+		if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refused symlink at .loup/memory.jsonl")
+		}
+
+		root, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+
+		// Ensure a missing trailing newline on a hand-edited JSONL file never concatenates two JSON objects!
+		needLeadingNL := false
+		if existingFile, rErr := root.Open(MemoryJSONLRelPath); rErr == nil {
+			if st, sErr := existingFile.Stat(); sErr == nil && st.Size() > 0 {
+				var last [1]byte
+				if n, _ := existingFile.ReadAt(last[:], st.Size()-1); n == 1 && last[0] != '\n' {
+					needLeadingNL = true
+				}
+			}
+			_ = existingFile.Close()
+		}
+
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		payload := make([]byte, 0, len(encoded)+2)
+		if needLeadingNL {
+			payload = append(payload, '\n')
+		}
+		payload = append(payload, encoded...)
 		payload = append(payload, '\n')
-	}
-	payload = append(payload, encoded...)
-	payload = append(payload, '\n')
 
-	f, err := root.OpenFile(MemoryJSONLRelPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := root.OpenFile(MemoryJSONLRelPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		_, wErr := f.Write(payload)
+		cErr := f.Close()
+		if wErr != nil {
+			return wErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+		outRec, outDup = rec, false
+		return nil
+	})
+	return outRec, outDup, err
+}
+
+func withMemoryFileLock(repoRoot string, fn func() error) error {
+	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {
-		return model.MemoryRecord{}, false, err
+		absRoot = repoRoot
 	}
-	_, wErr := f.Write(payload)
-	cErr := f.Close()
-	if wErr != nil {
-		return model.MemoryRecord{}, false, wErr
+	if realRoot, rErr := filepath.EvalSymlinks(absRoot); rErr == nil && realRoot != "" {
+		absRoot = realRoot
 	}
-	return rec, false, cErr
+	key := filepath.Clean(absRoot)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	sum := sha256.Sum256([]byte(key))
+	lockPath := filepath.Join(os.TempDir(), "loup-memory-"+hex.EncodeToString(sum[:8])+".lock")
+	return model.WithFileLock(lockPath, 10*time.Second, 40, 20*time.Millisecond, fn)
 }
 
 // AppendMemoryTombstone appends a merge-safe `status: "decayed"` tombstone record to `.loup/memory.jsonl`
@@ -325,61 +353,65 @@ func AppendMemoryTombstone(repoRoot string, rec model.MemoryRecord) error {
 	memoryWriteMu.Lock()
 	defer memoryWriteMu.Unlock()
 
-	loupDir := filepath.Join(repoRoot, ".loup")
-	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refused symlink at .loup")
-	}
-	if err := os.MkdirAll(loupDir, 0o755); err != nil {
-		return err
-	}
-	fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
-	if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refused symlink at .loup/memory.jsonl")
-	}
-	root, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-
-	needLeadingNL := false
-	if existingFile, rErr := root.Open(MemoryJSONLRelPath); rErr == nil {
-		if st, sErr := existingFile.Stat(); sErr == nil && st.Size() > 0 {
-			var last [1]byte
-			if n, _ := existingFile.ReadAt(last[:], st.Size()-1); n == 1 && last[0] != '\n' {
-				needLeadingNL = true
-			}
+	return withMemoryFileLock(repoRoot, func() error {
+		loupDir := filepath.Join(repoRoot, ".loup")
+		if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refused symlink at .loup")
 		}
-		_ = existingFile.Close()
-	}
-	encoded, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	payload := make([]byte, 0, len(encoded)+2)
-	if needLeadingNL {
-		payload = append(payload, '\n')
-	}
-	payload = append(payload, encoded...)
-	payload = append(payload, '\n')
+		if err := os.MkdirAll(loupDir, 0o755); err != nil {
+			return err
+		}
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+		if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refused symlink at .loup/memory.jsonl")
+		}
+		root, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
 
-	f, err := root.OpenFile(MemoryJSONLRelPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	_, wErr := f.Write(payload)
-	cErr := f.Close()
-	if wErr != nil {
-		return wErr
-	}
-	return cErr
+		needLeadingNL := false
+		if existingFile, rErr := root.Open(MemoryJSONLRelPath); rErr == nil {
+			if st, sErr := existingFile.Stat(); sErr == nil && st.Size() > 0 {
+				var last [1]byte
+				if n, _ := existingFile.ReadAt(last[:], st.Size()-1); n == 1 && last[0] != '\n' {
+					needLeadingNL = true
+				}
+			}
+			_ = existingFile.Close()
+		}
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		payload := make([]byte, 0, len(encoded)+2)
+		if needLeadingNL {
+			payload = append(payload, '\n')
+		}
+		payload = append(payload, encoded...)
+		payload = append(payload, '\n')
+
+		f, err := root.OpenFile(MemoryJSONLRelPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		_, wErr := f.Write(payload)
+		cErr := f.Close()
+		if wErr != nil {
+			return wErr
+		}
+		return cErr
+	})
 }
 
 // WriteMemoryJSONL atomically replaces `.loup/memory.jsonl` using os.OpenRoot confinement & symlink rejection.
 func WriteMemoryJSONL(repoRoot string, records []model.MemoryRecord) error {
 	memoryWriteMu.Lock()
 	defer memoryWriteMu.Unlock()
-	return writeMemoryJSONLUnlocked(repoRoot, records)
+	return withMemoryFileLock(repoRoot, func() error {
+		return writeMemoryJSONLUnlocked(repoRoot, records)
+	})
 }
 
 func mergeRecordAnchors(existing, incoming model.MemoryRecord) (model.MemoryRecord, bool) {
@@ -485,11 +517,18 @@ func writeMemoryJSONLUnlocked(repoRoot string, records []model.MemoryRecord) err
 		_ = root.Remove(tmpRel)
 		return cErr
 	}
-	if err := root.Rename(tmpRel, MemoryJSONLRelPath); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
+	delays := []time.Duration{5 * time.Millisecond, 15 * time.Millisecond, 30 * time.Millisecond, 50 * time.Millisecond, 80 * time.Millisecond}
+	var renameErr error
+	for i := range len(delays) + 1 {
+		if renameErr = root.Rename(tmpRel, MemoryJSONLRelPath); renameErr == nil {
+			return nil
+		}
+		if i < len(delays) {
+			time.Sleep(delays[i])
+		}
 	}
-	return nil
+	_ = root.Remove(tmpRel)
+	return renameErr
 }
 
 // SortMemoriesBySpecificity sorts memories most-specific scope first (exact file > dir > glob > global `*`)

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -29,17 +31,46 @@ func formatUnifiedSearchOutput(
 	notes []model.KBNote,
 	sections []model.DocSection,
 ) string {
+	memHits := docindex.SearchMemories(query, memRecs, min(5, max(1, limit)))
+	return formatUnifiedSearchOutputPrecomputed(repoRoot, query, limit, memHits, nil, docSearchIdx, filesByPath, notes, sections)
+}
+
+func formatUnifiedSearchOutputPrecomputed(
+	repoRoot, query string,
+	limit int,
+	memHits []model.MemoryRecord,
+	unparsedExisting map[string]bool,
+	docSearchIdx *docindex.DocSearchIndex,
+	filesByPath map[string]*astcore.FileFacts,
+	notes []model.KBNote,
+	sections []model.DocSection,
+) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP SEARCH: %s ===\n", query)
 
-	memHits := docindex.SearchMemories(query, memRecs, min(5, max(1, limit)))
 	if len(memHits) > 0 {
 		b.WriteString("[Project Memory]\n")
 		rawLookup := diskRawLookup(repoRoot)
 		for _, m := range memHits {
 			staleTag := ""
-			if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, rawLookup); stale {
-				staleTag = " [STALE: " + cmp.Or(reason, "anchored symbol changed") + "]"
+			// Skip drift verification for anchors whose file exists on disk but was excluded by the
+			// 5-file cap or lacks a Core-3 local parser (SCIP-only files) to prevent false `[STALE: missing]`!
+			canCheckDrift := true
+			if len(unparsedExisting) > 0 {
+				for _, anc := range m.Anchors {
+					if fp, _, ok := strings.Cut(anc, "#"); ok {
+						norm := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(strings.TrimSpace(fp)), "./"))
+						if unparsedExisting[norm] {
+							canCheckDrift = false
+							break
+						}
+					}
+				}
+			}
+			if canCheckDrift {
+				if stale, reason := docindex.MemoryAnchorDriftStatusWithRaw(m, filesByPath, rawLookup); stale {
+					staleTag = " [STALE: " + cmp.Or(reason, "anchored symbol changed") + "]"
+				}
 			}
 			fmt.Fprintf(&b, "- [%s:%s] (%s)%s %s\n", m.Kind, m.Scope, m.ID, staleTag, m.Text)
 		}
@@ -98,33 +129,105 @@ func cmdSearch(ctx context.Context, args []string) int {
 		fmt.Print(out)
 		return model.ExitOK
 	}
-	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	files, _, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true})
+	// Zero full-repo AST indexing for text search! Parse locally ONLY the <=5 files anchored by matched memories.
+	workingFiles, _ := repo.ListWorkingFiles(ctx)
 	notes, sections := indexDocs(ctx, repo, cfg, workingFiles)
 	memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
-	byPath := make(map[string]*astcore.FileFacts, len(files))
-	for _, f := range files {
-		if f != nil {
-			byPath[f.Path] = f
+	memHits := docindex.SearchMemories(query, memRecs, min(5, max(1, lim)))
+	byPath, unparsedExisting := parseAnchoredMemoryFilesLimited(repo.TopLevel, memHits, 5)
+	fmt.Print(formatUnifiedSearchOutputPrecomputed(repo.TopLevel, query, lim, memHits, unparsedExisting, nil, byPath, notes, sections))
+	return model.ExitOK
+}
+
+// parseAnchoredMemoryFilesLimited locally parses at most `maxFiles` unique source files referenced
+// by matched memory anchors (eliminating full-repo `indexRepoWithOpts` in `loup ctx search "<query>"`!).
+// Also returns `unparsedExisting` for anchor files that exist on disk but were capped or lack a local AST parser
+// so callers never falsely tag fresh SCIP/capped memories as `[STALE: anchored file ... missing]`.
+func parseAnchoredMemoryFilesLimited(repoRoot string, memHits []model.MemoryRecord, maxFiles int) (map[string]*astcore.FileFacts, map[string]bool) {
+	if repoRoot == "" || len(memHits) == 0 || maxFiles <= 0 {
+		return nil, nil
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, nil
+	}
+	defer root.Close()
+
+	seen := make(map[string]bool, maxFiles*2)
+	relPaths := make([]string, 0, maxFiles)
+	unparsedExisting := make(map[string]bool)
+	for _, m := range memHits {
+		for _, anc := range m.Anchors {
+			fp, _, ok := strings.Cut(anc, "#")
+			if !ok {
+				continue
+			}
+			norm := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(strings.TrimSpace(fp)), "./"))
+			if norm == "" || seen[norm] || !filepath.IsLocal(filepath.FromSlash(norm)) {
+				continue
+			}
+			seen[norm] = true
+			if info, sErr := root.Stat(filepath.FromSlash(norm)); sErr != nil || info.IsDir() {
+				continue // Truly missing on disk -> let MemoryAnchorDriftStatusWithRaw flag it!
+			}
+			if len(relPaths) < maxFiles {
+				relPaths = append(relPaths, norm)
+			} else {
+				unparsedExisting[norm] = true
+			}
 		}
 	}
-	fmt.Print(formatUnifiedSearchOutput(repo.TopLevel, query, lim, memRecs, nil, byPath, notes, sections))
-	return model.ExitOK
+	if len(relPaths) == 0 {
+		return nil, unparsedExisting
+	}
+	allBuiltin := true
+	for _, rp := range relPaths {
+		if !astcore.IsCoreBuiltinPath(rp) {
+			allBuiltin = false
+			break
+		}
+	}
+	var parser astcore.Parser
+	if allBuiltin {
+		parser = astcore.NewParser()
+	} else {
+		parser = astcore.NewParserWithRepo(repoRoot)
+	}
+	localFiles, _ := parseLocalFilesForSurgicalRead(repoRoot, parser, relPaths)
+	byPath := make(map[string]*astcore.FileFacts, len(localFiles))
+	for _, f := range localFiles {
+		if f != nil {
+			byPath[filepath.ToSlash(f.Path)] = f
+		}
+	}
+	for _, rp := range relPaths {
+		if byPath[rp] == nil {
+			unparsedExisting[rp] = true
+		}
+	}
+	return byPath, unparsedExisting
 }
 
 var astSearchMetaVarRe = model.NewLazyRegexp(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
 
-// runStructuralASTSearchFast bypasses full-repo indexRepoWithOpts while preserving all exclude/vendored/symlink/size
-// guards, honoring --include-tests, and surfacing CompileStructuralPattern errors directly to stderr!
+// runStructuralASTSearchFast pre-compiles *rules.CompiledPattern ONCE per language and scans candidate
+// files in parallel worker goroutines over ordered chunks for early exit + deterministic sorted output.
 func runStructuralASTSearchFast(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pattern, lang string, limit int, includeTests bool) (string, error) {
 	lang = strings.TrimSpace(lang)
+	compiledByLang := make(map[string]*rules.CompiledPattern)
+	defer func() {
+		for _, cp := range compiledByLang {
+			cp.Close()
+		}
+	}()
 	if lang != "" {
 		cp, err := rules.CompileStructuralPattern(lang, pattern)
 		if err != nil {
 			return "", err
 		}
-		cp.Close()
+		compiledByLang[strings.ToLower(lang)] = cp
 	}
+
 	workingFiles, err := repo.ListWorkingFiles(ctx)
 	if err != nil {
 		return "", err
@@ -138,33 +241,12 @@ func runStructuralASTSearchFast(ctx context.Context, repo *gitrepo.Repo, cfg con
 	userExcludeSet := rules.CompileGlobSet(cfg.Git.ExcludePaths)
 	includeSet := rules.CompileGlobSet(cfg.Git.IncludePaths)
 
-	root, err := os.OpenRoot(repo.TopLevel)
-	if err != nil {
-		return "", err
+	type candidateFile struct {
+		rel     string
+		langKey string
 	}
-	defer root.Close()
-
-	spec := model.RuleSpec{
-		ID:        "AST_SEARCH",
-		Kind:      model.RuleASTPattern,
-		Scope:     []string{"**"},
-		ScopeMode: "file",
-		Lang:      lang,
-		Pattern:   pattern,
-		Severity:  model.SevAdvisory,
-	}
-	literals := extractPatternLiterals(pattern)
-
-	type astHit struct {
-		file string
-		line int
-		ev   string
-	}
-	var hits []astHit
-	var firstCompileErr error
-	compiledAny := lang != ""
-
 	slices.Sort(workingFiles)
+	candidates := make([]candidateFile, 0, min(len(workingFiles), 512))
 	for _, rel := range workingFiles {
 		rel = filepath.ToSlash(rel)
 		if !includeTests && astcore.IsTestFile(rel) {
@@ -175,7 +257,7 @@ func runStructuralASTSearchFast(ctx context.Context, repo *gitrepo.Repo, cfg con
 				continue
 			}
 		} else if !rules.SupportsStructFile(rel) {
-			continue // Skip non-code/unsupported extensions BEFORE globs, Lstat, ReadFile, or setting compiledAny!
+			continue
 		}
 		if !filepath.IsLocal(filepath.FromSlash(rel)) {
 			continue
@@ -189,46 +271,127 @@ func runStructuralASTSearchFast(ctx context.Context, repo *gitrepo.Repo, cfg con
 		if includeSet != nil && !includeSet.Match(rel) {
 			continue
 		}
-		info, lErr := root.Lstat(rel)
-		if lErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > 4*1024*1024 {
+		lk := strings.ToLower(lang)
+		if lk == "" {
+			lk = rules.InferStructLang(rel)
+		} else if strings.HasSuffix(strings.ToLower(rel), ".tsx") && (lk == "ts" || lk == "typescript") {
+			lk = "tsx"
+		}
+		if lk == "" {
 			continue
 		}
-		raw, rErr := root.ReadFile(rel)
-		if rErr != nil || len(raw) == 0 {
-			continue
-		}
-		if !rawMatchesAllLiterals(raw, literals) {
-			continue
-		}
-		norm := gitrepo.NormalizeLF(raw)
-		matches, mErr := rules.MatchStructuralSource(spec, rel, norm)
-		if mErr != nil {
-			if firstCompileErr == nil {
-				firstCompileErr = mErr
-			}
-			continue
-		}
-		compiledAny = true
-		for _, m := range matches {
-			ev := ""
-			if m.StartByte >= 0 && m.EndByte > m.StartByte && m.EndByte <= len(norm) {
-				ev = strings.Join(strings.Fields(string(norm[m.StartByte:m.EndByte])), " ")
-			}
-			hits = append(hits, astHit{file: rel, line: m.StartLine, ev: ev})
-		}
+		candidates = append(candidates, candidateFile{rel: rel, langKey: lk})
 	}
-	if !compiledAny && firstCompileErr != nil {
+
+	// Pre-compile pattern ONCE per distinct language present in candidates!
+	var firstCompileErr error
+	compileAttempted := make(map[string]bool)
+	for _, c := range candidates {
+		if _, ok := compiledByLang[c.langKey]; ok || compileAttempted[c.langKey] {
+			continue
+		}
+		compileAttempted[c.langKey] = true
+		cp, cErr := rules.CompileStructuralPattern(c.langKey, pattern)
+		if cErr != nil {
+			if firstCompileErr == nil {
+				firstCompileErr = cErr
+			}
+			continue
+		}
+		compiledByLang[c.langKey] = cp
+	}
+	if len(compiledByLang) == 0 && firstCompileErr != nil {
 		return "", firstCompileErr
+	}
+
+	root, err := os.OpenRoot(repo.TopLevel)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	literals := extractPatternLiterals(pattern)
+	type astHit struct {
+		file string
+		line int
+		ev   string
+	}
+	var allHits []astHit
+	extraCount := 0
+	stoppedEarly := false
+	// Scan in deterministic ordered chunks with a goroutine worker pool so we can stop early
+	// once we have `limit + 1` hits while preserving exact lexicographic file+line order!
+	workers := max(1, min(runtime.GOMAXPROCS(0), len(candidates)))
+	chunkSize := max(workers*4, 16)
+	for start := 0; start < len(candidates) && ctx.Err() == nil; start += chunkSize {
+		end := min(start+chunkSize, len(candidates))
+		chunk := candidates[start:end]
+		perFileHits := make([][]astHit, len(chunk))
+		idxCh := make(chan int, len(chunk))
+		for i := range chunk {
+			idxCh <- i
+		}
+		close(idxCh)
+		var wg sync.WaitGroup
+		for range min(workers, len(chunk)) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range idxCh {
+					if ctx.Err() != nil {
+						return
+					}
+					c := chunk[i]
+					cp := compiledByLang[c.langKey]
+					if cp == nil {
+						continue
+					}
+					info, lErr := root.Lstat(c.rel)
+					if lErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || info.Size() > 4*1024*1024 {
+						continue
+					}
+					raw, rErr := root.ReadFile(c.rel)
+					if rErr != nil || len(raw) == 0 || !rawMatchesAllLiterals(raw, literals) {
+						continue
+					}
+					norm := gitrepo.NormalizeLF(raw)
+					matches := rules.MatchCompiledSource(cp, norm)
+					if len(matches) == 0 {
+						continue
+					}
+					local := make([]astHit, 0, len(matches))
+					for _, m := range matches {
+						ev := ""
+						if m.StartByte >= 0 && m.EndByte > m.StartByte && m.EndByte <= len(norm) {
+							ev = strings.Join(strings.Fields(string(norm[m.StartByte:m.EndByte])), " ")
+						}
+						local = append(local, astHit{file: c.rel, line: m.StartLine, ev: ev})
+					}
+					perFileHits[i] = local
+				}
+			}()
+		}
+		wg.Wait()
+		for _, fh := range perFileHits {
+			if len(fh) > 0 {
+				allHits = append(allHits, fh...)
+			}
+		}
+		if len(allHits) > limit {
+			extraCount = len(allHits) - limit
+			stoppedEarly = end < len(candidates)
+			break
+		}
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP AST SEARCH: %s ===\n", pattern)
-	if len(hits) == 0 {
+	if len(allHits) == 0 {
 		b.WriteString("(no structural CST matches)\n")
 		return b.String(), nil
 	}
-	shown := min(limit, len(hits))
-	for _, h := range hits[:shown] {
+	shown := min(limit, len(allHits))
+	for _, h := range allHits[:shown] {
 		ev := strings.TrimSpace(h.ev)
 		if runes := []rune(ev); len(runes) > 100 {
 			ev = string(runes[:97]) + "..."
@@ -239,8 +402,13 @@ func runStructuralASTSearchFast(ctx context.Context, repo *gitrepo.Repo, cfg con
 			fmt.Fprintf(&b, "- %s:%d\n", h.file, h.line)
 		}
 	}
-	if len(hits) > shown {
-		fmt.Fprintf(&b, "...(+%d more matches)\n", len(hits)-shown)
+	if extraCount > 0 || len(allHits) > shown {
+		more := max(extraCount, len(allHits)-shown)
+		if stoppedEarly {
+			fmt.Fprintf(&b, "...(+%d+ more matches)\n", more)
+		} else {
+			fmt.Fprintf(&b, "...(+%d more matches)\n", more)
+		}
 	}
 	return b.String(), nil
 }
@@ -279,7 +447,7 @@ func runStructuralASTSearch(repoRoot, pattern, lang string, limit int, files []*
 		}
 		if raw, rErr := root.ReadFile(f.Path); rErr == nil && len(raw) > 0 && len(raw) <= 4*1024*1024 {
 			if !rawMatchesAllLiterals(raw, literals) {
-				continue // Fast literal pre-filter skips 95%+ of non-matching files before CST parsing!
+				continue
 			}
 			rawByPath[f.Path] = gitrepo.NormalizeLF(raw)
 			changed = append(changed, f.Path)

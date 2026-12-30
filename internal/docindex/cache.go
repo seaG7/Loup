@@ -103,62 +103,58 @@ func (c *DocsCache) Prune(activeKeys map[string]bool) {
 	}
 }
 
-// Save atomically persists <cacheDir>/docs.cbor.zst using zstd WithLowerEncoderMem(true) + Windows-safe rename retry.
+// Save atomically persists <cacheDir>/docs.cbor.zst under docs.lock using zstd WithLowerEncoderMem(true) +
+// Windows-safe rename retry via Layer-0 model.WithFileLock and model.RenameWithRetry.
 func (c *DocsCache) Save(cacheDir string) error {
 	if cacheDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir docs cache dir: %w", err)
-	}
-	c.SchemaVersion = model.DocsCacheSchemaVersion
-	plain, err := cbor.Marshal(c)
-	if err != nil {
-		return fmt.Errorf("cbor marshal docs cache: %w", err)
-	}
-
-	var buf bytes.Buffer
-	enc, err := zstd.NewWriter(&buf, zstd.WithLowerEncoderMem(true))
-	if err != nil {
-		return fmt.Errorf("zstd writer: %w", err)
-	}
-	if _, err := enc.Write(plain); err != nil {
-		_ = enc.Close()
-		return err
-	}
-	if err := enc.Close(); err != nil {
-		return err
-	}
-
-	target := filepath.Join(cacheDir, DocsCacheFileName)
-	f, err := os.CreateTemp(cacheDir, "docs.cbor.zst.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	var lastErr error
-	for range 5 {
-		if err := os.Rename(tmp, target); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			time.Sleep(10 * time.Millisecond)
+	return model.WithFileLock(filepath.Join(cacheDir, "docs.lock"), 10*time.Second, 30, 20*time.Millisecond, func() error {
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			return fmt.Errorf("mkdir docs cache dir: %w", err)
 		}
-	}
-	_ = os.Remove(tmp)
-	return lastErr
+		c.SchemaVersion = model.DocsCacheSchemaVersion
+		plain, err := cbor.Marshal(c)
+		if err != nil {
+			return fmt.Errorf("cbor marshal docs cache: %w", err)
+		}
+
+		var buf bytes.Buffer
+		enc, err := zstd.NewWriter(&buf, zstd.WithLowerEncoderMem(true))
+		if err != nil {
+			return fmt.Errorf("zstd writer: %w", err)
+		}
+		if _, err := enc.Write(plain); err != nil {
+			_ = enc.Close()
+			return err
+		}
+		if err := enc.Close(); err != nil {
+			return err
+		}
+
+		target := filepath.Join(cacheDir, DocsCacheFileName)
+		f, err := os.CreateTemp(cacheDir, "docs.cbor.zst.*.tmp")
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		if _, err := f.Write(buf.Bytes()); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := model.RenameWithRetry(tmp, target); err != nil {
+			return fmt.Errorf("atomic rename docs cache: %w", err)
+		}
+		return nil
+	})
 }
