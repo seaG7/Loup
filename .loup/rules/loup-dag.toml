@@ -10,7 +10,7 @@ deny_targets = [
   "internal/graph/**", "internal/layout/**", "internal/docindex/**", "internal/rules/**",
   "internal/docs/**", "internal/view/**", "internal/mapgen/**", "internal/review/**",
   "internal/verify/**", "internal/digest/**", "internal/worktree/**",
-  "internal/analytics/**", "internal/setup/**", "internal/hooks/**"
+  "internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"
 ]
 max_hops = 1
 severity = "blocker"
@@ -59,14 +59,50 @@ imports = ["internal/graph/graph.go"]
 should_match = false
 
 [[rules]]
-id = "dag-layer5-docs-review-digest-isolation"
-description = "Layer 5 docs/review/digest/view/worktree must stay mutually independent"
-kind = "boundary_deny"
-scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/mapgen/**", "internal/worktree/**"]
-deny_targets = ["internal/verify/**", "internal/analytics/**", "internal/setup/**", "internal/hooks/**"]
+id = "dag-layer5-mutual-independence"
+description = "All 7 Layer-5 packages must remain mutually independent (no cross-imports among Layer 5)"
+kind = "independence"
+modules = [
+  "internal/docs/**",
+  "internal/view/**",
+  "internal/mapgen/**",
+  "internal/review/**",
+  "internal/verify/**",
+  "internal/digest/**",
+  "internal/worktree/**"
+]
 max_hops = 1
 severity = "blocker"
-message = "Layer 5 packages cannot import verify or higher Layers 6-7"
+message = "Layer 5 packages (docs, view, mapgen, review, verify, digest, worktree) must not import each other"
+origin = "init:dag"
+
+[[rules.tests]]
+name = "blocks_review_importing_digest"
+from_file = "internal/review/packet.go"
+imports = ["internal/digest/digest.go"]
+should_match = true
+
+[[rules.tests]]
+name = "blocks_view_importing_mapgen"
+from_file = "internal/view/view.go"
+imports = ["internal/mapgen/mapgen.go"]
+should_match = true
+
+[[rules.tests]]
+name = "allows_review_importing_graph"
+from_file = "internal/review/packet.go"
+imports = ["internal/graph/graph.go"]
+should_match = false
+
+[[rules]]
+id = "dag-layer5-docs-review-digest-isolation"
+description = "Layer 5 docs/review/digest/view/worktree must not import higher Layers 6-8"
+kind = "boundary_deny"
+scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/mapgen/**", "internal/worktree/**"]
+deny_targets = ["internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"]
+max_hops = 1
+severity = "blocker"
+message = "Layer 5 packages cannot import Layers 6-8"
 origin = "init:dag"
 
 [[rules.tests]]
