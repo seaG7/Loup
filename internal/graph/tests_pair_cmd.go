@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
@@ -55,11 +56,17 @@ func InferTestCommands(repoRoot string, testFiles []string) []string {
 
 // InferTestCommandSpecs builds structured, shell-free test commands for paired test files.
 func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
+	return InferTestCommandSpecsWithDirect(repoRoot, testFiles, nil)
+}
+
+// InferTestCommandSpecsWithDirect builds structured test commands, additionally emitting
+// `playwright test <specs>` for E2E specs that were directly modified in `directChanged`.
+func InferTestCommandSpecsWithDirect(repoRoot string, testFiles []string, directChanged map[string]bool) []TestCommand {
 	if len(testFiles) == 0 {
 		return nil
 	}
 	goPkgs := make(map[string]struct{})
-	var tsTests, pyTests, rustTests, rustIntegrationTests, jvmTestFiles, dotnetTestClasses, cppTests []string
+	var tsTests, e2eTests, pyTests, rustTests, rustIntegrationTests, jvmTestFiles, dotnetTestClasses, cppTests []string
 	hasRust := false
 
 	topo := config.DiscoverWorkspace(repoRoot)
@@ -84,6 +91,9 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			}
 		case isJSTestFilePath(l):
 			if isJSE2ETestFile(l) {
+				if directChanged[tf] {
+					e2eTests = append(e2eTests, tf)
+				}
 				continue // Exclude Playwright/Cypress E2E specs from Vitest/Jest unit test invocations!
 			}
 			tsTests = append(tsTests, tf)
@@ -117,8 +127,8 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 
 	var cmds []TestCommand
 	if len(goPkgs) > 0 {
-		// Group Go packages by nearest `go.mod` directory when no root `go.work` exists (monorepo Go sub-modules!).
-		hasGoWork := repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "go.work"))
+		// ALWAYS group Go packages by nearest `go.mod` directory (even when root `go.work` exists!)
+		// and NEVER replace >12 packages with `./...` in a directory that lacks its own `go.mod`!
 		byModDir := make(map[string][]string)
 		for p := range goPkgs {
 			cleanP := strings.TrimPrefix(p, "./")
@@ -126,7 +136,7 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 				cleanP = ""
 			}
 			modDir := ""
-			if repoRoot != "" && !hasGoWork {
+			if repoRoot != "" {
 				modDir = findNearestManifestDir(repoRoot, cleanP, "go.mod")
 			}
 			relPkg := p
@@ -148,7 +158,11 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 			pkgs := byModDir[md]
 			slices.Sort(pkgs)
 			pkgs = slices.Compact(pkgs)
-			if len(pkgs) > 12 {
+			effModRoot := repoRoot
+			if md != "" && repoRoot != "" {
+				effModRoot = filepath.Join(repoRoot, filepath.FromSlash(md))
+			}
+			if len(pkgs) > 12 && (effModRoot == "" || fileExistsSimple(filepath.Join(effModRoot, "go.mod"))) {
 				pkgs = []string{"./..."}
 			}
 			cmds = append(cmds, TestCommand{Dir: md, Bin: "go", Args: append([]string{"test"}, pkgs...)})
@@ -185,6 +199,39 @@ func InferTestCommandSpecs(repoRoot string, testFiles []string) []TestCommand {
 				args = append(args, tests...)
 			}
 			cmds = append(cmds, TestCommand{Dir: pd, Bin: bin, Args: args})
+		}
+	}
+	if len(e2eTests) > 0 {
+		byE2EDir := make(map[string][]string)
+		for _, tf := range e2eTests {
+			pkgDir := ""
+			if repoRoot != "" {
+				pkgDir = findNearestManifestDir(repoRoot, path.Dir(tf), "playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "package.json")
+			}
+			relTest := tf
+			if pkgDir != "" {
+				relTest = strings.TrimPrefix(tf, pkgDir+"/")
+			}
+			byE2EDir[pkgDir] = append(byE2EDir[pkgDir], relTest)
+		}
+		e2eDirs := make([]string, 0, len(byE2EDir))
+		for pd := range byE2EDir {
+			e2eDirs = append(e2eDirs, pd)
+		}
+		slices.Sort(e2eDirs)
+		for _, pd := range e2eDirs {
+			effRoot := repoRoot
+			if pd != "" && repoRoot != "" {
+				effRoot = filepath.Join(repoRoot, filepath.FromSlash(pd))
+			}
+			if !hasPlaywrightConfigOrDep(effRoot, repoRoot) {
+				continue
+			}
+			tests := capTargetedTestsPreservingRelevance(byE2EDir[pd], 20, 4000)
+			runner, execPrefix := detectJSExecRunner(effRoot, repoRoot)
+			args := append(slices.Clone(execPrefix), "playwright", "test")
+			args = append(args, tests...)
+			cmds = append(cmds, TestCommand{Dir: pd, Bin: runner, Args: args})
 		}
 	}
 	if len(pyTests) > 0 {
@@ -432,9 +479,69 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func detectJSExecRunner(pkgRoot, repoRoot string) (string, []string) {
+	if fileExistsSimple(filepath.Join(pkgRoot, "pnpm-lock.yaml")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "pnpm-lock.yaml"))) {
+		return "pnpm", []string{"exec"}
+	}
+	if fileExistsSimple(filepath.Join(pkgRoot, "yarn.lock")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "yarn.lock"))) {
+		// Yarn Berry (v2+, `.yarnrc.yml`) supports `yarn exec`; Yarn Classic (v1) rejects `yarn exec`
+		// whereas bare `yarn <bin>` works on BOTH Yarn v1 and Yarn Berry!
+		if fileExistsSimple(filepath.Join(pkgRoot, ".yarnrc.yml")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, ".yarnrc.yml"))) {
+			return "yarn", []string{"exec"}
+		}
+		return "yarn", nil
+	}
+	return "npx", []string{"--no-install"}
+}
+
+type parsedPkgJSON struct {
+	Scripts         map[string]string `json:"scripts"`
+	Dependencies    map[string]string `json:"dependencies"`
+	DevDependencies map[string]string `json:"devDependencies"`
+}
+
+func readParsedPackageJSON(dir string) parsedPkgJSON {
+	var out parsedPkgJSON
+	if dir == "" {
+		return out
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (p parsedPkgJSON) hasDep(name string) bool {
+	if _, ok := p.Dependencies[name]; ok {
+		return true
+	}
+	_, ok := p.DevDependencies[name]
+	return ok
+}
+
+func hasPlaywrightConfigOrDep(pkgRoot, repoRoot string) bool {
+	for _, d := range []string{pkgRoot, repoRoot} {
+		if d == "" {
+			continue
+		}
+		for _, cfg := range []string{"playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs"} {
+			if fileExistsSimple(filepath.Join(d, cfg)) {
+				return true
+			}
+		}
+		pj := readParsedPackageJSON(d)
+		if pj.hasDep("@playwright/test") || pj.hasDep("playwright") {
+			return true
+		}
+	}
+	return false
+}
+
 func detectJSTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 	if pkgRoot == "" {
-		return "npx", []string{"jest"}
+		return "npx", []string{"--no-install", "jest"}
 	}
 	hasBun := fileExistsSimple(filepath.Join(pkgRoot, "bun.lock")) || fileExistsSimple(filepath.Join(pkgRoot, "bun.lockb")) ||
 		(repoRoot != "" && (fileExistsSimple(filepath.Join(repoRoot, "bun.lock")) || fileExistsSimple(filepath.Join(repoRoot, "bun.lockb"))))
@@ -443,41 +550,80 @@ func detectJSTestRunnerSpec(pkgRoot, repoRoot string) (string, []string) {
 		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.js")) ||
 		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.mjs")) ||
 		fileExistsSimple(filepath.Join(pkgRoot, "jest.config.cjs"))
-	pkgStr := ""
-	pkgTestScript := ""
-	if raw, err := os.ReadFile(filepath.Join(pkgRoot, "package.json")); err == nil {
-		pkgStr = strings.ToLower(string(raw))
-		pkgTestScript = extractPackageJSONTestScript(raw)
-	}
-	if strings.Contains(pkgTestScript, "node --test") {
+
+	pj := readParsedPackageJSON(pkgRoot)
+	pkgTestScript := strings.TrimSpace(pj.Scripts["test"])
+	lowTestScript := strings.ToLower(pkgTestScript)
+	if strings.Contains(lowTestScript, "node --test") || strings.Contains(lowTestScript, "node ") && strings.Contains(lowTestScript, "--test") {
+		if nodeArgs := extractNodeTestFlags(pkgTestScript); len(nodeArgs) > 0 {
+			return "node", nodeArgs
+		}
 		return "node", []string{"--test"}
 	}
-	if strings.Contains(pkgTestScript, "bun test") {
+	if strings.Contains(lowTestScript, "bun test") {
 		return "bun", []string{"test"}
 	}
-	pkgPrefersJest := hasPkgJestCfg || strings.Contains(pkgTestScript, "jest") || (strings.Contains(pkgStr, `"jest"`) && !strings.Contains(pkgStr, `"vitest"`))
+	pkgHasVitest := pj.hasDep("vitest")
+	pkgHasJest := pj.hasDep("jest")
+	pkgPrefersJest := hasPkgJestCfg || strings.Contains(lowTestScript, "jest") || (pkgHasJest && !pkgHasVitest)
 	hasVitestCfg := hasPkgVitestCfg || (!pkgPrefersJest && repoRoot != "" && repoRoot != pkgRoot && hasVitestConfigInDir(repoRoot))
-	if hasBun && !hasVitestCfg && !strings.Contains(pkgStr, `"vitest"`) && !strings.Contains(pkgStr, `"jest"`) {
+	if hasBun && !hasVitestCfg && !pkgHasVitest && !pkgHasJest {
 		return "bun", []string{"test"}
 	}
-	isVitest := hasVitestCfg || strings.Contains(pkgTestScript, "vitest") || strings.Contains(pkgStr, `"vitest"`)
+	isVitest := hasVitestCfg || strings.Contains(lowTestScript, "vitest") || pkgHasVitest
 	if !isVitest && !pkgPrefersJest && repoRoot != "" && repoRoot != pkgRoot {
-		if raw, err := os.ReadFile(filepath.Join(repoRoot, "package.json")); err == nil && strings.Contains(strings.ToLower(string(raw)), `"vitest"`) {
+		rootPJ := readParsedPackageJSON(repoRoot)
+		if rootPJ.hasDep("vitest") {
 			isVitest = true
 		}
 	}
-	runner := "npx"
-	execPrefix := []string{}
-	if fileExistsSimple(filepath.Join(pkgRoot, "pnpm-lock.yaml")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "pnpm-lock.yaml"))) {
-		runner = "pnpm"
-		execPrefix = []string{"exec"}
-	} else if fileExistsSimple(filepath.Join(pkgRoot, "yarn.lock")) || (repoRoot != "" && fileExistsSimple(filepath.Join(repoRoot, "yarn.lock"))) {
-		runner = "yarn"
-	}
+	runner, execPrefix := detectJSExecRunner(pkgRoot, repoRoot)
 	if isVitest {
-		return runner, append(execPrefix, "vitest", "run")
+		return runner, append(slices.Clone(execPrefix), "vitest", "run")
 	}
-	return runner, append(execPrefix, "jest")
+	return runner, append(slices.Clone(execPrefix), "jest")
+}
+
+// extractNodeTestFlags preserves safe runtime flags (e.g. `--experimental-strip-types`, `--import tsx`, `--loader ...`)
+// from `package.json` `"test": "node --experimental-strip-types --test"` while stripping positional globs.
+func extractNodeTestFlags(script string) []string {
+	toks := strings.Fields(script)
+	start := -1
+	for i, t := range toks {
+		if strings.EqualFold(t, "node") {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		return nil
+	}
+	var flags []string
+	sawTest := false
+	for i := start; i < len(toks); i++ {
+		t := toks[i]
+		if t == "&&" || t == ";" || t == "|" {
+			break
+		}
+		if t == "--test" {
+			sawTest = true
+			flags = append(flags, t)
+			continue
+		}
+		if strings.HasPrefix(t, "--experimental-") || strings.HasPrefix(t, "--enable-source-maps") ||
+			strings.HasPrefix(t, "--import=") || strings.HasPrefix(t, "--loader=") || strings.HasPrefix(t, "--conditions=") {
+			flags = append(flags, t)
+			continue
+		}
+		if (t == "--import" || t == "--loader" || t == "--conditions" || t == "-r" || t == "--require") && i+1 < len(toks) {
+			flags = append(flags, t, toks[i+1])
+			i++
+		}
+	}
+	if !sawTest {
+		return nil
+	}
+	return flags
 }
 
 func hasVitestConfigInDir(dir string) bool {
@@ -519,37 +665,6 @@ func isJSTestFilePath(l string) bool {
 		}
 	}
 	return false
-}
-
-func extractPackageJSONTestScript(raw []byte) string {
-	// Lightweight scan for `"scripts": { ... "test": "..." }` without extra json import.
-	s := string(raw)
-	idx := strings.Index(s, `"scripts"`)
-	if idx < 0 {
-		return ""
-	}
-	sub := s[idx:]
-	if len(sub) > 4096 {
-		sub = sub[:4096]
-	}
-	tIdx := strings.Index(sub, `"test"`)
-	if tIdx < 0 {
-		return ""
-	}
-	rest := sub[tIdx+len(`"test"`):]
-	colon := strings.IndexByte(rest, ':')
-	if colon < 0 {
-		return ""
-	}
-	rest = strings.TrimSpace(rest[colon+1:])
-	if len(rest) == 0 || rest[0] != '"' {
-		return ""
-	}
-	rest = rest[1:]
-	if end := strings.IndexByte(rest, '"'); end > 0 {
-		return strings.ToLower(strings.TrimSpace(rest[:end]))
-	}
-	return ""
 }
 
 func isJSE2ETestFile(lowerPath string) bool {

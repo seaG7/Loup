@@ -48,11 +48,12 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 	cdDir := ""
 	cdOp := "&&"
 	targetCmd := trimmed
+	psHasCIEnv := false
 	if strings.Contains(trimmed, "&&") || strings.Contains(trimmed, ";") {
 		var ok bool
 		cdPrefix, cdDir, targetCmd, cdOp, ok = parseSafeCDCompound(trimmed)
 		if !ok {
-			cdPrefix, cdDir, targetCmd, cdOp, ok = parseSafePowerShellPrefix(trimmed)
+			cdPrefix, cdDir, targetCmd, cdOp, psHasCIEnv, ok = parseSafePowerShellPrefix(trimmed)
 		}
 		if !ok {
 			return "", false
@@ -80,7 +81,7 @@ func AutoWrapCommandWithRepo(ctx context.Context, repo *gitrepo.Repo, cmdStr, ag
 	// (fixes `FOO="a b" go test` quoted-env corruption, rejects `"FOO=1" go test` quoted commands,
 	// blocks PATH/LD_PRELOAD/GIT_*/GOFLAGS hijacks, and NEVER rewrites `sudo`/`nohup`/`time`/`nice`/`env`!).
 	envCount := 0
-	hasCIEnv := false
+	hasCIEnv := psHasCIEnv
 	for envCount < len(segs[0].tokens) && envCount < len(segs[0].spans) {
 		sp := segs[0].spans[envCount]
 		if sp.start < 0 || sp.end > len(cleanTarget) || sp.start >= sp.end {
@@ -339,6 +340,8 @@ func isAllowlistedNoisyRunnerCI(fields []string, hasCIEnv bool) bool {
 		return isSafeBiomeArgs(fields[1:])
 	case "pytest", "jest", "tsc", "rspec", "eslint", "oxlint", "golangci-lint", "mypy", "pyright", "basedpyright":
 		return true
+	case "node":
+		return hasNodeTestFlag(fields[1:])
 	case "python", "python3":
 		if cmd1 != "-m" {
 			return false
@@ -346,7 +349,7 @@ func isAllowlistedNoisyRunnerCI(fields []string, hasCIEnv bool) bool {
 		if cmd2 == "ruff" {
 			return isSafeRuffArgs(fields[3:])
 		}
-		return cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "unittest"
+		return cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "unittest" || cmd2 == "pyright" || cmd2 == "basedpyright"
 	case "uv":
 		if cmd1 != "run" {
 			return false
@@ -364,7 +367,7 @@ func isAllowlistedNoisyRunnerCI(fields []string, hasCIEnv bool) bool {
 			if mod == "ruff" {
 				return isSafeRuffArgs(rest[3:])
 			}
-			return mod == "pytest" || mod == "mypy" || mod == "unittest"
+			return mod == "pytest" || mod == "mypy" || mod == "unittest" || mod == "pyright" || mod == "basedpyright"
 		}
 		return u0 == "pytest" || u0 == "mypy" || u0 == "pyright" || u0 == "basedpyright"
 	case "poetry":
@@ -373,6 +376,13 @@ func isAllowlistedNoisyRunnerCI(fields []string, hasCIEnv bool) bool {
 		}
 		if cmd2 == "ruff" {
 			return isSafeRuffArgs(fields[3:])
+		}
+		if (cmd2 == "python" || cmd2 == "python3") && len(fields) >= 5 && strings.Trim(fields[3], `"'`) == "-m" {
+			mod := strings.ToLower(strings.Trim(fields[4], `"'`))
+			if mod == "ruff" {
+				return isSafeRuffArgs(fields[5:])
+			}
+			return mod == "pytest" || mod == "mypy" || mod == "unittest" || mod == "pyright" || mod == "basedpyright"
 		}
 		return cmd2 == "pytest" || cmd2 == "mypy" || cmd2 == "pyright" || cmd2 == "basedpyright"
 	case "npx":
@@ -589,6 +599,21 @@ func isAllowlistedNoisyRunnerCI(fields []string, hasCIEnv bool) bool {
 		}
 		if y0 == "jest" || y0 == "tsc" || y0 == "eslint" || y0 == "oxlint" {
 			return true
+		}
+		if y0 == "exec" {
+			if y1 == "vitest" {
+				return hasCIEnv || hasVitestRunArg(rest[2:])
+			}
+			if y1 == "turbo" {
+				return isAllowlistedTurboArgs(rest[2:])
+			}
+			if y1 == "biome" {
+				return isSafeBiomeArgs(rest[2:])
+			}
+			if y1 == "playwright" {
+				return isSafePlaywrightArgs(rest[2:])
+			}
+			return y1 == "jest" || y1 == "tsc" || y1 == "eslint" || y1 == "oxlint"
 		}
 		if y0 == "run" {
 			return isAllowlistedScriptName(y1)
@@ -825,11 +850,11 @@ func isAllowlistedScriptName(name string) bool {
 		return false
 	}
 	prefix := name[:colon]
-	if prefix != "test" && prefix != "lint" && prefix != "typecheck" && prefix != "check" {
+	if prefix != "test" && prefix != "build" && prefix != "lint" && prefix != "typecheck" && prefix != "check" {
 		return false
 	}
 	// Tokenize suffix on `:`, `-`, `_`, `.` and reject mutating, watch/interactive, browser/E2E,
-	// coverage/bench/fuzz, or machine-output scripts!
+	// deploy/publish, coverage/bench/fuzz, or machine-output scripts!
 	for tok := range strings.FieldsFuncSeq(name[colon+1:], func(r rune) bool {
 		return r == ':' || r == '-' || r == '_' || r == '.'
 	}) {
@@ -838,12 +863,53 @@ func isAllowlistedScriptName(name string) bool {
 			"debug", "inspect", "update", "snapshot", "snapshots",
 			"e2e", "playwright", "cypress", "browser", "headed", "open", "interactive",
 			"fix", "autofix", "write", "format", "fmt",
+			"docker", "push", "publish", "deploy", "release",
 			"cov", "coverage", "bench", "benchmark", "perf", "fuzz",
 			"json", "junit", "report":
 			return false
 		}
 	}
 	return true
+}
+
+func hasNodeTestFlag(args []string) bool {
+	sawTest := false
+	for i := 0; i < len(args); i++ {
+		la := strings.ToLower(strings.Trim(args[i], `"'`))
+		if la == "--" {
+			break
+		}
+		if !strings.HasPrefix(la, "-") {
+			// First positional argument (`script.js`): remaining tokens belong to the script, NOT Node!
+			break
+		}
+		switch la {
+		case "--test":
+			sawTest = true
+		case "-e", "--eval", "-p", "--print", "--experimental-test-coverage":
+			return false
+		case "--test-reporter":
+			if i+1 < len(args) {
+				rep := strings.ToLower(strings.Trim(args[i+1], `"'`))
+				if rep == "json" || rep == "junit" || rep == "lcov" || rep == "tap" {
+					return false
+				}
+				i++
+			}
+		case "--import", "--loader", "--conditions", "-r", "--require", "-c", "--test-name-pattern", "--test-reporter-destination", "--test-shard":
+			if i+1 < len(args) {
+				i++
+			}
+		default:
+			if strings.HasPrefix(la, "--test-reporter=") {
+				rep := strings.TrimPrefix(la, "--test-reporter=")
+				if rep == "json" || rep == "junit" || rep == "lcov" || rep == "tap" {
+					return false
+				}
+			}
+		}
+	}
+	return sawTest
 }
 
 func hasVitestRunArg(args []string) bool {
@@ -878,16 +944,21 @@ func stripUVRunFlags(args []string) []string {
 	for i < len(args) {
 		low := strings.ToLower(strings.Trim(args[i], `"'`))
 		switch {
-		case low == "--frozen" || low == "--no-sync" || low == "--all-extras" || low == "--dev" ||
-			low == "--no-dev" || low == "--isolated" || low == "--quiet" || low == "-q":
+		case low == "--frozen" || low == "--locked" || low == "--offline" || low == "--no-sync" ||
+			low == "--all-extras" || low == "--all-groups" || low == "--no-default-groups" ||
+			low == "--dev" || low == "--no-dev" || low == "--no-project" ||
+			low == "--isolated" || low == "--quiet" || low == "-q":
 			i++
-		case low == "--package" || low == "--extra" || low == "--group" || low == "--python" || low == "-p":
+		case low == "--package" || low == "--extra" || low == "--group" || low == "--only-group" ||
+			low == "--python" || low == "-p" || low == "--with" || low == "--directory" || low == "--project":
 			if i+1 >= len(args) {
 				return nil
 			}
 			i += 2
 		case strings.HasPrefix(low, "--package=") || strings.HasPrefix(low, "--extra=") ||
-			strings.HasPrefix(low, "--group=") || strings.HasPrefix(low, "--python="):
+			strings.HasPrefix(low, "--group=") || strings.HasPrefix(low, "--only-group=") ||
+			strings.HasPrefix(low, "--python=") || strings.HasPrefix(low, "--with=") ||
+			strings.HasPrefix(low, "--directory=") || strings.HasPrefix(low, "--project="):
 			i++
 		default:
 			return args[i:]
@@ -896,21 +967,30 @@ func stripUVRunFlags(args []string) []string {
 	return nil
 }
 
-// buildPreAutoWrapJSON formats PreToolUse updatedInput JSON cleanly per host agent dialect:
-//   - Preserves original command key (`cmd` vs `command`) and all sibling tool_input fields.
-//   - When allowAuto == false, omits permissionDecision / permission / decision so the host agent's
-//     own user-configured allowlist and approval mode govern (never forcing a manual "ask" prompt!).
-//   - When allowAuto == true (HEAD loup.toml opt-in), explicitly emits `"allow"`.
+// buildPreAutoWrapJSON formats PreToolUse updatedInput JSON cleanly per host agent dialect.
 func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent string, hookEventName string, allowAuto bool) string {
+	return buildPreAutoWrapJSONWithKey(wrappedCmd, "", origInput, agent, hookEventName, allowAuto)
+}
+
+// buildPreAutoWrapJSONWithKey preserves the EXACT command key (`command` / `cmd` / `command_line` / `CommandLine`)
+// returned by `ExtractCommandWithKey()` alongside all sibling tool_input fields.
+func buildPreAutoWrapJSONWithKey(wrappedCmd, extractedKey string, origInput map[string]any, agent string, hookEventName string, allowAuto bool) string {
 	ag := strings.ToLower(strings.TrimSpace(agent))
-	if ag == "antigravity" {
-		cmdKey := "CommandLine"
-		for _, cand := range []string{"CommandLine", "command_line", "commandLine", "command", "cmd"} {
-			if _, ok := origInput[cand]; ok {
-				cmdKey = cand
-				break
+	resolveKey := func(fallback string) string {
+		if extractedKey != "" {
+			if _, ok := origInput[extractedKey]; ok || len(origInput) == 0 {
+				return extractedKey
 			}
 		}
+		for _, cand := range []string{"CommandLine", "command_line", "commandLine", "cmd", "command"} {
+			if _, ok := origInput[cand]; ok {
+				return cand
+			}
+		}
+		return fallback
+	}
+	if ag == "antigravity" {
+		cmdKey := resolveKey("CommandLine")
 		out := map[string]any{
 			"overwrite": map[string]any{cmdKey: wrappedCmd},
 		}
@@ -931,11 +1011,7 @@ func buildPreAutoWrapJSON(wrappedCmd string, origInput map[string]any, agent str
 	for k, v := range origInput {
 		updated[k] = v
 	}
-	if _, hasCmd := origInput["cmd"]; hasCmd {
-		updated["cmd"] = wrappedCmd
-	} else {
-		updated["command"] = wrappedCmd
-	}
+	updated[resolveKey("command")] = wrappedCmd
 
 	if ag == "cursor" {
 		out := map[string]any{

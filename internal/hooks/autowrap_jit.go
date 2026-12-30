@@ -97,13 +97,18 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 	// Unified session key shared with HandlePreCompact/HandleSessionStart (ZERO git rev-parse fork!).
 	sessionKey := resolveHookSessionKey(repo, ev)
 	markerPath := hookSeenMarkerPath(repo.CacheDir(), sessionKey, relPath)
-	if isHookSeenFresh(markerPath, now) {
+	// Compare marker mtime against kb-cache.json mtime so warming/updating kb-cache.json invalidates stale markers!
+	kbCacheMtime := time.Time{}
+	if st, err := os.Stat(filepath.Join(repo.CacheDir(), headJitCacheFile)); err == nil {
+		kbCacheMtime = st.ModTime()
+	}
+	if isHookSeenFreshForCache(markerPath, now, kbCacheMtime) {
 		return "" // <0.2ms fast-path skip on repeat edits in the same session!
 	}
 
 	dom := graph.InferDomain(relPath)
 	// Strictly read-only pre-warmed cache lookup (ZERO git.exe spawns on PreToolUse hot path!).
-	headNotes, headRules, headMem, headInvs := loadHeadJITCacheReadOnly(repo, ev.HeadSHA, cfg.Docs.KBDirs)
+	headNotes, headRules, headMem, headInvs, cacheLoaded := loadHeadJITCacheReadOnly(repo, ev.HeadSHA, cfg.Docs.KBDirs)
 
 	var matchedKB []model.KBNote
 	for _, note := range headNotes {
@@ -159,11 +164,15 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 		}
 	}
 
-	// Always stamp the marker (even when nothing matched) so repeat edits stay <0.2ms!
-	markHookSeenMarker(repo.CacheDir(), markerPath, now)
+	// Only stamp the seen marker when kb-cache.json was actually warm (or explicit hints matched)!
+	// Never permanently suppress JIT for 2 hours when the cache was cold/missing on first edit!
+	hasAnyMatch := len(matchedKB) > 0 || len(matchedRules) > 0 || len(matchedMem) > 0 || len(codeInvs) > 0 || hubLine != "" || coChangeLine != ""
+	if cacheLoaded || hasAnyMatch {
+		markHookSeenMarker(repo.CacheDir(), markerPath, now)
+	}
 
 	// Wave 12/14/16 zero-noise rule: stay completely silent unless at least 1 KB note, rule, memory note, invariant, hub, or co-change matches!
-	if len(matchedKB) == 0 && len(matchedRules) == 0 && len(matchedMem) == 0 && len(codeInvs) == 0 && hubLine == "" && coChangeLine == "" {
+	if !hasAnyMatch {
 		return ""
 	}
 
@@ -319,11 +328,18 @@ func hookSeenMarkerPath(cacheDir, sessionKey, relPath string) string {
 }
 
 func isHookSeenFresh(markerPath string, now time.Time) bool {
+	return isHookSeenFreshForCache(markerPath, now, time.Time{})
+}
+
+func isHookSeenFreshForCache(markerPath string, now, kbCacheMtime time.Time) bool {
 	if markerPath == "" {
 		return false
 	}
 	info, err := os.Stat(markerPath)
 	if err != nil {
+		return false
+	}
+	if !kbCacheMtime.IsZero() && kbCacheMtime.After(info.ModTime()) {
 		return false
 	}
 	return now.Sub(info.ModTime()) <= hookSeenTTL

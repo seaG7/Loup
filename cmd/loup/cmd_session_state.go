@@ -50,15 +50,68 @@ func appendBoundedSessionHandoff(cacheDir, branch, note string) error {
 		lines = lines[len(lines)-maxHandoffEntries:]
 	}
 	payload := strings.Join(lines, "\n") + "\n"
-	tmpPath := fmt.Sprintf("%s.tmp.%d", statePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, []byte(payload), 0o600); err != nil {
+	return atomicWriteWithRetry(statePath, []byte(payload), 0o600)
+}
+
+// clearSessionHandoff removes saved handoff notes for `branch` (or all notes when branch == "")
+// from `<cacheDir>/session-state.jsonl` and returns the number of removed entries.
+func clearSessionHandoff(cacheDir, branch string) (int, error) {
+	mcpHandoffMu.Lock()
+	defer mcpHandoffMu.Unlock()
+
+	if cacheDir == "" {
+		return 0, nil
+	}
+	statePath := filepath.Join(cacheDir, "session-state.jsonl")
+	raw, err := readBoundedFile(statePath, maxSessionStateBytes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var kept []string
+	removed := 0
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		var rec struct {
+			Branch string `json:"branch"`
+		}
+		if json.Unmarshal([]byte(t), &rec) == nil && (branch == "" || rec.Branch == "" || rec.Branch == branch) {
+			removed++
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	if len(kept) == 0 {
+		_ = os.Remove(statePath)
+		return removed, nil
+	}
+	payload := strings.Join(kept, "\n") + "\n"
+	return removed, atomicWriteWithRetry(statePath, []byte(payload), 0o600)
+}
+
+func atomicWriteWithRetry(dstPath string, payload []byte, perm os.FileMode) error {
+	tmpPath := fmt.Sprintf("%s.tmp.%d", dstPath, time.Now().UnixNano())
+	if err := os.WriteFile(tmpPath, payload, perm); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, statePath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
+	var renameErr error
+	for attempt := range 5 {
+		renameErr = os.Rename(tmpPath, dstPath)
+		if renameErr == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
 	}
-	return nil
+	_ = os.Remove(tmpPath)
+	return renameErr
 }
 
 // readBoundedSessionHandoff reads the latest `limit` sanitized ephemeral handoff notes from `<cacheDir>/session-state.jsonl`

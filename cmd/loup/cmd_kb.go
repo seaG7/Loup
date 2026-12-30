@@ -198,9 +198,10 @@ func cmdKB(ctx context.Context, args []string) int {
 
 	switch args[0] {
 	case "handoff":
-		note := strings.TrimSpace(strings.Join(args[1:], " "))
-		if note == "" {
-			fmt.Fprintln(os.Stderr, "usage: loup kb handoff \"<goal / tried / next step>\"")
+		fs := flag.NewFlagSet("kb handoff", flag.ContinueOnError)
+		listFlag := fs.Bool("list", false, "List saved session handoff notes for current branch")
+		clearFlag := fs.Bool("clear", false, "Clear saved session handoff notes for current branch")
+		if err := fs.Parse(args[1:]); err != nil {
 			return model.ExitRuntimeError
 		}
 		repo, _, err := openRepoAndConfig(ctx)
@@ -209,6 +210,32 @@ func cmdKB(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 		branch := resolveTelemetryBranch(repo)
+		if *clearFlag {
+			n, cErr := clearSessionHandoff(repo.CacheDir(), branch)
+			if cErr != nil {
+				fmt.Fprintf(os.Stderr, "loup kb handoff --clear: %v\n", cErr)
+				return model.ExitRuntimeError
+			}
+			fmt.Printf("loup kb handoff: cleared %d handoff note(s) for branch %q\n", n, branch)
+			return model.ExitOK
+		}
+		if *listFlag {
+			items := readBoundedSessionHandoff(repo.CacheDir(), branch, 50)
+			if len(items) == 0 {
+				fmt.Printf("loup kb handoff: 0 saved handoff notes for branch %q\n", branch)
+				return model.ExitOK
+			}
+			fmt.Printf("=== SESSION HANDOFF (%d note(s) on %s) ===\n", len(items), branch)
+			for _, it := range items {
+				fmt.Printf("  - %s\n", it)
+			}
+			return model.ExitOK
+		}
+		note := strings.TrimSpace(strings.Join(fs.Args(), " "))
+		if note == "" {
+			fmt.Fprintln(os.Stderr, "usage: loup kb handoff \"<goal / tried / next step>\" | loup kb handoff --list | loup kb handoff --clear")
+			return model.ExitRuntimeError
+		}
 		if err := appendBoundedSessionHandoff(repo.CacheDir(), branch, note); err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb handoff: %v\n", err)
 			return model.ExitRuntimeError
@@ -326,54 +353,67 @@ func cmdKB(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		if *forScope != "" {
-			if *format != "json" {
-				return cmdRemember(ctx, []string{"--list", "--for", *forScope})
-			}
-			repo, _, err := openRepoAndConfig(ctx)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
-				return model.ExitRuntimeError
-			}
-			scopeFilter := docindex.NormalizeMemoryScope(*forScope)
-			recs := docindex.LoadMemoryRecords(repo.TopLevel)
-			matched := make([]model.MemoryRecord, 0)
-			for _, r := range recs {
-				if strings.EqualFold(r.Scope, scopeFilter) ||
-					docindex.MemoryScopeMatchesPath(scopeFilter, r.Scope) ||
-					docindex.MemoryScopeMatchesPath(r.Scope, scopeFilter) {
-					matched = append(matched, r)
-				}
-			}
-			if err := writeJSON(matched); err != nil {
-				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
-				return model.ExitRuntimeError
-			}
-			return model.ExitOK
+		if *forScope != "" && *format != "json" && *tagFilter == "" {
+			return cmdRemember(ctx, []string{"--list", "--for", *forScope})
 		}
 		repo, cfg, err := openRepoAndConfig(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		notes, _ := indexDocs(ctx, repo, cfg, nil)
-		var memRecs []model.MemoryRecord
-		if *tagFilter == "" {
-			memRecs = docindex.LoadMemoryRecords(repo.TopLevel)
+		var notes []model.KBNote
+		if *forScope == "" {
+			notes, _ = indexDocs(ctx, repo, cfg, nil)
+		}
+		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+		if *forScope != "" {
+			scopeFilter := docindex.NormalizeMemoryScope(*forScope)
+			filteredMem := make([]model.MemoryRecord, 0, len(memRecs))
+			for _, r := range memRecs {
+				if strings.EqualFold(r.Scope, scopeFilter) ||
+					docindex.MemoryScopeMatchesPath(scopeFilter, r.Scope) ||
+					docindex.MemoryScopeMatchesPath(r.Scope, scopeFilter) {
+					filteredMem = append(filteredMem, r)
+				}
+			}
+			memRecs = filteredMem
 		}
 		if *tagFilter != "" {
 			want := strings.ToLower(strings.TrimSpace(*tagFilter))
-			var filtered []model.KBNote
+			var filteredNotes []model.KBNote
 			for _, n := range notes {
 				if slices.Contains(n.Tags, want) {
-					filtered = append(filtered, n)
+					filteredNotes = append(filteredNotes, n)
 				}
 			}
-			notes = filtered
+			notes = filteredNotes
+			var filteredMems []model.MemoryRecord
+			for _, r := range memRecs {
+				for _, t := range r.Tags {
+					if strings.EqualFold(strings.TrimSpace(t), want) {
+						filteredMems = append(filteredMems, r)
+						break
+					}
+				}
+			}
+			memRecs = filteredMems
 		}
 		slices.SortFunc(notes, func(a, b model.KBNote) int { return cmp.Compare(a.File, b.File) })
 		if *format == "json" {
-			if err := writeJSON(notes); err != nil {
+			if notes == nil {
+				notes = []model.KBNote{}
+			}
+			if memRecs == nil {
+				memRecs = []model.MemoryRecord{}
+			}
+			unified := struct {
+				Notes    []model.KBNote       `json:"notes"`
+				Memories []model.MemoryRecord `json:"memories"`
+			}{
+				Notes:    notes,
+				Memories: memRecs,
+			}
+			if err := writeJSON(unified); err != nil {
 				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
 				return model.ExitRuntimeError
 			}
@@ -459,7 +499,22 @@ func cmdKB(ctx context.Context, args []string) int {
 		files, _, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
 		notes, _ := indexDocs(ctx, repo, cfg, workingFiles)
 		rawFindings := verify.CheckKBIntegrity(notes, files, workingFiles, nil)
-		// Unified Wave 6 KB check: also verify AST anchors in `.loup/memory.jsonl`!
+		// Unified KB check: detect corrupt JSONL lines, dead `--for` scopes, AND stale AST anchors in `.loup/memory.jsonl`!
+		if rawJSONL, rErr := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath))); rErr == nil && len(rawJSONL) > 0 {
+			_, badLines := docindex.InspectMemoryJSONL(rawJSONL)
+			for _, ln := range badLines {
+				rawFindings = append(rawFindings, model.Finding{
+					RuleID:       "MEMORY_JSONL_CORRUPT",
+					Category:     "kb",
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
+					File:         docindex.MemoryJSONLRelPath,
+					Line:         ln,
+					Message:      fmt.Sprintf("Malformed or unsafe JSONL record on line %d of %s", ln, docindex.MemoryJSONLRelPath),
+					FixHint:      "Fix or remove the invalid JSONL line in .loup/memory.jsonl.",
+				})
+			}
+		}
 		memRecs := docindex.LoadMemoryRecords(repo.TopLevel)
 		if len(memRecs) > 0 {
 			filesByPath := make(map[string]*astcore.FileFacts, len(files))
@@ -470,6 +525,18 @@ func cmdKB(ctx context.Context, args []string) int {
 			}
 			rawLookup := diskRawLookup(repo.TopLevel)
 			for _, r := range memRecs {
+				if len(workingFiles) > 0 && !memoryScopeMatchesAnyRepoFile(r.Scope, workingFiles) {
+					rawFindings = append(rawFindings, model.Finding{
+						RuleID:       "MEMORY_SCOPE_DEAD",
+						Category:     "kb",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         docindex.MemoryJSONLRelPath,
+						Line:         1,
+						Message:      fmt.Sprintf("Memory record %s has dead --for scope %q (matches 0 repo files)", r.ID, r.Scope),
+						FixHint:      fmt.Sprintf("Run `loup kb prune` or `loup kb forget %s`.", r.ID),
+					})
+				}
 				if len(r.Anchors) == 0 {
 					continue
 				}

@@ -100,6 +100,20 @@ func cmdHook(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup hook git-install: %v\n", err)
 			return model.ExitRuntimeError
 		}
+		if hooksPath := hooks.CheckGitHooksPath(repo.TopLevel); hooksPath != "" {
+			cleanHP := strings.TrimRight(filepath.ToSlash(filepath.Clean(hooksPath)), "/")
+			fmt.Printf("loup hook git-install: custom git core.hooksPath=%q detected (Git ignores .git/hooks/pre-commit).\n", hooksPath)
+			lowHP := strings.ToLower(cleanHP)
+			switch {
+			case strings.Contains(lowHP, "husky"):
+				fmt.Printf("Add this line to %s/pre-commit:\n  loup check --mode fast --staged\n", cleanHP)
+			case strings.Contains(lowHP, "lefthook"):
+				fmt.Println("Add this command under pre-commit.commands in lefthook.yml:\n  loup:\n    run: loup check --mode fast --staged")
+			default:
+				fmt.Printf("Add this line to %s/pre-commit:\n  loup check --mode fast --staged\n", cleanHP)
+			}
+			return model.ExitOK
+		}
 		p, err := hooks.InstallGitHook(repo.CommonDir, *dryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup hook git-install: %v\n", err)
@@ -189,9 +203,18 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 				if cachedCfg, ok := hooks.TryLoadHeadConfigFromCache(repo, headSHA); ok {
 					cfg = cachedCfg
 				} else {
-					// Cold head-config.json miss (new commit): run LoadHeadConfigCached + DiffWorkingTreeFast
-					// in parallel under a generous cap so custom `stop_timeout_ms` (e.g. 3000ms) is never cut short!
-					initBudgetMs := max(defaultStopTimeoutMs(true), 3000)
+					// Cold head-config.json miss (new commit): honor local.toml/env `hooks.stop_timeout_ms` OR
+					// previous HEAD's cached `head-config.json` timeout instead of hardcoded 3000ms!
+					config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+					initBudgetMs := cfg.Hooks.StopTimeoutMs
+					if initBudgetMs <= 0 {
+						if prevCfg, ok := hooks.TryLoadHeadConfigForPre(repo, headSHA); ok && prevCfg.Hooks.StopTimeoutMs > 0 {
+							initBudgetMs = prevCfg.Hooks.StopTimeoutMs
+						}
+					}
+					if initBudgetMs <= 0 {
+						initBudgetMs = defaultStopTimeoutMs(true)
+					}
 					parCtx, parCancel := context.WithDeadline(ctx, startTime.Add(time.Duration(initBudgetMs)*time.Millisecond))
 					var wg sync.WaitGroup
 					wg.Add(2)
@@ -318,7 +341,7 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 						stopCtx, stopCancel = context.WithDeadline(ctx, startTime.Add(time.Duration(defaultStopTimeoutMs(true))*time.Millisecond))
 					}
 					stopFP, preloadedRaw := hooks.ComputeStopCleanFingerprintWithRaw(repo, headSHA, cfg, changes)
-					if !hooks.IsStopCleanCached(repo.CacheDir(), headSHA, stopFP) {
+					if !hooks.IsStopCleanCachedForSession(repo.CacheDir(), headSHA, stopFP, sessID) {
 						parser := loadTrustedHookParserCached(stopCtx, repo, headSHA)
 						dec = hooks.HandleStopDiffOnlyWithRaw(stopCtx, repo, cfg, parser, changes, preloadedRaw, ev)
 						if stopCtx.Err() != nil {
@@ -330,10 +353,12 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 					} else {
 						hookReason = "clean_cached"
 					}
+					hooks.CompactSessionEdits(repo.CacheDir(), sessID)
 				} else if cErr == nil {
 					hookReason = "clean"
 					cleanFP := hooks.ComputeStopCleanFingerprint(repo, headSHA, cfg, nil)
 					hooks.SaveStopCleanCachedWithMeta(repo, repo.CacheDir(), headSHA, cleanFP, nil, sessID)
+					hooks.CompactSessionEdits(repo.CacheDir(), sessID)
 				} else if stopCtx.Err() != nil {
 					stopTimedOut = true
 					hookReason = "timeout:diff"
@@ -466,14 +491,20 @@ func openRepoTrustedForPre(ctx context.Context) (*gitrepo.Repo, config.Config, s
 	if cached, hit := hooks.TryLoadHeadConfigForPre(repo, headSHA); hit {
 		return repo, cached, headSHA, false
 	}
-	// If loup.toml exists in the repo on a fresh clone (cache cold), populate head-config.json once from HEAD
-	// so custom protected_paths / auto_wrap / auto_wrap_allow policies enforce on the very first PreToolUse!
+	// Cold cache on a repo with loup.toml: bound git show strictly to PreToolUXBudget()!
+	// If git.exe exceeds budget, fail open to config.Default() + local.toml (never stall PreToolUse!).
 	if headSHA != "" {
 		if _, sErr := os.Stat(filepath.Join(repo.TopLevel, config.DefaultFileName)); sErr == nil {
-			return repo, hooks.LoadHeadConfigCached(ctx, repo, headSHA), headSHA, true
+			loadCtx, cancel := context.WithTimeout(ctx, hooks.PreToolUXBudget())
+			loadedCfg := hooks.LoadHeadConfigCached(loadCtx, repo, headSHA)
+			timedOut := loadCtx.Err() != nil
+			cancel()
+			if !timedOut {
+				return repo, loadedCfg, headSHA, true
+			}
 		}
 	}
-	// No loup.toml in repo: 0 git.exe forks & 0 JSON writes in PreToolUse!
+	// No loup.toml or cold budget exceeded: 0 blocking git.exe stalls in PreToolUse!
 	config.ApplyLocalOverrides(&cfg, repo.CacheDir())
 	return repo, cfg, headSHA, true
 }

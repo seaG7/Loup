@@ -73,6 +73,31 @@ func RecordWrapOutcome(cacheDir, branch, cmdClass, primarySig string, passed boo
 	return RecordWrapOutcomeWithMeta(cacheDir, branch, cmdClass, primarySig, "", "", passed)
 }
 
+// PeekWrapThrashStrike returns the current consecutive failure strike count for (branch, cmdClass, primarySig)
+// without mutating disk state, so callers can evaluate Zero-Inflation before saving a recall log or recording thrash state.
+func PeekWrapThrashStrike(cacheDir, branch, cmdClass, primarySig string) int {
+	p := wrapThrashPath(cacheDir, branch, cmdClass)
+	if p == "" {
+		return 0
+	}
+	normSig := NormalizeFailureSignature(primarySig)
+	if normSig == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0
+	}
+	var st WrapThrashState
+	if json.Unmarshal(raw, &st) != nil {
+		return 0
+	}
+	if st.CmdClass == cmdClass && st.Signature == normSig && time.Since(st.UpdatedAt) <= 2*time.Hour {
+		return st.Count
+	}
+	return 0
+}
+
 // RecordWrapOutcomeWithMeta persists the failure signature plus optional repro command and recall ID
 // so PreCompact/SessionStart can restore exact actionable debugging context without re-running tests.
 func RecordWrapOutcomeWithMeta(cacheDir, branch, cmdClass, primarySig, reproCmd, recallID string, passed bool) (loopBroken bool, count int) {

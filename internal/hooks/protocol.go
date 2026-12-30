@@ -235,18 +235,25 @@ func isReadOnlyTool(toolName string) bool {
 // ExtractCommand returns the shell command from Claude/Codex/Cursor/Gemini/Antigravity/Windsurf/Grok payloads.
 // Returns empty string for `apply_patch` so patch diff payloads inside `tool_input.command` are never treated as shell commands!
 func (e Event) ExtractCommand() string {
+	cmd, _ := e.ExtractCommandWithKey()
+	return cmd
+}
+
+// ExtractCommandWithKey returns both the extracted shell command AND the exact ToolInput key
+// (`command` / `cmd` / `CommandLine` / `command_line`) that held it so `updatedInput` preserves it!
+func (e Event) ExtractCommandWithKey() (string, string) {
 	if e.IsPatchTool() {
-		return ""
+		return "", ""
 	}
-	if e.Command != "" {
-		return e.Command
-	}
-	for _, k := range []string{"command", "cmd", "CommandLine", "command_line"} {
+	for _, k := range []string{"command", "cmd", "CommandLine", "command_line", "commandLine"} {
 		if v, ok := e.ToolInput[k].(string); ok && v != "" {
-			return v
+			return v, k
 		}
 	}
-	return ""
+	if e.Command != "" {
+		return e.Command, "command"
+	}
+	return "", ""
 }
 
 // ExtractFilePath returns the first target file path from `file_path`, `tool_input`, or Codex `apply_patch`.

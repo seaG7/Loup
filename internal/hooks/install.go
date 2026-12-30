@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/seaG7/Loup/internal/gitrepo"
 )
@@ -342,13 +343,37 @@ func UninstallWithScope(repoRoot, agent, scope string) (*InstallResult, error) {
 	}
 	if sc == "local" && repoRoot != "" {
 		if r, _, oErr := gitrepo.OpenFast(context.Background(), repoRoot); oErr == nil && r != nil && r.CommonDir != "" {
-			_ = clearLocalHookExcludes(r.CommonDir)
+			if r.GitDir == r.CommonDir && !HasSiblingWorktrees(r.CommonDir) {
+				_ = clearLocalHookExcludes(r.CommonDir)
+			}
 		}
 	}
 	return res, nil
 }
 
+// CheckGitHooksPath returns the configured `core.hooksPath` if non-empty (e.g. `.husky`, `.lefthook`),
+// or empty string when Git uses the default `<git-common-dir>/hooks` directory.
+func CheckGitHooksPath(repoRoot string) string {
+	if repoRoot == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	out, err := gitrepo.NewCommand(ctx, repoRoot, "--no-optional-locks", "config", "--get", "core.hooksPath").Output()
+	if err != nil {
+		return ""
+	}
+	hp := strings.TrimSpace(string(out))
+	clean := filepath.ToSlash(filepath.Clean(hp))
+	if hp == "" || clean == ".git/hooks" {
+		return ""
+	}
+	return hp
+}
+
 // InstallGitHook installs an optional idempotent `pre-commit` git hook in `<git-common-dir>/hooks/pre-commit`.
+// Handles existing hooks safely: ignores heredocs and FD redirections (`exec 1>&2`), inserts directly before
+// a top-level command-replacing `exec`, or right after the shebang/header comments if `exec` is inside an `if`/`elif` block.
 func InstallGitHook(commonGitDir string, dryRun bool) (string, error) {
 	if commonGitDir == "" {
 		return "", fmt.Errorf("missing git common directory")
@@ -370,10 +395,67 @@ func InstallGitHook(commonGitDir string, dryRun bool) (string, error) {
 	if strings.TrimSpace(existing) == "" {
 		next = "#!/bin/sh\n" + snippet
 	} else {
-		if !strings.HasSuffix(existing, "\n") {
-			existing += "\n"
+		norm := strings.ReplaceAll(existing, "\r\n", "\n")
+		lines := strings.Split(norm, "\n")
+		topExecIdx := -1
+		hasIndentedExec := false
+		firstCodeIdx := -1
+		heredocEnd := ""
+		heredocStripTab := false
+		for i, ln := range lines {
+			if heredocEnd != "" {
+				chk := ln
+				if heredocStripTab {
+					chk = strings.TrimLeft(chk, "\t")
+				}
+				if strings.TrimSpace(chk) == heredocEnd {
+					heredocEnd = ""
+					heredocStripTab = false
+				}
+				continue
+			}
+			tr := strings.TrimSpace(ln)
+			if tr == "" || strings.HasPrefix(tr, "#") {
+				continue
+			}
+			if firstCodeIdx < 0 {
+				firstCodeIdx = i
+			}
+			if endTok, stripTab, ok := parseShellHeredocStart(tr); ok {
+				heredocEnd = endTok
+				heredocStripTab = stripTab
+				continue
+			}
+			if isCommandReplacingExec(tr) {
+				if ln == tr || (!strings.HasPrefix(ln, " ") && !strings.HasPrefix(ln, "\t")) {
+					topExecIdx = i
+					break
+				}
+				hasIndentedExec = true
+			}
 		}
-		next = existing + "\n" + snippet
+		insertIdx := -1
+		if topExecIdx >= 0 {
+			insertIdx = topExecIdx
+		} else if hasIndentedExec && firstCodeIdx >= 0 {
+			insertIdx = firstCodeIdx
+		}
+		if insertIdx >= 0 {
+			before := strings.Join(lines[:insertIdx], "\n")
+			after := strings.Join(lines[insertIdx:], "\n")
+			if before != "" && !strings.HasSuffix(before, "\n") {
+				before += "\n"
+			}
+			next = before + snippet + "\n" + after
+			if !strings.HasSuffix(next, "\n") {
+				next += "\n"
+			}
+		} else {
+			if !strings.HasSuffix(norm, "\n") {
+				norm += "\n"
+			}
+			next = norm + "\n" + snippet
+		}
 	}
 	if !dryRun {
 		if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
@@ -384,6 +466,70 @@ func InstallGitHook(commonGitDir string, dryRun bool) (string, error) {
 		}
 	}
 	return hookPath, nil
+}
+
+// isCommandReplacingExec reports whether a trimmed shell line invokes `exec <cmd>` (replacing the shell process)
+// rather than an FD redirection such as `exec 1>&2`, `exec 2>&1`, or `exec >/dev/null`.
+func isCommandReplacingExec(trimmed string) bool {
+	var rest string
+	if r, ok := strings.CutPrefix(trimmed, "exec "); ok {
+		rest = strings.TrimSpace(r)
+	} else if r, ok := strings.CutPrefix(trimmed, "exec\t"); ok {
+		rest = strings.TrimSpace(r)
+	} else {
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	tok := strings.Fields(rest)[0]
+	if tok == "--" {
+		fields := strings.Fields(rest)
+		return len(fields) > 1
+	}
+	// Pure FD redirection: `<file`, `>file`, `1>&2`, `2>/dev/null`, `3<&-`
+	if strings.HasPrefix(tok, "<") || strings.HasPrefix(tok, ">") {
+		return false
+	}
+	i := 0
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(tok) && (tok[i] == '<' || tok[i] == '>') {
+		return false
+	}
+	return true
+}
+
+func parseShellHeredocStart(trimmed string) (delim string, stripTabs bool, ok bool) {
+	idx := strings.Index(trimmed, "<<")
+	if idx < 0 || (idx+2 < len(trimmed) && trimmed[idx+2] == '<') {
+		return "", false, false // Ignore here-strings `<<<`
+	}
+	rest := trimmed[idx+2:]
+	if strings.HasPrefix(rest, "-") {
+		stripTabs = true
+		rest = rest[1:]
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	if rest == "" {
+		return "", false, false
+	}
+	var tok strings.Builder
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == ' ' || c == '\t' || c == ';' || c == '|' || c == '&' || c == ')' {
+			break
+		}
+		if c == '\'' || c == '"' || c == '\\' {
+			continue
+		}
+		tok.WriteByte(c)
+	}
+	if tok.Len() == 0 {
+		return "", false, false
+	}
+	return tok.String(), stripTabs, true
 }
 
 func resolveAgents(agent string) ([]string, error) {
@@ -649,17 +795,97 @@ func readJSONObject(filePath string) (map[string]any, error) {
 		}
 		return nil, err
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
+	cleaned := stripJSONCAndTrailingCommas(string(raw))
+	if len(strings.TrimSpace(cleaned)) == 0 {
 		return make(map[string]any), nil
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := json.Unmarshal([]byte(cleaned), &doc); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", filePath, err)
 	}
 	if doc == nil {
 		doc = make(map[string]any)
 	}
 	return doc, nil
+}
+
+// stripJSONCAndTrailingCommas removes `//` line comments, `/* */` block comments, and trailing commas
+// before `}` or `]` outside quoted string literals so JSONC agent configs parse cleanly.
+func stripJSONCAndTrailingCommas(s string) string {
+	// Pass 1: strip comments string-safely
+	var noComments strings.Builder
+	noComments.Grow(len(s))
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			noComments.WriteByte(c)
+			if c == '\\' && i+1 < len(s) {
+				i++
+				noComments.WriteByte(s[i])
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			noComments.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			if i < len(s) {
+				noComments.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		noComments.WriteByte(c)
+	}
+	// Pass 2: strip trailing commas before `}` or `]` string-safely
+	src := noComments.String()
+	var out strings.Builder
+	out.Grow(len(src))
+	inStr = false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			out.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				out.WriteByte(src[i])
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+				j++
+			}
+			if j < len(src) && (src[j] == '}' || src[j] == ']') {
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+	return out.String()
 }
 
 func writeJSONObject(filePath string, doc map[string]any) error {

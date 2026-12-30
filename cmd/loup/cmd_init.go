@@ -182,9 +182,9 @@ func cmdInit(ctx context.Context, args []string) int {
 			if hMode == "all" {
 				agents = []string{"claude", "codex", "cursor", "antigravity"}
 			} else {
-				// Repo-first selection: if the repo already configures specific agent dirs (e.g. .codex),
-				// avoid polluting it with unrelated globally installed CLIs!
-				agents = selectAutoHookAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
+				// In --local mode (0 tracked files!), install for the union of repo-detected AND globally installed agents
+				// so a developer using Cursor/Antigravity on a repo that has `.claude/` still gets their local hooks!
+				agents = unionDetectedAgents(setup.DetectAgentDirs(repo.TopLevel), setup.DetectGlobalAgents())
 			}
 			for _, ag := range agents {
 				if hooks.HasGlobalHookInstalled(ag) {
@@ -196,7 +196,12 @@ func cmdInit(ctx context.Context, args []string) int {
 					})
 					continue
 				}
-				if res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "local", hookProf, *dryRun); hErr == nil && res != nil {
+				res, hErr := hooks.InstallWithProfile(repo.TopLevel, ag, "local", hookProf, *dryRun)
+				if hErr != nil {
+					fmt.Fprintf(os.Stderr, "loup init --local: warning: failed to install %s hook: %v\n", ag, hErr)
+					continue
+				}
+				if res != nil {
 					installed = append(installed, res.Files...)
 					skipped = append(skipped, res.Skipped...)
 				}
@@ -215,6 +220,14 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 		if !*dryRun {
 			_ = setup.WriteCacheManifest(repo.CacheDir(), "local", installed)
+			if headSHA, hErr := repo.HeadSHA(ctx); hErr == nil && headSHA != "" {
+				wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
+				headCfg := hooks.LoadHeadConfigCached(wCtx, repo, headSHA)
+				if hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, headCfg.Docs.KBDirs) {
+					hooks.WarmHeadJITCacheWithFiles(wCtx, repo, headSHA, headCfg.Docs.KBDirs, files)
+				}
+				wCancel()
+			}
 		}
 		mode := "applied"
 		if *dryRun {
@@ -247,6 +260,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	initOpts := setup.InitOptions{
 		CI:                 *ciType,
 		DefaultBranch:      repo.ResolveDefaultBranch(ctx, "", cfg.Git.DefaultBranch),
+		CacheDir:           repo.CacheDir(),
 		DryRun:             *dryRun,
 		StartupTokenBudget: 150,
 		SkipGitattributes:  true,

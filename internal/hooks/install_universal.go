@@ -232,11 +232,32 @@ func AddLocalRepoExcludes(repoRoot string, relPaths []string) error {
 	return addLocalHookExcludes(r.CommonDir, relPaths)
 }
 
-// RemoveLocalRepoExcludes strips Loup's managed block from `<git-common-dir>/info/exclude` on uninstall.
+// HasSiblingWorktrees reports whether `<commonGitDir>/worktrees` contains at least one linked worktree.
+func HasSiblingWorktrees(commonGitDir string) bool {
+	if commonGitDir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Join(commonGitDir, "worktrees"))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// RemoveLocalRepoExcludes strips Loup's managed block from `<git-common-dir>/info/exclude` on uninstall,
+// EXCEPT when invoked inside a linked worktree or while sibling worktrees exist (preserving shared excludes!).
 func RemoveLocalRepoExcludes(repoRoot string) error {
 	r, _, err := gitrepo.OpenFast(context.Background(), repoRoot)
 	if err != nil || r == nil || r.CommonDir == "" {
 		return err
+	}
+	if r.GitDir != r.CommonDir || HasSiblingWorktrees(r.CommonDir) {
+		return nil
 	}
 	return clearLocalHookExcludes(r.CommonDir)
 }

@@ -291,10 +291,19 @@ func FindPairedTestsTiered(g *Graph, files []*astcore.FileFacts, workingFiles []
 			cfDir := path.Dir(cf)
 			cfFacts := conftestFiles[cf]
 			isDirectlyModifiedCF := directSet[cf]
+			hasAutouse := false
 			var fixtures []string
 			if cfFacts != nil {
 				for _, s := range cfFacts.Symbols {
-					if (s.Kind == "func" || s.Kind == "function") && s.ParentSym == "" && !strings.HasPrefix(s.Name, "_") {
+					if (s.Kind == "func" || s.Kind == "function") && s.ParentSym == "" {
+						// Check autouse=True BEFORE skipping `_`-prefixed helpers because pytest autouse
+						// fixtures are routinely named `_reset_db` / `_clean_env`!
+						if strings.Contains(strings.ReplaceAll(s.Signature, " ", ""), "autouse=True") {
+							hasAutouse = true
+						}
+						if strings.HasPrefix(s.Name, "_") {
+							continue
+						}
 						// When `conftest.py` itself is directly modified, allow ALL fixtures genuinely declared in it
 						// (including common names like `client`, `db`, `app`!) instead of suppressing them via generic blacklist!
 						if isDirectlyModifiedCF && len(s.Name) >= 2 {
@@ -305,7 +314,7 @@ func FindPairedTestsTiered(g *Graph, files []*astcore.FileFacts, workingFiles []
 					}
 				}
 			}
-			if len(fixtures) == 0 {
+			if len(fixtures) == 0 && !hasAutouse {
 				continue
 			}
 			addedForCF := 0
@@ -324,7 +333,7 @@ func FindPairedTestsTiered(g *Graph, files []*astcore.FileFacts, workingFiles []
 				if cfDir != "." && tfDir != cfDir && !strings.HasPrefix(tfDir, cfDir+"/") {
 					continue
 				}
-				if pyTestUsesAnyFixture(testFacts[tf], fixtures) {
+				if hasAutouse || pyTestUsesAnyFixture(testFacts[tf], fixtures) {
 					tier1Score[tf] += 4
 					dirHasStrongMatch[tfDir] = true
 					addedForCF++
@@ -406,7 +415,7 @@ func isGenericPyFixtureName(name string) bool {
 }
 
 // pyTestUsesAnyFixture checks ONLY parameter names inside `def test_...(<params>)` of test functions
-// (ignoring function names, type annotations, default values, and arbitrary member calls in ff.Refs!).
+// AND class methods (`TestX.test_y`), ignoring type annotations, default values, and arbitrary member calls!
 func pyTestUsesAnyFixture(ff *astcore.FileFacts, fixtures []string) bool {
 	if ff == nil || len(fixtures) == 0 {
 		return false
@@ -416,7 +425,11 @@ func pyTestUsesAnyFixture(ff *astcore.FileFacts, fixtures []string) bool {
 		fixSet[fn] = true
 	}
 	for _, s := range ff.Symbols {
-		if !strings.HasPrefix(s.Name, "test_") {
+		leaf := s.Name
+		if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 && dot+1 < len(leaf) {
+			leaf = leaf[dot+1:]
+		}
+		if !strings.HasPrefix(leaf, "test_") {
 			continue
 		}
 		if pySigParamUsesAny(s.Signature, fixSet) {

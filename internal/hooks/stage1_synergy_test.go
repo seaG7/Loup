@@ -132,10 +132,12 @@ func TestStage1_NativeAgentSynergyAndZeroGitStopFastPath(t *testing.T) {
 		t.Fatalf("expected TryStopCleanFastNoGit to miss when session ran non-readonly Bash")
 	}
 
-	// 6. RecordSessionEditedPaths compacts bloated (>8 KiB) duplicate files AND fails closed to `*bash*` on >256 paths!
+	// 6. RecordSessionEditedPaths stays strictly append-only (0 renames on PreToolUse hot path!),
+	// CompactSessionEdits lazily compacts bloated (>8 KiB) duplicate files below 512B, and >256 paths fail closed to `*bash*`!
 	bloatPath := filepath.Join(repo.CacheDir(), "session-edits-"+sessionHashKey("sess-bloat")+".txt")
 	_ = os.WriteFile(bloatPath, []byte(strings.Repeat("a.go\n", 2000)), 0o600)
 	RecordSessionEditedPaths(repo.CacheDir(), "sess-bloat", []string{"b.go"})
+	CompactSessionEdits(repo.CacheDir(), "sess-bloat")
 	st, err := os.Stat(bloatPath)
 	if err != nil || st.Size() > 512 {
 		t.Fatalf("expected bloated session-edits file to compact below 512B, got err=%v size=%d", err, st.Size())

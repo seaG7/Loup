@@ -410,7 +410,8 @@ func cmdDoctor(ctx context.Context, args []string) int {
 	docWG.Wait()
 
 	var g *graph.Graph
-	if rootContextFilesContainQualifiedSymbols(repo.TopLevel) {
+	hasQualifiedSyms := rootContextFilesContainQualifiedSymbols(repo.TopLevel)
+	if hasQualifiedSyms {
 		g = loadAuditSymbolGraphFast(repo, astcore.NewParserWithRepo(repo.TopLevel))
 	}
 	items := setup.RunDoctorWithTrackedCount(repo.TopLevel, cfg, files, trackedCount)
@@ -419,21 +420,32 @@ func cmdDoctor(ctx context.Context, args []string) int {
 	}
 	activeRules, _ := rules.LoadDir(repo.TopLevel)
 	auditRep := docs.AuditContextFiles(repo.TopLevel, g, activeRules)
+	if hasQualifiedSyms && g == nil {
+		auditRep.ColdASTNote = "facts.cbor.zst cache is cold — skipped live AST stale-symbol resolution (run `loup check` once to warm)"
+	}
 	if auditRep.Passed {
+		msg := fmt.Sprintf("Root AI context files clean (~%d tokens across %d file(s))", auditRep.TotalTokens, len(auditRep.Files))
+		if auditRep.ColdASTNote != "" {
+			msg += " (" + auditRep.ColdASTNote + ")"
+		}
 		items = append(items, setup.DoctorItem{
 			Status:  "PASS",
 			Check:   "context_audit",
-			Message: fmt.Sprintf("Root AI context files clean (~%d tokens across %d file(s))", auditRep.TotalTokens, len(auditRep.Files)),
+			Message: msg,
 		})
 	} else {
 		firstMsg := ""
 		if len(auditRep.Issues) > 0 {
 			firstMsg = ": " + auditRep.Issues[0].Message
 		}
+		msg := fmt.Sprintf("%d context hygiene issue(s) found (~%d tokens; run `loup doctor --context` for details)%s", len(auditRep.Issues), auditRep.TotalTokens, firstMsg)
+		if auditRep.ColdASTNote != "" {
+			msg += " (" + auditRep.ColdASTNote + ")"
+		}
 		items = append(items, setup.DoctorItem{
 			Status:  "RISK",
 			Check:   "context_audit",
-			Message: fmt.Sprintf("%d context hygiene issue(s) found (~%d tokens; run `loup doctor --context` for details)%s", len(auditRep.Issues), auditRep.TotalTokens, firstMsg),
+			Message: msg,
 		})
 	}
 	// Reuse redundant_prose findings already computed inside AuditContextFiles (0 duplicate file reads!).
@@ -460,6 +472,35 @@ func cmdDoctor(ctx context.Context, args []string) int {
 			Check:   "local_toml",
 			Message: lErr.Error(),
 		})
+	}
+	if cfg.Hooks.JITContext && repo.CacheDir() != "" {
+		if headSHA, hErr := repo.HeadSHA(ctx); hErr == nil && headSHA != "" {
+			kbCachePath := filepath.Join(repo.CacheDir(), "kb-cache.json")
+			if rawKB, rErr := os.ReadFile(kbCachePath); rErr != nil {
+				items = append(items, setup.DoctorItem{
+					Status:  "GAP",
+					Check:   "jit_cache",
+					Message: "JIT context cache (kb-cache.json) is cold — run `loup check` or `loup init` once to warm PreToolUse JIT rules",
+				})
+			} else {
+				var hdr struct {
+					HeadSHA string `json:"head_sha"`
+				}
+				if json.Unmarshal(rawKB, &hdr) == nil && hdr.HeadSHA == headSHA {
+					items = append(items, setup.DoctorItem{
+						Status:  "PASS",
+						Check:   "jit_cache",
+						Message: "JIT context cache (kb-cache.json) is warm for HEAD",
+					})
+				} else {
+					items = append(items, setup.DoctorItem{
+						Status:  "GAP",
+						Check:   "jit_cache",
+						Message: "JIT context cache (kb-cache.json) is stale vs HEAD — run `loup check` once to refresh",
+					})
+				}
+			}
+		}
 	}
 	items = append(items, runtimeItems...)
 

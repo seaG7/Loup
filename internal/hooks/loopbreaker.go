@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,49 +79,94 @@ func applyHookLoopBreakerWithHash(cacheDir, sessionKey, target, contentHash stri
 	return dec
 }
 
+// ResetHookLoopBreaker appends a reset record to the session's append-only loop-breaker log
+// when a Post/Stop check passes with 0 blockers so subsequent unrelated failures start at strike 1.
+func ResetHookLoopBreaker(cacheDir, sessionKey string) {
+	if cacheDir == "" || strings.TrimSpace(sessionKey) == "" {
+		return
+	}
+	sessHash := shortSHA256(sessionKey)[:12]
+	path := filepath.Join(cacheDir, "hook-loop-"+sessHash+".log")
+	if _, err := os.Stat(path); err != nil {
+		return // No loop-breaker log exists yet -> 0 disk writes on clean steady state!
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(f, "RESET\t%d\n", time.Now().UTC().Unix())
+	_ = f.Close()
+}
+
 func recordHookLoopBlock(cacheDir, sessionKey, target, ruleKey, contentHash string, now time.Time) int {
 	if cacheDir == "" {
 		return 1
 	}
 	sessHash := shortSHA256(sessionKey)[:12]
-	path := filepath.Join(cacheDir, "hook-loop-"+sessHash+".json")
-	state := hookLoopState{Entries: make(map[string]hookLoopEntry)}
-	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(raw, &state)
-		if state.Entries == nil {
-			state.Entries = make(map[string]hookLoopEntry)
-		}
-	}
-	for k, e := range state.Entries {
-		if now.Sub(e.UpdatedAt) > hookLoopTTL {
-			delete(state.Entries, k)
-		}
-	}
+	path := filepath.Join(cacheDir, "hook-loop-"+sessHash+".log")
 	key := shortSHA256(target + "\x00" + ruleKey)
-	prev := state.Entries[key]
-	sameContent := contentHash == "" || prev.ContentHash == "" || prev.ContentHash == contentHash
-	if prev.RuleID == ruleKey && sameContent && now.Sub(prev.UpdatedAt) <= hookLoopTTL {
-		prev.Count++
-	} else {
-		prev = hookLoopEntry{
-			Target:      target,
-			RuleID:      ruleKey,
-			ContentHash: contentHash,
-			Count:       1,
-		}
-	}
-	if contentHash != "" {
-		prev.ContentHash = contentHash
-	}
-	prev.UpdatedAt = now
-	state.Entries[key] = prev
+	cutoff := now.Add(-hookLoopTTL).Unix()
 
-	if err := os.MkdirAll(cacheDir, 0o755); err == nil {
-		if encoded, mErr := json.Marshal(state); mErr == nil {
-			writeHookFileAtomic(path, encoded)
+	// Append-only lock-free log: read existing lines to compute current consecutive strike count!
+	count := 1
+	if raw, err := os.ReadFile(path); err == nil {
+		var prevHash string
+		prevCount := 0
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			t := strings.TrimRight(line, "\r")
+			if strings.TrimSpace(t) == "" {
+				continue
+			}
+			parts := strings.Split(t, "\t")
+			if parts[0] == "RESET" {
+				if len(parts) >= 2 {
+					if ts, pErr := strconv.ParseInt(parts[1], 10, 64); pErr == nil && ts >= cutoff {
+						prevCount = 0
+						prevHash = ""
+					}
+				}
+				continue
+			}
+			if len(parts) < 3 || parts[0] != "BLK" {
+				continue
+			}
+			ts, pErr := strconv.ParseInt(parts[1], 10, 64)
+			if pErr != nil || ts < cutoff {
+				continue
+			}
+			if parts[2] != key {
+				continue
+			}
+			lineHash := ""
+			if len(parts) >= 4 {
+				lineHash = parts[3]
+			}
+			same := lineHash == "" || prevHash == "" || lineHash == prevHash
+			if prevCount == 0 {
+				prevCount = 1
+				prevHash = lineHash
+			} else if same {
+				prevCount++
+				if lineHash != "" {
+					prevHash = lineHash
+				}
+			} else {
+				prevCount = 1
+				prevHash = lineHash
+			}
+		}
+		if prevCount > 0 && (contentHash == "" || prevHash == "" || prevHash == contentHash) {
+			count = prevCount + 1
 		}
 	}
-	return prev.Count
+
+	if err := os.MkdirAll(cacheDir, 0o700); err == nil {
+		if f, oErr := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oErr == nil {
+			_, _ = fmt.Fprintf(f, "BLK\t%d\t%s\t%s\n", now.Unix(), key, contentHash)
+			_ = f.Close()
+		}
+	}
+	return count
 }
 
 func writeHookFileAtomic(path string, data []byte) {
@@ -168,11 +214,11 @@ const headJitCrossCommitTTL = 24 * time.Hour
 
 // loadHeadJITCacheReadOnly reads committed HEAD KB notes, custom rules, memory, and code invariants strictly
 // from the pre-warmed `<git-dir>/loup/kb-cache.json` with ZERO `git.exe` spawns and ZERO writes.
-// Serves the last committed cache matching SchemaVersion + KBDirsKey across commits (bounded by 24h TTL)
-// so PreToolUse invariants never go dark after a commit while Stop skips JIT warming.
-func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []string) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string) {
+// Returns (notes, rules, memory, invariants, cacheLoaded) so callers never stamp `hook-seen-*.mark`
+// on a cold/missing cache!
+func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []string) ([]model.KBNote, []model.RuleSpec, []headMemoryEntry, map[string][]string, bool) {
 	if repo == nil || repo.CacheDir() == "" {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
 	if headSHA == "" {
 		if _, fastSHA, fErr := gitrepo.OpenFast(context.Background(), repo.TopLevel); fErr == nil && fastSHA != "" {
@@ -180,7 +226,7 @@ func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []strin
 		}
 	}
 	if headSHA == "" {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
 	sortedDirs := slices.Clone(kbDirs)
 	slices.Sort(sortedDirs)
@@ -189,15 +235,15 @@ func loadHeadJITCacheReadOnly(repo *gitrepo.Repo, headSHA string, kbDirs []strin
 	cachePath := filepath.Join(repo.CacheDir(), headJitCacheFile)
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
 	var c headJITCache
 	if json.Unmarshal(raw, &c) == nil && c.SchemaVersion == headJitSchemaVer && c.KBDirsKey == dirsKey && c.HeadSHA != "" {
 		if c.HeadSHA == headSHA || (!c.SavedAt.IsZero() && time.Since(c.SavedAt) <= headJitCrossCommitTTL) {
-			return c.Notes, c.Rules, c.Memory, c.Invariants
+			return c.Notes, c.Rules, c.Memory, c.Invariants, true
 		}
 	}
-	return nil, nil, nil, nil
+	return nil, nil, nil, nil, false
 }
 
 // IsHeadJITCacheStale reports whether `<cacheDir>/kb-cache.json` is missing or stale for headSHA.

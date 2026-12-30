@@ -139,21 +139,40 @@ func stopCleanCachePath(cacheDir string) string {
 	return filepath.Join(cacheDir, stopCleanCacheFileName)
 }
 
+func stopCleanCachePathForSession(cacheDir, sessionID string) string {
+	if strings.TrimSpace(sessionID) != "" {
+		return filepath.Join(cacheDir, "stop-clean-"+sessionHashKey(sessionID)+".json")
+	}
+	return stopCleanCachePath(cacheDir)
+}
+
 // IsStopCleanCached reports whether the exact (HEAD, policy, dirty working tree) fingerprint
 // was already verified with 0 blockers within the last 30 minutes.
 func IsStopCleanCached(cacheDir, headSHA, fingerprint string) bool {
+	return IsStopCleanCachedForSession(cacheDir, headSHA, fingerprint, "")
+}
+
+// IsStopCleanCachedForSession checks the per-session stop-clean cache (falling back to global stop-clean.json).
+func IsStopCleanCachedForSession(cacheDir, headSHA, fingerprint, sessionID string) bool {
 	if cacheDir == "" || headSHA == "" || fingerprint == "" {
 		return false
 	}
-	raw, err := os.ReadFile(stopCleanCachePath(cacheDir))
-	if err != nil {
-		return false
+	paths := []string{stopCleanCachePathForSession(cacheDir, sessionID)}
+	if strings.TrimSpace(sessionID) != "" {
+		paths = append(paths, stopCleanCachePath(cacheDir))
 	}
-	var ent stopCleanCacheEntry
-	if json.Unmarshal(raw, &ent) != nil {
-		return false
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var ent stopCleanCacheEntry
+		if json.Unmarshal(raw, &ent) == nil &&
+			ent.HeadSHA == headSHA && ent.Fingerprint == fingerprint && time.Since(ent.VerifiedAt) <= 30*time.Minute {
+			return true
+		}
 	}
-	return ent.HeadSHA == headSHA && ent.Fingerprint == fingerprint && time.Since(ent.VerifiedAt) <= 30*time.Minute
+	return false
 }
 
 // SaveStopCleanCached records a clean working-tree verification fingerprint in a single overwritten
@@ -203,21 +222,24 @@ func SaveStopCleanCachedWithMeta(repo *gitrepo.Repo, cacheDir, headSHA, fingerpr
 	if err != nil {
 		return
 	}
-	writeHookFilePrivateAtomic(stopCleanCachePath(cacheDir), raw)
+	writeHookFilePrivateAtomic(stopCleanCachePathForSession(cacheDir, sessionID), raw)
 }
 
-// TryStopCleanFastNoGit verifies a repeat clean Stop hook in <2ms with ZERO `git.exe` spawns when:
-//  1. `stop-clean.json` matches HEAD + SessionHash + `!ChangesTruncated` + `.git/index` mtime + tight TTL <= 2m,
-//  2. `session-edits-<hash>.txt` exists on disk, has NO `*bash*` mutations, and every edited path is in `ent.Changes`,
+const stopCleanNoGitBurstTTL = 25 * time.Second
+
+// TryStopCleanFastNoGit verifies a repeat clean Stop hook in <2ms with ZERO `git.exe` spawns as a
+// short-window burst optimization (TTL <= 25s, avoiding broken NTFS parent-dir mtime checks; external
+// edits are caught on the next Stop after TTL and on `pre-commit` / `loup check`):
+//  1. Per-session `stop-clean-<sessHash>.json` matches HEAD + SessionHash + `!ChangesTruncated` + `.git/index` mtime + TTL <= 25s,
+//  2. If `session-edits-<hash>.txt` exists, it has NO `*bash*` mutations and every edited path is in `ent.Changes`
+//     (for clean read-only sessions with `len(ent.Changes) == 0`, missing `session-edits` is valid and expected!),
 //  3. NO sibling `session-edits-*.txt` (e.g. a subagent!) was modified since `ent.VerifiedAt - 2s`,
 //  4. Re-hashing `ent.Changes` in pure Go (including `os.IsNotExist` check for `ChangeDeleted`) reproduces `ent.Fingerprint`.
-//
-// Any index change, Bash command, subagent edit, missing session file, untracked edit, or modified byte safely falls back to `git status`.
 func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config, sessionID string) bool {
 	if repo == nil || headSHA == "" || strings.TrimSpace(sessionID) == "" || repo.CacheDir() == "" || repo.GitDir == "" {
 		return false
 	}
-	raw, err := os.ReadFile(stopCleanCachePath(repo.CacheDir()))
+	raw, err := os.ReadFile(stopCleanCachePathForSession(repo.CacheDir(), sessionID))
 	if err != nil {
 		return false
 	}
@@ -230,7 +252,7 @@ func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config
 		ent.ChangesTruncated ||
 		ent.SessionHash == "" ||
 		ent.SessionHash != sessHash ||
-		time.Since(ent.VerifiedAt) > 2*time.Minute {
+		time.Since(ent.VerifiedAt) > stopCleanNoGitBurstTTL {
 		return false
 	}
 	st, err := os.Stat(filepath.Join(repo.GitDir, "index"))
@@ -238,9 +260,6 @@ func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config
 		return false
 	}
 	myFileName := "session-edits-" + sessHash + ".txt"
-	if _, err := os.Stat(filepath.Join(repo.CacheDir(), myFileName)); err != nil {
-		return false
-	}
 	// Reject if ANY sibling session-edits file (e.g. spawned subagent!) was touched around or after ent.VerifiedAt!
 	if entries, rErr := os.ReadDir(repo.CacheDir()); rErr == nil {
 		cutoff := ent.VerifiedAt.Add(-2 * time.Second)
@@ -253,18 +272,25 @@ func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config
 			}
 		}
 	}
-	edited := LoadSessionEditedPaths(repo.CacheDir(), sessionID)
-	if edited["*bash*"] {
-		return false
-	}
-	if len(edited) > 0 {
-		known := make(map[string]bool, len(ent.Changes))
-		for _, ch := range ent.Changes {
-			known[filepath.ToSlash(ch.Path)] = true
+	if _, statErr := os.Stat(filepath.Join(repo.CacheDir(), myFileName)); statErr != nil {
+		// Clean read-only session (`len(ent.Changes) == 0`) with no edits yet is valid; dirty cached session requires session-edits!
+		if len(ent.Changes) > 0 {
+			return false
 		}
-		for p := range edited {
-			if !known[p] {
-				return false
+	} else {
+		edited := LoadSessionEditedPaths(repo.CacheDir(), sessionID)
+		if edited["*bash*"] {
+			return false
+		}
+		if len(edited) > 0 {
+			known := make(map[string]bool, len(ent.Changes))
+			for _, ch := range ent.Changes {
+				known[filepath.ToSlash(ch.Path)] = true
+			}
+			for p := range edited {
+				if !known[p] {
+					return false
+				}
 			}
 		}
 	}
@@ -335,9 +361,9 @@ func MarkFilesHookSeen(cacheDir, sessKey string, relPaths []string) {
 	}
 }
 
-// RecordSessionEditedPaths appends edited relative file paths lock-free via O_APPEND
-// so concurrent Windows subagents never race on CreateTemp+Rename (`Access Denied`).
-// Deduplication happens on read in LoadSessionEditedPaths; overflow fails closed to `*bash*`.
+// RecordSessionEditedPaths appends edited relative file paths STRICTLY via lock-free O_APPEND
+// (ZERO os.Rename / compaction on the PreToolUse hot path, eliminating 275ms Windows retry spikes!).
+// Compaction runs lazily off-hot-path via CompactSessionEdits in Stop / PruneCacheDir.
 func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	if cacheDir == "" || strings.TrimSpace(sessionID) == "" || len(relPaths) == 0 {
 		return
@@ -346,57 +372,26 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
 	info, statErr := os.Stat(p)
 	existing := LoadSessionEditedPaths(cacheDir, sessionID)
-	// Once `*bash*` is recorded, Stop/SubagentStop always fail closed to full `git status`;
-	// compact oversized files once and avoid all further appends!
 	if existing["*bash*"] {
-		if statErr == nil && info.Size() > 8*1024 {
-			writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
-		} else if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
+		if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
 			now := time.Now()
 			_ = os.Chtimes(p, now, now)
 		}
 		return
 	}
 	var toAppend []string
-	hitBash := false
 	for _, rel := range relPaths {
 		norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
 		if norm == "" {
 			continue
-		}
-		if norm == "*bash*" {
-			hitBash = true
 		}
 		if !existing[norm] {
 			existing[norm] = true
 			toAppend = append(toAppend, norm)
 		}
 	}
-	// Overflow (>256 unique paths or >=64 KiB) or >8 KiB duplicate bloat: fail closed to `*bash*` if overflowing,
-	// or compact deduplicated unique paths cleanly without ever dropping a path or `*bash*`!
-	if hitBash && statErr == nil && info.Size() > 8*1024 {
-		writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
-		return
-	}
 	if len(existing) > 256 || (statErr == nil && info.Size() >= maxSessionEditsBytes) {
-		writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
-		// Fallback lock-free append in case Windows atomic rename lost a race, guaranteeing `*bash*` is present!
-		if !LoadSessionEditedPaths(cacheDir, sessionID)["*bash*"] {
-			if f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-				_, _ = f.WriteString("*bash*\n")
-				_ = f.Close()
-			}
-		}
-		return
-	}
-	if statErr == nil && info.Size() > 8*1024 {
-		uniq := make([]string, 0, len(existing))
-		for k := range existing {
-			uniq = append(uniq, k)
-		}
-		slices.Sort(uniq)
-		writeHookFilePrivateAtomic(p, []byte(strings.Join(uniq, "\n")+"\n"))
-		return
+		toAppend = []string{"*bash*"}
 	}
 	if len(toAppend) == 0 {
 		if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
@@ -411,6 +406,29 @@ func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	}
 	_, _ = f.WriteString(strings.Join(toAppend, "\n") + "\n")
 	_ = f.Close()
+}
+
+// CompactSessionEdits lazily compacts oversized `session-edits-<hash>.txt` files off the PreToolUse hot path.
+func CompactSessionEdits(cacheDir, sessionID string) {
+	if cacheDir == "" || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
+	info, err := os.Stat(p)
+	if err != nil || info.Size() <= 8*1024 {
+		return
+	}
+	existing := LoadSessionEditedPaths(cacheDir, sessionID)
+	if existing["*bash*"] || len(existing) > 256 || info.Size() >= maxSessionEditsBytes {
+		writeHookFilePrivateAtomic(p, []byte("*bash*\n"))
+		return
+	}
+	uniq := make([]string, 0, len(existing))
+	for k := range existing {
+		uniq = append(uniq, k)
+	}
+	slices.Sort(uniq)
+	writeHookFilePrivateAtomic(p, []byte(strings.Join(uniq, "\n")+"\n"))
 }
 
 // LoadSessionEditedPaths returns the set of repo-relative paths edited by sessionID.
@@ -517,7 +535,9 @@ func PruneCacheDir(cacheDir, headSHA string) {
 		case name == "read-symmap.json":
 			_ = os.Remove(full)
 		case strings.HasPrefix(name, "stop-clean-") && strings.HasSuffix(name, ".json"):
-			_ = os.Remove(full)
+			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+				_ = os.Remove(full)
+			}
 		case strings.HasPrefix(name, "design-profile-") && strings.HasSuffix(name, ".json"):
 			_ = os.Remove(full)
 		case strings.HasPrefix(name, "filters-head-") && strings.HasSuffix(name, ".cache"):
@@ -558,6 +578,18 @@ func PruneCacheDir(cacheDir, headSHA string) {
 			}
 			if info, iErr := be.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
 				_ = os.Remove(filepath.Join(blobDir, be.Name()))
+			}
+		}
+	}
+	// Prune stale >7d wrap-logs under `wrap-logs/` so compressed recall logs never grow unbounded.
+	wrapLogDir := filepath.Join(cacheDir, "wrap-logs")
+	if wEntries, wErr := os.ReadDir(wrapLogDir); wErr == nil {
+		for _, we := range wEntries {
+			if we.IsDir() {
+				continue
+			}
+			if info, iErr := we.Info(); iErr == nil && now.Sub(info.ModTime()) > 7*24*time.Hour {
+				_ = os.Remove(filepath.Join(wrapLogDir, we.Name()))
 			}
 		}
 	}

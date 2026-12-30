@@ -1,12 +1,15 @@
 package digest
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -202,17 +205,94 @@ func applyWrapFilters(cmdClass, fullCmd string, lines []string, filters []WrapFi
 	return true, out
 }
 
-// ScrubLogSecrets redacts obvious credentials/tokens/private keys before writing a local wrap tee log.
+var (
+	pemStartRe = model.NewLazyRegexp(`-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----`)
+	pemEndRe   = model.NewLazyRegexp(`-----END [A-Z0-9 ]+PRIVATE KEY-----`)
+)
+
+// ScrubLogSecrets redacts obvious credentials/tokens/private keys line-by-line (zero 32MB string copies,
+// never truncates >4 MiB lines like bufio.Scanner!).
 func ScrubLogSecrets(raw []byte) []byte {
-	s := string(raw)
-	for i, re := range teeSecretPatterns {
-		if i >= 6 {
-			s = re.ReplaceAllString(s, "${1}[REDACTED]")
-		} else {
-			s = re.ReplaceAllString(s, "[REDACTED_SECRET]")
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	r := bufio.NewReaderSize(bytes.NewReader(raw), 64*1024)
+	inPEM := false
+	for {
+		line, hasNL, err := readBoundedStreamLine(r)
+		if len(line) > 0 || hasNL {
+			cleaned, nextPEM := scrubLogLine(line, inPEM)
+			inPEM = nextPEM
+			out.WriteString(cleaned)
+			if hasNL {
+				out.WriteByte('\n')
+			}
+		}
+		if err != nil {
+			break
 		}
 	}
-	return []byte(s)
+	return out.Bytes()
+}
+
+// readBoundedStreamLine reads up to 4 MiB or the next `\n` without ever failing with bufio.ErrTooLong.
+// Returns (lineWithoutTrailingLF, endedWithLF, err).
+func readBoundedStreamLine(r *bufio.Reader) (string, bool, error) {
+	const maxChunk = 4 * 1024 * 1024
+	var b strings.Builder
+	for b.Len() < maxChunk {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(frag) > 0 && frag[len(frag)-1] == '\n' {
+				b.Write(frag[:len(frag)-1])
+				return b.String(), true, nil
+			}
+			b.Write(frag)
+			return b.String(), false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			b.Write(frag)
+			continue
+		}
+		if len(frag) > 0 {
+			if frag[len(frag)-1] == '\n' {
+				b.Write(frag[:len(frag)-1])
+				return b.String(), true, err
+			}
+			b.Write(frag)
+		}
+		return b.String(), false, err
+	}
+	return b.String(), false, nil
+}
+
+func scrubNonPEMPatterns(s string) string {
+	for i := 1; i < len(teeSecretPatterns); i++ {
+		if i >= 6 {
+			s = teeSecretPatterns[i].ReplaceAllString(s, "${1}[REDACTED]")
+		} else {
+			s = teeSecretPatterns[i].ReplaceAllString(s, "[REDACTED_SECRET]")
+		}
+	}
+	return s
+}
+
+func scrubLogLine(s string, inPEM bool) (string, bool) {
+	if inPEM {
+		if loc := pemEndRe.FindStringIndex(s); loc != nil {
+			suffix := scrubNonPEMPatterns(s[loc[1]:])
+			return "[REDACTED_SECRET]" + suffix, false
+		}
+		return "[REDACTED_SECRET]", true
+	}
+	if startLoc := pemStartRe.FindStringIndex(s); startLoc != nil {
+		if pemEndRe.MatchString(s) {
+			redacted := teeSecretPatterns[0].ReplaceAllString(s, "[REDACTED_SECRET]")
+			return scrubNonPEMPatterns(redacted), false
+		}
+		prefix := scrubNonPEMPatterns(s[:startLoc[0]])
+		return prefix + "[REDACTED_SECRET]", true
+	}
+	return scrubNonPEMPatterns(s), false
 }
 
 // WrapLogMeta stores compact non-secret metadata in `<id>.meta.json` alongside `<id>.log.zst`
@@ -246,14 +326,6 @@ func SaveWrapLogWithMeta(cacheDir string, args []string, raw []byte, exitCode in
 	}
 	id := hex.EncodeToString(rnd[:])
 
-	scrubbed := ScrubLogSecrets(raw)
-	enc, err := zstd.NewWriter(nil)
-	if err != nil {
-		return "", err
-	}
-	compressed := enc.EncodeAll(scrubbed, make([]byte, 0, len(scrubbed)/4))
-	_ = enc.Close()
-
 	target := filepath.Join(dir, id+".log.zst")
 	tmp, err := os.CreateTemp(dir, "wrap-*.tmp")
 	if err != nil {
@@ -261,14 +333,46 @@ func SaveWrapLogWithMeta(cacheDir string, args []string, raw []byte, exitCode in
 	}
 	tmpName := tmp.Name()
 	_ = os.Chmod(tmpName, 0o600)
-	if _, err := tmp.Write(compressed); err != nil {
+
+	// Streaming line-by-line secret scrub + streaming zstd compression directly to disk (eliminates ~250MB RAM peaks,
+	// never truncates >4 MiB lines!).
+	enc, err := zstd.NewWriter(tmp)
+	if err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return "", err
 	}
-	if err := tmp.Close(); err != nil {
+	r := bufio.NewReaderSize(bytes.NewReader(raw), 64*1024)
+	inPEM := false
+	lineCount := 0
+	var writeErr error
+	for {
+		line, hasNL, rErr := readBoundedStreamLine(r)
+		if len(line) > 0 || hasNL {
+			lineCount++
+			cleaned, nextPEM := scrubLogLine(line, inPEM)
+			inPEM = nextPEM
+			if _, writeErr = enc.Write([]byte(cleaned)); writeErr != nil {
+				break
+			}
+			if hasNL {
+				if _, writeErr = enc.Write([]byte{'\n'}); writeErr != nil {
+					break
+				}
+			}
+		}
+		if rErr != nil {
+			if !errors.Is(rErr, io.EOF) {
+				writeErr = rErr
+			}
+			break
+		}
+	}
+	closeEncErr := enc.Close()
+	closeTmpErr := tmp.Close()
+	if writeErr != nil || closeEncErr != nil || closeTmpErr != nil {
 		_ = os.Remove(tmpName)
-		return "", err
+		return "", cmp.Or(writeErr, closeEncErr, closeTmpErr)
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		_ = os.Remove(tmpName)
@@ -279,7 +383,7 @@ func SaveWrapLogWithMeta(cacheDir string, args []string, raw []byte, exitCode in
 		CmdClass: cmdClass,
 		ExitCode: exitCode,
 		RawBytes: len(raw),
-		RawLines: bytes.Count(raw, []byte{'\n'}) + 1,
+		RawLines: max(1, lineCount),
 	}
 	if metaBytes, mErr := json.Marshal(meta); mErr == nil {
 		_ = model.AtomicWriteFile(filepath.Join(dir, id+".meta.json"), metaBytes, 0o600)
@@ -407,7 +511,55 @@ func RecallWrapLogWithBudget(cacheDir, id string, startLine, endLine int, grepPa
 	return RecallWrapLogWithContext(cacheDir, id, startLine, endLine, grepPat, 0, tailN, maxChars)
 }
 
-// RecallWrapLogWithContext supports `-C <contextLines>` surrounding `--grep` matches.
+// WrapLogSummary describes one locally stored wrap log for `loup wrap recall --list`.
+type WrapLogSummary struct {
+	ID       string    `json:"id"`
+	CmdClass string    `json:"cmd_class"`
+	ExitCode int       `json:"exit_code"`
+	RawLines int       `json:"raw_lines"`
+	SavedAt  time.Time `json:"saved_at"`
+}
+
+// ListWrapLogs returns all saved wrap logs sorted newest-first.
+func ListWrapLogs(cacheDir string) ([]WrapLogSummary, error) {
+	if cacheDir == "" {
+		return nil, fmt.Errorf("no wrap log cache directory")
+	}
+	dir := filepath.Join(cacheDir, wrapLogsDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil
+	}
+	var out []WrapLogSummary
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log.zst") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".log.zst")
+		if !wrapLogIDRe.MatchString(id) {
+			continue
+		}
+		fi, sErr := e.Info()
+		if sErr != nil {
+			continue
+		}
+		meta, _ := LoadWrapLogMeta(cacheDir, id)
+		out = append(out, WrapLogSummary{
+			ID:       id,
+			CmdClass: cmp.Or(meta.CmdClass, "wrap"),
+			ExitCode: meta.ExitCode,
+			RawLines: meta.RawLines,
+			SavedAt:  fi.ModTime().UTC(),
+		})
+	}
+	slices.SortFunc(out, func(a, b WrapLogSummary) int {
+		return b.SavedAt.Compare(a.SavedAt)
+	})
+	return out, nil
+}
+
+// RecallWrapLogWithContext streams a compressed wrap log line-by-line (zero 32MB DecodeAll spike!)
+// supporting `--grep` + `-C <contextLines>`, `--lines A:B`, and ring-buffered `--tail N`.
 func RecallWrapLogWithContext(cacheDir, id string, startLine, endLine int, grepPat string, grepCtx, tailN, maxChars int) (string, error) {
 	id = strings.TrimSpace(id)
 	if !wrapLogIDRe.MatchString(id) {
@@ -417,22 +569,31 @@ func RecallWrapLogWithContext(cacheDir, id string, startLine, endLine int, grepP
 		maxChars = defaultRecallBudgetChars
 	}
 	full := filepath.Join(cacheDir, wrapLogsDirName, id+".log.zst")
-	compressed, err := os.ReadFile(full)
+	f, err := os.Open(full)
 	if err != nil {
 		return "", fmt.Errorf("read wrap log %s: %w", id, err)
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(64*1024*1024))
+	defer f.Close()
+	dec, err := zstd.NewReader(f, zstd.WithDecoderMaxMemory(64*1024*1024))
 	if err != nil {
 		return "", err
 	}
 	defer dec.Close()
-	raw, err := dec.DecodeAll(compressed, nil)
-	if err != nil {
-		return "", fmt.Errorf("decompress wrap log %s: %w", id, err)
-	}
 
-	text := StripANSI(strings.ReplaceAll(string(raw), "\r\n", "\n"))
-	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	br := bufio.NewReaderSize(dec, 64*1024)
+	readNextLine := func() (string, bool, error) {
+		line, hasNL, rErr := readBoundedStreamLine(br)
+		if len(line) == 0 && !hasNL {
+			if errors.Is(rErr, io.EOF) {
+				return "", false, nil
+			}
+			return "", false, rErr
+		}
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return line, true, rErr
+		}
+		return line, true, nil
+	}
 
 	if grepPat != "" {
 		if err := validateSafeFilterRegex(grepPat); err != nil {
@@ -443,44 +604,82 @@ func RecallWrapLogWithContext(cacheDir, id string, startLine, endLine int, grepP
 			return "", fmt.Errorf("invalid --grep regex: %w", err)
 		}
 		ctxN := max(0, min(grepCtx, 20))
-		emitted := make(map[int]bool)
+		type ringLine struct {
+			num  int
+			text string
+		}
+		preRing := make([]ringLine, 0, ctxN+1)
 		var b strings.Builder
 		matches := 0
-		lastEmitted := -1
-		for i, ln := range lines {
-			if !re.MatchString(ln) {
-				continue
+		lastEmitted := 0
+		afterRemain := 0
+		budgetHit := false
+		lineNum := 0
+
+		emitLine := func(num int, text string, isMatch bool) bool {
+			if num <= lastEmitted {
+				return true
 			}
-			matches++
-			lo := max(0, i-ctxN)
-			hi := min(len(lines)-1, i+ctxN)
-			if lastEmitted >= 0 && lo > lastEmitted+1 && ctxN > 0 {
+			if lastEmitted > 0 && num > lastEmitted+1 && ctxN > 0 {
 				b.WriteString("--\n")
 			}
-			budgetHit := false
-			for j := lo; j <= hi; j++ {
-				if emitted[j] {
-					continue
+			sep := "-"
+			if isMatch {
+				sep = ":"
+			}
+			entry := fmt.Sprintf("%d%s %s\n", num, sep, clipRecallLine(text))
+			if b.Len() > 0 && b.Len()+len(entry) > maxChars {
+				fmt.Fprintf(&b, "... (capped at %d chars budget; narrow --grep or --lines)\n", maxChars)
+				budgetHit = true
+				return false
+			}
+			b.WriteString(entry)
+			lastEmitted = num
+			return true
+		}
+
+		for {
+			rawLine, ok, rErr := readNextLine()
+			if rErr != nil {
+				return "", fmt.Errorf("decompress wrap log %s: %w", id, rErr)
+			}
+			if !ok {
+				break
+			}
+			lineNum++
+			ln := StripANSI(strings.TrimRight(rawLine, "\r"))
+			if re.MatchString(ln) {
+				matches++
+				for _, prev := range preRing {
+					if !emitLine(prev.num, prev.text, false) {
+						break
+					}
 				}
-				emitted[j] = true
-				sep := "-"
-				if j == i || re.MatchString(lines[j]) {
-					sep = ":"
-				}
-				entry := fmt.Sprintf("%d%s %s\n", j+1, sep, clipRecallLine(lines[j]))
-				if b.Len() > 0 && b.Len()+len(entry) > maxChars {
-					fmt.Fprintf(&b, "... (capped at %d chars budget; narrow --grep or --lines)\n", maxChars)
-					budgetHit = true
+				preRing = preRing[:0]
+				if budgetHit || !emitLine(lineNum, ln, true) {
 					break
 				}
-				b.WriteString(entry)
-				lastEmitted = j
-			}
-			if budgetHit || matches >= 200 {
-				if !budgetHit && matches >= 200 {
+				afterRemain = ctxN
+				if matches >= 200 {
 					b.WriteString("... (capped at 200 matching lines)\n")
+					break
 				}
-				break
+				continue
+			}
+			if afterRemain > 0 {
+				if !emitLine(lineNum, ln, false) {
+					break
+				}
+				afterRemain--
+				continue
+			}
+			if ctxN > 0 {
+				if len(preRing) >= ctxN {
+					copy(preRing, preRing[1:])
+					preRing[ctxN-1] = ringLine{num: lineNum, text: ln}
+				} else {
+					preRing = append(preRing, ringLine{num: lineNum, text: ln})
+				}
 			}
 		}
 		if matches == 0 {
@@ -492,23 +691,44 @@ func RecallWrapLogWithContext(cacheDir, id string, startLine, endLine int, grepP
 	if startLine > 0 || endLine > 0 {
 		lo := max(1, startLine)
 		hi := endLine
-		if hi <= 0 || hi > len(lines) {
-			hi = len(lines)
+		if hi > 0 && lo > hi {
+			return fmt.Sprintf("(empty range %d:%d; start > end)\n", lo, hi), nil
 		}
-		if lo > hi {
-			return fmt.Sprintf("(empty range %d:%d; log has %d lines)\n", lo, hi, len(lines)), nil
-		}
-		if hi-lo+1 > 400 {
+		if hi > 0 && hi-lo+1 > 400 {
 			hi = lo + 399
 		}
 		var b strings.Builder
-		for i := lo; i <= hi; i++ {
-			entry := fmt.Sprintf("%d: %s\n", i, clipRecallLine(lines[i-1]))
+		totalLines := 0
+		emitted := 0
+		for {
+			rawLine, ok, rErr := readNextLine()
+			if rErr != nil {
+				return "", fmt.Errorf("decompress wrap log %s: %w", id, rErr)
+			}
+			if !ok {
+				break
+			}
+			totalLines++
+			if totalLines < lo {
+				continue
+			}
+			if hi > 0 && totalLines > hi {
+				break
+			}
+			if hi <= 0 && emitted >= 400 {
+				break
+			}
+			ln := StripANSI(strings.TrimRight(rawLine, "\r"))
+			entry := fmt.Sprintf("%d: %s\n", totalLines, clipRecallLine(ln))
 			if b.Len() > 0 && b.Len()+len(entry) > maxChars {
-				fmt.Fprintf(&b, "... (capped at %d chars budget at line %d; pass --lines %d:%d or higher --budget)\n", maxChars, i, i, hi)
+				fmt.Fprintf(&b, "... (capped at %d chars budget at line %d; pass --lines %d:%d or higher --budget)\n", maxChars, totalLines, totalLines, max(totalLines, hi))
 				break
 			}
 			b.WriteString(entry)
+			emitted++
+		}
+		if emitted == 0 {
+			return fmt.Sprintf("(empty range %d:%d; log has %d lines)\n", lo, hi, totalLines), nil
 		}
 		return b.String(), nil
 	}
@@ -520,13 +740,36 @@ func RecallWrapLogWithContext(cacheDir, id string, startLine, endLine int, grepP
 	if n > 400 {
 		n = 400
 	}
-	start := max(0, len(lines)-n)
+	type tailLine struct {
+		num  int
+		text string
+	}
+	ring := make([]tailLine, n)
+	total := 0
+	for {
+		rawLine, ok, rErr := readNextLine()
+		if rErr != nil {
+			return "", fmt.Errorf("decompress wrap log %s: %w", id, rErr)
+		}
+		if !ok {
+			break
+		}
+		total++
+		ln := StripANSI(strings.TrimRight(rawLine, "\r"))
+		ring[(total-1)%n] = tailLine{num: total, text: clipRecallLine(ln)}
+	}
+	count := min(total, n)
+	startIdx := 0
+	if total > n {
+		startIdx = total % n
+	}
 	// Build from tail backwards when budget-constrained so the newest failure lines at the bottom are ALWAYS kept!
-	entries := make([]string, 0, len(lines)-start)
+	entries := make([]string, 0, count)
 	used := 0
 	truncatedHead := false
-	for i := len(lines) - 1; i >= start; i-- {
-		entry := fmt.Sprintf("%d: %s\n", i+1, clipRecallLine(lines[i]))
+	for k := count - 1; k >= 0; k-- {
+		tl := ring[(startIdx+k)%n]
+		entry := fmt.Sprintf("%d: %s\n", tl.num, tl.text)
 		if len(entries) > 0 && used+len(entry) > maxChars {
 			truncatedHead = true
 			break

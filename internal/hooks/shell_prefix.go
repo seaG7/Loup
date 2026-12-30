@@ -61,20 +61,20 @@ func isSafePowerShellEnvVar(name, val string) bool {
 // parseSafePowerShellPrefix recognizes 1..3 safe semicolon-separated PowerShell prefix statements
 // (allowlisted `$env:NAME="val"`, at most one `Set-Location`/`sl`/`cd <dir>`) preceding a single allowlisted command.
 // Strictly rejects pipes, `&`, redirections, subshells `$()`, backticks, bareword assignments, and non-allowlisted env vars.
-func parseSafePowerShellPrefix(cmdStr string) (prefix, cdDir, rhsCmd, op string, ok bool) {
+func parseSafePowerShellPrefix(cmdStr string) (prefix, cdDir, rhsCmd, op string, hasCIEnv bool, ok bool) {
 	if !strings.Contains(cmdStr, ";") || strings.ContainsAny(cmdStr, "|`\n\r(){}") {
-		return "", "", "", "", false
+		return "", "", "", "", false, false
 	}
 	parts := splitTopLevelSemicolons(cmdStr)
 	if len(parts) < 2 || len(parts) > 4 {
-		return "", "", "", "", false
+		return "", "", "", "", false, false
 	}
 	var safePrefixes []string
 	sawCD := false
 	for _, rawSeg := range parts[:len(parts)-1] {
 		seg := strings.TrimSpace(rawSeg)
 		if seg == "" || strings.ContainsAny(seg, "&|><`\r\n(){}") {
-			return "", "", "", "", false
+			return "", "", "", "", false, false
 		}
 		if m := psEnvAssignRe.FindStringSubmatch(seg); len(m) > 1 {
 			val := m[2]
@@ -85,21 +85,24 @@ func parseSafePowerShellPrefix(cmdStr string) (prefix, cdDir, rhsCmd, op string,
 				val = m[4]
 			}
 			if !isSafePowerShellEnvVar(m[1], val) {
-				return "", "", "", "", false
+				return "", "", "", "", false, false
+			}
+			if strings.EqualFold(strings.TrimSpace(m[1]), "CI") && (val == "1" || strings.EqualFold(val, "true")) {
+				hasCIEnv = true
 			}
 			safePrefixes = append(safePrefixes, seg)
 			continue
 		}
 		if dir, isCD := parseSafePowerShellCD(seg); isCD {
 			if sawCD {
-				return "", "", "", "", false // Never allow stacked `cd a; cd b` to desync wrapper verification!
+				return "", "", "", "", false, false // Never allow stacked `cd a; cd b` to desync wrapper verification!
 			}
 			sawCD = true
 			cdDir = dir
 			safePrefixes = append(safePrefixes, seg)
 			continue
 		}
-		return "", "", "", "", false
+		return "", "", "", "", false, false
 	}
 	rhs := strings.TrimSpace(parts[len(parts)-1])
 	for _, redir := range []string{" 2>&1", " *>&1"} {
@@ -108,9 +111,9 @@ func parseSafePowerShellPrefix(cmdStr string) (prefix, cdDir, rhsCmd, op string,
 		}
 	}
 	if rhs == "" || strings.ContainsAny(rhs, "|&;><`\n\r(){}$") {
-		return "", "", "", "", false
+		return "", "", "", "", false, false
 	}
-	return strings.Join(safePrefixes, "; "), cdDir, rhs, ";", true
+	return strings.Join(safePrefixes, "; "), cdDir, rhs, ";", hasCIEnv, true
 }
 
 func splitTopLevelSemicolons(s string) []string {

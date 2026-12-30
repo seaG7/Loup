@@ -76,13 +76,17 @@ func handlePythonNode(node *gts.Node, kind string, lang *gts.Language, src []byt
 				startLine = decStart
 			}
 		}
+		sig := pyDeclSignature(node, lang, src)
+		if kind == "function_definition" && pyFuncIsAutouseFixture(node, lang, src) {
+			sig = "@pytest.fixture(autouse=True) " + sig
+		}
 		sym := SymbolDecl{
 			Name:       name,
 			Kind:       symKind,
 			Exported:   !strings.HasPrefix(name, "_") && !nestedInFunc,
 			ParentSym:  clsName,
 			DocSummary: extractPyDocstring(node, lang, src),
-			Signature:  pyDeclSignature(node, lang, src),
+			Signature:  sig,
 			StartLine:  startLine,
 			EndLine:    endLine,
 			LineCount:  endLine - startLine + 1,

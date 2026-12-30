@@ -260,6 +260,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 	}
 	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
 	budget := fs.Int("budget", 3000, "Max failure output token budget (~4 chars/token)")
+	timeoutFlag := fs.Duration("timeout", 0, "Optional child command timeout (e.g. 2m, 30s)")
 	record := fs.Bool("record", true, "Record run outcome to local <git-dir>/loup/runs.jsonl (default true)")
 	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
 	_ = fs.String("digest", "", "Digest external report or stdin: [<fmt>:]<path|-> (auto-detects sarif/junit/go-test-json/squawk/oasdiff/ast-grep/trufflehog/biome)")
@@ -296,7 +297,13 @@ func cmdWrap(ctx context.Context, args []string) int {
 	}
 
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, exePath, childArgs[1:]...)
+	runCtx := ctx
+	var runCancel context.CancelFunc
+	if *timeoutFlag > 0 {
+		runCtx, runCancel = context.WithTimeout(ctx, *timeoutFlag)
+		defer runCancel()
+	}
+	cmd := exec.CommandContext(runCtx, exePath, childArgs[1:]...)
 	cmd.Env = append(os.Environ(), "LOUP_IN_WRAP=1")
 	cmd.WaitDelay = 3 * time.Second
 	capBuf := newHeadTailBuffer(16*1024*1024, 16*1024*1024)
@@ -319,7 +326,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 	}()
 
-	err := gitrepo.RunCmdWithTreeKill(ctx, cmd)
+	err := gitrepo.RunCmdWithTreeKill(runCtx, cmd)
 	close(doneCh)
 	elapsed := time.Since(start).Round(time.Millisecond)
 	raw := capBuf.Bytes()
@@ -434,9 +441,9 @@ func cmdWrap(ctx context.Context, args []string) int {
 
 	exitCode := 1
 	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
-		if ee.ExitCode() > 0 {
-			exitCode = ee.ExitCode()
-		}
+		exitCode = exitCodeFromExecError(ee)
+	} else if *timeoutFlag > 0 && runCtx.Err() == context.DeadlineExceeded {
+		exitCode = 124
 	} else if ctx.Err() != nil {
 		// Interrupted/cancelled: still flush captured head/tail failure brief!
 		exitCode = 130
@@ -491,23 +498,13 @@ func cmdWrap(ctx context.Context, args []string) int {
 		brief.EnrichWithSourceSnippetsDirs(workCWD, repoTop)
 		rendered = brief.FormatTextWithBudget(*budget)
 	}
-	if cacheDir != "" && primarySig != "" {
-		reproForThrash := cmdStr
-		if isSecretCmd {
-			reproForThrash = ""
-		}
-		// Only persist `.log.zst` if the Repair Brief actually compressed cleanRaw (zero orphan logs on fallback!)
-		if !shortLog && len(raw) > 0 && len(rendered)+90 < len(cleanRaw) {
-			logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, exitCode)
-		}
-		loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
-	} else if !shortLog && cacheDir != "" && len(raw) > 0 && len(rendered)+90 < len(cleanRaw) {
-		logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, exitCode)
-	}
-
+	// Peek thrash strike count BEFORE writing `.log.zst` or `wrap-thrash-*.json` so Zero-Inflation
+	// is evaluated against the FINAL rendered output (including pivot/hint/nudge + recall footer reserve),
+	// guaranteeing zero dangling recall IDs in `wrap-thrash-*.json` and zero write+delete churn!
+	wouldBreak := cacheDir != "" && primarySig != "" && digest.PeekWrapThrashStrike(cacheDir, wrapBranch, cmdClass, primarySig)+1 >= 3
 	pivotSuffix := ""
 	if cacheDir != "" && len(brief.Failures) > 0 {
-		if loopBroken {
+		if wouldBreak {
 			// Strike-3 Pivot Brief ALWAYS fires even on short failing logs (<= 30 lines) to break agent thrash loops!
 			pivotSuffix = buildStrike3PivotBrief(repoTop, cacheDir, brief)
 			if !shortLog {
@@ -521,21 +518,34 @@ func cmdWrap(ctx context.Context, args []string) int {
 			}
 		}
 	}
-	if !shortLog && logID != "" {
+	const recallPlaceholder = "__LOUP_RECALL_ID__"
+	recallFooter := ""
+	if !shortLog && cacheDir != "" && len(raw) > 0 && !isSecretCmd {
 		linesHint := "--tail 80"
 		if len(brief.Failures) > 0 && brief.Failures[0].RawStartLine > 0 {
 			lo := max(1, brief.Failures[0].RawStartLine-5)
 			hi := max(lo, brief.Failures[0].RawEndLine+15)
 			linesHint = fmt.Sprintf("--lines %d:%d", lo, hi)
 		}
-		rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", logID, linesHint)
+		recallFooter = fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", recallPlaceholder, linesHint)
+		rendered += recallFooter
 	}
 	var fellBackToRaw bool
-	rendered, fellBackToRaw = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
-	if fellBackToRaw && logID != "" && cacheDir != "" {
-		// Remove orphan `.log.zst` when Zero-Inflation fallback returns raw output!
-		_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".log.zst"))
-		_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".meta.json"))
+	rendered, fellBackToRaw = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, wouldBreak, pivotSuffix)
+	if !fellBackToRaw && recallFooter != "" {
+		if savedID, sErr := digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, exitCode); sErr == nil && savedID != "" {
+			logID = savedID
+			rendered = strings.Replace(rendered, recallPlaceholder, logID, 1)
+		} else {
+			rendered = strings.TrimSuffix(rendered, recallFooter)
+		}
+	}
+	if cacheDir != "" && primarySig != "" {
+		reproForThrash := cmdStr
+		if isSecretCmd {
+			reproForThrash = ""
+		}
+		loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
 	}
 	if brief.RawLines < rawLines {
 		brief.RawLines = rawLines
@@ -558,16 +568,18 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("wrap recall", flag.ContinueOnError)
 	linesFlag := fs.String("lines", "", "Line range A:B (1-indexed inclusive)")
 	grepFlag := fs.String("grep", "", "Regex pattern to filter log lines")
+	ignoreCase := fs.Bool("i", false, "Case-insensitive --grep matching")
 	ctxFlag := fs.Int("C", 0, "Context lines before and after each --grep match")
 	lastFlag := fs.Bool("last", false, "Recall the most recently saved wrap log")
+	listFlag := fs.Bool("list", false, "List saved wrap logs (newest first)")
 	tailFlag := fs.Int("tail", 80, "Show last N lines (default 80)")
 	budgetFlag := fs.Int("budget", 2500, "Max recalled output budget in tokens (~4 chars/token, default 2500)")
 	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "C": true, "tail": true, "budget": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
-	if !*lastFlag && fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id | --last> [--lines A:B | --grep <pat> [-C N] | --tail N] [--budget N]")
+	if !*listFlag && !*lastFlag && fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id | --last | --list> [--lines A:B | --grep <pat> [-i] [-C N] | --tail N] [--budget N]")
 		return model.ExitRuntimeError
 	}
 	cwd, err := os.Getwd()
@@ -579,6 +591,21 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	if *listFlag {
+		logs, lErr := digest.ListWrapLogs(repo.CacheDir())
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "loup wrap recall --list: %v\n", lErr)
+			return model.ExitRuntimeError
+		}
+		if len(logs) == 0 {
+			fmt.Println("loup wrap recall: no saved wrap logs")
+			return model.ExitOK
+		}
+		for _, l := range logs {
+			fmt.Printf("%s  exit=%d  lines=%d  cmd=%s  saved=%s\n", l.ID, l.ExitCode, l.RawLines, l.CmdClass, l.SavedAt.Format(time.RFC3339))
+		}
+		return model.ExitOK
 	}
 	logID := ""
 	if *lastFlag {
@@ -606,8 +633,12 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 	}
+	grepPat := *grepFlag
+	if *ignoreCase && grepPat != "" && !strings.HasPrefix(grepPat, "(?i)") {
+		grepPat = "(?i)" + grepPat
+	}
 	maxChars := max(400, *budgetFlag*4)
-	out, err := digest.RecallWrapLogWithContext(repo.CacheDir(), logID, startLine, endLine, *grepFlag, *ctxFlag, *tailFlag, maxChars)
+	out, err := digest.RecallWrapLogWithContext(repo.CacheDir(), logID, startLine, endLine, grepPat, *ctxFlag, *tailFlag, maxChars)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap recall: %v\n", err)
 		return model.ExitRuntimeError

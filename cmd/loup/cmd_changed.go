@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
@@ -54,16 +53,17 @@ func cmdChanged(ctx context.Context, args []string) int {
 
 	if *testsFlag {
 		changedPaths := make([]string, 0, len(changes))
+		changedSet := make(map[string]bool, len(changes))
 		for _, ch := range changes {
 			changedPaths = append(changedPaths, ch.Path)
+			changedSet[filepath.ToSlash(ch.Path)] = true
 		}
-		files, g, workingFiles := indexRepo(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel))
-		var transitive []string
-		if g != nil && len(changedPaths) > 0 {
-			transitive = g.BlastRadius(changedPaths, 2)
+		testFiles := selectPairedTestTargets(ctx, repo, changes, changedPaths, changedSet, true)
+		testSpecs := graph.InferTestCommandSpecsWithDirect(repo.TopLevel, testFiles, changedSet)
+		testCmds := make([]string, len(testSpecs))
+		for i, sp := range testSpecs {
+			testCmds[i] = sp.ShellString()
 		}
-		testFiles := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
-		testCmds := graph.InferTestCommands(repo.TopLevel, testFiles)
 
 		switch *format {
 		case "json":
@@ -78,42 +78,53 @@ func cmdChanged(ctx context.Context, args []string) int {
 			}
 		case "github-matrix":
 			type matrixShard struct {
-				Shard    int    `json:"shard"`
-				Packages string `json:"packages"`
+				Shard     int    `json:"shard"`
+				Ecosystem string `json:"ecosystem"`
+				Dir       string `json:"dir"`
+				Runner    string `json:"runner"`
+				Packages  string `json:"packages"`
 			}
 			type matrixOut struct {
 				HasTests bool          `json:"has_tests"`
 				Include  []matrixShard `json:"include"`
 			}
 			out := matrixOut{Include: []matrixShard{}}
-			if len(testFiles) > 0 {
+			if len(testSpecs) > 0 {
 				numShards := min(max(*shardsFlag, 1), 16)
-				targets := make([]string, 0, len(testFiles))
-				goPkgSeen := make(map[string]bool)
-				for _, tf := range testFiles {
-					if strings.HasSuffix(strings.ToLower(tf), "_test.go") {
-						dir := filepath.ToSlash(filepath.Dir(tf))
-						pkg := "./" + strings.TrimPrefix(dir, "./")
-						if dir == "." {
-							pkg = "."
-						}
-						if !goPkgSeen[pkg] {
-							goPkgSeen[pkg] = true
-							targets = append(targets, pkg)
-						}
-					} else {
-						targets = append(targets, tf)
-					}
+				type ecoGroupKey struct {
+					ecosystem string
+					dir       string
+					runner    string
 				}
-				slices.Sort(targets)
-				if len(targets) > 0 {
+				grouped := make(map[ecoGroupKey][]string)
+				var groupOrder []ecoGroupKey
+				for _, sp := range testSpecs {
+					eco, runner, targets := decomposeTestSpecForMatrix(sp)
+					if len(targets) == 0 {
+						continue
+					}
+					k := ecoGroupKey{ecosystem: eco, dir: sp.Dir, runner: runner}
+					if _, exists := grouped[k]; !exists {
+						groupOrder = append(groupOrder, k)
+					}
+					grouped[k] = append(grouped[k], targets...)
+				}
+				shardIdx := 0
+				for _, k := range groupOrder {
+					targets := grouped[k]
+					slices.Sort(targets)
+					targets = slices.Compact(targets)
+					if len(targets) == 0 {
+						continue
+					}
 					out.HasTests = true
 					actualShards := min(numShards, len(targets))
 					buckets := make([][]string, actualShards)
 					for i, tgt := range targets {
 						buckets[i%actualShards] = append(buckets[i%actualShards], tgt)
 					}
-					for i, b := range buckets {
+					for _, b := range buckets {
+						shardIdx++
 						quoted := make([]string, len(b))
 						for j, item := range b {
 							if strings.ContainsAny(item, " \t") {
@@ -123,8 +134,11 @@ func cmdChanged(ctx context.Context, args []string) int {
 							}
 						}
 						out.Include = append(out.Include, matrixShard{
-							Shard:    i + 1,
-							Packages: strings.Join(quoted, " "),
+							Shard:     shardIdx,
+							Ecosystem: k.ecosystem,
+							Dir:       k.dir,
+							Runner:    k.runner,
+							Packages:  strings.Join(quoted, " "),
 						})
 					}
 				}

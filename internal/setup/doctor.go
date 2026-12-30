@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -308,12 +309,80 @@ func RunDoctorWithTrackedCount(repoRoot string, cfg config.Config, files []*astc
 		}
 	}
 
-	// 7. Large-repo scale readiness: read-only Git fsmonitor & Windows Stop-hook timeout hints (>= 5000 tracked files)
+	// 7. Custom git core.hooksPath conflict check (e.g. Husky/Lefthook ignoring .git/hooks/pre-commit)
+	if conflict := inspectGitHooksPathConflict(repoRoot); conflict != nil {
+		items = append(items, *conflict)
+	}
+
+	// 8. Large-repo scale readiness: read-only Git fsmonitor & Windows Stop-hook timeout hints (>= 5000 tracked files)
 	if tc, fsmonitorOn, ok := inspectGitScaleStateWithCount(repoRoot, trackedCount); ok {
 		items = append(items, evaluateLargeRepoScaleHints(cfg, tc, fsmonitorOn, runtime.GOOS)...)
 	}
 
 	return items
+}
+
+func inspectGitHooksPathConflict(repoRoot string) *DoctorItem {
+	gitCfgPath := resolveGitConfigPath(repoRoot)
+	commonDir := filepath.Dir(gitCfgPath)
+	preCommitPath := filepath.Join(commonDir, "hooks", "pre-commit")
+	preRaw, err := os.ReadFile(preCommitPath)
+	if err != nil || !strings.Contains(string(preRaw), "# --- LOUP-PRE-COMMIT-START ---") {
+		return nil
+	}
+	hooksPath := readGitHooksPath(repoRoot, gitCfgPath)
+	if hooksPath == "" {
+		return nil
+	}
+	cleanHP := filepath.ToSlash(filepath.Clean(hooksPath))
+	if cleanHP == ".git/hooks" {
+		return nil
+	}
+	return &DoctorItem{
+		Status:  "RISK",
+		Check:   "git_hooks_conflict",
+		Message: fmt.Sprintf("core.hooksPath is set to %q — Git ignores .git/hooks/pre-commit; wire `loup check --mode fast --staged` into %s/pre-commit instead", hooksPath, strings.TrimRight(cleanHP, "/")),
+	}
+}
+
+func readGitHooksPath(repoRoot, gitCfgPath string) string {
+	if raw, err := os.ReadFile(gitCfgPath); err == nil {
+		inCore := false
+		val := ""
+		hasInclude := false
+		for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+			tr := strings.TrimSpace(line)
+			if tr == "" || strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, ";") {
+				continue
+			}
+			if strings.HasPrefix(tr, "[") && strings.HasSuffix(tr, "]") {
+				sec := strings.ToLower(strings.TrimSpace(tr[1 : len(tr)-1]))
+				if sec == "include" || strings.HasPrefix(sec, "includeif ") || strings.HasPrefix(sec, "includeif\t") {
+					hasInclude = true
+					break
+				}
+				inCore = sec == "core"
+				continue
+			}
+			if !inCore {
+				continue
+			}
+			k, v, ok := strings.Cut(tr, "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "hookspath") {
+				val = strings.TrimSpace(stripUnquotedGitConfigComment(strings.TrimSpace(v)))
+			}
+		}
+		if !hasInclude && val != "" {
+			return val
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	out, err := gitrepo.NewCommand(ctx, repoRoot, "--no-optional-locks", "config", "--get", "core.hooksPath").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 const largeRepoTrackedThreshold = 5000
@@ -537,6 +606,18 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates, noAbsBi
 		if err != nil {
 			return false, false
 		}
+		cmds := extractHookCommandsFromJSON(raw)
+		if len(cmds) > 0 {
+			for _, cmd := range cmds {
+				if hasLoupHookText(cmd) {
+					matched = true
+					if hasValidAbsLoupBinCmd(cmd) {
+						absOK = true
+					}
+				}
+			}
+			return matched, absOK
+		}
 		s := string(raw)
 		if !hasLoupHookText(s) {
 			return false, false
@@ -544,17 +625,17 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates, noAbsBi
 		return true, hasValidAbsLoupBin(s)
 	}
 	for _, c := range checks {
-		foundLocal := false
+		localMatches := 0
 		agentAbsOK := false
 		for _, f := range c.local {
 			if m, absOK := checkFile(c.agent, f); m {
-				foundLocal = true
+				localMatches++
 				if absOK {
 					agentAbsOK = true
 				}
-				break
 			}
 		}
+		foundLocal := localMatches > 0
 		foundGlobal := false
 		if home != "" {
 			if m, absOK := checkFile(c.agent, c.global); m {
@@ -569,7 +650,7 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates, noAbsBi
 			if !agentAbsOK {
 				noAbsBin = append(noAbsBin, c.agent)
 			}
-			if foundLocal && foundGlobal {
+			if (foundLocal && foundGlobal) || localMatches > 1 {
 				duplicates = append(duplicates, c.agent)
 			}
 			continue
@@ -581,6 +662,102 @@ func inspectAgentHooks(repoRoot string) (installed, missing, duplicates, noAbsBi
 		}
 	}
 	return installed, missing, duplicates, noAbsBin
+}
+
+// extractHookCommandsFromJSON parses a hook config (including JSONC comments & trailing commas)
+// and collects every `"command"` string field so Windows paths with spaces (`\"C:/Program Files/...\"`)
+// are unescaped properly before binary-path validation!
+func extractHookCommandsFromJSON(raw []byte) []string {
+	cleaned := stripTrailingJSONCommas(stripJSONCComments(string(raw)))
+	var doc any
+	if err := json.Unmarshal([]byte(cleaned), &doc); err != nil {
+		return nil
+	}
+	var cmds []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if c, ok := x["command"].(string); ok && strings.TrimSpace(c) != "" {
+				cmds = append(cmds, c)
+			}
+			for _, child := range x {
+				walk(child)
+			}
+		case []any:
+			for _, child := range x {
+				walk(child)
+			}
+		}
+	}
+	walk(doc)
+	return cmds
+}
+
+func stripTrailingJSONCommas(src string) string {
+	var out strings.Builder
+	out.Grow(len(src))
+	inStr := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			out.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				out.WriteByte(src[i])
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+				j++
+			}
+			if j < len(src) && (src[j] == '}' || src[j] == ']') {
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+	return out.String()
+}
+
+func hasValidAbsLoupBinCmd(cmd string) bool {
+	s := strings.TrimSpace(cmd)
+	if s == "" {
+		return false
+	}
+	var bin string
+	if s[0] == '"' || s[0] == '\'' {
+		q := s[0]
+		var b strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' && q == '"' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if s[i] == q {
+				break
+			}
+			b.WriteByte(s[i])
+		}
+		bin = strings.TrimSpace(b.String())
+	} else if fields := strings.Fields(s); len(fields) > 0 {
+		bin = fields[0]
+	}
+	if bin == "" || !filepath.IsAbs(filepath.FromSlash(bin)) {
+		return false
+	}
+	fi, err := os.Stat(filepath.FromSlash(bin))
+	return err == nil && !fi.IsDir()
 }
 
 func hasValidAbsLoupBin(s string) bool {
@@ -617,8 +794,8 @@ func hasValidAbsLoupBin(s string) bool {
 
 func hasLoupHookText(s string) bool {
 	low := strings.ToLower(s)
-	return strings.Contains(low, "loup hook") || strings.Contains(low, `loup" hook`) ||
-		strings.Contains(low, "loup.exe hook") || strings.Contains(low, `loup.exe" hook`)
+	return strings.Contains(low, "loup hook") || strings.Contains(low, `loup" hook`) || strings.Contains(low, `loup' hook`) ||
+		strings.Contains(low, "loup.exe hook") || strings.Contains(low, `loup.exe" hook`) || strings.Contains(low, `loup.exe' hook`)
 }
 
 // anyWorkspaceFileExists checks immediate monorepo package subdirs for lockfiles/configs

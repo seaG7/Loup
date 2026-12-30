@@ -73,19 +73,34 @@ func LoadMemoryRecords(repoRoot string) []model.MemoryRecord {
 
 // ParseMemoryJSONL parses newline-delimited JSON memory records (ignoring corrupt/unsafe lines).
 func ParseMemoryJSONL(raw []byte) []model.MemoryRecord {
+	recs, _ := InspectMemoryJSONL(raw)
+	return recs
+}
+
+// InspectMemoryJSONL parses `.loup/memory.jsonl` and also reports 1-based line numbers of corrupt/malformed JSONL lines.
+func InspectMemoryJSONL(raw []byte) ([]model.MemoryRecord, []int) {
 	var out []model.MemoryRecord
+	var badLines []int
+	lineNo := 0
 	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		lineNo++
 		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") || HasUnsafePromptRunes([]byte(t)) {
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if HasUnsafePromptRunes([]byte(t)) {
+			badLines = append(badLines, lineNo)
 			continue
 		}
 		var rec model.MemoryRecord
 		if err := json.Unmarshal([]byte(t), &rec); err != nil {
+			badLines = append(badLines, lineNo)
 			continue
 		}
 		rec.Scope = NormalizeMemoryScope(rec.Scope)
 		rec.Text = SanitizeMemoryText(rec.Text)
 		if rec.Scope == "" || rec.Text == "" {
+			badLines = append(badLines, lineNo)
 			continue
 		}
 		rec.Kind = NormalizeMemoryKind(rec.Kind)
@@ -100,7 +115,7 @@ func ParseMemoryJSONL(raw []byte) []model.MemoryRecord {
 		}
 		out = append(out, rec)
 	}
-	return out
+	return out, badLines
 }
 
 // ParseMemoryMD parses legacy `- [<scope>] <text>` bullets from `.loup/memory.md`.
@@ -290,6 +305,74 @@ func AppendMemoryRecord(repoRoot string, rec model.MemoryRecord) (model.MemoryRe
 		return model.MemoryRecord{}, false, wErr
 	}
 	return rec, false, cErr
+}
+
+// AppendMemoryTombstone appends a merge-safe `status: "decayed"` tombstone record to `.loup/memory.jsonl`
+// via O_APPEND (never rewrites or deletes existing lines, preventing git merge conflicts across branches!).
+func AppendMemoryTombstone(repoRoot string, rec model.MemoryRecord) error {
+	rec.Scope = NormalizeMemoryScope(rec.Scope)
+	rec.Text = SanitizeMemoryText(rec.Text)
+	if rec.ID == "" {
+		rec.ID = MemoryRecordID(rec.Scope, rec.Text)
+	}
+	rec.Kind = NormalizeMemoryKind(rec.Kind)
+	rec.Status = "decayed"
+	rec.Supersedes = ""
+	if rec.CreatedAt == "" {
+		rec.CreatedAt = time.Now().UTC().Format("2006-01-02")
+	}
+
+	memoryWriteMu.Lock()
+	defer memoryWriteMu.Unlock()
+
+	loupDir := filepath.Join(repoRoot, ".loup")
+	if info, err := os.Lstat(loupDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refused symlink at .loup")
+	}
+	if err := os.MkdirAll(loupDir, 0o755); err != nil {
+		return err
+	}
+	fullPath := filepath.Join(repoRoot, filepath.FromSlash(MemoryJSONLRelPath))
+	if info, err := os.Lstat(fullPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refused symlink at .loup/memory.jsonl")
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	needLeadingNL := false
+	if existingFile, rErr := root.Open(MemoryJSONLRelPath); rErr == nil {
+		if st, sErr := existingFile.Stat(); sErr == nil && st.Size() > 0 {
+			var last [1]byte
+			if n, _ := existingFile.ReadAt(last[:], st.Size()-1); n == 1 && last[0] != '\n' {
+				needLeadingNL = true
+			}
+		}
+		_ = existingFile.Close()
+	}
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	payload := make([]byte, 0, len(encoded)+2)
+	if needLeadingNL {
+		payload = append(payload, '\n')
+	}
+	payload = append(payload, encoded...)
+	payload = append(payload, '\n')
+
+	f, err := root.OpenFile(MemoryJSONLRelPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(payload)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
 }
 
 // WriteMemoryJSONL atomically replaces `.loup/memory.jsonl` using os.OpenRoot confinement & symlink rejection.

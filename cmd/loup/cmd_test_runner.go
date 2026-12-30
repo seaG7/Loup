@@ -50,6 +50,7 @@ func cmdTest(ctx context.Context, args []string) int {
 	listOnly := fs.Bool("list", false, "Print selected paired test file paths (1 per line) without executing them")
 	keepGoing := fs.Bool("keep-going", false, "Continue running remaining test suites after a failure instead of stopping on the first failure")
 	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw)")
+	timeoutFlag := fs.Duration("timeout", 0, "Optional per-suite test execution timeout (e.g. 2m, 60s)")
 	budget := fs.Int("budget", 1500, "Max token budget for failure Repair Brief (~4 chars/token)")
 	noRecord := fs.Bool("no-record", false, "Skip local runs.jsonl telemetry recording")
 	// Split `-- <extra-args>` passthrough before flag parsing so `loup test -- -v -run TestFoo` works!
@@ -61,7 +62,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			break
 		}
 	}
-	args = reorderFlags(args, map[string]bool{"base": true, "budget": true})
+	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "timeout": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -142,52 +143,20 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 	}
 
-	// 0-index fast path: when every changed code/test file is ALREADY a test file (and customCmd is empty),
-	// skip full repo indexing and directly run those surviving (non-deleted) changed test files!
-	allChangedAreTests := customCmd == "" && len(changes) > 0
-	sawTestChange := false
-	var directTestPaths []string
-	for _, ch := range changes {
-		if isNonCodeDocOrConfigPath(ch.Path) {
-			continue
-		}
-		if astcore.IsTestFile(ch.Path) {
-			sawTestChange = true
-			if ch.Kind != gitrepo.ChangeDeleted {
-				directTestPaths = append(directTestPaths, ch.Path)
-			}
-		} else {
-			allChangedAreTests = false
-			break
-		}
-	}
+	// Skip full-repo indexRepoWithOpts when `verify.test_cmd` is a static command (no `{files}` / `{packages}` placeholders)!
+	customNeedsSelection := strings.Contains(customCmd, "{files}") || strings.Contains(customCmd, "{packages}")
 	var pairedTests []string
-	if allChangedAreTests && sawTestChange {
-		pairedTests = directTestPaths
-	} else {
-		parser := astcore.NewParserWithRepo(repo.TopLevel)
-		files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
-		var transitive []string
-		if g != nil {
-			// Keep directly changed files in Tier 1 and 1-hop symbol blast-radius dependents in Tier 2!
-			transitive = g.SymbolBlastRadius(changedPaths, 1)
-		}
-		rawPaired := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
-		// Exclude slow eval/bench/e2e suites unless directly modified in this diff!
-		pairedTests = make([]string, 0, len(rawPaired))
-		for _, pt := range rawPaired {
-			if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
-				continue
-			}
-			pairedTests = append(pairedTests, pt)
-		}
+	if customCmd == "" || customNeedsSelection {
+		pairedTests = selectPairedTestTargets(ctx, repo, changes, changedPaths, changedSet, false)
 	}
-	specs := graph.InferTestCommandSpecs(repo.TopLevel, pairedTests)
+	specs := graph.InferTestCommandSpecsWithDirect(repo.TopLevel, pairedTests, changedSet)
 	if customCmd != "" {
-		if parts := splitShellTokensQuoted(customCmd); len(parts) > 0 {
+		if parts := expandCustomTestCmdTemplate(customCmd, pairedTests); len(parts) > 0 {
 			bin := parts[0]
 			isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
 			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
+		} else if customNeedsSelection && len(pairedTests) == 0 {
+			specs = nil
 		}
 	}
 	if len(extraTestArgs) > 0 {
@@ -241,19 +210,42 @@ func cmdTest(ctx context.Context, args []string) int {
 			workDir = filepath.Join(repo.TopLevel, filepath.FromSlash(spec.Dir))
 		}
 		execBin := spec.Bin
+		execArgs := spec.Args
 		if spec.UsesLocalWrapper {
 			// Resolve explicit path inside workDir to avoid Go's exec.ErrDot on Windows/POSIX!
 			execBin = filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(spec.Bin), "./")))
 		} else if spec.Bin == "pytest" {
 			if venvPytest := resolveUntrackedLocalVenvPytest(ctx, repo, workDir, repo.TopLevel); venvPytest != "" {
 				execBin = venvPytest
+			} else if _, lpErr := exec.LookPath("pytest"); lpErr != nil {
+				// Stdlib fallback when pytest is not installed: run `python -m unittest` / `python3 -m unittest`!
+				// On Windows, check `python` FIRST to avoid Microsoft Store's WindowsApps\python3.exe stub (exit 9009).
+				pyBin := "python3"
+				if runtime.GOOS == "windows" {
+					if _, pErr := exec.LookPath("python"); pErr == nil {
+						pyBin = "python"
+					}
+				} else if _, p3Err := exec.LookPath(pyBin); p3Err != nil {
+					pyBin = "python"
+				}
+				execBin = pyBin
+				execArgs = append([]string{"-m", "unittest"}, spec.Args...)
+				cmdStr = (graph.TestCommand{Dir: spec.Dir, Bin: execBin, Args: execArgs}).ShellString()
 			}
 		}
 
 		start := time.Now()
-		cmd := exec.CommandContext(ctx, execBin, spec.Args...)
+		runCtx := ctx
+		var runCancel context.CancelFunc
+		if *timeoutFlag > 0 {
+			runCtx, runCancel = context.WithTimeout(ctx, *timeoutFlag)
+		}
+		cmd := exec.CommandContext(runCtx, execBin, execArgs...)
 		cmd.Dir = workDir
 		cmd.Env = append(os.Environ(), "LOUP_IN_WRAP=1")
+		if trustedCfg.IsOffline() && strings.EqualFold(filepath.Base(spec.Bin), "uv") {
+			cmd.Env = append(cmd.Env, "UV_OFFLINE=1")
+		}
 		cmd.WaitDelay = 3 * time.Second
 		buf := newHeadTailBuffer(16*1024*1024, 2*1024*1024)
 		cmd.Stdout = buf
@@ -273,8 +265,12 @@ func cmdTest(ctx context.Context, args []string) int {
 			}
 		}()
 
-		runErr := gitrepo.RunCmdWithTreeKill(ctx, cmd)
+		runErr := gitrepo.RunCmdWithTreeKill(runCtx, cmd)
 		close(doneCh)
+		timedOut := *timeoutFlag > 0 && runCtx.Err() == context.DeadlineExceeded
+		if runCancel != nil {
+			runCancel()
+		}
 		elapsed := time.Since(start)
 
 		raw := buf.Bytes()
@@ -283,11 +279,9 @@ func cmdTest(ctx context.Context, args []string) int {
 		if runErr != nil {
 			var ee *exec.ExitError
 			if errors.As(runErr, &ee) {
-				if ee.ExitCode() > 0 {
-					exitCode = ee.ExitCode()
-				} else {
-					exitCode = 1
-				}
+				exitCode = exitCodeFromExecError(ee)
+			} else if timedOut {
+				exitCode = 124
 			} else if ctx.Err() != nil {
 				exitCode = 130
 			} else {
@@ -359,8 +353,41 @@ func cmdTest(ctx context.Context, args []string) int {
 		if !shortLog {
 			brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
 			rendered = brief.FormatTextWithBudget(*budget)
-			if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) && len(rendered)+90 < len(cleanRaw) {
-				logID, _ = digest.SaveWrapLogWithMeta(cacheDir, fullArgs, raw, exitCode)
+		}
+		wouldBreak := cacheDir != "" && primarySig != "" && digest.PeekWrapThrashStrike(cacheDir, wrapBranch, cmdClass, primarySig)+1 >= 3
+		pivotSuffix := ""
+		if wouldBreak && cacheDir != "" && len(brief.Failures) > 0 {
+			pivotSuffix = buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief)
+		}
+		if !shortLog {
+			if cacheDir != "" && len(brief.Failures) > 0 {
+				if wouldBreak {
+					rendered += "\n" + digest.WrapThrashDiagnostic + "\n" + pivotSuffix
+				} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
+					rendered += "\n" + mini
+				}
+			}
+		}
+		const testRecallPlaceholder = "__LOUP_RECALL_ID__"
+		recallFooter := ""
+		if !shortLog && cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) {
+			linesHint := "--tail 80"
+			if len(brief.Failures) > 0 && brief.Failures[0].RawStartLine > 0 {
+				lo := max(1, brief.Failures[0].RawStartLine-5)
+				hi := max(lo, brief.Failures[0].RawEndLine+15)
+				linesHint = fmt.Sprintf("--lines %d:%d", lo, hi)
+			}
+			recallFooter = fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", testRecallPlaceholder, linesHint)
+			rendered += recallFooter
+		}
+		var fellBackToRaw bool
+		rendered, fellBackToRaw = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, wouldBreak, pivotSuffix)
+		if !fellBackToRaw && recallFooter != "" {
+			if savedID, sErr := digest.SaveWrapLogWithMeta(cacheDir, fullArgs, raw, exitCode); sErr == nil && savedID != "" {
+				logID = savedID
+				rendered = strings.Replace(rendered, testRecallPlaceholder, logID, 1)
+			} else {
+				rendered = strings.TrimSuffix(rendered, recallFooter)
 			}
 		}
 		if cacheDir != "" && primarySig != "" {
@@ -369,34 +396,6 @@ func cmdTest(ctx context.Context, args []string) int {
 				reproForThrash = ""
 			}
 			loopBroken, _ = digest.RecordWrapOutcomeWithMeta(cacheDir, wrapBranch, cmdClass, primarySig, reproForThrash, logID, false)
-		}
-		pivotSuffix := ""
-		if loopBroken && cacheDir != "" && len(brief.Failures) > 0 {
-			pivotSuffix = buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief)
-		}
-		if !shortLog {
-			if cacheDir != "" && len(brief.Failures) > 0 {
-				if loopBroken {
-					rendered += "\n" + digest.WrapThrashDiagnostic + "\n" + pivotSuffix
-				} else if mini := buildStrike1MiniBrief(repo.TopLevel, cacheDir, brief); mini != "" {
-					rendered += "\n" + mini
-				}
-			}
-			if logID != "" {
-				linesHint := "--tail 80"
-				if len(brief.Failures) > 0 && brief.Failures[0].RawStartLine > 0 {
-					lo := max(1, brief.Failures[0].RawStartLine-5)
-					hi := max(lo, brief.Failures[0].RawEndLine+15)
-					linesHint = fmt.Sprintf("--lines %d:%d", lo, hi)
-				}
-				rendered += fmt.Sprintf("\n[full log saved locally: `loup wrap recall %s %s` or `--grep <pattern>`]\n", logID, linesHint)
-			}
-		}
-		var fellBackToRaw bool
-		rendered, fellBackToRaw = applyZeroInflationFailureWithPivot(cleanRaw, cleanLines, rendered, loopBroken, pivotSuffix)
-		if fellBackToRaw && logID != "" && cacheDir != "" {
-			_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".log.zst"))
-			_ = os.Remove(filepath.Join(cacheDir, "wrap-logs", logID+".meta.json"))
 		}
 		if brief.RawLines < rawLines {
 			brief.RawLines = rawLines
@@ -601,4 +600,208 @@ func isNonCodeDocOrConfigPath(rel string) bool {
 	}
 	base := strings.ToLower(filepath.Base(rel))
 	return base == "license" || base == "readme" || base == "changelog"
+}
+
+// selectPairedTestTargets is the single shared test target selector used by both `loup test`
+// and `loup test changed --tests` (guaranteed 100% parity between CLI execution and CI matrix output).
+func selectPairedTestTargets(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo.FileChange, changedPaths []string, changedSet map[string]bool, includeSlow bool) []string {
+	if len(changes) == 0 {
+		return nil
+	}
+	// 0-index fast path: when every changed code/test file is ALREADY a runnable non-helper test file
+	// (never conftest.py or test helpers!), skip full repo indexing and run those surviving test files directly!
+	allChangedAreTests := true
+	sawTestChange := false
+	var directTestPaths []string
+	for _, ch := range changes {
+		if isNonCodeDocOrConfigPath(ch.Path) {
+			continue
+		}
+		if astcore.IsTestFile(ch.Path) && !astcore.IsTestHelperFile(ch.Path) && !strings.EqualFold(filepath.Base(ch.Path), "conftest.py") {
+			sawTestChange = true
+			if ch.Kind != gitrepo.ChangeDeleted {
+				directTestPaths = append(directTestPaths, ch.Path)
+			}
+		} else {
+			allChangedAreTests = false
+			break
+		}
+	}
+	if allChangedAreTests && sawTestChange {
+		return directTestPaths
+	}
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
+	var transitive []string
+	if g != nil {
+		// Keep directly changed files in Tier 1 and 1-hop symbol blast-radius dependents in Tier 2.
+		transitive = g.SymbolBlastRadius(changedPaths, 1)
+	}
+	rawPaired := graph.FindPairedTestsTiered(g, files, workingFiles, changedPaths, transitive)
+	if includeSlow {
+		return rawPaired
+	}
+	pairedTests := make([]string, 0, len(rawPaired))
+	for _, pt := range rawPaired {
+		if !changedSet[filepath.ToSlash(pt)] && isSlowOrNonUnitTestPath(pt) {
+			continue
+		}
+		pairedTests = append(pairedTests, pt)
+	}
+	return pairedTests
+}
+
+// expandCustomTestCmdTemplate splits `verify.test_cmd` into argv tokens and expands optional
+// `{files}` (selected test file paths) and `{packages}` (unique `./dir` package dirs) placeholders.
+// Returns nil if a dynamic placeholder was requested but 0 paired tests matched.
+func expandCustomTestCmdTemplate(customCmd string, pairedTests []string) []string {
+	parts := splitShellTokensQuoted(customCmd)
+	if len(parts) == 0 {
+		return nil
+	}
+	pkgSet := make(map[string]bool)
+	var pkgs []string
+	for _, pt := range pairedTests {
+		dir := path.Dir(filepath.ToSlash(pt))
+		pkg := "."
+		if dir != "." && dir != "" && dir != "/" {
+			pkg = "./" + strings.TrimPrefix(dir, "./")
+		}
+		if !pkgSet[pkg] {
+			pkgSet[pkg] = true
+			pkgs = append(pkgs, pkg)
+		}
+	}
+	out := make([]string, 0, len(parts)+len(pairedTests))
+	for _, tok := range parts {
+		switch tok {
+		case "{files}":
+			if len(pairedTests) == 0 {
+				return nil
+			}
+			out = append(out, pairedTests...)
+		case "{packages}":
+			if len(pkgs) == 0 {
+				return nil
+			}
+			out = append(out, pkgs...)
+		default:
+			if strings.Contains(tok, "{files}") {
+				if len(pairedTests) == 0 {
+					return nil
+				}
+				for _, f := range pairedTests {
+					out = append(out, strings.ReplaceAll(tok, "{files}", f))
+				}
+			} else if strings.Contains(tok, "{packages}") {
+				if len(pkgs) == 0 {
+					return nil
+				}
+				for _, p := range pkgs {
+					out = append(out, strings.ReplaceAll(tok, "{packages}", p))
+				}
+			} else {
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+// decomposeTestSpecForMatrix classifies a structured TestCommand into polyglot CI matrix fields
+// `(ecosystem, runner, targets)` so `--format github-matrix` never mixes Go/Python/JS targets in one shard.
+func decomposeTestSpecForMatrix(sp graph.TestCommand) (ecosystem, runner string, targets []string) {
+	bin := strings.ToLower(filepath.Base(sp.Bin))
+	switch bin {
+	case "go":
+		if len(sp.Args) > 0 && sp.Args[0] == "test" {
+			var flags []string
+			for _, a := range sp.Args[1:] {
+				if strings.HasPrefix(a, "-") {
+					flags = append(flags, a)
+				} else {
+					targets = append(targets, a)
+				}
+			}
+			runner = "go test"
+			if len(flags) > 0 {
+				runner += " " + strings.Join(flags, " ")
+			}
+			return "go", runner, targets
+		}
+	case "pytest":
+		var flags []string
+		for _, a := range sp.Args {
+			if strings.HasPrefix(a, "-") {
+				flags = append(flags, a)
+			} else {
+				targets = append(targets, a)
+			}
+		}
+		runner = "pytest"
+		if len(flags) > 0 {
+			runner += " " + strings.Join(flags, " ")
+		}
+		return "python", runner, targets
+	case "uv", "poetry":
+		if len(sp.Args) >= 2 && sp.Args[0] == "run" && sp.Args[1] == "pytest" {
+			var flags []string
+			for _, a := range sp.Args[2:] {
+				if strings.HasPrefix(a, "-") {
+					flags = append(flags, a)
+				} else {
+					targets = append(targets, a)
+				}
+			}
+			runner = bin + " run pytest"
+			if len(flags) > 0 {
+				runner += " " + strings.Join(flags, " ")
+			}
+			return "python", runner, targets
+		}
+	case "npx", "pnpm", "yarn", "bunx", "bun":
+		// Find first positional test file target after runner subcommand/flags (`npx --no-install vitest run <files...>`)
+		prefixEnd := 0
+		for i, a := range sp.Args {
+			if i == 0 && (a == "exec" || a == "x" || a == "--no-install") {
+				prefixEnd = i + 1
+				continue
+			}
+			if a == "vitest" || a == "jest" || a == "playwright" || a == "run" || a == "test" || strings.HasPrefix(a, "-") {
+				prefixEnd = i + 1
+				continue
+			}
+			break
+		}
+		runner = sp.Bin
+		if prefixEnd > 0 {
+			runner += " " + strings.Join(sp.Args[:prefixEnd], " ")
+		}
+		targets = append(targets, sp.Args[prefixEnd:]...)
+		return "js", runner, targets
+	case "node":
+		prefixEnd := 0
+		for i := 0; i < len(sp.Args); i++ {
+			a := sp.Args[i]
+			if !strings.HasPrefix(a, "-") {
+				break
+			}
+			prefixEnd = i + 1
+			// Step over 2-token Node flags (`--import tsx`, `--loader ...`, `--conditions ...`, `-r ...`, `--require ...`)!
+			switch a {
+			case "--import", "--loader", "--conditions", "-r", "--require":
+				if i+1 < len(sp.Args) {
+					i++
+					prefixEnd = i + 1
+				}
+			}
+		}
+		runner = "node"
+		if prefixEnd > 0 {
+			runner += " " + strings.Join(sp.Args[:prefixEnd], " ")
+		}
+		targets = append(targets, sp.Args[prefixEnd:]...)
+		return "js", runner, targets
+	}
+	return "generic", sp.Bin, append([]string(nil), sp.Args...)
 }

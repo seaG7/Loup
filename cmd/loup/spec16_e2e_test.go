@@ -73,17 +73,20 @@ namespace Combat {
 	if strings.Contains(out, "loup test") {
 		t.Fatalf("Unity init --dry-run must not advertise `loup test`:\n%s", out)
 	}
-	if !strings.Contains(out, ".codex/hooks.json") || strings.Contains(out, ".claude/settings") {
-		t.Fatalf("expected repo-first hook selection (.codex only), got:\n%s", out)
+	if !strings.Contains(out, ".codex/hooks.json") {
+		t.Fatalf("expected repo-present .codex/hooks.json selected in local dry-run, got:\n%s", out)
 	}
 
-	// 3. `loup init --team --dry-run` MUST report unity/csharp and skip GitHub CI YAML (NeedsCI=false)!
+	// 3. `loup init --team --dry-run` MUST report unity/csharp, use repo-first hook selection (.codex only), and skip GitHub CI YAML (NeedsCI=false)!
 	code, out, errOut = captureRunSpec15(t, dir, []string{"init", "--team", "--dry-run"})
 	if code != model.ExitOK {
 		t.Fatalf("loup init --team --dry-run failed (%d): %s\n%s", code, errOut, out)
 	}
 	if !strings.Contains(out, "unity/csharp") {
 		t.Fatalf("expected detected stack unity/csharp, got:\n%s", out)
+	}
+	if !strings.Contains(out, ".codex/hooks.json") || strings.Contains(out, ".claude/settings") {
+		t.Fatalf("expected repo-first hook selection (.codex only) in --team dry-run, got:\n%s", out)
 	}
 	if strings.Contains(out, "loup-check.yml") {
 		t.Fatalf("Unity init --team with --ci auto must not auto-create GitHub CI workflow:\n%s", out)

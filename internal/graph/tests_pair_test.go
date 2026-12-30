@@ -64,7 +64,7 @@ func TestInferTestCommandsPolyglot(t *testing.T) {
 	joined := strings.Join(cmds, "\n")
 	for _, want := range []string{
 		"go test ./internal/core",
-		"npx vitest run web/src/pay.test.ts",
+		"npx --no-install vitest run web/src/pay.test.ts",
 		"pytest tests/test_order.py",
 		"cargo test --test vm",
 	} {
@@ -76,7 +76,7 @@ func TestInferTestCommandsPolyglot(t *testing.T) {
 	// Switch package.json to jest
 	_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"devDependencies":{"jest":"^29.0.0"}}`), 0o644)
 	jestCmds := InferTestCommands(dir, []string{"web/src/pay.test.ts"})
-	if len(jestCmds) != 1 || jestCmds[0] != "npx jest web/src/pay.test.ts" {
+	if len(jestCmds) != 1 || jestCmds[0] != "npx --no-install jest web/src/pay.test.ts" {
 		t.Fatalf("expected jest command, got %v", jestCmds)
 	}
 }

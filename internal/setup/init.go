@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	manifestRelPath    = ".loup/.manifest.json"
-	agentsMarkStart    = "<!-- loup:context-pointer -->"
-	agentsMarkEnd      = "<!-- /loup:context-pointer -->"
-	gitAttrLoupLine    = "docs/loup/** linguist-generated=true"
-	gitAttrContextLine = ".loup/context/REPO_MAP.md linguist-generated=true"
+	manifestRelPath      = ".loup/.manifest.json"
+	teamCacheManifest    = "team-manifest.json"
+	agentsMarkStart      = "<!-- loup:context-pointer -->"
+	agentsMarkEnd        = "<!-- /loup:context-pointer -->"
+	gitAttrLoupLine      = "docs/loup/** linguist-generated=true"
+	gitAttrContextLine   = ".loup/context/REPO_MAP.md linguist-generated=true"
 )
 
 var tsStrictTrueRe = model.NewLazyRegexp(`"strict"\s*:\s*true\b`)
@@ -28,6 +29,8 @@ var tsStrictTrueRe = model.NewLazyRegexp(`"strict"\s*:\s*true\b`)
 type InitOptions struct {
 	CI                 string // auto | github | gitlab | none
 	DefaultBranch      string // optional resolved integration branch for generated CI triggers
+	CacheDir           string // optional `<git-dir>/loup` dir to store team-manifest.json (zero untracked `.loup/.manifest.json`!)
+	ActionVersion      string // optional GitHub Action version/tag pin (defaults to LOUP_CI_VERSION env or "source")
 	DryRun             bool
 	StartupTokenBudget int    // optional startup token budget (default 150)
 	SkipGitattributes  bool   // true in prototype/ephemeral mode to avoid unnecessary .gitattributes churn
@@ -64,10 +67,15 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 
 	stack := detectWorkspaceStack(repoRoot)
 	plan := &InitPlan{DetectedStack: stack}
-	mPath := filepath.Join(repoRoot, filepath.FromSlash(manifestRelPath))
+	mPath := resolveTeamManifestPath(repoRoot, opts.CacheDir)
+	legacyMPath := filepath.Join(repoRoot, filepath.FromSlash(manifestRelPath))
 	manifest := installManifest{}
 	if prevRaw, err := os.ReadFile(mPath); err == nil {
 		_ = json.Unmarshal(prevRaw, &manifest)
+	} else if mPath != legacyMPath {
+		if prevRaw, lErr := os.ReadFile(legacyMPath); lErr == nil {
+			_ = json.Unmarshal(prevRaw, &manifest)
+		}
 	}
 	appendUnique := func(dst *[]string, v string) {
 		for _, cur := range *dst {
@@ -81,7 +89,7 @@ func PlanAndApplyInit(repoRoot string, opts InitOptions) (*InitPlan, error) {
 	writes := []plannedWrite{{rel: config.DefaultFileName, content: defaultLoupTOML(opts.StartupTokenBudget, opts.HookProfile)}}
 	switch ciMode {
 	case "github":
-		writes = append(writes, plannedWrite{rel: ".github/workflows/loup-check.yml", content: githubWorkflowYAML(opts.DefaultBranch)})
+		writes = append(writes, plannedWrite{rel: ".github/workflows/loup-check.yml", content: githubWorkflowYAMLWithVersion(opts.DefaultBranch, opts.ActionVersion)})
 	case "gitlab":
 		writes = append(writes, plannedWrite{rel: ".gitlab-ci.loup.yml", content: gitlabCIYAML()})
 	}
@@ -191,34 +199,81 @@ func uninstallLocalCachesAndPreCommit(repoRoot, cacheDir string) []string {
 			}
 		}
 	}
-	if ok, _ := stripMarkedBlock(filepath.Join(filepath.Dir(resolveGitConfigPath(repoRoot)), "hooks", "pre-commit"), "# --- LOUP-PRE-COMMIT-START ---", "# --- LOUP-PRE-COMMIT-END ---"); ok {
-		removed = append(removed, ".git/hooks/pre-commit (loup block)")
+	if !isLinkedOrMultiWorktree(repoRoot) {
+		if ok, _ := stripMarkedBlock(filepath.Join(filepath.Dir(resolveGitConfigPath(repoRoot)), "hooks", "pre-commit"), "# --- LOUP-PRE-COMMIT-START ---", "# --- LOUP-PRE-COMMIT-END ---"); ok {
+			removed = append(removed, ".git/hooks/pre-commit (loup block)")
+		}
 	}
 	return removed
 }
 
-// Uninstall cleanly removes Loup artifacts recorded in .loup/.manifest.json (team) or <cacheDir>/manifest.json (local).
+func resolveTeamManifestPath(repoRoot, cacheDir string) string {
+	if cacheDir != "" {
+		return filepath.Join(cacheDir, teamCacheManifest)
+	}
+	gitLoupDir := filepath.Join(filepath.Dir(resolveGitConfigPath(repoRoot)), "loup")
+	if info, err := os.Stat(gitLoupDir); err == nil && info.IsDir() {
+		return filepath.Join(gitLoupDir, teamCacheManifest)
+	}
+	return filepath.Join(repoRoot, filepath.FromSlash(manifestRelPath))
+}
+
+// isLinkedOrMultiWorktree reports whether repoRoot is a linked worktree (`.git` is a file)
+// OR its common git dir currently hosts >= 1 linked worktree under `<commonDir>/worktrees`.
+func isLinkedOrMultiWorktree(repoRoot string) bool {
+	dotGit := filepath.Join(repoRoot, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return false
+	}
+	if !info.IsDir() {
+		return true
+	}
+	commonDir := filepath.Dir(resolveGitConfigPath(repoRoot))
+	entries, rErr := os.ReadDir(filepath.Join(commonDir, "worktrees"))
+	if rErr != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// Uninstall cleanly removes Loup artifacts recorded in <cacheDir>/team-manifest.json (or legacy .loup/.manifest.json).
 // Without purge: preserves user rules, loup.toml, team-committed tracked files during local uninstall, and local metrics (<git-dir>/loup/runs.jsonl).
 func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 	var removed []string
-	mPath := filepath.Join(repoRoot, filepath.FromSlash(manifestRelPath))
+	legacyMPath := filepath.Join(repoRoot, filepath.FromSlash(manifestRelPath))
+	cacheMPath := ""
+	if cacheDir != "" {
+		cacheMPath = filepath.Join(cacheDir, teamCacheManifest)
+	}
 	hasTeamManifest := false
 	var teamManifest installManifest
-	if raw, err := os.ReadFile(mPath); err == nil {
-		if json.Unmarshal(raw, &teamManifest) == nil {
-			hasTeamManifest = true
-			for _, rel := range teamManifest.CreatedFiles {
-				if !purge && rel == config.DefaultFileName {
-					continue
+	for _, cand := range []string{cacheMPath, legacyMPath} {
+		if cand == "" {
+			continue
+		}
+		if raw, err := os.ReadFile(cand); err == nil {
+			if json.Unmarshal(raw, &teamManifest) == nil {
+				hasTeamManifest = true
+				for _, rel := range teamManifest.CreatedFiles {
+					if !purge && rel == config.DefaultFileName {
+						continue
+					}
+					cleanRel := filepath.Clean(filepath.FromSlash(rel))
+					if !filepath.IsLocal(cleanRel) || cleanRel == "." {
+						continue
+					}
+					full := filepath.Join(repoRoot, cleanRel)
+					if err := os.Remove(full); err == nil {
+						removed = append(removed, rel)
+					}
 				}
-				cleanRel := filepath.Clean(filepath.FromSlash(rel))
-				if !filepath.IsLocal(cleanRel) || cleanRel == "." {
-					continue
-				}
-				full := filepath.Join(repoRoot, cleanRel)
-				if err := os.Remove(full); err == nil {
-					removed = append(removed, rel)
-				}
+				break
 			}
 		}
 	}
@@ -257,7 +312,10 @@ func Uninstall(repoRoot, cacheDir string, purge bool) ([]string, error) {
 			_ = os.RemoveAll(cacheDir)
 		}
 	} else {
-		_ = os.Remove(mPath)
+		_ = os.Remove(legacyMPath)
+		if cacheMPath != "" {
+			_ = os.Remove(cacheMPath)
+		}
 		if cacheDir != "" {
 			_ = os.Remove(cacheDir) // removes cacheDir ONLY if completely empty (preserves runs.jsonl)
 		}
@@ -595,10 +653,25 @@ storage = "local"
 }
 
 func githubWorkflowYAML(defaultBranch string) string {
+	return githubWorkflowYAMLWithVersion(defaultBranch, "")
+}
+
+func githubWorkflowYAMLWithVersion(defaultBranch, actionVersion string) string {
 	branches := "main, master"
 	db := strings.TrimPrefix(strings.TrimSpace(defaultBranch), "origin/")
 	if db != "" && db != "auto" && db != "HEAD" && db != "main" && db != "master" && !strings.ContainsAny(db, "[]\n\r,:\"") {
 		branches = db
+	}
+	ver := strings.TrimSpace(actionVersion)
+	if ver == "" {
+		ver = strings.TrimSpace(os.Getenv("LOUP_CI_VERSION"))
+	}
+	if ver == "" || strings.ContainsAny(ver, "\"\n\r\\") {
+		ver = "source"
+	}
+	actionRef := "seaG7/Loup/action@main"
+	if strings.HasPrefix(ver, "v") && !strings.ContainsAny(ver, " \t\n\r@") {
+		actionRef = "seaG7/Loup/action@" + ver
 	}
 	return fmt.Sprintf(`name: Loup Commit Integrity
 on:
@@ -648,10 +721,10 @@ jobs:
           restore-keys: |
             loup-cache-${{ runner.os }}-${{ github.ref_name }}-
             loup-cache-${{ runner.os }}-
-      - uses: seaG7/Loup/action@main
+      - uses: ` + actionRef + `
         with:
-          # Pin to a published release tag (e.g. "v0.3.0") for ~2s pre-built binary install; "source" builds from Go source.
-          version: "source"
+          # Pin to a published release tag (e.g. "v0.3.0") via LOUP_CI_VERSION for ~2s pre-built binary install; "source" builds from Go source.
+          version: "` + ver + `"
           args: "ci"
           sarif-out: "loup.sarif"
           fix-packet-out: "loup-fix-packet.json"

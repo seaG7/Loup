@@ -31,8 +31,10 @@ func cmdRemember(ctx context.Context, args []string) int {
 	staleAlias := fs.Bool("stale", false, "Alias for --reverify-stale")
 	dryRunFlag := fs.Bool("dry-run", false, "Preview batch reverify updates without writing .loup/memory.jsonl")
 	var anchorFlags stringSliceFlag
+	var tagFlags stringSliceFlag
 	fs.Var(&anchorFlags, "anchor", "AST symbol anchor (<path#Symbol>, repeatable) for automatic staleness detection")
-	args = reorderFlags(args, map[string]bool{"for": true, "kind": true, "supersede": true, "forget": true, "reverify": true, "anchor": true})
+	fs.Var(&tagFlags, "tag", "Optional tag for categorizing and filtering memory records (repeatable)")
+	args = reorderFlags(args, map[string]bool{"for": true, "kind": true, "supersede": true, "forget": true, "reverify": true, "anchor": true, "tag": true})
 	if err := fs.Parse(args); err != nil {
 		return model.ExitRuntimeError
 	}
@@ -286,54 +288,46 @@ func cmdRemember(ctx context.Context, args []string) int {
 
 	if *forgetID != "" {
 		targetID := strings.TrimSpace(*forgetID)
-		rawJSONL, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryJSONLRelPath)))
-		recs := docindex.ParseMemoryJSONL(rawJSONL)
+		activeRecs := docindex.LoadMemoryRecords(repo.TopLevel)
+		var targetRec *model.MemoryRecord
+		for i := range activeRecs {
+			if activeRecs[i].ID == targetID {
+				r := activeRecs[i]
+				targetRec = &r
+				break
+			}
+		}
 		legacyRaw, _ := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(docindex.MemoryMDRelPath)))
-		legacyByID := make(map[string]model.MemoryRecord)
+		var legacyRec *model.MemoryRecord
 		for _, lr := range docindex.ParseMemoryMD(legacyRaw) {
-			legacyByID[lr.ID] = lr
-		}
-		var kept []model.MemoryRecord
-		found := false
-		activeKept := 0
-		for _, r := range recs {
-			if r.ID == targetID {
-				if r.Status != "decayed" && r.Status != "superseded" {
-					found = true
-				}
-				continue
-			}
-			kept = append(kept, r)
-			if r.Status != "decayed" && r.Status != "superseded" {
-				activeKept++
+			if lr.ID == targetID {
+				r := lr
+				legacyRec = &r
+				break
 			}
 		}
-		if lr, isLegacy := legacyByID[targetID]; isLegacy {
-			// Always retain a decayed tombstone when targetID exists in read-only `.loup/memory.md`
-			// so repeat `forget` or a prior `prune` can NEVER resurrect the legacy record!
-			kept = append(kept, model.MemoryRecord{
-				ID:     lr.ID,
-				Kind:   lr.Kind,
-				Scope:  lr.Scope,
-				Text:   lr.Text,
-				Status: "decayed",
-			})
-			if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, kept); wErr != nil {
-				fmt.Fprintf(os.Stderr, "loup kb forget: %v\n", wErr)
-				return model.ExitRuntimeError
-			}
-			fmt.Printf("loup kb forget: marked legacy record %q decayed in %s (legacy %s left read-only)\n", targetID, docindex.MemoryJSONLRelPath, docindex.MemoryMDRelPath)
-			return model.ExitOK
-		}
-		if !found {
+		if targetRec == nil && legacyRec == nil {
 			fmt.Fprintf(os.Stderr, "loup kb forget: record ID %q not found\n", targetID)
 			return model.ExitRuntimeError
 		}
-		if wErr := docindex.WriteMemoryJSONL(repo.TopLevel, kept); wErr != nil {
+		tomb := model.MemoryRecord{}
+		if targetRec != nil {
+			tomb = *targetRec
+		} else {
+			tomb = *legacyRec
+		}
+		tomb.Status = "decayed"
+		tomb.Supersedes = ""
+		if wErr := docindex.AppendMemoryTombstone(repo.TopLevel, tomb); wErr != nil {
 			fmt.Fprintf(os.Stderr, "loup kb forget: %v\n", wErr)
 			return model.ExitRuntimeError
 		}
-		fmt.Printf("loup kb forget: forgotten record %q (kept %d active record(s))\n", targetID, activeKept)
+		if legacyRec != nil && targetRec == nil {
+			fmt.Printf("loup kb forget: marked legacy record %q decayed in %s (legacy %s left read-only)\n", targetID, docindex.MemoryJSONLRelPath, docindex.MemoryMDRelPath)
+			return model.ExitOK
+		}
+		remaining := max(0, len(activeRecs)-1)
+		fmt.Printf("loup kb forget: forgotten record %q via append-only tombstone (kept %d active record(s))\n", targetID, remaining)
 		return model.ExitOK
 	}
 
@@ -371,9 +365,21 @@ func cmdRemember(ctx context.Context, args []string) int {
 		parsedAnchors := parseAnchorFiles(repo.TopLevel, cleanAnchors)
 		var missing []string
 		anchorHashes, missing = docindex.ComputeAnchorHashes(cleanAnchors, parsedAnchors)
-		anchorBodyHashes = docindex.ComputeAnchorBodyHashes(cleanAnchors, parsedAnchors, diskRawLookup(repo.TopLevel))
 		if len(missing) > 0 {
-			fmt.Fprintf(os.Stderr, "loup kb add: warning: anchor(s) not found in live AST: %s\n", strings.Join(missing, ", "))
+			fmt.Fprintf(os.Stderr, "loup kb add: invalid --anchor (file or symbol not found in live AST): %s\n", strings.Join(missing, ", "))
+			return model.ExitRuntimeError
+		}
+		anchorBodyHashes = docindex.ComputeAnchorBodyHashes(cleanAnchors, parsedAnchors, diskRawLookup(repo.TopLevel))
+	}
+
+	var cleanTags []string
+	seenTags := make(map[string]bool)
+	for _, rawTag := range tagFlags {
+		for part := range strings.SplitSeq(rawTag, ",") {
+			if t := strings.ToLower(strings.TrimSpace(part)); t != "" && !seenTags[t] {
+				seenTags[t] = true
+				cleanTags = append(cleanTags, t)
+			}
 		}
 	}
 
@@ -381,6 +387,7 @@ func cmdRemember(ctx context.Context, args []string) int {
 		Kind:             *kindFlag,
 		Scope:            scope,
 		Text:             decision,
+		Tags:             cleanTags,
 		Supersedes:       strings.TrimSpace(*supersedeID),
 		Anchors:          cleanAnchors,
 		AnchorHashes:     anchorHashes,

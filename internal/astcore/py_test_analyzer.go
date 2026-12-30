@@ -580,6 +580,30 @@ func pyFuncIsPytestFixture(node *gts.Node, lang *gts.Language, src []byte) bool 
 	return false
 }
 
+func pyFuncIsAutouseFixture(node *gts.Node, lang *gts.Language, src []byte) bool {
+	if node == nil {
+		return false
+	}
+	parent := node.Parent()
+	if parent == nil || parent.Type(lang) != "decorated_definition" {
+		return false
+	}
+	for i := 0; i < int(parent.NamedChildCount()); i++ {
+		ch := parent.NamedChild(i)
+		if ch != nil && ch.Type(lang) == "decorator" {
+			raw := strings.TrimSpace(ch.Text(src))
+			low := strings.ToLower(raw)
+			if strings.Contains(low, "pytest.fixture") || strings.HasPrefix(low, "@fixture(") || strings.Contains(low, ".fixture(") {
+				compact := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").Replace(raw)
+				if strings.Contains(compact, "autouse=True") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isPyBareIdentOrAttr(node *gts.Node, lang *gts.Language) bool {
 	if node == nil {
 		return false

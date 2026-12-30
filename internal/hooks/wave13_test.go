@@ -78,7 +78,7 @@ func TestWave13PolicyParityAndLightJITUpgrade(t *testing.T) {
 	if IsHeadJITCacheStaleFull(repo.CacheDir(), sha, cfg.Docs.KBDirs) {
 		t.Fatalf("expected IsHeadJITCacheStaleFull=false after WarmHeadJITCacheWithFiles")
 	}
-	_, _, _, invs := loadHeadJITCacheReadOnly(repo, sha, cfg.Docs.KBDirs)
+	_, _, _, invs, _ := loadHeadJITCacheReadOnly(repo, sha, cfg.Docs.KBDirs)
 	if len(invs["main.go"]) == 0 {
 		t.Fatalf("expected upgraded kb-cache.json to include main.go invariant, got %+v", invs)
 	}

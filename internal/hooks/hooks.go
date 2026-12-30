@@ -46,7 +46,8 @@ func HandlePre(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Ev
 
 // HandlePreWithLookPath is the testable entry point allowing lookPath injection for AutoWrapCommand.
 func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, ev Event, prober PackageProber, lookPath func(string) (string, error)) Decision {
-	cmdStr := strings.TrimSpace(ev.ExtractCommand())
+	rawCmd, cmdKey := ev.ExtractCommandWithKey()
+	cmdStr := strings.TrimSpace(rawCmd)
 	if isReadOnlyTool(ev.ToolName) && cmdStr == "" {
 		// North Star Law: 0ms and 0 tokens on read-only tools.
 		return Decision{}
@@ -59,22 +60,23 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		return dec
 	}
 	if cmdStr != "" {
+		cmdClass := normalizeHookCmdClass(cmdStr)
 		if blocked, reason := checkDestructiveShellCommand(cmdStr); blocked {
-			return wrapPreBlock(cmdStr, Decision{
+			return wrapPreBlock(cmdClass, Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] HOOK_DESTRUCTIVE_CMD: " + reason + "\n  fix: " + verify.FormatBlockerAction("HOOK_DESTRUCTIVE_CMD", "", true),
 				RuleIDs: []string{"HOOK_DESTRUCTIVE_CMD"},
 			})
 		}
 		if checkShellHookConfigWrite(cmdStr) {
-			return wrapPreBlock(cmdStr, Decision{
+			return wrapPreBlock(cmdClass, Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification or uninstall of Loup hook configuration.\n  fix: " + verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true),
 				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
 			})
 		}
 		if checkShellPolicyWriteWithConfig(cmdStr, cfg) && hasDirtyCodeFiles(ctx, repo, cfg) {
-			return wrapPreBlock(cmdStr, Decision{
+			return wrapPreBlock(cmdClass, Decision{
 				Blocked: true,
 				Message: "loup hook pre [BLOCK] RULE_TAMPERING_IN_CODE_COMMIT: refusing shell modification of protected Loup policy file while code files have uncommitted changes.\n  fix: " + verify.FormatBlockerAction("RULE_TAMPERING_IN_CODE_COMMIT", "", true),
 				RuleIDs: []string{"RULE_TAMPERING_IN_CODE_COMMIT"},
@@ -83,7 +85,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		// Block shell-heredoc `apply_patch << 'EOF'` touching policy files alongside code edits!
 		if repo != nil && strings.Contains(cmdStr, "*** ") {
 			if dec := checkBatchPolicyTamperingWithConfig(ctx, repo, parseApplyPatchPaths(cmdStr), cfg); dec.Blocked {
-				return wrapPreBlock(cmdStr, dec)
+				return wrapPreBlock(cmdClass, dec)
 			}
 		}
 		if cfg.Verify.PhantomPackageCheck && !cfg.IsOffline() {
@@ -98,7 +100,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 				for _, m := range pi.re.FindAllStringSubmatch(cmdStr, -1) {
 					for _, pkg := range extractInstallPkgNames(pi.ecosystem, m[1]) {
 						if probe(ctx, pi.ecosystem, pkg, privReg) {
-							return wrapPreBlock(cmdStr, Decision{
+							return wrapPreBlock(cmdClass, Decision{
 								Blocked: true,
 								Message: fmt.Sprintf("loup hook pre [BLOCK] PHANTOM_PACKAGE_404: %s package %q returned HTTP 404 from official registry (possible slopsquatting).\n  fix: %s", pi.ecosystem, pkg, verify.FormatBlockerAction("PHANTOM_PACKAGE_404", "", true)),
 								RuleIDs: []string{"PHANTOM_PACKAGE_404"},
@@ -121,7 +123,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 			wrapped, ok := AutoWrapCommandWithRepo(uxCtx, repo, cmdStr, ev.Agent, lookPath)
 			uxCancel()
 			if ok {
-				if outJSON := buildPreAutoWrapJSON(wrapped, ev.ToolInput, ev.Agent, ev.HookEventName, cfg.Hooks.AutoWrapAllow); outJSON != "" {
+				if outJSON := buildPreAutoWrapJSONWithKey(wrapped, cmdKey, ev.ToolInput, ev.Agent, ev.HookEventName, cfg.Hooks.AutoWrapAllow); outJSON != "" {
 					return Decision{
 						Blocked:    false,
 						StdoutJSON: outJSON,
@@ -239,11 +241,47 @@ func checkBatchPolicyTamperingWithConfig(ctx context.Context, repo *gitrepo.Repo
 	return Decision{}
 }
 
+// PreToolUXBudget returns the tight non-security UX timeout budget for PreToolUse hot paths.
+func PreToolUXBudget() time.Duration {
+	return preToolUXBudget()
+}
+
 func preToolUXBudget() time.Duration {
 	if runtime.GOOS == "windows" {
-		return 150 * time.Millisecond
+		return 100 * time.Millisecond
 	}
 	return 40 * time.Millisecond
+}
+
+// normalizeHookCmdClass maps a shell command string to a stable normalized command class
+// (e.g. `rm`, `git-reset`, `curl-pipe`) so retrying the same blocked command class with tweaked args triggers loop-breaker!
+func normalizeHookCmdClass(cmdStr string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(cmdStr)))
+	if len(fields) == 0 {
+		return "cmd"
+	}
+	base := strings.TrimSuffix(filepath.Base(strings.Trim(fields[0], `"'`)), ".exe")
+	if len(fields) >= 2 && !strings.HasPrefix(fields[1], "-") {
+		return "cmd:" + base + ":" + strings.Trim(fields[1], `"'`)
+	}
+	return "cmd:" + base
+}
+
+// readExactBlockerLine reads ONLY the single offending line (`lineNum`, no ±1 neighbor context!)
+// so editing an unrelated neighbor line cannot accidentally reset the loop-breaker content hash.
+func readExactBlockerLine(repo *gitrepo.Repo, relPath string, lineNum int) string {
+	if repo == nil || relPath == "" || lineNum <= 0 {
+		return ""
+	}
+	raw, err := repo.ReadWorkingFile(relPath)
+	if err != nil || len(raw) == 0 || len(raw) > 512*1024 {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	if lineNum > len(lines) {
+		return ""
+	}
+	return strings.TrimSpace(lines[lineNum-1])
 }
 
 func hasDirtyCodeFiles(ctx context.Context, repo *gitrepo.Repo, cfg config.Config) bool {
@@ -442,7 +480,8 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 		}
 		if f.Severity == model.SevBlocker {
 			snip := buildBlockerSnippet(repo, f.File, f.Line)
-			blockerSnips = append(blockerSnips, f.File+":"+snip)
+			exactLine := readExactBlockerLine(repo, f.File, f.Line)
+			blockerSnips = append(blockerSnips, fmt.Sprintf("%s:%d:%s", filepath.ToSlash(f.File), f.Line, exactLine))
 			if rel := filepath.ToSlash(strings.TrimSpace(f.File)); rel != "" {
 				blockerFiles = append(blockerFiles, rel)
 			}
@@ -457,6 +496,9 @@ func HandlePost(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, pars
 				advisories = append(advisories, f.Message)
 			}
 		}
+	}
+	if len(blockers) == 0 {
+		ResetHookLoopBreaker(repo.CacheDir(), cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel))
 	}
 	if len(blockers) > 0 {
 		if len(blockers) > 5 {
@@ -524,6 +566,7 @@ func HandleStopDiffOnlyWithRaw(ctx context.Context, repo *gitrepo.Repo, cfg conf
 		return Decision{HasOverride: true} // Never poison StopClean cache on verifier error!
 	}
 	if rep.BlockerCount == 0 {
+		ResetHookLoopBreaker(repo.CacheDir(), cmp.Or(ev.SessionID, ev.ConversationID, repo.TopLevel))
 		hasOverride := false
 		for _, f := range rep.Findings {
 			if f.OverriddenBy != "" {
@@ -573,7 +616,8 @@ func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, _ []gitre
 			blockerFiles = append(blockerFiles, rel)
 		}
 		snip := buildBlockerSnippet(repo, f.File, f.Line)
-		snips = append(snips, f.File+":"+snip)
+		exactLine := readExactBlockerLine(repo, f.File, f.Line)
+		snips = append(snips, fmt.Sprintf("%s:%d:%s", filepath.ToSlash(f.File), f.Line, exactLine))
 		if len(lines) < 6 {
 			action := verify.FormatBlockerAction(f.RuleID, f.FixHint, false)
 			entry := fmt.Sprintf("  [BLOCKER] %s %s:%d — %s (fix: %s)", f.RuleID, f.File, f.Line, f.Message, action)
