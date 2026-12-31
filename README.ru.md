@@ -91,6 +91,10 @@ loup hook git-install
 # Либо командная настройка в репозитории (loup.toml + CI workflow + условный скилл)
 loup init --team --skill
 
+# Обновить Loup в уже подключенном репозитории после обновления бинарника (удаляет устаревшие хуки/MCP/ключи конфигов/кеши, обновляет хуки/скиллы/CI)
+loup init --upgrade --dry-run
+loup init --upgrade
+
 # Стерильное удаление (сохраняет чужие хуки, чужие MCP-серверы и локальную телеметрию без --purge)
 loup init --uninstall
 ```
@@ -193,7 +197,7 @@ flowchart TD
 
 | Команда | Назначение |
 | :--- | :--- |
-| `loup init [--local\|--team] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto\|all\|none] [--ci github\|gitlab\|none] [--dry-run] [--uninstall [--team\|--purge]]` | Локальная настройка без следа в git (по умолчанию `< 5 с`, `0` tracked-файлов) или `--team`, автоопределение архетипа; базовый `--uninstall` удаляет только локальные кеши/хуки и не трогает отслеживаемые командные файлы. |
+| `loup init [--local\|--team] [--upgrade [--global] [--reset-stats]] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto\|all\|none] [--ci github\|gitlab\|none] [--dry-run] [--uninstall [--team\|--purge]]` | Локальная настройка без следа в git (по умолчанию `< 5 с`, `0` tracked-файлов) или `--team`, автоопределение архетипа; `--upgrade` удаляет устаревшие хуки/MCP/ключи конфигов/кеши и обновляет хуки/скиллы/CI; базовый `--uninstall` удаляет только локальные кеши/хуки и не трогает отслеживаемые командные файлы. |
 | `loup doctor [--context [--strict] [--migrate [--apply]]] [--format text\|json]` | Строго read-only (`0` байт записи) аудит среды, веса бинарника, задержек `hook-trace.tsv`, `index.scip`, Windows OS spawn/Defender и бюджета `AGENTS.md`/`SKILL.md`. |
 | `loup check [range \| baseline <capture\|tighten> \| rule <test\|backtest\|pack>] [--staged\|--uncommitted] [--fix] [--fix-tests] [--worktrees] [--ingest <fmt>:<path>] [--adapters] [--review] [--explain] [--format text\|agent\|json\|sarif\|github-review]` | Детерминированная верификация, защита политик из `BaseRef`, встроенные безопасные автофиксы `--fix`, baseline и проверка/бэктест правил. |
 | `loup ci [range] [--base ref] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out path] [--sarif-out path] [--review-out path] [--fix-packet-out path] [--receipt-out path]` | Однопроходный CI-гейт: `::error::` аннотации, 30-секундный Step Summary (`2500 tok`), SARIF, `AgentFixPacket` v2 и криптографическая квитанция верификации. |

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -14,11 +15,16 @@ const (
 	cacheManifestFile   = "manifest.json"
 )
 
+// CurrentUpgradeSchemaVersion increments whenever `loup init --upgrade` adds new migration rules.
+const CurrentUpgradeSchemaVersion = 2
+
 // LocalManifest records every Loup setup/hook/skill artifact written during `loup init` or `loup init --local`.
 type LocalManifest struct {
-	UpdatedAt time.Time `json:"updated_at"`
-	Mode      string    `json:"mode"` // local | repo
-	Files     []string  `json:"files"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	LoupVersion   string    `json:"loup_version,omitempty"`
+	SchemaVersion int       `json:"schema_version,omitempty"`
+	Mode          string    `json:"mode"` // local | repo | team
+	Files         []string  `json:"files"`
 }
 
 // InitLocal sets up Loup with ZERO tracked repository files using the default minimal hook profile.
@@ -70,22 +76,42 @@ jit_context = true
 
 // WriteCacheManifest writes `<cacheDir>/manifest.json` tracking installed Loup artifacts.
 func WriteCacheManifest(cacheDir, mode string, files []string) error {
+	return WriteCacheManifestWithVersion(cacheDir, mode, "", files)
+}
+
+// UpdateCacheManifestVersion updates `<cacheDir>/manifest.json` with the current Loup binary and
+// upgrade schema version while preserving any existing `Files` list recorded during `loup init`.
+// Skips writing when `forceWrite` is false and the manifest already carries the same version & schema.
+func UpdateCacheManifestVersion(cacheDir, mode, loupVersion string, forceWrite bool) error {
 	if cacheDir == "" {
+		return nil
+	}
+	manifestPath := filepath.Join(cacheDir, cacheManifestFile)
+	if info, err := os.Lstat(manifestPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	var m LocalManifest
+	if raw, err := os.ReadFile(manifestPath); err == nil && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	ver := strings.TrimSpace(loupVersion)
+	if !forceWrite && m.SchemaVersion == CurrentUpgradeSchemaVersion && m.LoupVersion == ver && m.Mode != "" {
 		return nil
 	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
-	m := LocalManifest{
-		UpdatedAt: time.Now().UTC(),
-		Mode:      mode,
-		Files:     files,
+	m.UpdatedAt = time.Now().UTC()
+	m.LoupVersion = ver
+	m.SchemaVersion = CurrentUpgradeSchemaVersion
+	if mode != "" {
+		m.Mode = mode
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(cacheDir, cacheManifestFile), append(raw, '\n'), 0o644)
+	return os.WriteFile(manifestPath, append(raw, '\n'), 0o644)
 }
 
 // DetectGlobalAgents detects Tier-1 native-hook AI coding agents installed on the developer's machine

@@ -93,6 +93,7 @@ $SizeMB = [math]::Round($SizeBytes / 1MB, 2)
 $MaxBytes = [int64]($MaxSizeMB * 1024 * 1024)
 $Ver = & $OutExe version
 Write-Host "Installed $Ver -> $OutExe ($SizeMB MB / $SizeBytes bytes, limit $MaxSizeMB MB)"
+Write-Host "Existing Loup repos: run 'loup init --upgrade' to remove deprecated artifacts and refresh hooks/skills/configs."
 if ($MaxBytes -gt 0 -and $SizeBytes -gt $MaxBytes) {
     Write-Error "Binary size $SizeBytes bytes ($SizeMB MB) exceeds limit $MaxBytes bytes ($MaxSizeMB MB)"
     exit 1

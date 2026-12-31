@@ -41,6 +41,7 @@ case "${OUT_PATH}" in
 esac
 VER=$("${RUN_BIN}" version || true)
 echo "Built ${VER} -> ${OUT_PATH} (${SIZE_MB} MB)"
+echo "Existing Loup repos: run 'loup init --upgrade' to remove deprecated artifacts and refresh hooks/skills/configs."
 if [ "${SIZE_BYTES}" -gt "${MAX_BYTES}" ]; then
   echo "ERROR: binary size ${SIZE_BYTES} bytes exceeds limit ${MAX_BYTES} bytes" >&2
   exit 1

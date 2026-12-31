@@ -111,17 +111,28 @@ func isAuthenticLoupManagedSkill(cur string) bool {
 		return false
 	}
 	// Current & legacy Loup-generated skill/rule signatures:
-	if strings.Contains(cur, "Use native file read/grep for routine lookups") {
+	if strings.Contains(cur, "Use native file read/grep for routine lookups") ||
+		strings.Contains(cur, "Keep using native file read and grep for routine lookups") {
 		return true
 	}
 	if strings.Contains(cur, "name: loup") &&
 		(strings.Contains(cur, "On-demand blast radius") ||
 			strings.Contains(cur, "loup-mcp") ||
-			strings.Contains(cur, "loup ctx --impact")) {
+			strings.Contains(cur, "loup ctx --impact") ||
+			strings.Contains(cur, "loup remember") ||
+			strings.Contains(cur, "docs/loup/OVERVIEW.md")) {
 		return true
 	}
 	if strings.Contains(cur, "# Loup") &&
-		(strings.Contains(cur, "On-demand blast radius") || strings.Contains(cur, "loup ctx --impact")) {
+		(strings.Contains(cur, "On-demand blast radius") ||
+			strings.Contains(cur, "loup ctx --impact") ||
+			strings.Contains(cur, "loup remember") ||
+			strings.Contains(cur, "loup digest") ||
+			strings.Contains(cur, "loup verify")) {
+		return true
+	}
+	if strings.Contains(cur, "On-demand Loup impact") &&
+		(strings.Contains(cur, "loup ctx --impact") || strings.Contains(cur, "loup remember")) {
 		return true
 	}
 	return false
@@ -178,7 +189,7 @@ func removeJSONMCPServer(fullPath, relPath, parentKey string) string {
 		return ""
 	}
 	var root map[string]any
-	if json.Unmarshal([]byte(stripJSONCComments(string(raw))), &root) != nil {
+	if json.Unmarshal([]byte(stripTrailingJSONCommas(stripJSONCComments(string(raw)))), &root) != nil {
 		return ""
 	}
 	servers, ok := root[parentKey].(map[string]any)

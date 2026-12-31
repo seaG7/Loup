@@ -662,6 +662,14 @@ func githubWorkflowYAMLWithVersion(defaultBranch, actionVersion string) string {
 	if db != "" && db != "auto" && db != "HEAD" && db != "main" && db != "master" && !strings.ContainsAny(db, "[]\n\r,:\"") {
 		branches = db
 	}
+	return githubWorkflowYAMLWithBranches(branches, actionVersion)
+}
+
+func githubWorkflowYAMLWithBranches(branchesExpr, actionVersion string) string {
+	branches := strings.TrimSpace(branchesExpr)
+	if branches == "" || strings.ContainsAny(branches, "[]\n\r") {
+		branches = "main, master"
+	}
 	ver := strings.TrimSpace(actionVersion)
 	if ver == "" {
 		ver = strings.TrimSpace(os.Getenv("LOUP_CI_VERSION"))

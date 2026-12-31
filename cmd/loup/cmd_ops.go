@@ -372,10 +372,25 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
-	repo, cfg, err := openRepoAndConfig(ctx)
+	// Open repo directly and load config with in-memory legacy-key tolerance (strictly 0 disk writes!)
+	// so `loup doctor` never crashes on a deprecated `loup.toml` before `upgrade_status` can report `loup init --upgrade`!
+	cwd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	repo, err := gitrepo.Open(ctx, cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	cfg, _, err := config.LoadForUpgrade(repo.TopLevel)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
+		return model.ExitRuntimeError
+	}
+	if os.Getenv("CI") == "" {
+		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
 	}
 	// Strictly zero-write Day-0 read-only audit (never creates or mutates .git/loup/).
 	// Run independent I/O & subprocess probes concurrently (source line count, loup.toml drift,
@@ -411,7 +426,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 	}()
 	go func() {
 		defer docWG.Done()
-		runtimeItems = inspectDoctorRuntimeStatus(ctx, repo)
+		runtimeItems = inspectDoctorRuntimeStatus(ctx, repo, cfg)
 	}()
 	docWG.Wait()
 
@@ -539,7 +554,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 
 // inspectDoctorRuntimeStatus performs strictly read-only runtime diagnostics:
 // binary size, optional index.scip presence, and Windows OS spawn latency (with Defender hint >100ms).
-func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo) []setup.DoctorItem {
+func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo, cfg config.Config) []setup.DoctorItem {
 	repoRoot := repo.TopLevel
 	var out []setup.DoctorItem
 	exe, exeErr := os.Executable()
@@ -592,16 +607,9 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo) []setup
 		}
 	}
 
-	// Detect stale legacy SessionStart/PreCompact Loup entries in .agents/hooks.json (Antigravity ignores them).
-	if rawAG, aErr := os.ReadFile(filepath.Join(repoRoot, ".agents", "hooks.json")); aErr == nil && len(rawAG) > 0 {
-		sAG := string(rawAG)
-		if strings.Contains(sAG, "loup") && (strings.Contains(sAG, "session-start") || strings.Contains(sAG, "pre-compact")) {
-			out = append(out, setup.DoctorItem{
-				Status:  "RISK",
-				Check:   "antigravity_hooks",
-				Message: ".agents/hooks.json contains legacy Loup session-start/pre-compact hooks (no-op spawns) — run `loup hook install --agent antigravity --scope local` to clean",
-			})
-		}
+	// Unified read-only check for any deprecated/outdated Loup hooks, skills, configs, MCP entries, CI templates, or obsolete caches.
+	if upItem := inspectDoctorUpgradeStatus(ctx, repo, cfg); upItem != nil {
+		out = append(out, *upItem)
 	}
 
 	headSHA := ""

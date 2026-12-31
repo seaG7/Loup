@@ -35,6 +35,9 @@ func cmdInit(ctx context.Context, args []string) int {
 	autoWrapFlag := fs.Bool("auto-wrap", false, "Opt-in: enable hooks.auto_wrap for transparent test/build/compact-stream compression")
 	installSkill := fs.Bool("skill", false, "Install concise (<=120 tok) conditional Agent Skill (auto-enabled when .claude/.cursor detected)")
 	writeAgents := fs.Bool("write-agents", false, "Opt-in: create AGENTS.md pointer file if absent (default: only patch existing AGENTS.md/CLAUDE.md)")
+	upgrade := fs.Bool("upgrade", false, "Upgrade existing Loup install: remove deprecated features, migrate configs, refresh hooks/skills/CI")
+	globalScope := fs.Bool("global", false, "With --upgrade, also clean deprecated global hooks and refresh installed global Tier-1 hooks")
+	resetStats := fs.Bool("reset-stats", false, "With --upgrade, reset active telemetry window in stats-window.json (preserves history)")
 	uninstall := fs.Bool("uninstall", false, "Remove Loup CI/setup artifacts")
 	purge := fs.Bool("purge", false, "With --uninstall, also remove loup.toml, .loup/, docs/loup/, and local runs")
 	if code, ok := parseFlags(fs, args); !ok {
@@ -44,9 +47,24 @@ func cmdInit(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "loup init: --purge requires --uninstall")
 		return model.ExitRuntimeError
 	}
+	if *upgrade && *uninstall {
+		fmt.Fprintln(os.Stderr, "loup init: cannot combine --upgrade with --uninstall")
+		return model.ExitRuntimeError
+	}
+	if *globalScope && !*upgrade {
+		fmt.Fprintln(os.Stderr, "loup init: --global requires --upgrade (or use `loup hook install --scope global`)")
+		return model.ExitRuntimeError
+	}
+	if *resetStats && !*upgrade {
+		fmt.Fprintln(os.Stderr, "loup init: --reset-stats requires --upgrade (or use `loup stats --reset-window`)")
+		return model.ExitRuntimeError
+	}
 	skillExplicit := false
 	ciExplicit := false
 	localExplicit := false
+	hooksExplicit := false
+	autoWrapExplicit := false
+	writeAgentsExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "skill":
@@ -55,19 +73,29 @@ func cmdInit(ctx context.Context, args []string) int {
 			ciExplicit = true
 		case "local":
 			localExplicit = true
+		case "hooks":
+			hooksExplicit = true
+		case "auto-wrap":
+			autoWrapExplicit = true
+		case "write-agents":
+			writeAgentsExplicit = true
 		}
 	})
+	if *upgrade && (skillExplicit || ciExplicit || hooksExplicit || autoWrapExplicit || writeAgentsExplicit) {
+		fmt.Fprintln(os.Stderr, "loup init: --upgrade cannot be combined with fresh-init flags (--auto-wrap, --ci, --hooks, --skill, --write-agents)")
+		return model.ExitRuntimeError
+	}
 	// Reject contradictory --local + team-only flags instead of silently ignoring them!
 	if localExplicit && (*teamMode || ciExplicit) {
 		fmt.Fprintln(os.Stderr, "loup init: cannot combine --local with --team or --ci (use --team for tracked repo setup)")
 		return model.ExitRuntimeError
 	}
 	// Bare `loup init` defaults to zero-footprint local mode unless team-scoped flags (`--team`, `--ci`) are given!
-	if !localExplicit && !*teamMode && !ciExplicit && !*uninstall {
+	if !localExplicit && !*teamMode && !ciExplicit && !*uninstall && !*upgrade {
 		*localOnly = true
 	}
 
-	// Open git repo directly (WITHOUT parsing loup.toml) so `--uninstall` still works if loup.toml is malformed!
+	// Open git repo directly (WITHOUT parsing loup.toml) so `--uninstall` and `--upgrade` still work if loup.toml has deprecated/malformed keys!
 	cwd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
@@ -77,6 +105,16 @@ func cmdInit(ctx context.Context, args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup init: %v\n", err)
 		return model.ExitRuntimeError
+	}
+	if *upgrade {
+		return runInitUpgrade(ctx, repo, upgradeCLIOpts{
+			LocalExplicit: localExplicit,
+			TeamMode:      *teamMode,
+			GlobalMode:    *globalScope,
+			FullHooks:     *fullHooks,
+			ResetStats:    *resetStats,
+			DryRun:        *dryRun,
+		})
 	}
 	if *uninstall {
 		if *dryRun {
@@ -254,7 +292,7 @@ func cmdInit(ctx context.Context, args []string) int {
 			}
 		}
 		if !*dryRun {
-			_ = setup.WriteCacheManifest(repo.CacheDir(), "local", installed)
+			_ = setup.WriteCacheManifestWithVersion(repo.CacheDir(), "local", resolveVersion(), installed)
 			if headSHA, hErr := repo.HeadSHA(ctx); hErr == nil && headSHA != "" {
 				wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
 				headCfg := hooks.LoadHeadConfigCached(wCtx, repo, headSHA)

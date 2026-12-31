@@ -448,8 +448,9 @@ func hookProfileRank(p string) int {
 // of disallowed security/policy keys (`docs.kb_dirs`, `docs.sources`, `verify.*`, `auto_wrap_allow`).
 type localOverridesValidationSchema struct {
 	View struct {
-		MaxNodes int `toml:"max_nodes"`
-		MaxEdges int `toml:"max_edges"`
+		MaxNodes  int    `toml:"max_nodes"`
+		MaxEdges  int    `toml:"max_edges"`
+		OutputDir string `toml:"output_dir"`
 	} `toml:"view"`
 	Analytics struct {
 		Enabled *bool `toml:"enabled"`
@@ -458,12 +459,13 @@ type localOverridesValidationSchema struct {
 		OutputMode string `toml:"output_mode"`
 	} `toml:"docs"`
 	Hooks struct {
-		Profile       string `toml:"profile"`
-		AutoWrap      *bool  `toml:"auto_wrap"`
-		AutoWrapGit   *bool  `toml:"auto_wrap_git"`
-		JITContext    *bool  `toml:"jit_context"`
-		JITHeuristics *bool  `toml:"jit_heuristics"`
-		StopTimeoutMs int    `toml:"stop_timeout_ms"`
+		Profile          string `toml:"profile"`
+		AutoWrap         *bool  `toml:"auto_wrap"`
+		AutoWrapGit      *bool  `toml:"auto_wrap_git"`
+		JITContext       *bool  `toml:"jit_context"`
+		JITHeuristics    *bool  `toml:"jit_heuristics"`
+		JITDesignCapsule *bool  `toml:"jit_design_capsule"`
+		StopTimeoutMs    int    `toml:"stop_timeout_ms"`
 	} `toml:"hooks"`
 	Domains map[string]DomainMeta `toml:"domains"`
 }
@@ -471,6 +473,8 @@ type localOverridesValidationSchema struct {
 var deprecatedLocalOverrideSections = map[string]bool{
 	"search": true,
 	"design": true,
+	"mutate": true,
+	"mcp":    true,
 }
 
 // ValidateLocalOverrides checks `<cacheDir>/local.toml` strictly against localOverridesValidationSchema

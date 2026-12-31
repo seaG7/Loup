@@ -660,7 +660,7 @@ func batchGitTracked(repoRoot string, relPaths ...string) map[string]bool {
 	if len(relPaths) == 0 {
 		return out
 	}
-	args := append([]string{"-C", repoRoot, "ls-files", "--"}, relPaths...)
+	args := append([]string{"-C", repoRoot, "--no-optional-locks", "ls-files", "--"}, relPaths...)
 	raw, err := exec.Command("git", args...).Output()
 	if err != nil {
 		return out

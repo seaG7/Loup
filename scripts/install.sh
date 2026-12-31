@@ -84,6 +84,7 @@ mv -f "$STAGED_BIN" "${INSTALL_DIR}/loup"
 STAGED_BIN=""
 
 echo "Installed loup (${VERSION}) to ${INSTALL_DIR}/loup"
+echo "Existing Loup repos: run 'loup init --upgrade' to remove deprecated artifacts and refresh hooks/skills/configs."
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "Add to PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;

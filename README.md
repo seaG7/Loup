@@ -91,6 +91,10 @@ loup hook git-install
 # Or committed team setup (loup.toml + CI workflow + conditional skill)
 loup init --team --skill
 
+# Upgrade an existing Loup repo after updating the binary (removes deprecated hooks/MCP/config keys/caches, refreshes hooks/skills/CI)
+loup init --upgrade --dry-run
+loup init --upgrade
+
 # Sterile removal (preserves foreign hooks, foreign MCP servers, and local telemetry unless --purge)
 loup init --uninstall
 ```
@@ -193,7 +197,7 @@ flowchart TD
 
 | Command | Purpose |
 | :--- | :--- |
-| `loup init [--local\|--team] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto\|all\|none] [--ci github\|gitlab\|none] [--dry-run] [--uninstall [--team\|--purge]]` | Zero-footprint local (default, `< 5s`, `0` tracked files) or `--team` setup with silent archetype detection; bare `--uninstall` removes only local caches/hooks without touching git-tracked team files. |
+| `loup init [--local\|--team] [--upgrade [--global] [--reset-stats]] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto\|all\|none] [--ci github\|gitlab\|none] [--dry-run] [--uninstall [--team\|--purge]]` | Zero-footprint local (default, `< 5s`, `0` tracked files) or `--team` setup with silent archetype detection; `--upgrade` removes deprecated hooks/MCP/config keys/caches and refreshes hooks/skills/CI; bare `--uninstall` removes only local caches/hooks without touching git-tracked team files. |
 | `loup doctor [--context [--strict] [--migrate [--apply]]] [--format text\|json]` | Strictly read-only (`0` bytes written) harness, binary size, live `hook-trace.tsv` latency, SCIP, Windows OS spawn/Defender, and root AI context audit. |
 | `loup check [range \| baseline <capture\|tighten> \| rule <test\|backtest\|pack>] [--staged\|--uncommitted] [--fix] [--fix-tests] [--worktrees] [--ingest <fmt>:<path>] [--adapters] [--review] [--explain] [--format text\|agent\|json\|sarif\|github-review]` | Deterministic verification control plane, BaseRef policy anti-tampering, built-in safe `--fix` autofixes, ratchet baselines, and custom rule testing/backtesting. |
 | `loup ci [range] [--base ref] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out path] [--sarif-out path] [--review-out path] [--fix-packet-out path] [--receipt-out path]` | Single-pass CI gate emitting `::error::` annotations, 30-second Step Summary (`2500 tok`), SARIF, `AgentFixPacket` v2, and cryptographic Verification Receipt. |

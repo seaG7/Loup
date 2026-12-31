@@ -4,5 +4,4 @@
 *.ps1 text eol=crlf
 
 # Keep GitHub language stats clean and auto-collapse generated living docs in PR diffs
-docs/loup/** linguist-generated=true
 .loup/context/** linguist-generated=true

@@ -117,6 +117,7 @@ try {
     }
 
     Write-Host "Installed loup ($Version) to $TargetExe"
+    Write-Host "Existing Loup repos: run 'loup init --upgrade' to remove deprecated artifacts and refresh hooks/skills/configs."
     if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $InstallDir })) {
         Write-Host "Add to User PATH (PowerShell): `$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', ((@(`$u, '$InstallDir') | Where-Object { `$_ }) -join ';'), 'User')"
     }
