@@ -106,11 +106,13 @@ func cmdStats(ctx context.Context, args []string) int {
 		traceCutoff = now.AddDate(0, 0, -winDays)
 		windowLabel = fmt.Sprintf("last %dd", winDays)
 	}
+	windowResetActive := false
 	if !*allTime {
 		if sw, ok := analytics.LoadStatsWindow(runsDir); ok {
 			if traceCutoff.IsZero() || sw.ResetAt.After(traceCutoff) {
 				traceCutoff = sw.ResetAt
 				windowLabel = "since " + sw.ResetAt.Format("2006-01-02")
+				windowResetActive = true
 			}
 		}
 	}
@@ -151,6 +153,14 @@ func cmdStats(ctx context.Context, args []string) int {
 		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, isLargeGitIndex(repo))
 		gain := analytics.BuildGainSummaryWithAgg(events, trace, verdictTrace, runM, winDays, stopBudgetMs)
 		health := analytics.BuildHealthReport(events, trace, verdictTrace, runM, gain, analytics.LoadDemotedAdvisoryRules(runsDir), windowLabel)
+		if sp := analytics.LoadSpawnProbe(runsDir); sp != nil {
+			health.OSSpawnMs = sp.SpawnMs
+		}
+		if windowResetActive {
+			if n := len(events) + trace.TotalCalls; n < 20 {
+				health.LowSampleNote = fmt.Sprintf("low sample (n=%d %s — pass --all-time for full history)", n, windowLabel)
+			}
+		}
 		if *format == "json" {
 			if err := writeJSON(health); err != nil {
 				return model.ExitRuntimeError
@@ -180,6 +190,11 @@ func cmdStats(ctx context.Context, args []string) int {
 		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, largeRepo)
 		sum := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, winDays, stopBudgetMs)
 		sum.WindowLabel = windowLabel
+		if windowResetActive {
+			if n := len(events) + trace.TotalCalls; n < 20 {
+				sum.LowSampleNote = fmt.Sprintf("low sample (n=%d %s — pass --all-time for full history)", n, windowLabel)
+			}
+		}
 		switch *format {
 		case "json":
 			if err := writeJSON(sum); err != nil {
@@ -502,13 +517,14 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		}
 	}
 	if cfg.Hooks.JITContext && hasInstalledHooks && repo.CacheDir() != "" {
+		agNote := antigravityJITNote(repo)
 		if headSHA, hErr := repo.HeadSHA(ctx); hErr == nil && headSHA != "" {
 			kbCachePath := filepath.Join(repo.CacheDir(), "kb-cache.json")
 			if rawKB, rErr := os.ReadFile(kbCachePath); rErr != nil {
 				items = append(items, setup.DoctorItem{
 					Status:  "GAP",
 					Check:   "jit_cache",
-					Message: "JIT context cache (kb-cache.json) is cold — run `loup check` or `loup init` once to warm PreToolUse JIT rules",
+					Message: "JIT context cache (kb-cache.json) is cold — run `loup check` or `loup init` once to warm PreToolUse JIT rules" + agNote,
 				})
 			} else {
 				var hdr struct {
@@ -519,19 +535,19 @@ func cmdDoctor(ctx context.Context, args []string) int {
 					items = append(items, setup.DoctorItem{
 						Status:  "PASS",
 						Check:   "jit_cache",
-						Message: "JIT context cache (kb-cache.json) is warm for HEAD",
+						Message: "JIT context cache (kb-cache.json) is warm for HEAD" + agNote,
 					})
 				} else if !hdr.SavedAt.IsZero() && time.Since(hdr.SavedAt) <= 24*time.Hour {
 					items = append(items, setup.DoctorItem{
 						Status:  "PASS",
 						Check:   "jit_cache",
-						Message: "JIT context cache (kb-cache.json) is warm (24h cross-commit cache active)",
+						Message: "JIT context cache (kb-cache.json) is warm (24h cross-commit cache active)" + agNote,
 					})
 				} else {
 					items = append(items, setup.DoctorItem{
 						Status:  "GAP",
 						Check:   "jit_cache",
-						Message: "JIT context cache (kb-cache.json) is stale (>24h) — run `loup check` once to refresh",
+						Message: "JIT context cache (kb-cache.json) is stale (>24h) — run `loup check` once to refresh" + agNote,
 					})
 				}
 			}
@@ -690,6 +706,38 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo, cfg con
 		}
 	}
 	return out
+}
+
+// antigravityJITNote returns an honest disclosure suffix when Antigravity is the dominant (>=90%)
+// or sole installed hook agent, since Antigravity ignores PreToolUse additionalContext.
+func antigravityJITNote(repo *gitrepo.Repo) string {
+	if repo == nil {
+		return ""
+	}
+	runsDir := sharedRunsDir(repo)
+	if tr := analytics.LoadHookTraceRolling(runsDir, 14, 200); tr.TotalCalls > 0 {
+		totalAg := 0
+		for _, c := range tr.ByAgent {
+			totalAg += c
+		}
+		if ag := tr.ByAgent["antigravity"]; ag > 0 && totalAg > 0 && ag*10 >= totalAg*9 {
+			return " (note: Antigravity ignores PreToolUse additionalContext; JIT runs via SessionStart/CLI)"
+		}
+		if totalAg > 0 {
+			return ""
+		}
+	}
+	hasHook := func(rel string) bool {
+		raw, err := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(rel)))
+		return err == nil && strings.Contains(string(raw), "loup")
+	}
+	hasAG := hasHook(".agents/hooks.json") || hasHook(".gemini/hooks.json")
+	hasOther := hasHook(".claude/settings.local.json") || hasHook(".claude/settings.json") ||
+		hasHook(".cursor/hooks.json") || hasHook(".codex/hooks.json")
+	if hasAG && !hasOther {
+		return " (note: Antigravity ignores PreToolUse additionalContext; JIT runs via SessionStart/CLI)"
+	}
+	return ""
 }
 
 // loadAuditSymbolGraphFast loads a lightweight Nodes-only symbol graph directly from warm `<cacheDir>/facts.cbor.zst`

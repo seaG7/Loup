@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/model"
 )
 
 // UpgradeOptions configures setup-layer migration & deprecation cleanup.
@@ -432,13 +432,13 @@ func planPointerBlockUpgrade(fullPath string) (changed bool, updated string, fou
 }
 
 var (
-	ghBranchesRe   = regexp.MustCompile(`(?m)^\s*branches:\s*\[([^\]]+)\]`)
-	ghVersionRe    = regexp.MustCompile(`(?m)^\s*version:\s*"([^"]+)"`)
-	ghJobKeyRe     = regexp.MustCompile(`(?m)^  ([a-zA-Z0-9_-]+):\s*$`)
-	ghPinnedSHARe  = regexp.MustCompile(`@[0-9a-fA-F]{40}\b`)
-	ghRunsOnRe     = regexp.MustCompile(`(?m)^\s*runs-on:\s*(\S+)`)
-	ghArgsRe       = regexp.MustCompile(`(?m)^\s*args:\s*(.+)$`)
-	glTopLevelJobRe = regexp.MustCompile(`(?m)^([a-zA-Z0-9_.-]+):\s*$`)
+	ghBranchesRe    = model.NewLazyRegexp(`(?m)^\s*branches:\s*\[([^\]]+)\]`)
+	ghVersionRe     = model.NewLazyRegexp(`(?m)^\s*version:\s*"([^"]+)"`)
+	ghJobKeyRe      = model.NewLazyRegexp(`(?m)^  ([a-zA-Z0-9_-]+):\s*$`)
+	ghPinnedSHARe   = model.NewLazyRegexp(`@[0-9a-fA-F]{40}\b`)
+	ghRunsOnRe      = model.NewLazyRegexp(`(?m)^\s*runs-on:\s*(\S+)`)
+	ghArgsRe        = model.NewLazyRegexp(`(?m)^\s*args:\s*(.+)$`)
+	glTopLevelJobRe = model.NewLazyRegexp(`(?m)^([a-zA-Z0-9_.-]+):\s*$`)
 )
 
 func planGitHubWorkflowUpgrade(repoRoot, rel, fallbackBranch string) (status, detail, nextYAML string) {
@@ -659,6 +659,7 @@ func cleanObsoleteCacheDir(cacheDir string, includeStaleSessions, dryRun bool) [
 		isSessionTemp := strings.HasPrefix(name, "session-edits-") ||
 			strings.HasPrefix(name, "stop-clean-") ||
 			strings.HasPrefix(name, "hook-ctx-seen-") ||
+			strings.HasPrefix(name, "hook-jit-count-") ||
 			strings.HasPrefix(name, "hook-loop-") ||
 			strings.HasPrefix(name, "wrap-thrash-") ||
 			strings.HasPrefix(name, "session-mut-") ||

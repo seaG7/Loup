@@ -20,6 +20,10 @@ var allowDirectiveRe = model.NewLazyRegexp(`(?i)^(?://|#|--)\s*loup:allow\s+([A-
 
 // parseGoFile parses Go source strictly with stdlib go/parser + go/ast.
 func parseGoFile(path string, src []byte) (*FileFacts, error) {
+	return parseGoFileWithMode(path, src, false)
+}
+
+func parseGoFileWithMode(path string, src []byte, light bool) (*FileFacts, error) {
 	fset := token.NewFileSet()
 	file, parseErr := parser.ParseFile(fset, path, src, parser.ParseComments)
 
@@ -69,10 +73,12 @@ func parseGoFile(path string, src []byte) (*FileFacts, error) {
 			extractGoFuncDecl(fset, src, d, isTest, isHelper, facts)
 		}
 	}
-	if !isTest && !isHelper {
-		facts.EnvKeys = extractEnvKeysForLang(LangGo, src)
+	if !light {
+		if !isTest && !isHelper {
+			facts.EnvKeys = extractEnvKeysForLang(LangGo, src)
+		}
+		extractGoASTRefsAndMeta(fset, file, facts)
 	}
-	extractGoASTRefsAndMeta(fset, file, facts)
 
 	return facts, nil
 }
@@ -349,6 +355,20 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			skipLinePrio = prio
 		}
 	}
+	// Map each IfStmt to its immediate preceding statement in the enclosing BlockStmt so
+	// 2-line Go env probes (`_, err := exec.LookPath("docker"); if err != nil { t.Skip() }`) are recognized!
+	prevStmtByIf := make(map[*ast.IfStmt]ast.Stmt)
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if blk, ok := n.(*ast.BlockStmt); ok {
+			for i := 1; i < len(blk.List); i++ {
+				if ifs, ok := blk.List[i].(*ast.IfStmt); ok {
+					prevStmtByIf[ifs] = blk.List[i-1]
+				}
+			}
+		}
+		return true
+	})
+
 	allowedSkipCalls := make(map[*ast.CallExpr]bool)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if ifs, ok := n.(*ast.IfStmt); ok && !isConstantTrueExpr(ifs.Cond) {
@@ -372,7 +392,7 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 					} else {
 						recordSkipLine(1, fset.Position(ifs.Pos()).Line)
 					}
-				} else {
+				} else if !isGoErrorTriggeredSkipIf(ifs, prevStmtByIf[ifs]) {
 					ast.Inspect(ifs.Body, func(inner ast.Node) bool {
 						if call, ok := inner.(*ast.CallExpr); ok && isGoSkipCall(goCalleeName(call.Fun)) {
 							allowedSkipCalls[call] = true
@@ -524,6 +544,10 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 					if condSt, ok := ifAssertStrength[x]; ok {
 						strength = condSt
 					}
+					if (strength > StrengthL1 || isUnknown) && goAssertUsesOnlyWildcardArgs(x, callee, tName) {
+						strength = StrengthL1
+						isUnknown = false
+					}
 					// Fix FP on `assert.True(t, got.Equal(want))` / `require.True(t, got == want)` / `s.True(got.Equal(want), "msg")`:
 					// promote L3 `True`/`False` to L4 when its predicate itself is an L4 equality/comparison check!
 					if strength == StrengthL3 {
@@ -607,4 +631,141 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 	})
 
 	return tc
+}
+
+// isGoErrorTriggeredSkipIf reports whether `if err != nil { t.Skip(...) }` is an error-triggered skip
+// on a SUT/test operation rather than a legitimate platform/env/tool-availability probe
+// (`os.Stat`, `os.IsNotExist`, `exec.LookPath`, `net.Dial`, `sql.Open`, `testing.Short`, `runtime.GOOS`, `has*`, `check*`).
+func isGoErrorTriggeredSkipIf(ifs *ast.IfStmt, prevStmt ast.Stmt) bool {
+	if ifs == nil || ifs.Cond == nil {
+		return false
+	}
+	if !goCondChecksErrNotNil(ifs.Cond) {
+		return false
+	}
+	var parts []string
+	collectCalls := func(node ast.Node) {
+		if node == nil {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				parts = append(parts, goCalleeName(call.Fun))
+			}
+			return true
+		})
+	}
+	collectCalls(ifs.Cond)
+	if ifs.Init != nil {
+		collectCalls(ifs.Init)
+	} else if prevStmt != nil {
+		collectCalls(prevStmt)
+	}
+	combined := strings.ToLower(strings.Join(parts, " "))
+	for _, safeProbe := range []string{
+		"os.stat", "os.lstat", "os.open", "os.symlink", "os.isnotexist", "errors.is",
+		"exec.lookpath", "exec.command", "net.dial", "net.listen", "sql.open", ".ping",
+		"os.getenv", "os.lookupenv", "os.geteuid", "testing.short", "runtime.goos", "runtime.goarch",
+	} {
+		if strings.Contains(combined, safeProbe) {
+			return false
+		}
+	}
+	for _, tok := range strings.Fields(combined) {
+		leaf := tok
+		if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+			leaf = leaf[dot+1:]
+		}
+		if strings.HasPrefix(leaf, "has") || strings.HasPrefix(leaf, "check") || strings.HasPrefix(leaf, "require") || strings.HasPrefix(leaf, "skip") || strings.HasPrefix(leaf, "is") {
+			return false
+		}
+	}
+	return true
+}
+
+func goCondChecksErrNotNil(cond ast.Expr) bool {
+	isErrIdent := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		return id.Name == "err" || id.Name == "e" || strings.HasSuffix(id.Name, "Err")
+	}
+	isNilIdent := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == "nil"
+	}
+	found := false
+	ast.Inspect(cond, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		bin, ok := n.(*ast.BinaryExpr)
+		if !ok || bin.Op != token.NEQ {
+			return true
+		}
+		if (isErrIdent(bin.X) && isNilIdent(bin.Y)) || (isNilIdent(bin.X) && isErrIdent(bin.Y)) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// goAssertUsesOnlyWildcardArgs detects `assert.Equal(t, mock.Anything, got)` / `m.EXPECT().Fn(gomock.Any())`
+// ONLY when a wildcard is the sole asserted value or EVERY non-context argument is a wildcard
+// (preserving idiomatic `m.EXPECT().Save(gomock.Any(), wantOrder)` and Go 1.18+ `any(42)` type conversions!).
+func goAssertUsesOnlyWildcardArgs(call *ast.CallExpr, callee, tName string) bool {
+	if call == nil || len(call.Args) == 0 {
+		return false
+	}
+	isWildcardExpr := func(e ast.Expr) bool {
+		c, ok := e.(*ast.CallExpr)
+		if ok {
+			nm := strings.ToLower(goCalleeName(c.Fun))
+			// `any(expr)` in Go 1.18+ is a type conversion (len(c.Args) == 1), NEVER a gomock.Any() wildcard!
+			if len(c.Args) == 0 && (nm == "any" || strings.HasSuffix(nm, ".any")) {
+				return true
+			}
+			return strings.HasSuffix(nm, ".anything") || strings.HasSuffix(nm, ".anythingoftype")
+		}
+		if sel, ok := e.(*ast.SelectorExpr); ok {
+			nm := strings.ToLower(goCalleeName(sel))
+			return strings.HasSuffix(nm, ".anything")
+		}
+		return false
+	}
+	// Check testify `assert.Equal(t, mock.Anything, got)` / `require.EqualValues(t, got, mock.Anything)`
+	args := call.Args
+	if len(args) >= 2 {
+		if id, ok := args[0].(*ast.Ident); ok && id.Name == tName {
+			args = args[1:]
+		}
+	}
+	_, meth, hasDot := splitLastDot(callee)
+	if hasDot {
+		switch strings.TrimSuffix(meth, "f") {
+		case "Equal", "EqualValues", "Exactly", "Same":
+			if len(args) >= 2 && (isWildcardExpr(args[0]) || isWildcardExpr(args[1])) {
+				return true
+			}
+			return false
+		case "AssertCalled":
+			// First arg after `t` is the mocked method name string literal (e.g. "Save").
+			if len(args) >= 2 {
+				if bl, ok := args[0].(*ast.BasicLit); ok && bl.Kind == token.STRING {
+					args = args[1:]
+				}
+			}
+		}
+	}
+	// For mock expectation matchers: downgrade ONLY if >= 1 wildcard and ALL args are wildcards!
+	wildcards := 0
+	for _, a := range args {
+		if isWildcardExpr(a) {
+			wildcards++
+		}
+	}
+	return wildcards > 0 && wildcards == len(args)
 }

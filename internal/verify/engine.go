@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -65,6 +66,7 @@ type Report struct {
 	AdvisoryCount       int               `json:"advisory_count"`
 	ExitCode            int               `json:"exit_code"`
 	ActivePacks         []string          `json:"active_packs,omitzero"` // Seam S6 / Spec 12: BaseRef-active anti-slop packs
+	PhaseMs             map[string]int    `json:"phase_ms,omitzero"`     // Sub-phase timings (verify_cst, verify_ast, verify_callgraph, verify_rules)
 	ASTPairs            []FilePair        `json:"-"`                     // Reused by `loup review` to avoid double git-fetch + AST-parse!
 	BaseRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
 	HeadRawByPath       map[string][]byte         `json:"-"` // Reused by `loup review` for behavioral deltas!
@@ -196,13 +198,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 	parOuts := make([]parFileOut, len(loaded))
 	var cstByPath map[string]*astcore.ParsedCST
+	var cstMs, astParseMs int
 	{
 		var outerWG sync.WaitGroup
 		outerWG.Add(1)
 		go func() {
 			defer outerWG.Done()
+			t0 := time.Now()
 			cstByPath = parseChangedCSTs(headRawByPath)
+			cstMs = int(time.Since(t0).Milliseconds())
 		}()
+		tAST := time.Now()
 		if len(loaded) > 0 {
 			workers := max(1, min(runtime.GOMAXPROCS(0), len(loaded)))
 			idxCh := make(chan int, len(loaded))
@@ -255,9 +261,14 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 			wg.Wait()
 		}
+		astParseMs = int(time.Since(tAST).Milliseconds())
 		outerWG.Wait()
 	}
 	defer releaseCSTMap(cstByPath)
+	rep.PhaseMs = make(map[string]int, 4)
+	if cstMs > 0 {
+		rep.PhaseMs["verify_cst"] = cstMs
+	}
 
 	for i, lc := range loaded {
 		po := parOuts[i]
@@ -442,9 +453,13 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	}
 
 	// Commit-wide AST Integrity, New-Test Quality Gate & Prod Reward-Hacking
+	tASTCheck := time.Now()
 	rep.Findings = append(rep.Findings, CheckASTIntegrity(astPairs, opts.RepoFiles...)...)
 	// Wave 24: Signature drift vs paired test monkeypatch/mock arity
 	rep.Findings = append(rep.Findings, CheckSignatureDriftVsTestMocks(repoRoot, astPairs, opts.RepoFiles, headRawByPath)...)
+	if totalASTMs := astParseMs + int(time.Since(tASTCheck).Milliseconds()); totalASTMs > 0 {
+		rep.PhaseMs["verify_ast"] = totalASTMs
+	}
 	// Wave 8: Algorithmic review v2 (CIRCULAR_DEP_INTRODUCED, PARTIAL_REFACTOR_BROKEN_CALLER, DEPRECATED_SYMBOL_USED, env & OpenAPI drift)
 	rep.ASTPairs = astPairs
 	rep.BaseRawByPath = baseRawByPath
@@ -464,6 +479,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	if opts.StagedOnly && targetRef == "" {
 		targetRef = ":0"
 	}
+	tCG := time.Now()
 	evalGraph := buildHeadRefOverlayGraph(repoRoot, targetRef, opts.Graph, astPairs)
 	// Assign trusted BaseRef policyCfg and compute ExecutionStage BEFORE full-stack/PR checks so
 	// StageLocal cleanly skips frontend scans (<150ms budget) and StageDraftPR downgrades accurately!
@@ -481,8 +497,8 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Findings = append(rep.Findings, CheckAlgorithmicReviewV2AtRef(ctx, repo, repoRoot, targetRef, astPairs, opts.RepoFiles, evalGraph)...)
 	rep.Findings = append(rep.Findings, CheckEnvAndOpenAPIDrift(ctx, repo, targetRef, astPairs, opts.RepoFiles)...)
 	rep.Findings = append(rep.Findings, CheckLockfileManifestDesync(ctx, repo, opts.BaseRef, changes, filtered, baseRawByPath, headRawByPath, opts.WorkingFiles)...)
-	// Spec 13D: Cross-route authz middleware consistency & full-stack frontend/backend route contract drift
-	rep.Findings = append(rep.Findings, CheckRouteMissingAuthz(astPairs, headRawByPath)...)
+	// Spec 13D + Wave 44 A2: Cross-route authz middleware consistency & Base-vs-Head auth removal detection
+	rep.Findings = append(rep.Findings, CheckRouteMissingAuthzWithBase(astPairs, baseRawByPath, headRawByPath)...)
 	if len(deletedRoutes) > 0 || len(deletedRouteMethods) > 0 {
 		fsRoutes := make(map[string]bool, len(deletedRoutes)+len(deletedRouteMethods))
 		for r := range deletedRoutes {
@@ -492,6 +508,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			fsRoutes[r] = true
 		}
 		rep.Findings = append(rep.Findings, CheckFullStackRouteDriftWithStaged(ctx, repo, opts.HeadRef, opts.StagedOnly, stage, fsRoutes, astPairs, opts.RepoFiles, opts.WorkingFiles, headRawByPath)...)
+	}
+	if cgMs := int(time.Since(tCG).Milliseconds()); cgMs > 0 {
+		rep.PhaseMs["verify_callgraph"] = cgMs
 	}
 	// Wave 6/12: Active KB note link/symbol/wikilink integrity (diff-scoped on PRs unless opts.AllKB!)
 	kbToCheck := opts.KBNotes
@@ -548,6 +567,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		trustedRules = loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
 	}
 	effectiveRules := rules.ResolveActiveRulesWithPacks(policyCfg.Verify.Packs, trustedRules)
+	tRules := time.Now()
 	if len(effectiveRules) > 0 {
 		// Overlay HeadRef/staged FileFacts from astPairs onto opts.RepoFiles so `deny_external`
 		// sees exact snapshot imports in `--ci` / `--staged` instead of stale working-tree facts!
@@ -562,6 +582,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			CSTByPath:        cstByPath,
 			AddedLinesByPath: rep.AddedLinesByPath,
 		})...)
+	}
+	if rulesMs := int(time.Since(tRules).Milliseconds()); rulesMs > 0 {
+		rep.PhaseMs["verify_rules"] = rulesMs
 	}
 
 	// Spec 10 A5 + Wave 24: Diff-scoped AST-anchored memory staleness check (signature + semantic body hash!)

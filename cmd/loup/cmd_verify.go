@@ -427,9 +427,15 @@ func cmdCheck(ctx context.Context, args []string) int {
 		if *ciFlag {
 			src = "ci"
 		}
+		phaseMap := map[string]int{"verify": verifyDurMs}
+		for k, v := range rep.PhaseMs {
+			if k != "" && v > 0 {
+				phaseMap[k] = v
+			}
+		}
 		recordVerifyTelemetry(repo, cfg, src, headSHA, preFixRep, rep, changes, g, appliedFixes, countStaleMemories(repo.TopLevel, files), *record, cmdTelemetryMeta{
 			DurationMs: max(1, int(time.Since(cmdStart).Milliseconds())),
-			PhaseMs:    map[string]int{"verify": verifyDurMs},
+			PhaseMs:    phaseMap,
 		})
 	}
 

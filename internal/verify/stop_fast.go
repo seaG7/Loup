@@ -6,12 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -64,6 +68,7 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	changedPaths := make([]string, 0, len(changes))
 	var excludedTextChanges []gitrepo.FileChange
 	var batchSpecs []string
+	hasAnyDirtyTest := false
 	for _, ch := range changes {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
@@ -91,9 +96,36 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 		}
 		filtered = append(filtered, ch)
 		changedPaths = append(changedPaths, ch.Path)
-		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && !opts.SkipVerifiedPaths[filepath.ToSlash(ch.Path)] {
+		normP := filepath.ToSlash(ch.Path)
+		if astcore.IsTestFile(normP) || astcore.IsTestHelperFile(normP) || strings.HasSuffix(strings.ToLower(normP), ".rs") {
+			hasAnyDirtyTest = true
+		}
+		if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && !opts.SkipVerifiedPaths[normP] {
 			refPath := cmp.Or(ch.OldPath, ch.Path)
 			batchSpecs = append(batchSpecs, rep.BaseRef+":"+filepath.ToSlash(refPath))
+		}
+	}
+	// When any dirty test file is present, also include skipped AST files in batchSpecs (hitting head-blobs/
+	// in 0 git forks) so CheckASTIntegrity gets complete cross-file astPairs via oid-cache/ with 0 re-parsing!
+	if hasAnyDirtyTest && parser != nil && len(opts.SkipVerifiedPaths) > 0 {
+		specSet := make(map[string]bool, len(batchSpecs))
+		for _, s := range batchSpecs {
+			specSet[s] = true
+		}
+		for _, ch := range filtered {
+			normP := filepath.ToSlash(ch.Path)
+			if !opts.SkipVerifiedPaths[normP] || ch.Kind == gitrepo.ChangeAdded || ch.Untracked {
+				continue
+			}
+			if _, ok := parser.Supports(ch.Path); !ok {
+				continue
+			}
+			refPath := cmp.Or(ch.OldPath, ch.Path)
+			spec := rep.BaseRef + ":" + filepath.ToSlash(refPath)
+			if !specSet[spec] {
+				specSet[spec] = true
+				batchSpecs = append(batchSpecs, spec)
+			}
 		}
 	}
 	rep.FilesChecked = len(filtered)
@@ -215,11 +247,12 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 
 	// Collect all filtered file work items and execute ONE LCS + text checks + ParseFileLight in parallel!
 	type stopWorkItem struct {
-		ch         gitrepo.FileChange
-		baseBytes  []byte
-		headBytes  []byte
-		isTextHead bool
-		isAST      bool
+		ch          gitrepo.FileChange
+		baseBytes   []byte
+		headBytes   []byte
+		isTextHead  bool
+		isAST       bool
+		skippedOnly bool // true => unchanged dirty file included solely for complete cross-file astPairs via oid-cache
 	}
 	const (
 		stopMaxNonTestASTBytes = 256 * 1024
@@ -236,11 +269,11 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 			// Still run O(1) path-level generated-file check so reverting a companion `.proto`/schema
 			// can NEVER bypass GENERATED_FILE_HAND_EDITED on an unchanged generated file!
 			// Lazily load baseBytes ONLY if the O(1) probe triggers (preserves generator version-header bump exemption!).
+			var hb, bb []byte
 			if ch.Kind != gitrepo.ChangeDeleted {
-				hb := readWorking(ch.Path)
+				hb = readWorking(ch.Path)
 				if len(hb) > 0 && !isBinaryForPath(ch.Path, hb) {
 					if f := CheckGeneratedHandEdit(ch.Path, nil, hb, changedPaths); f != nil {
-						var bb []byte
 						if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && repo != nil {
 							refPath := cmp.Or(ch.OldPath, ch.Path)
 							spec := rep.BaseRef + ":" + filepath.ToSlash(refPath)
@@ -255,6 +288,34 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 						if f2 := CheckGeneratedHandEdit(ch.Path, bb, hb, changedPaths); f2 != nil {
 							rep.Findings = append(rep.Findings, *f2)
 						}
+					}
+				}
+			}
+			// If any dirty test exists in the working tree, keep complete cross-file astPairs by loading
+			// Base/Head FileFacts from <SharedCacheDir>/oid-cache/ (0 re-parsing on steady-state turns!).
+			if hasAnyDirtyTest && parser != nil {
+				if _, ok := parser.Supports(ch.Path); ok {
+					if bb == nil && ch.Kind != gitrepo.ChangeAdded && !ch.Untracked {
+						refPath := cmp.Or(ch.OldPath, ch.Path)
+						spec := rep.BaseRef + ":" + filepath.ToSlash(refPath)
+						if b, ok := batchBlobs[spec]; ok {
+							bb = b
+						} else if batchBlobs == nil && repo != nil {
+							bb, _ = repo.ShowFile(ctx, rep.BaseRef, refPath)
+						}
+					}
+					maxAST := stopMaxNonTestASTBytes
+					if astcore.IsTestFile(normPath) || astcore.IsTestHelperFile(normPath) {
+						maxAST = stopMaxTestASTBytes
+					}
+					if (len(bb) > 0 || len(hb) > 0) && len(bb) <= maxAST && len(hb) <= maxAST {
+						items = append(items, stopWorkItem{
+							ch:          ch,
+							baseBytes:   bb,
+							headBytes:   hb,
+							isAST:       true,
+							skippedOnly: true,
+						})
 					}
 				}
 			}
@@ -308,6 +369,15 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 	}
 
 	repoHasPostgres := detectRepoPostgres(opts.RepoFiles) || detectRepoPostgresFromRoot(repo)
+	oidCacheDir := ""
+	parserSpec := ""
+	if repo != nil && parser != nil {
+		if base := cmp.Or(repo.SharedCacheDir(), repo.CacheDir()); base != "" {
+			oidCacheDir = filepath.Join(base, stopOIDFactsDirName)
+			parserSpec = astcore.ParserSpecHash(parser)
+		}
+	}
+	var oidWrites atomic.Int32
 	if len(items) > 0 && ctx.Err() == nil {
 		type stopWorkOut struct {
 			findings []model.Finding
@@ -335,12 +405,12 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 					var added map[int]string
 					var removed map[int]bool
 					var headNorm string
-					if it.isTextHead || (it.isAST && len(it.baseBytes) > 0 && len(it.headBytes) > 0) {
+					if !it.skippedOnly && (it.isTextHead || (it.isAST && len(it.baseBytes) > 0 && len(it.headBytes) > 0)) {
 						headNorm = strings.ReplaceAll(string(it.headBytes), "\r\n", "\n")
 						baseNorm := strings.ReplaceAll(string(it.baseBytes), "\r\n", "\n")
 						added, removed = diffAddedAndRemovedLines(baseNorm, headNorm)
 					}
-					if it.isTextHead {
+					if it.isTextHead && !it.skippedOnly {
 						o.findings, o.supp = checkStopTextFastWithAdded(it.ch.Path, it.baseBytes, it.headBytes, headNorm, added, policyCfg.Verify.SQLDialect, repoHasPostgres)
 						if f := CheckGeneratedHandEdit(it.ch.Path, it.baseBytes, it.headBytes, changedPaths); f != nil {
 							o.findings = append(o.findings, *f)
@@ -349,17 +419,23 @@ func RunStopDiffOnly(ctx context.Context, repo *gitrepo.Repo, parser astcore.Par
 					if it.isAST {
 						var bf, hf *astcore.FileFacts
 						if len(it.baseBytes) > 0 {
-							bf, _ = astcore.ParseFileLight(parser, it.ch.Path, it.baseBytes)
+							bf = parseFileLightCached(ctx, parser, oidCacheDir, parserSpec, it.ch.Path, it.baseBytes, &oidWrites)
 						}
 						if len(it.headBytes) > 0 {
-							hf, _ = astcore.ParseFileLight(parser, it.ch.Path, it.headBytes)
+							hf = parseFileLightCached(ctx, parser, oidCacheDir, parserSpec, it.ch.Path, it.headBytes, &oidWrites)
 						}
 						if bf != nil || hf != nil {
+							pairAdded := added
+							if it.skippedOnly && pairAdded == nil {
+								// Non-nil empty map signals diff-hunk filtering with 0 overlapping hunks so
+								// checkTestHelperSabotage never re-fires on already-verified unchanged helpers!
+								pairAdded = map[int]string{}
+							}
 							o.pair = FilePair{
 								Path:             it.ch.Path,
 								Base:             bf,
 								Head:             hf,
-								AddedLines:       added,
+								AddedLines:       pairAdded,
 								RemovedHeadLines: removed,
 							}
 						}
@@ -458,10 +534,67 @@ func checkStopTextFastWithAdded(relPath string, baseBytes, headBytes []byte, hea
 		findings = append(findings, CheckLockfileIntegrity(relPath, baseBytes, headBytes)...)
 	}
 	findings = append(findings, CheckChatbotResidue(relPath, added)...)
+	findings = append(findings, checkStopProdStubsWithAdded(relPath, headNorm, added)...)
 	findings = append(findings, checkSecretsInternalWithAdded(relPath, headNorm, added, true)...)
 	findings = append(findings, CheckGitHubActionsSecurityWithAdded(relPath, headNorm, added)...)
 	findings = append(findings, checkSQLMigrationSafetyWithAdded(relPath, headNorm, added, sqlDialect, repoHasPostgres)...)
 	return findings, supp
+}
+
+func checkStopProdStubsWithAdded(relPath, headNorm string, added map[int]string) []model.Finding {
+	if len(added) == 0 || astcore.IsTestFile(relPath) || astcore.IsTestHelperFile(relPath) || isSlopTestOrFixture(relPath) || isDocOrConfigPath(relPath) {
+		return nil
+	}
+	ext := strings.ToLower(filepath.Ext(relPath))
+	isHash := isHashCommentExt(ext)
+	isRust := ext == ".rs"
+	var headLines []string
+	if ext == ".py" || ext == ".pyi" {
+		headLines = strings.Split(headNorm, "\n")
+	}
+	lineNums := make([]int, 0, len(added))
+	for ln := range added {
+		lineNums = append(lineNums, ln)
+	}
+	slices.Sort(lineNums)
+	var out []model.Finding
+	for _, ln := range lineNums {
+		line := added[ln]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+			continue
+		}
+		if len(headLines) > 0 && isPyAbstractNotImplemented(relPath, headLines, ln, trimmed) {
+			continue
+		}
+		matched := false
+		for _, loc := range prodStubRe.FindAllStringIndex(line, -1) {
+			if !isByteInsideQuotesOrCommentForLang(line, loc[0], isHash, isRust) {
+				matched = true
+				break
+			}
+		}
+		if !matched && (ext == ".kt" || ext == ".kts") {
+			for _, loc := range kotlinTodoRe.FindAllStringIndex(line, -1) {
+				if !isByteInsideQuotesOrCommentForLang(line, loc[0], false, false) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			out = append(out, model.Finding{
+				RuleID:   "PROD_STUB_PLACEHOLDER",
+				Category: "prod-integrity",
+				Severity: model.SevBlocker,
+				File:     relPath,
+				Line:     ln,
+				Message:  fmt.Sprintf("Unimplemented stub/placeholder added in production code (%s:%d)", relPath, ln),
+				FixHint:  "Implement the missing production behavior instead of leaving a NotImplementedError / panic(\"todo\") stub.",
+			})
+		}
+	}
+	return out
 }
 
 // detectRepoPostgresFromRoot performs a fast bounded (<1ms, zero git forks) check of root manifests
@@ -502,8 +635,47 @@ func detectRepoPostgresFromRoot(repo *gitrepo.Repo) bool {
 
 const (
 	stopHeadBlobsDirName  = "head-blobs"
+	stopOIDFactsDirName   = "oid-cache"
 	stopMaxCachedBlobSize = 2 * 1024 * 1024 // 2 MiB max cached HEAD blob
+	stopMaxOIDWrites      = 16              // Cap inline cache writes per Stop turn (prevents Defender bursts)
 )
+
+func parseFileLightCached(ctx context.Context, parser astcore.Parser, oidDir, parserSpec, relPath string, content []byte, writes *atomic.Int32) *astcore.FileFacts {
+	if parser == nil || len(content) == 0 {
+		return nil
+	}
+	var cachePath string
+	if oidDir != "" {
+		h := sha256.New()
+		fmt.Fprintf(h, "light-v1-s%d|", model.CacheSchemaVersion)
+		h.Write([]byte(parserSpec))
+		h.Write([]byte("|"))
+		h.Write([]byte(filepath.ToSlash(relPath)))
+		h.Write([]byte("|"))
+		h.Write(content)
+		cachePath = filepath.Join(oidDir, hex.EncodeToString(h.Sum(nil))[:24]+".cbor")
+		if raw, err := os.ReadFile(cachePath); err == nil && len(raw) > 0 {
+			var ff astcore.FileFacts
+			if cbor.Unmarshal(raw, &ff) == nil && ff.Path != "" && ff.SchemaVersion == model.CacheSchemaVersion {
+				return &ff
+			}
+		}
+	}
+	ff, err := astcore.ParseFileLight(parser, relPath, content)
+	if err != nil || ff == nil {
+		return nil
+	}
+	if ff.SchemaVersion == 0 {
+		ff.SchemaVersion = model.CacheSchemaVersion
+	}
+	if cachePath != "" && ctx.Err() == nil && writes != nil && writes.Add(1) <= stopMaxOIDWrites {
+		if raw, mErr := cbor.Marshal(ff); mErr == nil && len(raw) > 0 {
+			_ = os.MkdirAll(oidDir, 0o700)
+			_ = model.AtomicWriteFile(cachePath, raw, 0o600)
+		}
+	}
+	return ff
+}
 
 var (
 	stopBlobDecPool = sync.Pool{

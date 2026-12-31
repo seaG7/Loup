@@ -394,7 +394,22 @@ func pyInsideConditionalGuard(node, stopNode *gts.Node, lang *gts.Language, src 
 			}
 			return true
 		case "except_clause":
-			return true
+			// Allow specific optional-dep / OS / network availability skips, while ALWAYS flagging
+			// bare `except:` or broad `except Exception` / `except BaseException` / `except AssertionError`!
+			et := cur.Text(src)
+			header := et
+			if nl := strings.IndexByte(header, '\n'); nl >= 0 {
+				header = header[:nl]
+			}
+			for _, okExc := range []string{
+				"ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError",
+				"ConnectionError", "ConnectionRefusedError", "TimeoutError", "OSError", "NotImplementedError",
+			} {
+				if strings.Contains(header, okExc) {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	return false

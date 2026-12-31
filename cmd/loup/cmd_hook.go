@@ -189,13 +189,18 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 
 	ev := hooks.ParseEvent(raw)
 	ev.Agent = *agent
-	// North Star Law: 0ms and 0 git/disk I/O on read-only PreToolUse tools (`Read`, `Glob`, `Grep`, `LS`).
-	if phase == "pre" && hooks.IsReadOnlyTool(ev.ToolName) && strings.TrimSpace(ev.ExtractCommand()) == "" {
-		code, outMsg, _ := hooks.FormatAgentOutput(*agent, phase, hooks.Decision{})
-		if outMsg != "" {
-			fmt.Println(outMsg)
+	// North Star Law: 0ms and 0 git/disk I/O on read-only PreToolUse tools (`Read`, `Glob`, `Grep`, `LS`)
+	// AND strictly read-only, non-auto-wrapped Bash commands (`git status`, `git diff`, `rg`, `loup ctx/check/doctor`, etc.)!
+	if phase == "pre" {
+		cmdTrim := strings.TrimSpace(ev.ExtractCommand())
+		if (hooks.IsReadOnlyTool(ev.ToolName) && cmdTrim == "") ||
+			(cmdTrim != "" && len(ev.ExtractFilePaths()) == 0 && hooks.IsPureReadOnlySafeShellForPreEarlyExit(cmdTrim)) {
+			code, outMsg, _ := hooks.FormatAgentOutput(*agent, phase, hooks.Decision{})
+			if outMsg != "" {
+				fmt.Println(outMsg)
+			}
+			return code
 		}
-		return code
 	}
 
 	var stopChanges []gitrepo.FileChange
@@ -226,6 +231,9 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 				ev.HeadSHA = headSHA
 				if cachedCfg, ok := hooks.TryLoadHeadConfigFromCache(repo, headSHA); ok {
 					cfg = cachedCfg
+				} else if hooks.IsReadOnlySubagentStop(repo, ev, false) {
+					// Read-only subagent Stop: skip cold LoadHeadConfigCached + DiffWorkingTreeFast completely (0 git forks!).
+					hookReason = "readonly_subagent"
 				} else {
 					// Cold head-config.json miss (new commit): honor local.toml/env `hooks.stop_timeout_ms` OR
 					// previous HEAD's cached `head-config.json` timeout instead of hardcoded 3000ms!
@@ -392,15 +400,19 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 						}
 					} else {
 						hookReason = "clean_cached"
-						// Refresh VerifiedAt + SessionMutSeq so subsequent read-only turns hit clean_cached_nogit (<2ms)!
-						hooks.CompactSessionEdits(repo.CacheDir(), sessID)
-						hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, policyHash, stopFP, changes, fileHashes, sessID)
+						// Skip redundant NTFS atomic rewrite if stop-clean-<sess>.json is already fresh (<30s) with matching SessionMutSeq!
+						if !hooks.IsStopCleanEntryFresh(repo, repo.CacheDir(), headSHA, stopFP, sessID, 30*time.Second) {
+							hooks.CompactSessionEdits(repo.CacheDir(), sessID)
+							hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, policyHash, stopFP, changes, fileHashes, sessID)
+						}
 					}
 				} else if cErr == nil {
 					hookReason = "clean"
 					cleanFP, cleanPolicyHash, _, _ := hooks.ComputeStopCleanFingerprintWithDetails(repo, headSHA, cfg, nil)
-					hooks.CompactSessionEdits(repo.CacheDir(), sessID)
-					hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, cleanPolicyHash, cleanFP, nil, nil, sessID)
+					if !hooks.IsStopCleanEntryFresh(repo, repo.CacheDir(), headSHA, cleanFP, sessID, 30*time.Second) {
+						hooks.CompactSessionEdits(repo.CacheDir(), sessID)
+						hooks.SaveStopCleanCachedWithDetails(repo, repo.CacheDir(), headSHA, cleanPolicyHash, cleanFP, nil, nil, sessID)
+					}
 				} else if stopCtx.Err() != nil {
 					stopTimedOut = true
 					hookReason = "timeout:diff"

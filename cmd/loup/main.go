@@ -307,6 +307,9 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 					hooks.WarmHeadJITCacheWithFiles(cbCtx, repo, fastHeadSHA, headCfg.Docs.KBDirs, files)
 				}
 				hooks.PruneCacheDir(repo.CacheDir(), fastHeadSHA)
+				if sc := repo.SharedCacheDir(); sc != "" && sc != repo.CacheDir() {
+					hooks.PruneSharedOIDCache(sc)
+				}
 			}
 		}
 	}

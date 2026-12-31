@@ -183,9 +183,9 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 	if lang, ok := coreBuiltinLang(ext); ok {
 		switch lang {
 		case LangGo:
-			ff, err = parseGoFile(path, src)
+			ff, err = parseGoFileWithMode(path, src, light)
 		case LangTypeScript, LangTSX, LangJavaScript, LangPython:
-			ff, err = parseTreeSitterFile(path, lang, src)
+			ff, err = parseTreeSitterFileWithMode(path, lang, src, light)
 		case LangSQL:
 			ff, err = parseSQLFile(path, src)
 		}
@@ -211,7 +211,7 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 			ensureSFCDefaultComponentSymbol(path, ff)
 			return ff, nil
 		}
-		ff, err = parseTreeSitterFile(path, scriptLang, scriptSrc)
+		ff, err = parseTreeSitterFileWithMode(path, scriptLang, scriptSrc, light)
 		if ff != nil {
 			ff.LineCount = lineCount
 			ensureSFCDefaultComponentSymbol(path, ff)

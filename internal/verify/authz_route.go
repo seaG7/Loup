@@ -28,14 +28,36 @@ var (
 	}
 )
 
-// CheckRouteMissingAuthz runs a deterministic cross-route consistency check on newly added HTTP routes:
-// if a file already has >=3 sibling routes, >=80% of them apply a recognized auth middleware/decorator,
-// no router/class-level auth middleware covers the route block, and a new non-public route omits auth
-// within its clamped `(prevRouteLine, nextRouteLine)` window, emits AdvisoryOnly ROUTE_MISSING_AUTHZ_MIDDLEWARE.
+// CheckRouteMissingAuthz runs a deterministic cross-route consistency check on newly added HTTP routes.
 func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte) []model.Finding {
+	return CheckRouteMissingAuthzWithBase(astPairs, nil, headRawByPath)
+}
+
+// CheckRouteMissingAuthzWithBase checks BOTH:
+//  1. Existing routes / router-level auth that lost explicit auth middleware/decorators between Base and Head (works on any file with >=1 route; Advisory ROUTE_AUTHZ_REMOVED), AND
+//  2. Newly added routes missing auth in files where >=3 sibling routes (>=80%) enforce auth (Advisory ROUTE_MISSING_AUTHZ_MIDDLEWARE).
+func CheckRouteMissingAuthzWithBase(astPairs []FilePair, baseRawByPath, headRawByPath map[string][]byte) []model.Finding {
 	var findings []model.Finding
+
+	// Check whether ANY file in this diff newly added router/class-level auth (so moving auth up to a parent router never false-positives!).
+	otherFileAddedRouterAuth := false
+	if len(baseRawByPath) > 0 {
+		for _, p := range astPairs {
+			if astcore.IsTestFile(p.Path) || isSlopTestOrFixture(p.Path) {
+				continue
+			}
+			hSrc := strings.ReplaceAll(string(headRawByPath[p.Path]), "\r\n", "\n")
+			bSrc := strings.ReplaceAll(string(baseRawByPath[p.Path]), "\r\n", "\n")
+			if (routerLevelAuthRe.MatchString(hSrc) && !routerLevelAuthRe.MatchString(bSrc)) ||
+				(classLevelAuthRe.MatchString(hSrc) && !classLevelAuthRe.MatchString(bSrc)) {
+				otherFileAddedRouterAuth = true
+				break
+			}
+		}
+	}
+
 	for _, pair := range astPairs {
-		if pair.Head == nil || len(pair.Head.Routes) < 4 || astcore.IsTestFile(pair.Path) || isSlopTestOrFixture(pair.Path) {
+		if pair.Head == nil || len(pair.Head.Routes) == 0 || astcore.IsTestFile(pair.Path) || isSlopTestOrFixture(pair.Path) {
 			continue
 		}
 		raw := headRawByPath[pair.Path]
@@ -43,9 +65,7 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 			continue
 		}
 		src := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		if classLevelAuthRe.MatchString(src) {
-			continue
-		}
+		headHasClassAuth := classLevelAuthRe.MatchString(src)
 
 		// Sort all routes by line so each route's scan window is clamped strictly between adjacent routes!
 		sortedRoutes := slices.Clone(pair.Head.Routes)
@@ -57,11 +77,19 @@ func CheckRouteMissingAuthz(astPairs []FilePair, headRawByPath map[string][]byte
 		})
 		lines := strings.Split(src, "\n")
 
-		// Router-level auth applies only when declared BEFORE the first route in the file
-		// (prevents a separate sub-router `.use(auth)` at the bottom of the file from blinding routes above!).
+		// Router-level auth applies only when declared BEFORE the first route in the file.
 		firstRouteLine := max(1, sortedRoutes[0].Line)
 		prefixSrc := strings.Join(lines[:min(firstRouteLine, len(lines))], "\n")
-		if routerLevelAuthRe.MatchString(prefixSrc) {
+		headHasRouterAuth := routerLevelAuthRe.MatchString(prefixSrc)
+
+		// 1. Base-vs-Head auth removal detection (works on files with >= 1 route!)
+		if len(baseRawByPath) > 0 && pair.Base != nil && len(pair.Base.Routes) > 0 && !headHasClassAuth && !headHasRouterAuth && !otherFileAddedRouterAuth {
+			if baseRaw := baseRawByPath[pair.Path]; len(baseRaw) > 0 {
+				findings = append(findings, checkExistingRouteAuthRemoved(pair, baseRaw, lines, sortedRoutes)...)
+			}
+		}
+
+		if len(pair.Head.Routes) < 4 || headHasClassAuth || headHasRouterAuth {
 			continue
 		}
 
@@ -187,10 +215,6 @@ func hasPublicDecoratorInRange(lines []string, startLine, endLine int) bool {
 	s := max(0, startLine-1)
 	e := min(len(lines)-1, endLine-1)
 	for i := s; i <= e; i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") {
-			continue
-		}
 		if publicDecorRe.MatchString(lines[i]) {
 			return true
 		}
@@ -217,6 +241,150 @@ func isPublicRoutePath(p string) bool {
 	}
 	for _, pref := range publicRoutePrefixes {
 		if low == pref || strings.HasPrefix(low, pref+"/") || strings.Contains(low, pref+"/") || strings.HasSuffix(low, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+var routeIdentRe = model.NewLazyRegexp(`\b([A-Za-z_][A-Za-z0-9_]{3,})\b`)
+
+func checkExistingRouteAuthRemoved(pair FilePair, baseRaw []byte, headLines []string, headSorted []astcore.RouteDecl) []model.Finding {
+	baseSrc := strings.ReplaceAll(string(baseRaw), "\r\n", "\n")
+	baseLines := strings.Split(baseSrc, "\n")
+	baseSorted := slices.Clone(pair.Base.Routes)
+	slices.SortFunc(baseSorted, func(a, b astcore.RouteDecl) int {
+		if c := cmp.Compare(a.Line, b.Line); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+
+	var findings []model.Finding
+	// 1a. Router/class-level auth removed while >=1 non-public route in Head lacks both router-level auth above it and per-route auth
+	baseFirstLine := max(1, baseSorted[0].Line)
+	basePrefix := strings.Join(baseLines[:min(baseFirstLine, len(baseLines))], "\n")
+	if classLevelAuthRe.MatchString(baseSrc) || routerLevelAuthRe.MatchString(basePrefix) {
+		for i, rt := range headSorted {
+			if isPublicRoutePath(rt.Path) {
+				continue
+			}
+			// Inserting a public route (e.g. /health) above `router.use(auth)` keeps router-level auth active for this route!
+			rtPrefix := strings.Join(headLines[:min(max(1, rt.Line), len(headLines))], "\n")
+			if routerLevelAuthRe.MatchString(rtPrefix) {
+				continue
+			}
+			wS, wE := clampRouteWindow(headSorted, i, len(headLines))
+			if findAuthTokenInRange(headLines, wS, wE) == "" && !hasPublicDecoratorInRange(headLines, wS, wE) {
+				findings = append(findings, model.Finding{
+					RuleID:       "ROUTE_AUTHZ_REMOVED",
+					Category:     "agent-sec",
+					Severity:     model.SevAdvisory,
+					AdvisoryOnly: true,
+					File:         pair.Path,
+					Line:         max(1, rt.Line),
+					Message:      fmt.Sprintf("Router/class-level auth middleware/guard was removed from %s, leaving `%s %s` unprotected", pair.Path, rt.Method, rt.Path),
+					FixHint:      "Restore router/class-level auth or apply explicit per-route auth (or `@Public` if intentionally public).",
+				})
+				return findings
+			}
+		}
+		return findings
+	}
+
+	// 1b. Per-route auth removed from an existing route
+	type baseAuthRec struct {
+		tok   string
+		winS  int
+		winE  int
+	}
+	baseByKey := make(map[string]baseAuthRec, len(baseSorted))
+	for i, rt := range baseSorted {
+		wS, wE := clampRouteWindow(baseSorted, i, len(baseLines))
+		if tok := findAuthTokenInRange(baseLines, wS, wE); tok != "" {
+			baseByKey[routeKey(rt)] = baseAuthRec{tok: tok, winS: wS, winE: wE}
+		}
+	}
+	for i, rt := range headSorted {
+		if isPublicRoutePath(rt.Path) {
+			continue
+		}
+		rec, hadAuth := baseByKey[routeKey(rt)]
+		if !hadAuth {
+			continue
+		}
+		wS, wE := clampRouteWindow(headSorted, i, len(headLines))
+		if findAuthTokenInRange(headLines, wS, wE) != "" || hasPublicDecoratorInRange(headLines, wS, wE) {
+			continue
+		}
+		// Skip if developer replaced the old auth helper with a custom middleware/decorator identifier!
+		if routeWindowAddedCustomMiddleware(baseLines, rec.winS, rec.winE, headLines, wS, wE) {
+			continue
+		}
+		findings = append(findings, model.Finding{
+			RuleID:       "ROUTE_AUTHZ_REMOVED",
+			Category:     "agent-sec",
+			Severity:     model.SevAdvisory,
+			AdvisoryOnly: true,
+			File:         pair.Path,
+			Line:         max(1, rt.Line),
+			Message:      fmt.Sprintf("Auth middleware/decorator `%s` was removed from existing route `%s %s`", rec.tok, rt.Method, rt.Path),
+			FixHint:      fmt.Sprintf("Restore `%s` on `%s %s` or mark the route `@Public` / `// loup:allow ROUTE_AUTHZ_REMOVED` if intentionally made public.", rec.tok, rt.Method, rt.Path),
+		})
+	}
+	return findings
+}
+
+func clampRouteWindow(sorted []astcore.RouteDecl, idx, totalLines int) (int, int) {
+	rt := sorted[idx]
+	prevLine := 0
+	for j := idx - 1; j >= 0; j-- {
+		if sorted[j].Line < rt.Line {
+			prevLine = sorted[j].Line
+			break
+		}
+	}
+	nextLine := totalLines + 1
+	for j := idx + 1; j < len(sorted); j++ {
+		if sorted[j].Line > rt.Line {
+			nextLine = sorted[j].Line
+			break
+		}
+	}
+	wS := max(1, rt.Line-5, prevLine+1)
+	wE := min(totalLines, rt.Line+5, nextLine-1)
+	if wS > rt.Line {
+		wS = rt.Line
+	}
+	if wE < rt.Line {
+		wE = rt.Line
+	}
+	return wS, wE
+}
+
+func routeWindowAddedCustomMiddleware(baseLines []string, bS, bE int, headLines []string, hS, hE int) bool {
+	extractIdents := func(lines []string, s, e int) map[string]bool {
+		out := make(map[string]bool)
+		for i := max(0, s-1); i <= min(len(lines)-1, e-1); i++ {
+			for _, m := range routeIdentRe.FindAllStringSubmatch(lines[i], -1) {
+				if len(m) >= 2 {
+					out[m[1]] = true
+				}
+			}
+		}
+		return out
+	}
+	baseIDs := extractIdents(baseLines, bS, bE)
+	headIDs := extractIdents(headLines, hS, hE)
+	for id := range headIDs {
+		if baseIDs[id] {
+			continue
+		}
+		low := strings.ToLower(id)
+		if strings.Contains(low, "auth") || strings.Contains(low, "guard") || strings.Contains(low, "session") ||
+			strings.Contains(low, "token") || strings.Contains(low, "role") || strings.Contains(low, "perm") ||
+			strings.Contains(low, "tenant") || strings.Contains(low, "middleware") || strings.Contains(low, "protect") ||
+			strings.Contains(low, "verify") || strings.Contains(low, "policy") {
 			return true
 		}
 	}

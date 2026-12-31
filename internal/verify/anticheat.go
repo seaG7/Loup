@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"path"
+	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
@@ -204,6 +205,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 	// where test count & assertions increase and shared non-framework SUT calls + strength are preserved!).
 	addedSubcasesByDir := make(map[string]int)
 	addedSubcaseCallsByDir := make(map[string]map[string]bool)
+	addedSubcaseNamesByDir := make(map[string][]string)
 	addedSubcaseMaxStrengthByDir := make(map[string]astcore.AssertStrength)
 	newTestsCountByDir := make(map[string]int)
 	newTestsCallsByDir := make(map[string]map[string]bool)
@@ -257,6 +259,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 					if addedSubcaseCallsByDir[dir] == nil {
 						addedSubcaseCallsByDir[dir] = make(map[string]bool)
 					}
+					addedSubcaseNamesByDir[dir] = append(addedSubcaseNamesByDir[dir], tc.Name)
 					for _, c := range tc.Calls {
 						if !isFrameworkOrMockCall(c) {
 							addedSubcaseCallsByDir[dir][c] = true
@@ -598,7 +601,8 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 		}
 		if addedSub := addedSubcasesByDir[dt.dir]; addedSub >= deletedByDir[dt.dir] && addedSub > 0 &&
 			(dt.tc.MaxStrength == astcore.StrengthUnknown || addedSubcaseMaxStrengthByDir[dt.dir] >= concreteStrength(dt.tc.MaxStrength)) &&
-			sharesAnyCall(addedSubcaseCallsByDir[dt.dir]) {
+			sharesAnyCall(addedSubcaseCallsByDir[dt.dir]) &&
+			!isDeletedNegativeTestUncovered(dt.tc.Name, addedSubcaseNamesByDir[dt.dir]) {
 			sev = model.SevAdvisory
 			noInline = false
 			msg = fmt.Sprintf("Test %s removed alongside same-package table-driven consolidation (+%d subcases)", dt.tc.Name, addedSub)
@@ -636,4 +640,74 @@ func findMovedTest(btc astcore.TestCaseAST, newHeadTests []astcore.TestCaseAST, 
 		}
 	}
 	return astcore.TestCaseAST{}, false
+}
+
+// isDeletedNegativeTestUncovered prevents deleting a negative/error-path test (e.g. TestVerifyTokenRejectsExpired)
+// and excusing it by merely adding a positive happy-path subcase to an unrelated table test (e.g. TestVerifyTokenValid).
+func isDeletedNegativeTestUncovered(deletedName string, expandedNames []string) bool {
+	if !isNegativeTestName(deletedName) {
+		return false
+	}
+	for _, nm := range expandedNames {
+		if isNegativeTestName(nm) || !isPositiveOnlyTestName(nm) {
+			return false
+		}
+	}
+	return len(expandedNames) > 0
+}
+
+func isNegativeTestName(name string) bool {
+	for _, w := range splitTestNameWords(name) {
+		switch w {
+		case "reject", "rejects", "rejected", "fail", "fails", "failed", "failure",
+			"error", "errors", "err", "invalid", "deny", "denies", "denied",
+			"block", "blocks", "blocked", "forbid", "forbidden", "expired",
+			"unauth", "unauthorized", "unauthenticated", "panic", "panics",
+			"corrupt", "corrupted", "missing", "bad", "wrong", "malformed":
+			return true
+		}
+	}
+	return false
+}
+
+func isPositiveOnlyTestName(name string) bool {
+	for _, w := range splitTestNameWords(name) {
+		switch w {
+		case "valid", "happy", "success", "succeed", "succeeds", "ok", "pass", "passes", "allow", "allows", "allowed":
+			return true
+		}
+	}
+	return false
+}
+
+// splitTestNameWords splits CamelCase, snake_case, kebab-case, and slash/space-separated test names
+// into lowercase word tokens so "Token" / "Hook" / "Password" / "Override" never match "ok" / "pass" / "err".
+func splitTestNameWords(name string) []string {
+	var words []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, strings.ToLower(cur.String()))
+			cur.Reset()
+		}
+	}
+	runes := []rune(name)
+	for i, r := range runes {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum {
+			flush()
+			continue
+		}
+		if r >= 'A' && r <= 'Z' && cur.Len() > 0 {
+			prev := runes[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			nextLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
+			if prevLowerOrDigit || nextLower {
+				flush()
+			}
+		}
+		cur.WriteRune(r)
+	}
+	flush()
+	return words
 }

@@ -559,6 +559,8 @@ func classifyGoAssertCall(callee, tName string) (AssertStrength, bool, bool) {
 		}
 	}
 	switch {
+	case strings.HasSuffix(callee, ".AssertCalled") || strings.HasSuffix(callee, ".AssertNumberOfCalls"):
+		return StrengthL3, true, false
 	case callee == "Expect" || callee == "g.Expect" || strings.HasPrefix(callee, "gomega.Expect") ||
 		strings.HasPrefix(callee, "mock.Expect") || strings.HasSuffix(callee, ".AssertExpectations") ||
 		strings.Contains(callee, "goldie.") || strings.Contains(callee, "autogold.") ||

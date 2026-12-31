@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/verify"
@@ -37,6 +36,8 @@ type stopCleanCacheEntry struct {
 	ChangesTruncated bool                 `json:"changes_truncated,omitzero"`
 	Changes          []gitrepo.FileChange `json:"changes,omitzero"`
 	FileCleanHashes  map[string]string    `json:"file_clean_hashes,omitzero"`
+	FileStatSig      map[string]string    `json:"file_stat_sig,omitzero"`
+	DirMtimes        map[string]int64     `json:"dir_mtimes,omitzero"`
 }
 
 // ComputeStopCleanFingerprint builds a deterministic content-and-policy fingerprint over HEAD,
@@ -207,6 +208,49 @@ func IsStopCleanCachedForSession(cacheDir, headSHA, fingerprint, sessionID strin
 	return false
 }
 
+// IsStopCleanEntryFresh reports whether the per-session stop-clean cache already records the exact
+// (headSHA, fingerprint, sessionMutSeq, DirMtimes) within maxAge, letting Stop skip redundant NTFS atomic rewrites.
+func IsStopCleanEntryFresh(repo *gitrepo.Repo, cacheDir, headSHA, fingerprint, sessionID string, maxAge time.Duration) bool {
+	if cacheDir == "" || headSHA == "" || fingerprint == "" || maxAge <= 0 {
+		return false
+	}
+	p := stopCleanCachePathForSession(cacheDir, sessionID)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	var ent stopCleanCacheEntry
+	if json.Unmarshal(raw, &ent) != nil {
+		return false
+	}
+	if ent.HeadSHA != headSHA || ent.Fingerprint != fingerprint || time.Since(ent.VerifiedAt) > maxAge {
+		return false
+	}
+	if strings.TrimSpace(sessionID) != "" {
+		if ent.SessionHash != sessionHashKey(sessionID) {
+			return false
+		}
+		if ent.SessionMutSeq != ReadSessionMutationSeq(cacheDir, sessionID) {
+			return false
+		}
+	}
+	// If any monitored directory mtime changed (e.g. temp file created & deleted), refresh stop-clean.json
+	// so TryStopCleanFastNoGit immediately resumes hitting on the next turn!
+	if repo != nil && repo.TopLevel != "" && len(ent.DirMtimes) > 0 {
+		root, rErr := os.OpenRoot(repo.TopLevel)
+		if rErr != nil {
+			return false
+		}
+		defer root.Close()
+		for dir, wantMtime := range ent.DirMtimes {
+			if dst, dErr := root.Stat(filepath.FromSlash(dir)); dErr != nil || dst.ModTime().UnixNano() != wantMtime {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // SaveStopCleanCached records a clean working-tree verification fingerprint in a single overwritten
 // `stop-clean.json` file (preventing `stop-clean-<sha>.json` accumulation across commits).
 func SaveStopCleanCached(cacheDir, headSHA, fingerprint string) {
@@ -255,6 +299,38 @@ func SaveStopCleanCachedWithDetails(repo *gitrepo.Repo, cacheDir, headSHA, polic
 	if len(fileHashes) > 0 && len(fileHashes) <= 512 {
 		savedFileHashes = fileHashes
 	}
+	var fileStatSig map[string]string
+	var dirMtimes map[string]int64
+	if repo != nil && repo.TopLevel != "" && !truncated {
+		if root, rErr := os.OpenRoot(repo.TopLevel); rErr == nil {
+			dirMtimes = make(map[string]int64, min(len(changes)+1, 64))
+			if st, sErr := root.Stat("."); sErr == nil {
+				dirMtimes["."] = st.ModTime().UnixNano()
+			}
+			if len(changes) > 0 {
+				fileStatSig = make(map[string]string, len(changes))
+				for _, ch := range changes {
+					rel := filepath.ToSlash(ch.Path)
+					if ch.Kind == gitrepo.ChangeDeleted {
+						fileStatSig[rel] = "deleted"
+					} else if info, lErr := root.Lstat(filepath.FromSlash(rel)); lErr == nil && info.Mode().IsRegular() {
+						fileStatSig[rel] = fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+					}
+					if len(dirMtimes) < 64 {
+						dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+						if dir != "" && dir != "." {
+							if _, exists := dirMtimes[dir]; !exists {
+								if dst, dErr := root.Stat(filepath.FromSlash(dir)); dErr == nil {
+									dirMtimes[dir] = dst.ModTime().UnixNano()
+								}
+							}
+						}
+					}
+				}
+			}
+			_ = root.Close()
+		}
+	}
 	raw, err := json.Marshal(stopCleanCacheEntry{
 		HeadSHA:          headSHA,
 		PolicyHash:       policyHash,
@@ -267,6 +343,8 @@ func SaveStopCleanCachedWithDetails(repo *gitrepo.Repo, cacheDir, headSHA, polic
 		ChangesTruncated: truncated,
 		Changes:          slimChanges,
 		FileCleanHashes:  savedFileHashes,
+		FileStatSig:      fileStatSig,
+		DirMtimes:        dirMtimes,
 	})
 	if err != nil {
 		return
@@ -313,38 +391,18 @@ func LoadStopIncrementalSkipSet(cacheDir, headSHA, policyHash, sessionID string,
 	}
 	// Monotonic-superset guard: every previously cached dirty file must still exist in `changes`.
 	curSet := make(map[string]bool, len(changes))
-	hasAnyDirtyTest := false
 	for _, ch := range changes {
 		rel := filepath.ToSlash(ch.Path)
 		curSet[rel] = true
-		if astcore.IsTestFile(rel) || astcore.IsTestHelperFile(rel) {
-			hasAnyDirtyTest = true
-		}
 	}
 	for prevPath := range ent.FileCleanHashes {
 		if !curSet[prevPath] {
 			return nil
 		}
 	}
-	anyTestChanged := false
-	anyCodeChanged := false
-	for _, ch := range changes {
-		rel := filepath.ToSlash(ch.Path)
-		if prevHash, ok := ent.FileCleanHashes[rel]; !ok || prevHash != fileHashes[rel] {
-			if astcore.IsTestFile(rel) || astcore.IsTestHelperFile(rel) {
-				anyTestChanged = true
-			}
-			if !isStopBinaryOrAssetPath(rel) && filepath.Ext(rel) != ".md" && filepath.Ext(rel) != ".txt" {
-				anyCodeChanged = true
-			}
-		}
-	}
-	// Cross-file test-vs-prod reconciliation guard: CheckASTIntegrity matches deleted/moved tests against
-	// commit-wide deleted/added prod symbols across ALL astPairs. Never split dirty test files from dirty
-	// prod files when tests are present and code/tests changed!
-	if anyTestChanged || (hasAnyDirtyTest && anyCodeChanged) {
-		return nil
-	}
+	// RunStopDiffOnly reloads cached lightweight FileFacts from <SharedCacheDir>/oid-cache/
+	// for skipped AST files whenever any dirty test is present, preserving full cross-file
+	// CheckASTIntegrity accuracy with 0 re-parsing of unchanged files!
 	skip := make(map[string]bool, len(ent.FileCleanHashes))
 	for _, ch := range changes {
 		rel := filepath.ToSlash(ch.Path)
@@ -360,16 +418,50 @@ func LoadStopIncrementalSkipSet(cacheDir, headSHA, policyHash, sessionID string,
 	return skip
 }
 
-const stopCleanNoGitBurstTTL = 60 * time.Second
+const stopCleanNoGitBurstTTL = 3 * time.Minute
+
+// computeStopPolicyHashOnly computes the policy+baseline hash without reading working-tree dirty files.
+func computeStopPolicyHashOnly(repo *gitrepo.Repo, headSHA string, cfg config.Config) string {
+	if repo == nil || headSHA == "" {
+		return ""
+	}
+	type stopPolicyKey struct {
+		Offline bool                          `json:"offline"`
+		Git     config.GitConfig              `json:"git"`
+		Verify  config.VerifyConfig           `json:"verify"`
+		Scopes  map[string]config.ScopeConfig `json:"scopes,omitempty"`
+	}
+	ph := sha256.New()
+	ph.Write([]byte("v4|"))
+	ph.Write([]byte(headSHA))
+	ph.Write([]byte("|"))
+	if cfgJSON, err := json.Marshal(stopPolicyKey{
+		Offline: cfg.Offline,
+		Git:     cfg.Git,
+		Verify:  cfg.Verify,
+		Scopes:  cfg.Scopes,
+	}); err == nil {
+		ph.Write(cfgJSON)
+	}
+	blPath := filepath.ToSlash(cmp.Or(strings.TrimSpace(cfg.Verify.BaselinePath), ".loup/baseline.json"))
+	if blRaw, err := repo.ReadWorkingFile(blPath); err == nil && len(blRaw) > 0 {
+		blSum := sha256.Sum256(blRaw)
+		ph.Write([]byte("|bl:"))
+		ph.Write(blSum[:])
+	}
+	return hex.EncodeToString(ph.Sum(nil))[:24]
+}
 
 // TryStopCleanFastNoGit verifies a repeat clean Stop hook in <2ms with ZERO `git.exe` spawns as a
-// short-window burst optimization (TTL <= 60s):
-//  1. Per-session `stop-clean-<sessHash>.json` matches HEAD + SessionHash + `!ChangesTruncated` + `.git/index` mtime & size + TTL <= 60s,
+// short-window burst optimization (TTL <= 3m):
+//  1. Per-session `stop-clean-<sessHash>.json` matches HEAD + SessionHash + `!ChangesTruncated` + `.git/index` mtime & size + TTL <= 3m,
 //  2. Lock-free monotonic `session-mut-<sessHash>.seq` equals `ent.SessionMutSeq` (meaning ZERO edits and ZERO
 //     non-readonly Bash commands ran since `ent.VerifiedAt`, even if `*bash*` ran in an earlier turn!),
-//  3. NO recent background shell command (`bg-bash-<sessHash>.mark` within 60s) and NO sibling session mutations
+//  3. NO recent background shell command (`bg-bash-<sessHash>.mark` within 3m) and NO sibling session mutations
 //     (`session-edits-*.txt` / `session-mut-*.seq`) since `ent.VerifiedAt - 2s`,
-//  4. Re-hashing `ent.Changes` in pure Go (including `os.IsNotExist` check for `ChangeDeleted`) reproduces `ent.Fingerprint`.
+//  4. Parent directory mtimes (`DirMtimes`) match so external file creations/deletions bust immediately,
+//  5. Stat-fast check `(size, mtimeNs)` outside the 1.5s racy-FS window (with policy+baseline hash match),
+//     falling back to exact SHA-256 re-hashing of `ent.Changes` on any stat mismatch or racy window.
 func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config, sessionID string) bool {
 	if repo == nil || headSHA == "" || strings.TrimSpace(sessionID) == "" || repo.CacheDir() == "" || repo.GitDir == "" {
 		return false
@@ -430,6 +522,62 @@ func TryStopCleanFastNoGit(repo *gitrepo.Repo, headSHA string, cfg config.Config
 			}
 		}
 	}
+	// Validate parent directory mtimes AND try 0-read (size, mtime) fast path outside 1.5s racy-FS window.
+	if len(ent.DirMtimes) > 0 && repo.TopLevel != "" {
+		root, rErr := os.OpenRoot(repo.TopLevel)
+		if rErr != nil {
+			return false
+		}
+		dirOK := true
+		for dir, wantMtime := range ent.DirMtimes {
+			dst, dErr := root.Stat(filepath.FromSlash(dir))
+			if dErr != nil || dst.ModTime().UnixNano() != wantMtime {
+				dirOK = false
+				break
+			}
+		}
+		if !dirOK {
+			_ = root.Close()
+			return false
+		}
+		// Stat-fast check: if policy+baseline hash matches and every dirty file matches its recorded
+		// (size, mtimeNs) AND is outside the 1.5s racy-FS window, skip reading/hashing file contents!
+		if ent.PolicyHash != "" && len(ent.FileStatSig) == len(ent.Changes) && computeStopPolicyHashOnly(repo, headSHA, cfg) == ent.PolicyHash {
+			now := time.Now()
+			allStatMatch := true
+			for _, ch := range ent.Changes {
+				rel := filepath.ToSlash(ch.Path)
+				wantSig := ent.FileStatSig[rel]
+				if wantSig == "" {
+					allStatMatch = false
+					break
+				}
+				if ch.Kind == gitrepo.ChangeDeleted {
+					if _, lErr := root.Lstat(filepath.FromSlash(rel)); !os.IsNotExist(lErr) {
+						allStatMatch = false
+						break
+					}
+					continue
+				}
+				info, lErr := root.Lstat(filepath.FromSlash(rel))
+				if lErr != nil || !info.Mode().IsRegular() {
+					allStatMatch = false
+					break
+				}
+				gotSig := fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+				if gotSig != wantSig || now.Sub(info.ModTime()) < 1500*time.Millisecond {
+					allStatMatch = false
+					break
+				}
+			}
+			_ = root.Close()
+			if allStatMatch {
+				return true
+			}
+		} else {
+			_ = root.Close()
+		}
+	}
 	fp := ComputeStopCleanFingerprint(repo, headSHA, cfg, ent.Changes)
 	return fp != "" && fp == ent.Fingerprint
 }
@@ -440,11 +588,16 @@ func BumpSessionMutationSeq(cacheDir, sessionID string) {
 	if cacheDir == "" || strings.TrimSpace(sessionID) == "" {
 		return
 	}
-	_ = os.MkdirAll(cacheDir, 0o700)
 	p := filepath.Join(cacheDir, "session-mut-"+sessionHashKey(sessionID)+".seq")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			_ = os.MkdirAll(cacheDir, 0o700)
+			f, err = os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		}
+		if err != nil {
+			return
+		}
 	}
 	_, _ = f.Write([]byte{'\n'})
 	_ = f.Close()
@@ -549,49 +702,37 @@ func MarkFilesHookSeen(cacheDir, sessKey string, relPaths []string) {
 	}
 }
 
-// RecordSessionEditedPaths appends edited relative file paths STRICTLY via lock-free O_APPEND
-// (ZERO os.Rename / compaction on the PreToolUse hot path, eliminating 275ms Windows retry spikes!).
-// Compaction runs lazily off-hot-path via CompactSessionEdits in Stop / PruneCacheDir.
+// RecordSessionEditedPaths appends edited relative file paths STRICTLY via a single lock-free O_APPEND
+// (ZERO ReadFile, ZERO Stat, ZERO MkdirAll on steady state, ZERO os.Rename on the PreToolUse hot path!).
+// Deduplication and size compaction run lazily off-hot-path via CompactSessionEdits in Stop / PruneCacheDir.
 func RecordSessionEditedPaths(cacheDir, sessionID string, relPaths []string) {
 	if cacheDir == "" || strings.TrimSpace(sessionID) == "" || len(relPaths) == 0 {
 		return
 	}
 	BumpSessionMutationSeq(cacheDir, sessionID)
-	_ = os.MkdirAll(cacheDir, 0o700)
-	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
-	info, statErr := os.Stat(p)
-	existing := LoadSessionEditedPaths(cacheDir, sessionID)
-	if existing["*bash*"] {
-		if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
-			now := time.Now()
-			_ = os.Chtimes(p, now, now)
-		}
-		return
-	}
 	var toAppend []string
 	for _, rel := range relPaths {
 		norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
-		if norm == "" {
-			continue
-		}
-		if !existing[norm] {
-			existing[norm] = true
+		if norm != "" {
 			toAppend = append(toAppend, norm)
 		}
 	}
-	if len(existing) > 256 || (statErr == nil && info.Size() >= maxSessionEditsBytes) {
+	if len(toAppend) == 0 {
+		return
+	}
+	if len(toAppend) > 256 {
 		toAppend = []string{"*bash*"}
 	}
-	if len(toAppend) == 0 {
-		if statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
-			now := time.Now()
-			_ = os.Chtimes(p, now, now)
-		}
-		return
-	}
+	p := filepath.Join(cacheDir, "session-edits-"+sessionHashKey(sessionID)+".txt")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			_ = os.MkdirAll(cacheDir, 0o700)
+			f, err = os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		}
+		if err != nil {
+			return
+		}
 	}
 	_, _ = f.WriteString(strings.Join(toAppend, "\n") + "\n")
 	_ = f.Close()
@@ -621,6 +762,7 @@ func CompactSessionEdits(cacheDir, sessionID string) {
 }
 
 // LoadSessionEditedPaths returns the set of repo-relative paths edited by sessionID.
+// Fails closed to `*bash*` if the file exceeds 256 unique paths or maxSessionEditsBytes.
 func LoadSessionEditedPaths(cacheDir, sessionID string) map[string]bool {
 	out := make(map[string]bool)
 	if cacheDir == "" || strings.TrimSpace(sessionID) == "" {
@@ -631,9 +773,15 @@ func LoadSessionEditedPaths(cacheDir, sessionID string) map[string]bool {
 	if err != nil {
 		return out
 	}
+	if len(raw) >= maxSessionEditsBytes {
+		return map[string]bool{"*bash*": true}
+	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if t := strings.TrimSpace(line); t != "" {
 			out[t] = true
+			if t == "*bash*" || len(out) > 256 {
+				return map[string]bool{"*bash*": true}
+			}
 		}
 	}
 	return out
@@ -724,7 +872,7 @@ func PruneCacheDir(cacheDir, headSHA string) {
 		case name == "read-symmap.json":
 			_ = os.Remove(full)
 		case strings.HasPrefix(name, "stop-clean-") && strings.HasSuffix(name, ".json"):
-			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 4*time.Hour {
 				_ = os.Remove(full)
 			}
 		case strings.HasPrefix(name, "design-profile-") && strings.HasSuffix(name, ".json"):
@@ -746,11 +894,13 @@ func PruneCacheDir(cacheDir, headSHA string) {
 			strings.HasPrefix(name, "bg-bash-"),
 			strings.HasPrefix(name, "compact-"),
 			strings.HasSuffix(name, ".tmp"):
-			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 4*time.Hour {
 				_ = os.Remove(full)
 			}
 		}
 	}
+	// Prune stale >7d content-addressed lightweight FileFacts under `oid-cache/` (never by headSHA!).
+	PruneSharedOIDCache(cacheDir)
 	// Prune stale >24h or mismatched-HEAD blob cache files under `head-blobs/`.
 	blobDir := filepath.Join(cacheDir, "head-blobs")
 	keepPrefix := ""
@@ -785,4 +935,24 @@ func PruneCacheDir(cacheDir, headSHA string) {
 		}
 	}
 	_ = os.WriteFile(stampPath, []byte(now.UTC().Format(time.RFC3339)+"\n"), 0o600)
+}
+
+// PruneSharedOIDCache deletes >7d content-addressed lightweight FileFacts under `<sharedCacheDir>/oid-cache/`
+// (never keyed or pruned by headSHA, safe across linked git worktrees!).
+func PruneSharedOIDCache(sharedCacheDir string) {
+	if sharedCacheDir == "" {
+		return
+	}
+	oidDir := filepath.Join(sharedCacheDir, "oid-cache")
+	now := time.Now()
+	if entries, err := os.ReadDir(oidDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if info, iErr := e.Info(); iErr == nil && now.Sub(info.ModTime()) > 7*24*time.Hour {
+				_ = os.Remove(filepath.Join(oidDir, e.Name()))
+			}
+		}
+	}
 }

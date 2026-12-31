@@ -152,7 +152,7 @@ func AggregateRuns(events []model.CommitRunEvent, knownCustomRuleIDs []string, n
 		if src == "wrap" || src == "digest" || src == "test" {
 			m.WrapRuns++
 		}
-		if ev.MemoryStaleCount > 0 {
+		if isCheckEvent {
 			m.MemoryStaleCount = ev.MemoryStaleCount
 		}
 

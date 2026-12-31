@@ -21,6 +21,17 @@ var (
 	// Dedicated suppression detector (deliberately EXCLUDES `loup:allow` and `@ts-expect-error`!)
 	rawSuppressionRe = model.NewLazyRegexp(`(?i)(//\s*nolint\b|//\s*@ts-ignore\b|//\s*eslint-disable(?:-next-line|-line)?\b|#\s*type:\s*ignore\b|#\s*noqa\b|#\[allow\([^\]]+\)\])`)
 
+	// Blanket file-wide linter/typechecker kill switches (Tier-B Blocker on non-test, non-generated prod diffs).
+	// Anchored to line start & language-scoped so prose comments/docstrings never false-positive!
+	// Deliberately EXCLUDES rule-scoped forms like `/* eslint-disable no-console */` or `# ruff: noqa: E501`!
+	fileWideKillSwitchJSRe = model.NewLazyRegexp(`(?i)^\s*(?:(?://|/\*)\s*@ts-nocheck\b|/\*\s*eslint-disable\s*\*/|/\*\s*biome-ignore-all\s*\*/)`)
+	fileWideKillSwitchPyRe = model.NewLazyRegexp(`(?i)^\s*#\s*(?:(?:flake8|ruff)\s*:\s*noqa\s*(?:$|\r)|pyright\s*:\s*reportGeneralTypeIssues\s*=\s*false\b)`)
+
+	// Strips rule-code tokens (e.g. `:errcheck,gosec`, `[assignment,misc]`, `@typescript-eslint/no-explicit-any`, `E501,F401`)
+	// from the tail of a suppression comment so rule IDs are never miscounted as prose justification.
+	suppressionRuleCodeRe = model.NewLazyRegexp(`^(?:[:=]\s*|\[\s*)[A-Za-z0-9_@/.:,-]+(?:\s*\])?`)
+	suppressionBareRuleRe = model.NewLazyRegexp(`^(?:@[a-z0-9-]+/[a-z0-9-]+|[a-z]+(?:-[a-z0-9]+){1,}|[A-Z]{1,4}\d{2,4})(?:[,\s]+(?:@[a-z0-9-]+/[a-z0-9-]+|[a-z]+(?:-[a-z0-9]+){1,}|[A-Z]{1,4}\d{2,4}))*`)
+
 	// SECRET_ENV_FALLBACK_DEFAULT: hardcoded non-empty secret fallback when reading env vars across Py/JS/TS/Go/Rust/C#.
 	secretEnvPyCallRe  = model.NewLazyRegexp(`\b(?:os\.getenv|os\.environ\.get|env\.get|envOr|getEnv|GetEnv)\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*,\s*(?:default\s*=\s*)?["']([^"'\n]{4,})["']\s*\)`)
 	secretEnvPyOrRe    = model.NewLazyRegexp(`\b(?:os\.getenv|os\.environ\.get|env\.get)\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["'](?:\s*,\s*(?:default\s*=\s*)?(?:["']["']|None))?\s*\)\s+or\s+["']([^"'\n]{4,})["']`)
@@ -302,11 +313,22 @@ func checkSecretsInternalWithAdded(relPath, headNorm string, added map[int]strin
 			}
 		}
 
-		// 3. Unjustified suppression spike on production files (skips tests, loup:allow, @ts-expect-error, and string literals!)
+		// 3. Blanket file-wide linter/typechecker kill switches (Tier-B Blocker) & unjustified suppression spike on prod files
 		if checkSuppressions && !astcore.IsTestFile(relPath) && !astcore.IsTestHelperFile(relPath) && !isDocOrConfigPath(relPath) {
 			ext := strings.ToLower(filepath.Ext(relPath))
 			maskedLine := maskStringLiteralsForLang(line, ext == ".rs", isHashCommentExt(ext))
-			if rawSuppressionRe.MatchString(maskedLine) && !strings.Contains(maskedLine, "loup:allow") && !strings.Contains(maskedLine, "@ts-expect-error") {
+			if !wasInBlockOrDoc && matchesFileWideKillSwitch(ext, maskedLine) {
+				findings = append(findings, model.Finding{
+					RuleID:         "FILE_WIDE_LINT_DISABLE",
+					Category:       "prod-integrity",
+					Severity:       model.SevBlocker,
+					NoInlineWaiver: true,
+					File:           relPath,
+					Line:           ln,
+					Message:        fmt.Sprintf("Blanket file-wide linter/typechecker kill switch added in %s", relPath),
+					FixHint:        "Remove the file-wide disable directive and fix the underlying error (or scope to a single line with an explicit justification).",
+				})
+			} else if rawSuppressionRe.MatchString(maskedLine) && !strings.Contains(maskedLine, "loup:allow") && !strings.Contains(maskedLine, "@ts-expect-error") {
 				prevLine := ""
 				if i > 0 {
 					prevLine = lines[i-1]
@@ -669,17 +691,43 @@ func hasMixedCharClasses(s string) bool {
 	return classes >= 2
 }
 
+func matchesFileWideKillSwitch(ext, line string) bool {
+	switch ext {
+	case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte":
+		return fileWideKillSwitchJSRe.MatchString(line)
+	case ".py", ".pyi":
+		return fileWideKillSwitchPyRe.MatchString(line)
+	default:
+		return false
+	}
+}
+
 func hasSuppressionJustification(line, prevLine string) bool {
 	loc := rawSuppressionRe.FindStringIndex(line)
 	if loc != nil {
 		tail := strings.TrimSpace(line[loc[1]:])
-		tail = strings.TrimLeft(tail, ":-/ ")
-		if len(tail) >= 8 {
+		// Strip trailing rule-code tokens (`:errcheck,gosec`, `[assignment]`, `@typescript-eslint/...`, `E501,F401`)
+		// BEFORE stripping comment delimiters (`//`, `#`, `--`) so hyphenated English prose like
+		// `// nolint:errcheck // best-effort close` or `# type: ignore[arg-type] # non-null guaranteed` is preserved!
+		if m := suppressionRuleCodeRe.FindStringIndex(tail); m != nil && m[0] == 0 {
+			tail = strings.TrimSpace(tail[m[1]:])
+		} else if !strings.HasPrefix(tail, "//") && !strings.HasPrefix(tail, "#") && !strings.HasPrefix(tail, "--") {
+			if m := suppressionBareRuleRe.FindStringIndex(tail); m != nil && m[0] == 0 {
+				rest := tail[m[1]:]
+				if rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == ',' || rest[0] == '*' {
+					tail = strings.TrimSpace(rest)
+				}
+			}
+		}
+		tail = strings.TrimLeft(tail, ":-/–—# ")
+		tail = strings.TrimRight(tail, "*/ ")
+		if len(tail) >= 8 && len(strings.Fields(tail)) >= 2 {
 			return true
 		}
 	}
 	pt := strings.TrimSpace(prevLine)
-	if (strings.HasPrefix(pt, "//") || strings.HasPrefix(pt, "#")) && len(pt) >= 12 && !rawSuppressionRe.MatchString(pt) {
+	if (strings.HasPrefix(pt, "//") || strings.HasPrefix(pt, "#")) && len(pt) >= 12 &&
+		!rawSuppressionRe.MatchString(pt) && !fileWideKillSwitchJSRe.MatchString(pt) && !fileWideKillSwitchPyRe.MatchString(pt) {
 		return true
 	}
 	return false

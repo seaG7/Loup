@@ -293,6 +293,7 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 		if !*dryRun {
 			_ = setup.WriteCacheManifestWithVersion(repo.CacheDir(), "local", resolveVersion(), installed)
+			recordWindowsSpawnProbe(ctx, repo)
 			if headSHA, hErr := repo.HeadSHA(ctx); hErr == nil && headSHA != "" {
 				wCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
 				headCfg := hooks.LoadHeadConfigCached(wCtx, repo, headSHA)
@@ -451,6 +452,7 @@ func cmdInit(ctx context.Context, args []string) int {
 	if refreshed, rErr := setup.RefreshManagedSkills(repo.TopLevel, false); rErr == nil && len(refreshed) > 0 {
 		fmt.Printf("loup init: refreshed stale Loup skill(s) (%s)\n", strings.Join(refreshed, ", "))
 	}
+	recordWindowsSpawnProbe(ctx, repo)
 
 	// Concise 4-line Day-0 readiness summary
 	totalExports := 0

@@ -150,18 +150,32 @@ func checkGoSilentErrAST(relPath string, baseSrc, src []byte, added map[int]stri
 									FixHint:      "Return, wrap, or explicitly handle the error instead of ignoring it (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
 								})
 							}
-						} else if isWriteSink && isGoSilentFallbackBody(ifs.Body, ctx) && !goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) {
-							seen[ln] = true
-							findings = append(findings, model.Finding{
-								RuleID:       "SILENT_ERROR_FALLBACK",
-								Category:     "prod-integrity",
-								Severity:     model.SevAdvisory,
-								AdvisoryOnly: true,
-								File:         relPath,
-								Line:         ln,
-								Message:      "`if err != nil` silently swallows critical state/persistence write error with nil/continue fallback",
-								FixHint:      "Propagate or explicitly log the write error instead of silently returning nil or continuing.",
-							})
+						} else if isGoSilentFallbackBody(ifs.Body, ctx) {
+							gutted := hasRemoved && checkGoGutted(ctx.key)
+							if gutted {
+								seen[ln] = true
+								findings = append(findings, model.Finding{
+									RuleID:   "SILENT_ERROR_FALLBACK",
+									Category: "prod-integrity",
+									Severity: model.SevBlocker,
+									File:     relPath,
+									Line:     ln,
+									Message:  "`if err != nil` downgraded error propagation to silent nil/continue fallback",
+									FixHint:  "Propagate or explicitly handle the error instead of logging and returning nil/continue (or waive with `// loup:allow SILENT_ERROR_FALLBACK reason=\"...\"`).",
+								})
+							} else if isWriteSink && !goSpanHasSubstantiveRationale(file.Comments, ifs.Body.Lbrace, ifs.Body.Rbrace) {
+								seen[ln] = true
+								findings = append(findings, model.Finding{
+									RuleID:       "SILENT_ERROR_FALLBACK",
+									Category:     "prod-integrity",
+									Severity:     model.SevAdvisory,
+									AdvisoryOnly: true,
+									File:         relPath,
+									Line:         ln,
+									Message:      "`if err != nil` silently swallows critical state/persistence write error with nil/continue fallback",
+									FixHint:      "Propagate or explicitly handle the write error instead of silently returning nil or continuing.",
+								})
+							}
 						}
 					}
 				}
@@ -310,8 +324,14 @@ func countNonEmptyGoErrHandlersByFunc(file *ast.File) map[string]int {
 			continue
 		}
 		key := goFuncDeclKey(fn)
+		fnCtx := goFnWalkCtx{
+			key:               key,
+			returnsBool:       goFuncTypeReturnsBool(fn.Type),
+			hasNamedErrReturn: goFuncHasNamedErrReturn(fn.Type),
+		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if ifs, ok := n.(*ast.IfStmt); ok && ifs.Body != nil && goCondIsErrNotNil(ifs.Cond) && !isGoEmptyOrDiscardErrBody(ifs.Body) {
+			if ifs, ok := n.(*ast.IfStmt); ok && ifs.Body != nil && goCondIsErrNotNil(ifs.Cond) &&
+				!isGoEmptyOrDiscardErrBody(ifs.Body) && !isGoSilentFallbackBody(ifs.Body, fnCtx) {
 				out[key]++
 			}
 			return true
@@ -409,12 +429,22 @@ func isGoEmptyOrDiscardErrBodyForVar(body *ast.BlockStmt, errVar string) bool {
 }
 
 // isGoSilentFallbackBody detects single-statement `{ return nil }` / `{ return }` / `{ continue }`
-// swallowing a critical write error without returning `err` (exempting naked `return` with named error return!).
+// OR 2-statement `{ log.Printf(...); return nil }` swallowing an error without returning `err`
+// (exempting naked `return` with named error return!).
 func isGoSilentFallbackBody(body *ast.BlockStmt, ctx goFnWalkCtx) bool {
-	if body == nil || len(body.List) != 1 {
+	if body == nil || len(body.List) == 0 || len(body.List) > 2 {
 		return false
 	}
-	switch st := body.List[0].(type) {
+	var fallback ast.Stmt
+	if len(body.List) == 1 {
+		fallback = body.List[0]
+	} else {
+		if !isGoPureLogStmt(body.List[0]) {
+			return false
+		}
+		fallback = body.List[1]
+	}
+	switch st := fallback.(type) {
 	case *ast.BranchStmt:
 		return st.Tok == token.CONTINUE
 	case *ast.ReturnStmt:
@@ -433,6 +463,60 @@ func isGoSilentFallbackBody(body *ast.BlockStmt, ctx goFnWalkCtx) bool {
 				return false
 			}
 		}
+		return true
+	}
+	return false
+}
+
+func isGoPureLogStmt(stmt ast.Stmt) bool {
+	es, ok := stmt.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	low := strings.ToLower(goExprCalleeText(call.Fun))
+	if low == "println" || low == "print" {
+		return true
+	}
+	if strings.HasPrefix(low, "fmt.print") {
+		return true
+	}
+	if strings.HasPrefix(low, "fmt.fprint") {
+		if len(call.Args) > 0 {
+			w := strings.ToLower(goExprCalleeText(call.Args[0]))
+			return w == "os.stderr" || w == "os.stdout"
+		}
+		return false
+	}
+	dot := strings.LastIndexByte(low, '.')
+	if dot <= 0 || dot >= len(low)-1 {
+		return false
+	}
+	recvPath := low[:dot]
+	meth := low[dot+1:]
+	recvLeaf := recvPath
+	if rdot := strings.LastIndexByte(recvLeaf, '.'); rdot >= 0 {
+		recvLeaf = recvLeaf[rdot+1:]
+	}
+	isLoggerRecv := false
+	switch recvLeaf {
+	case "log", "slog", "logger", "zap", "zerolog", "logrus", "klog", "glog", "hclog", "l", "lg":
+		isLoggerRecv = true
+	default:
+		if strings.HasSuffix(recvLeaf, "logger") || strings.HasSuffix(recvLeaf, "log") {
+			isLoggerRecv = true
+		}
+	}
+	if !isLoggerRecv {
+		return false
+	}
+	switch meth {
+	case "error", "errorf", "errorw", "warn", "warnf", "warnw", "warning", "warningf",
+		"info", "infof", "infow", "debug", "debugf", "debugw",
+		"print", "printf", "println":
 		return true
 	}
 	return false

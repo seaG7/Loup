@@ -126,10 +126,51 @@ type PhaseLatencyStats struct {
 	P95Ms int    `json:"p95_ms"`
 }
 
+const SpawnProbeFileName = "spawn-probe.json"
+
+// SpawnProbe stores the last measured OS process-spawn latency written during `loup init` / `loup init --upgrade`
+// so `loup stats --health` surfaces Defender overhead read-only without executing subprocesses.
+type SpawnProbe struct {
+	OS        string    `json:"os"`
+	Binary    string    `json:"binary,omitzero"`
+	SpawnMs   int       `json:"spawn_ms"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+// LoadSpawnProbe reads `<sharedDir>/spawn-probe.json` read-only (returns nil if missing/invalid).
+func LoadSpawnProbe(sharedDir string) *SpawnProbe {
+	if sharedDir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(sharedDir, SpawnProbeFileName))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var sp SpawnProbe
+	if json.Unmarshal(raw, &sp) != nil || sp.SpawnMs <= 0 {
+		return nil
+	}
+	return &sp
+}
+
+// SaveSpawnProbe atomically writes `<sharedDir>/spawn-probe.json`.
+func SaveSpawnProbe(sharedDir string, sp SpawnProbe) error {
+	if sharedDir == "" || sp.SpawnMs <= 0 {
+		return nil
+	}
+	_ = os.MkdirAll(sharedDir, 0o700)
+	raw, err := json.Marshal(sp)
+	if err != nil {
+		return err
+	}
+	return model.AtomicWriteFile(filepath.Join(sharedDir, SpawnProbeFileName), raw, 0o600)
+}
+
 // HealthReport is the compact self-diagnostics payload rendered by `loup stats --health`.
 type HealthReport struct {
 	Status             string                `json:"status"` // HEALTHY | WARNING | DEGRADED
 	WindowLabel        string                `json:"window"`
+	LowSampleNote      string                `json:"low_sample_note,omitzero"`
 	ROIVerdict         string                `json:"roi_verdict"`
 	NetTokenDelta      int                   `json:"net_token_delta"`
 	PreP95Ms           int                   `json:"pre_p95_ms,omitzero"`
@@ -138,6 +179,7 @@ type HealthReport struct {
 	StopBudgetMs       int                   `json:"stop_budget_ms"`
 	StopTimeouts       int                   `json:"stop_timeouts,omitzero"`
 	StopCalls          int                   `json:"stop_calls,omitzero"`
+	OSSpawnMs          int                   `json:"os_spawn_ms,omitzero"`
 	TimeoutReasons     map[string]int        `json:"timeout_reasons,omitzero"`
 	SlowReasons        map[string]int        `json:"slow_reasons,omitzero"`
 	CacheSamples       int                   `json:"cache_samples,omitzero"`
@@ -146,6 +188,7 @@ type HealthReport struct {
 	CommandLatencies   []CommandLatencyStats `json:"command_latencies,omitzero"`
 	PhaseLatencies     []PhaseLatencyStats   `json:"phase_latencies,omitzero"`
 	AgentCounts        map[string]int        `json:"agent_counts,omitzero"`
+	AgentNotes         []string              `json:"agent_notes,omitzero"`
 	CtxTruncatedCount  int                   `json:"ctx_truncated,omitzero"`
 	LocalCheckRuns     int                   `json:"local_check_runs,omitzero"`
 	LocalCheckPassed   int                   `json:"local_check_passed,omitzero"`
@@ -258,6 +301,13 @@ func BuildHealthReport(
 	}
 	if len(agentCounts) > 0 {
 		rep.AgentCounts = agentCounts
+		totalAg := 0
+		for _, c := range agentCounts {
+			totalAg += c
+		}
+		if agCnt := agentCounts["antigravity"]; agCnt > 0 && totalAg > 0 && agCnt*10 >= totalAg*9 {
+			rep.AgentNotes = append(rep.AgentNotes, "antigravity ignores PreToolUse additionalContext (JIT invariants are delivered via SessionStart / `loup ctx`)")
+		}
 	}
 	for src, durs := range dursBySrc {
 		slices.Sort(durs)
@@ -327,9 +377,19 @@ func BuildHealthReport(
 func (r HealthReport) FormatCLI() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP HARNESS HEALTH [%s] (%s) ===\n", r.Status, r.WindowLabel)
+	if r.LowSampleNote != "" {
+		fmt.Fprintf(&b, "  Note:              %s\n", r.LowSampleNote)
+	}
 	fmt.Fprintf(&b, "  ROI Verdict:       %s (net %+d tok)\n", cmp.Or(r.ROIVerdict, "NEUTRAL"), r.NetTokenDelta)
 	fmt.Fprintf(&b, "  Hook Budgets:      Pre p95=%dms (budget <=%dms) | Stop p95=%dms (budget <=%dms, timeouts=%d/%d)\n",
 		r.PreP95Ms, r.PreBudgetMs, r.StopP95Ms, r.StopBudgetMs, r.StopTimeouts, r.StopCalls)
+	if r.OSSpawnMs > 0 {
+		suffix := ""
+		if r.OSSpawnMs > 100 {
+			suffix = " (>100ms — add Windows Defender exclusion for loup.exe dir)"
+		}
+		fmt.Fprintf(&b, "  OS Spawn Latency:  %dms%s\n", r.OSSpawnMs, suffix)
+	}
 	if len(r.TimeoutReasons) > 0 {
 		fmt.Fprintf(&b, "  Timeout Reasons:   %s\n", formatTopCountMap(r.TimeoutReasons, 5))
 	}
@@ -376,6 +436,9 @@ func (r HealthReport) FormatCLI() string {
 	}
 	if len(r.AgentCounts) > 0 {
 		fmt.Fprintf(&b, "  Agents Seen:       %s\n", formatTopCountMap(r.AgentCounts, 6))
+	}
+	for _, note := range r.AgentNotes {
+		fmt.Fprintf(&b, "  Agent Note:        %s\n", note)
 	}
 	if r.CtxTruncatedCount > 0 {
 		fmt.Fprintf(&b, "  Ctx Truncations:   %d run(s) hit --budget ceiling\n", r.CtxTruncatedCount)

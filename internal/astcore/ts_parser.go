@@ -14,6 +14,10 @@ import (
 // parseTreeSitterFile parses TS, TSX, JS, and Python using pure AST subtree traversal
 // (ZERO string-matching on comments/strings, O(N) lazy text reads, Node-level Error Containment!).
 func parseTreeSitterFile(path string, lang Language, src []byte) (*FileFacts, error) {
+	return parseTreeSitterFileWithMode(path, lang, src, false)
+}
+
+func parseTreeSitterFileWithMode(path string, lang Language, src []byte, light bool) (*FileFacts, error) {
 	var tsLang *gts.Language
 	switch lang {
 	case LangTypeScript:
@@ -64,18 +68,25 @@ func parseTreeSitterFile(path string, lang Language, src []byte) (*FileFacts, er
 		return gts.WalkContinue
 	})
 
-	if !isTest && !isHelper {
-		facts.EnvKeys = extractEnvKeysForLang(lang, src)
-		if lang == LangPython {
-			extractPythonRoutes(src, facts)
-		}
-	}
+	// Always run lightweight deferred-export passes so ParseFileLight matches full ParseFile
+	// Exported flags for CheckASTIntegrity across cross-directory TS/Python files!
 	if lang == LangPython {
 		applyPyAllAndReExports(root, tsLang, src, facts)
-		extractPyASTRefs(root, tsLang, src, facts)
 	} else {
 		applyTSDeferredExports(root, tsLang, src, facts)
-		extractTSASTRefs(root, tsLang, src, facts)
+	}
+	if !light {
+		if !isTest && !isHelper {
+			facts.EnvKeys = extractEnvKeysForLang(lang, src)
+			if lang == LangPython {
+				extractPythonRoutes(src, facts)
+			}
+		}
+		if lang == LangPython {
+			extractPyASTRefs(root, tsLang, src, facts)
+		} else {
+			extractTSASTRefs(root, tsLang, src, facts)
+		}
 	}
 
 	return facts, nil

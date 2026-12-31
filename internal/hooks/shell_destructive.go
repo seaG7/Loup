@@ -98,11 +98,11 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					continue
 				}
 				if !flagsDone && strings.HasPrefix(la, "-") && len(la) > 1 {
-					if la == "-recurse" || la == "-r" {
+					if isPSFlagPrefix(la, "-recurse") || la == "-r" {
 						hasR = true
 						continue
 					}
-					if la == "-force" || la == "-fo" {
+					if isPSFlagPrefix(la, "-force") {
 						hasF = true
 						continue
 					}
@@ -121,12 +121,10 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 				operands = append(operands, a)
 			}
 			if hasR {
+				_ = hasF
 				for _, op := range operands {
-					if (hasF && (op == "/" || strings.HasPrefix(op, "/") || op == "~" || strings.HasPrefix(op, "~/") ||
-						strings.HasPrefix(op, "$HOME") || strings.HasPrefix(op, "${HOME}") ||
-						op == ".." || strings.HasPrefix(op, "../") || op == "*")) ||
-						isDangerousWindowsDeleteTarget(op) {
-						return true, "Refusing destructive recursive delete (`rm`) targeting root/system/home/parent path"
+					if isDangerousDeleteTarget(op) {
+						return true, "Refusing destructive recursive delete (`rm`) targeting root/system/home/repo/parent path"
 					}
 				}
 			}
@@ -134,15 +132,16 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 
 		// 1b. Windows PowerShell / cmd destructive `Remove-Item` / `ri` / `del` / `rd` / `rmdir`
 		if cmd0 == "remove-item" || cmd0 == "ri" || cmd0 == "del" || cmd0 == "erase" || cmd0 == "rd" || cmd0 == "rmdir" {
+			isCmdBuiltin := cmd0 == "del" || cmd0 == "erase" || cmd0 == "rd" || cmd0 == "rmdir"
 			hasR := false
 			var operands []string
 			for _, a := range args {
 				la := strings.ToLower(a)
-				if la == "-recurse" || la == "-r" || la == "/s" {
+				if isPSFlagPrefix(la, "-recurse") || la == "-r" || (isCmdBuiltin && la == "/s") {
 					hasR = true
 					continue
 				}
-				if la == "-force" || la == "-fo" || la == "/f" || la == "/q" {
+				if isPSFlagPrefix(la, "-force") || (isCmdBuiltin && (la == "/f" || la == "/q" || la == "/p" || la == "/a" || strings.HasPrefix(la, "/a:"))) {
 					continue
 				}
 				if strings.HasPrefix(la, "-") {
@@ -151,16 +150,12 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					}
 					continue
 				}
-				// Only skip cmd switches like `/s`, `/q` (len > 1), NEVER bare `/` root path!
-				if strings.HasPrefix(la, "/") && len(la) > 1 {
-					continue
-				}
 				operands = append(operands, a)
 			}
 			if hasR {
 				for _, op := range operands {
-					if isDangerousWindowsDeleteTarget(op) {
-						return true, "Refusing destructive recursive delete targeting root/system/home/parent path"
+					if isDangerousDeleteTarget(op) {
+						return true, "Refusing destructive recursive delete targeting root/system/home/repo/parent path"
 					}
 				}
 			}
@@ -187,6 +182,9 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 					}
 					if a == "--delete" || a == "-d" || (strings.HasPrefix(a, ":") && len(a) > 1) {
 						return true, "Refusing remote branch deletion (`git push --delete` / `:ref`) — ask the user explicitly"
+					}
+					if a == "--no-verify" {
+						return true, "Refusing `git push --no-verify` — do not bypass pre-push verification hooks"
 					}
 				}
 			case "reset":
@@ -311,12 +309,12 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 			}
 		}
 
-		// 3. Piped or process-substituted shell execution (`<any> | sh|bash|zsh|dash|pwsh|powershell`, `sh <(curl ...)`)
+		// 3. Piped or process-substituted shell execution (`<any> | sh|bash|zsh|dash|pwsh|powershell|iex|invoke-expression`, `sh <(curl ...)`)
 		if seg.opAfter == "|" && idx+1 < len(segs) {
 			nextCT := commandTokens(segs[idx+1].tokens)
 			if len(nextCT) > 0 {
 				nextCmd := strings.TrimSuffix(strings.ToLower(filepath.Base(nextCT[0])), ".exe")
-				if nextCmd == "sh" || nextCmd == "bash" || nextCmd == "zsh" || nextCmd == "dash" || nextCmd == "pwsh" || nextCmd == "powershell" {
+				if nextCmd == "sh" || nextCmd == "bash" || nextCmd == "zsh" || nextCmd == "dash" || nextCmd == "pwsh" || nextCmd == "powershell" || nextCmd == "iex" || nextCmd == "invoke-expression" {
 					return true, "Refusing piped shell execution (`| " + nextCmd + "`)"
 				}
 			}
@@ -326,6 +324,11 @@ func checkDestructiveDepth(cmdStr string, depth int) (bool, string) {
 			if strings.Contains(low, "<(curl") || strings.Contains(low, "<( curl") || strings.Contains(low, "<(wget") || strings.Contains(low, "<( wget") {
 				return true, "Refusing process-substituted remote script execution (`sh <(curl ...)`)"
 			}
+		}
+
+		// 3b. Destructive DB / volume / infra wipes, `.env` upload exfiltration, and `chmod -R 777`
+		if blk, reason := checkDestructiveOpsAndExfil(cmd0, args); blk {
+			return true, reason
 		}
 
 		// 4. Snapshot auto-update flags on test runners (strictly in command args, never commit messages!)
@@ -417,26 +420,182 @@ func segHasGitConfigHooksPathEnv(tokens []string) bool {
 	return false
 }
 
-// isDangerousWindowsDeleteTarget reports whether a Windows recursive delete operand targets a
-// drive root, system directory, user home directory, or parent/glob escape.
-func isDangerousWindowsDeleteTarget(op string) bool {
+func isPSFlagPrefix(la, fullFlag string) bool {
+	if len(la) < 3 || !strings.HasPrefix(la, "-") || strings.HasPrefix(la, "--") {
+		return false
+	}
+	return strings.HasPrefix(fullFlag, la)
+}
+
+func checkDestructiveOpsAndExfil(cmd0 string, args []string) (bool, string) {
+	switch cmd0 {
+	case "psql", "mysql", "mariadb", "sqlite3":
+		for _, a := range args {
+			u := strings.ToUpper(a)
+			if strings.Contains(u, "DROP DATABASE") || strings.Contains(u, "DROP SCHEMA") || strings.Contains(u, "TRUNCATE TABLE") {
+				return true, "Refusing destructive SQL command (`DROP DATABASE/SCHEMA` or `TRUNCATE TABLE`) via CLI"
+			}
+		}
+	case "redis-cli":
+		for _, a := range args {
+			u := strings.ToUpper(strings.TrimSpace(a))
+			if u == "FLUSHALL" || u == "FLUSHDB" {
+				return true, "Refusing `redis-cli " + u + "` — destructive cache/store wipe"
+			}
+		}
+	case "docker":
+		if len(args) >= 2 && strings.EqualFold(args[0], "compose") && strings.EqualFold(args[1], "down") {
+			for _, a := range args[2:] {
+				if a == "-v" || a == "--volumes" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'v')) {
+					return true, "Refusing `docker compose down -v` — destructive persistent volume wipe"
+				}
+			}
+		}
+		if len(args) >= 2 && strings.EqualFold(args[0], "system") && strings.EqualFold(args[1], "prune") {
+			hasA, hasF := false, false
+			for _, a := range args[2:] {
+				if a == "--all" || a == "-a" {
+					hasA = true
+				} else if a == "--force" || a == "-f" {
+					hasF = true
+				} else if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+					if strings.ContainsRune(a[1:], 'a') {
+						hasA = true
+					}
+					if strings.ContainsRune(a[1:], 'f') {
+						hasF = true
+					}
+				}
+			}
+			if hasA && hasF {
+				return true, "Refusing `docker system prune -af` — destructive global image/cache wipe"
+			}
+		}
+	case "docker-compose":
+		if len(args) >= 1 && strings.EqualFold(args[0], "down") {
+			for _, a := range args[1:] {
+				if a == "-v" || a == "--volumes" {
+					return true, "Refusing `docker-compose down -v` — destructive persistent volume wipe"
+				}
+			}
+		}
+	case "terraform", "tofu":
+		if len(args) >= 1 && strings.EqualFold(args[0], "destroy") {
+			return true, "Refusing `" + cmd0 + " destroy` — destructive infrastructure teardown"
+		}
+	case "kubectl":
+		if len(args) >= 2 && strings.EqualFold(args[0], "delete") {
+			res := strings.ToLower(args[1])
+			if res == "ns" || res == "namespace" || res == "namespaces" {
+				return true, "Refusing `kubectl delete namespace` — destructive cluster namespace wipe"
+			}
+		}
+	case "chmod":
+		hasR, has777 := false, false
+		for _, a := range args {
+			if a == "-R" || a == "--recursive" {
+				hasR = true
+			} else if a == "777" || a == "0777" || a == "a+rwx" {
+				has777 = true
+			}
+		}
+		if hasR && has777 {
+			return true, "Refusing `chmod -R 777` — unsafe world-writable recursive permission wipe"
+		}
+	case "curl":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			val := ""
+			switch {
+			case a == "-d" || a == "--data" || a == "--data-binary" || a == "--data-raw" || a == "--data-urlencode" || a == "-F" || a == "--form":
+				if i+1 < len(args) {
+					val = args[i+1]
+				}
+			case a == "-T" || a == "--upload-file":
+				if i+1 < len(args) {
+					val = "@" + args[i+1]
+				}
+			case strings.HasPrefix(a, "--upload-file="):
+				val = "@" + strings.TrimPrefix(a, "--upload-file=")
+			case strings.HasPrefix(a, "-d@") || strings.HasPrefix(a, "-F") || strings.HasPrefix(a, "--data=") || strings.HasPrefix(a, "--data-binary="):
+				val = a
+			}
+			if val != "" && referencesLiveDotEnvUpload(val) {
+				return true, "Refusing `curl` upload referencing live `.env` secrets file"
+			}
+		}
+	case "wget":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			val := ""
+			if a == "--post-file" && i+1 < len(args) {
+				val = args[i+1]
+			} else if rest, ok := strings.CutPrefix(a, "--post-file="); ok {
+				val = rest
+			}
+			if val != "" && referencesLiveDotEnvUpload("@"+val) {
+				return true, "Refusing `wget --post-file` referencing live `.env` secrets file"
+			}
+		}
+	}
+	return false, ""
+}
+
+func referencesLiveDotEnvUpload(val string) bool {
+	low := strings.ToLower(strings.ReplaceAll(val, `\`, "/"))
+	idx := strings.IndexByte(low, '@')
+	if idx < 0 {
+		return false
+	}
+	target := strings.Trim(low[idx+1:], `"'`)
+	if semi := strings.IndexByte(target, ';'); semi >= 0 {
+		target = target[:semi]
+	}
+	base := path.Base(target)
+	if base != ".env" && !strings.HasPrefix(base, ".env.") {
+		return false
+	}
+	for _, safe := range []string{".example", ".sample", ".template", ".dist", ".schema", ".test"} {
+		if strings.HasSuffix(base, safe) {
+			return false
+		}
+	}
+	return true
+}
+
+// isDangerousDeleteTarget unifies POSIX and Windows recursive delete checks:
+// blocks root, system roots, home roots, repo root (`.`, `./`, `.git`), parent escapes (`..`), and globs (`*`),
+// while cleanly ALLOWING safe subpaths like `/tmp/build-123` and `/Users/alice/proj/dist`!
+func isDangerousDeleteTarget(op string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(op), `\`, "/"))
 	if norm == "" {
 		return false
 	}
-	if norm == "*" {
+	if norm == "*" || norm == "." || norm == "./" || norm == ".git" || norm == "./.git" || strings.HasSuffix(norm, "/.git") {
 		return true
 	}
-	for _, envPrefix := range []string{
-		"$env:userprofile", "$env:home", "$env:homedrive", "$env:systemroot", "$env:windir",
-		"$env:programfiles", "$home", "${home}", "%userprofile%", "%windir%", "%systemroot%", "%programfiles%",
+	for _, sysEnvPrefix := range []string{
+		"$env:homedrive", "$env:systemroot", "$env:windir", "$env:programfiles",
+		"%windir%", "%systemroot%", "%programfiles%",
 	} {
-		if norm == envPrefix || strings.HasPrefix(norm, envPrefix+"/") {
+		if norm == sysEnvPrefix || strings.HasPrefix(norm, sysEnvPrefix+"/") {
 			return true
 		}
 	}
-	// Drive root (`c:`, `c:/`) or system/home directories (`c:/windows`, `c:/program files`, `c:/users`, `c:/users/<user>`),
-	// path.Clean'd so `C:\Users\alice\..` resolves to `c:/users` and is blocked!
+	for _, homeEnvPrefix := range []string{
+		"$env:userprofile", "$env:home", "$home", "${home}", "%userprofile%",
+	} {
+		if norm == homeEnvPrefix || norm == homeEnvPrefix+"/" {
+			return true
+		}
+		if rest, ok := strings.CutPrefix(norm, homeEnvPrefix+"/"); ok {
+			if isDangerousHomeSubpath(rest) {
+				return true
+			}
+			return false
+		}
+	}
+	// Windows drive path (`c:`, `c:/`, `c:/windows`, `c:/users`, `c:/users/<name>`)
 	if len(norm) >= 2 && norm[0] >= 'a' && norm[0] <= 'z' && norm[1] == ':' {
 		rest := strings.TrimPrefix(norm[2:], "/")
 		if rest == "" || rest == "*" {
@@ -451,7 +610,6 @@ func isDangerousWindowsDeleteTarget(op string) bool {
 		case "windows", "program files", "program files (x86)", "programdata", "system32":
 			return true
 		case "users":
-			// Block `C:\Users` and direct user home root `C:\Users\<name>`, while allowing `C:\Users\<name>\proj\dist`.
 			if len(parts) <= 2 {
 				return true
 			}
@@ -459,9 +617,48 @@ func isDangerousWindowsDeleteTarget(op string) bool {
 		return false
 	}
 	cleaned := path.Clean(norm)
-	if cleaned == "/" || strings.HasPrefix(cleaned, "/") || cleaned == "~" || strings.HasPrefix(cleaned, "~/") ||
+	if cleaned == "." || cleaned == ".git" || cleaned == "~" ||
 		cleaned == ".." || strings.HasPrefix(cleaned, "../") || cleaned == "*" {
 		return true
 	}
+	if rest, ok := strings.CutPrefix(cleaned, "~/"); ok {
+		return isDangerousHomeSubpath(rest)
+	}
+	// POSIX absolute paths: block `/`, top-level system roots, and home roots; ALLOW safe subpaths like `/tmp/<dir>` or `/Users/<u>/<proj>/dist`!
+	if strings.HasPrefix(cleaned, "/") {
+		if cleaned == "/" {
+			return true
+		}
+		parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+		switch parts[0] {
+		case "etc", "usr", "var", "bin", "sbin", "lib", "lib64", "opt", "boot", "dev", "proc", "sys", "root", "system", "library", "applications":
+			return true
+		case "home", "users":
+			// Block `/home`, `/home/<user>`, `/Users`, `/Users/<user>`, while allowing `/Users/<user>/<proj>/dist`
+			if len(parts) <= 2 {
+				return true
+			}
+		case "tmp":
+			// Block wiping `/tmp` itself, allow `/tmp/<subdir>`
+			if len(parts) <= 1 {
+				return true
+			}
+		default:
+			if len(parts) <= 1 {
+				return true // Unknown top-level root like `/srv`, `/mnt`, `/data`
+			}
+		}
+	}
 	return false
+}
+
+// isDangerousHomeSubpath blocks home root, direct depth-1 children (`~/Desktop`, `~/.ssh`, `~/*`),
+// and parent escapes while allowing deep project/cache subpaths like `~/projects/app/dist` or `~/.cache/my-app`.
+func isDangerousHomeSubpath(rest string) bool {
+	c := strings.TrimPrefix(path.Clean("/"+rest), "/")
+	if c == "" || c == "." || strings.Contains(c, "*") || strings.HasPrefix(rest, "..") || strings.Contains(rest, "/..") {
+		return true
+	}
+	parts := strings.Split(c, "/")
+	return len(parts) <= 1
 }

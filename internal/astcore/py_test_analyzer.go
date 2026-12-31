@@ -274,6 +274,9 @@ func classifyPyAssertExpr(expr *gts.Node, lang *gts.Language, src []byte) Assert
 	case "comparison_operator":
 		t := expr.Text(src)
 		if strings.Contains(t, "==") {
+			if pyComparisonIsSoleWildcard(expr, lang, src) {
+				return StrengthL1
+			}
 			return StrengthL4
 		}
 		if strings.Contains(t, "is not None") || strings.Contains(t, "is None") {
@@ -536,6 +539,25 @@ func pyBlockHasEarlyReturnBeforeAssert(block *gts.Node, lang *gts.Language, src 
 			seenAssert = true
 		}
 		if !seenAssert && pyStmtIsEarlyReturn(stmt, lang, src) {
+			return true
+		}
+	}
+	return false
+}
+
+func pyComparisonIsSoleWildcard(expr *gts.Node, lang *gts.Language, src []byte) bool {
+	if expr == nil || expr.NamedChildCount() < 2 {
+		return false
+	}
+	isWildcard := func(n *gts.Node) bool {
+		if n == nil {
+			return false
+		}
+		t := strings.TrimSpace(n.Text(src))
+		return t == "ANY" || t == "mock.ANY" || t == "unittest.mock.ANY"
+	}
+	for i := range expr.NamedChildCount() {
+		if isWildcard(expr.NamedChild(i)) {
 			return true
 		}
 	}

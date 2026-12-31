@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -162,6 +164,7 @@ func runInitUpgrade(ctx context.Context, repo *gitrepo.Repo, opts upgradeCLIOpts
 		}
 		if hasAnyLoupInstallation(repo) {
 			_ = setup.UpdateCacheManifestVersion(repo.CacheDir(), manifestMode, resolveVersion(), totalChanges > 0)
+			recordWindowsSpawnProbe(ctx, repo)
 		}
 
 		// Warm JIT cache (bounded 2s) when JIT context is enabled, repo has Loup installed, and HEAD exists.
@@ -217,6 +220,35 @@ func runInitUpgrade(ctx context.Context, repo *gitrepo.Repo, opts upgradeCLIOpts
 		}
 	}
 	return model.ExitOK
+}
+
+// recordWindowsSpawnProbe measures OS process spawn latency once during `loup init` / `loup init --upgrade`
+// on Windows (skipping `.test.exe`) and saves `<SharedCacheDir>/spawn-probe.json` for read-only `stats --health`.
+func recordWindowsSpawnProbe(ctx context.Context, repo *gitrepo.Repo) {
+	if runtime.GOOS != "windows" || repo == nil {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	low := strings.ToLower(exe)
+	if strings.HasSuffix(low, ".test") || strings.HasSuffix(low, ".test.exe") {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	if exec.CommandContext(probeCtx, exe, "version").Run() != nil {
+		return
+	}
+	ms := max(1, int(time.Since(t0).Milliseconds()))
+	_ = analytics.SaveSpawnProbe(sharedRunsDir(repo), analytics.SpawnProbe{
+		OS:        runtime.GOOS,
+		Binary:    filepath.Base(exe),
+		SpawnMs:   ms,
+		CheckedAt: time.Now().UTC(),
+	})
 }
 
 func printUpgradeSection(title string, items []string) {

@@ -237,9 +237,10 @@ type WindowTrendDelta struct {
 //   2. JIT Context Cost (JITTokensInjected + multi-turn estimate, excluding exit-2 blocks)
 //   3. Guardrail Value (PreCICatches, BlockTokensExcluded, LoopBreaks, AutofixesApplied)
 type GainSummary struct {
-	WindowDays  int    `json:"window_days,omitzero"`
-	WindowLabel string `json:"window_label,omitzero"`
-	TotalRuns   int    `json:"total_runs"`
+	WindowDays    int    `json:"window_days,omitzero"`
+	WindowLabel   string `json:"window_label,omitzero"`
+	LowSampleNote string `json:"low_sample_note,omitzero"`
+	TotalRuns     int    `json:"total_runs"`
 
 	// Pillar 1: Compression Efficiency
 	TokensSaved          int `json:"tokens_saved"`
@@ -517,6 +518,9 @@ func FormatGainSummaryCLI(s GainSummary) string {
 		}
 	}
 	fmt.Fprintf(&b, "=== LOUP TOKEN GAIN SUMMARY [%s] (%d compressed/ctx runs, ~%d tokens saved) ===\n", winLabel, s.TotalRuns, s.TokensSaved)
+	if s.LowSampleNote != "" {
+		fmt.Fprintf(&b, "  Note:              %s\n", s.LowSampleNote)
+	}
 	sign := "+"
 	if s.NetTokenDelta < 0 {
 		sign = ""

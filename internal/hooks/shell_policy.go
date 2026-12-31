@@ -258,7 +258,7 @@ func checkShellPolicyWriteDepth(cmdStr string, cfg config.Config, extraPolicy []
 func findArgsMutate(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		la := strings.ToLower(args[i])
-		if la == "-delete" {
+		if la == "-delete" || la == "-fprint" || la == "-fprint0" || la == "-fprintf" || la == "-fls" {
 			return true
 		}
 		if (la == "-exec" || la == "-execdir" || la == "-ok" || la == "-okdir") && i+1 < len(args) {
@@ -413,25 +413,49 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 		if len(ct) == 0 {
 			continue
 		}
+		if len(ct) != len(seg.tokens) {
+			// Reject leading KEY=val env overrides (`GIT_EXTERNAL_DIFF=...`, `LD_PRELOAD=...`)
+			// and wrapper commands (`env`, `sudo`, `exec`, `nohup`) from pure read-only bypass!
+			return false
+		}
 		cmd0 := strings.TrimSuffix(strings.ToLower(filepath.Base(ct[0])), ".exe")
 		args := ct[1:]
 		switch cmd0 {
-		case "ls", "dir", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "egrep", "fgrep",
+		case "ls", "dir", "pwd", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep",
 			"stat", "file", "which", "where", "type", "echo", "printf", "true", "false",
 			"get-childitem", "gci", "get-content", "gc", "select-string", "sls", "test-path",
 			"get-item", "gi", "get-location", "gl", "measure-object", "select-object", "where-object", "sort-object", "format-table":
 			continue
+		case "rg":
+			for _, a := range args {
+				la := strings.ToLower(a)
+				if la == "--pre" || strings.HasPrefix(la, "--pre=") || la == "--pre-glob" || strings.HasPrefix(la, "--pre-glob=") {
+					return false
+				}
+			}
+			continue
 		case "find":
 			for _, a := range args {
-				if a == "-delete" || a == "-exec" || a == "-execdir" || a == "-ok" {
+				la := strings.ToLower(a)
+				if la == "-delete" || la == "-exec" || la == "-execdir" || la == "-ok" || la == "-okdir" ||
+					la == "-fprint" || la == "-fprint0" || la == "-fprintf" || la == "-fls" {
 					return false
 				}
 			}
 			continue
 		case "git":
-			for _, a := range args {
-				if a == "-c" || strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "--config") {
+			// Scan ALL pre-subcommand args (consuming value-taking global flags like `-C <dir>`)
+			// so `git -C . -c diff.external=... diff` can NEVER slip past!
+			for i := 0; i < len(args); i++ {
+				a := args[i]
+				la := strings.ToLower(a)
+				if a == "-c" || strings.HasPrefix(a, "-c") || strings.HasPrefix(la, "--config") ||
+					la == "--exec-path" || strings.HasPrefix(la, "--exec-path=") || la == "--ext-diff" {
 					return false
+				}
+				if a == "-C" || la == "--git-dir" || la == "--work-tree" || la == "--namespace" || la == "--super-prefix" {
+					i++ // skip value arg
+					continue
 				}
 				if !strings.HasPrefix(a, "-") {
 					break
@@ -440,7 +464,7 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 			sub, subArgs := parseGitSubcommand(args)
 			for _, a := range subArgs {
 				la := strings.ToLower(a)
-				if la == "--output" || strings.HasPrefix(la, "--output=") || la == "-o" {
+				if la == "--output" || strings.HasPrefix(la, "--output=") || la == "-o" || la == "--ext-diff" {
 					return false
 				}
 			}
@@ -448,9 +472,19 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 			case "status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "ls-tree", "grep", "shortlog", "describe":
 				continue
 			case "branch", "tag":
-				// Only pure listing (`git branch`, `git branch -a`, `git tag -l`) is read-only.
+				// Explicit read-only listing allowlist only (blocks --unset-upstream, --edit-description, --set-upstream-to, etc.).
 				for _, a := range subArgs {
-					if !strings.HasPrefix(a, "-") || a == "-d" || a == "-D" || a == "-m" || a == "-M" || a == "-f" || a == "--delete" {
+					la := strings.ToLower(a)
+					switch {
+					case a == "-a" || la == "--all" || a == "-r" || la == "--remotes" ||
+						a == "-v" || a == "-vv" || a == "-l" || la == "--list" ||
+						la == "--show-current" || la == "--merged" || la == "--no-merged" ||
+						la == "--contains" || la == "--no-contains" ||
+						strings.HasPrefix(la, "--sort=") || strings.HasPrefix(la, "--format=") ||
+						la == "--no-color" || la == "--color" || strings.HasPrefix(la, "--color=") ||
+						a == "-i" || la == "--ignore-case" || la == "--no-abbrev" ||
+						la == "--abbrev" || strings.HasPrefix(la, "--abbrev="):
+					default:
 						return false
 					}
 				}
@@ -462,14 +496,53 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 				la := strings.ToLower(a)
 				if la == "--out" || strings.HasPrefix(la, "--out=") ||
 					la == "--export" || strings.HasPrefix(la, "--export=") ||
-					la == "--apply" || la == "--record" || la == "--fix" || la == "--open" {
+					la == "--apply" || la == "--record" || la == "--fix" || la == "--fix-tests" || la == "--fix-external" ||
+					la == "--open" || la == "--reset-window" || la == "--reset-stats" ||
+					la == "--sarif-out" || strings.HasPrefix(la, "--sarif-out=") ||
+					la == "--review-out" || strings.HasPrefix(la, "--review-out=") ||
+					la == "--summary-out" || strings.HasPrefix(la, "--summary-out=") ||
+					la == "--fix-packet-out" || strings.HasPrefix(la, "--fix-packet-out=") ||
+					la == "--receipt-out" || strings.HasPrefix(la, "--receipt-out=") {
 					return false
 				}
 			}
 			if len(args) > 0 {
-				switch strings.ToLower(args[0]) {
+				sub := strings.ToLower(args[0])
+				switch sub {
 				case "ctx", "search", "doctor", "stats", "review", "version", "help", "view":
 					continue
+				case "check":
+					// `loup check` (without --fix, baseline capture/tighten, or rule pack) is strictly read-only!
+					if len(args) > 1 {
+						sub2 := strings.ToLower(args[1])
+						if sub2 == "baseline" || (sub2 == "rule" && len(args) > 2 && strings.ToLower(args[2]) == "pack") {
+							return false
+						}
+					}
+					continue
+				case "map":
+					// Read-only ASCII/Mermaid/query map commands without --out / --open
+					continue
+				case "kb":
+					if len(args) > 1 && (strings.EqualFold(args[1], "list") || strings.EqualFold(args[1], "check")) {
+						continue
+					}
+				case "wrap":
+					if len(args) > 1 && (strings.EqualFold(args[1], "recall") || strings.EqualFold(args[1], "discover")) {
+						continue
+					}
+				case "test":
+					isDryOrList := false
+					for _, a := range args[1:] {
+						la := strings.ToLower(a)
+						if la == "--dry-run" || la == "--list" || la == "changed" {
+							isDryOrList = true
+							break
+						}
+					}
+					if isDryOrList {
+						continue
+					}
 				}
 			}
 			return false
@@ -587,6 +660,37 @@ func isPureReadOnlyShellCommand(cmdStr string) bool {
 			}
 			return false
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// IsPureReadOnlySafeShellForPreEarlyExit reports whether cmdStr is strictly a read-only shell command
+// that cannot mutate files, tamper with hooks/policies, or trigger auto_wrap (so cmdHook can exit
+// in <0.5ms with zero config/git I/O). Read-only linters eligible for auto_wrap (ruff, pyright,
+// basedpyright) return false here so hooks.auto_wrap can still wrap them when enabled.
+func IsPureReadOnlySafeShellForPreEarlyExit(cmdStr string) bool {
+	trimmed := strings.TrimSpace(cmdStr)
+	if trimmed == "" || strings.Contains(trimmed, "*** ") {
+		return false
+	}
+	if !isPureReadOnlyShellCommand(trimmed) {
+		return false
+	}
+	if blocked, _ := checkDestructiveShellCommand(trimmed); blocked {
+		return false
+	}
+	if checkShellHookConfigWrite(trimmed) {
+		return false
+	}
+	for _, seg := range tokenizePOSIXShell(trimmed) {
+		ct := commandTokens(seg.tokens)
+		if len(ct) == 0 {
+			continue
+		}
+		cmd0 := strings.TrimSuffix(strings.ToLower(filepath.Base(ct[0])), ".exe")
+		if cmd0 == "ruff" || cmd0 == "pyright" || cmd0 == "basedpyright" || cmd0 == "go" || cmd0 == "tsc" {
 			return false
 		}
 	}

@@ -159,8 +159,15 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 					if gutted || writeSink || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationale(body, tsLang, src)) {
 						emit(ln, endLn, gutted || writeSink, fmt.Sprintf("Empty `%s` block silently swallows errors", k))
 					}
-				} else if tryBodyHasCriticalWriteSink(node, tsLang, src) && cstBlockIsSilentFallbackOnly(body, tsLang, src, enclosingFuncReturnsBool(node, tsLang, src)) && !hasSubstantiveCatchRationale(body, tsLang, src) {
-					emit(ln, endLn, false, fmt.Sprintf("`%s` block silently swallows critical state/persistence write error with fallback value", k))
+				} else {
+					fallback := cstBlockIsSilentFallbackOnly(body, tsLang, src, enclosingFuncReturnsBool(node, tsLang, src))
+					writeSink := tryBodyHasCriticalWriteSink(node, tsLang, src)
+					gutted := fallback && isTrulyGutted(node, ln, endLn)
+					if gutted {
+						emit(ln, endLn, true, fmt.Sprintf("`%s` block downgraded error propagation to silent fallback", k))
+					} else if writeSink && fallback && !hasSubstantiveCatchRationale(body, tsLang, src) {
+						emit(ln, endLn, false, fmt.Sprintf("`%s` block silently swallows critical state/persistence write error with fallback value", k))
+					}
 				}
 			}
 
@@ -173,8 +180,15 @@ func checkSilentErrorFallbackAST(relPath, baseNorm, headNorm string, added map[i
 					if gutted || writeSink || (!isInsideFinallyBlock(node, tsLang) && !tryBodyIsBestEffortCleanup(node, tsLang, src) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src)) {
 						emit(ln, endLn, gutted || writeSink, "Python `except` block only executes `pass`/`...`, silently swallowing errors")
 					}
-				} else if tryBodyHasCriticalWriteSink(node, tsLang, src) && pyBlockIsSilentFallbackOnly(body, tsLang, src, enclosingFuncReturnsBool(node, tsLang, src)) && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src) {
-					emit(ln, endLn, false, "Python `except` block silently swallows critical state/persistence write error with fallback value")
+				} else {
+					fallback := pyBlockIsSilentFallbackOnly(body, tsLang, src, enclosingFuncReturnsBool(node, tsLang, src))
+					writeSink := tryBodyHasCriticalWriteSink(node, tsLang, src)
+					gutted := fallback && isTrulyGutted(node, ln, endLn)
+					if gutted {
+						emit(ln, endLn, true, "Python `except` block downgraded error propagation to silent fallback")
+					} else if writeSink && fallback && !hasSubstantiveCatchRationaleWithHeader(node, body, tsLang, src) {
+						emit(ln, endLn, false, "Python `except` block silently swallows critical state/persistence write error with fallback value")
+					}
 				}
 			}
 
@@ -260,11 +274,11 @@ func countNonEmptyCSTHandlersByFunc(root *gts.Node, lang *gts.Language, ext stri
 					}
 				}
 			}
-			if body != nil && !cstBlockIsEmpty(body, lang) {
+			if body != nil && !cstBlockIsEmpty(body, lang) && (cstBlockPropagatesError(body, lang, src) || !cstBlockIsSilentFallbackOnly(body, lang, src, enclosingFuncReturnsBool(node, lang, src))) {
 				out[enclosingCSTFuncKey(node, lang, src)]++
 			}
 		case "except_clause":
-			if body := findPyExceptBody(node, lang); body != nil && !pyBlockIsPassOnly(body, lang, src) {
+			if body := findPyExceptBody(node, lang); body != nil && !pyBlockIsPassOnly(body, lang, src) && (cstBlockPropagatesError(body, lang, src) || !pyBlockIsSilentFallbackOnly(body, lang, src, enclosingFuncReturnsBool(node, lang, src))) {
 				out[enclosingCSTFuncKey(node, lang, src)]++
 			}
 		case "call_expression":

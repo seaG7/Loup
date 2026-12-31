@@ -528,6 +528,12 @@ func enclosingFuncReturnsBool(node *gts.Node, lang *gts.Language, src []byte) bo
 }
 
 func cstBlockIsSilentFallbackOnly(block *gts.Node, lang *gts.Language, src []byte, fnReturnsBool bool) bool {
+	return cstBlockSilentFallbackKind(block, lang, src, fnReturnsBool, true)
+}
+
+// cstBlockSilentFallbackKind checks whether a catch/except block only swallows the error via a falsy
+// fallback/continue (1 stmt), OR when allowLeadingLog is true, a 2-stmt (pure log call + falsy fallback/empty).
+func cstBlockSilentFallbackKind(block *gts.Node, lang *gts.Language, src []byte, fnReturnsBool, allowLeadingLog bool) bool {
 	var stmts []*gts.Node
 	for i := range block.NamedChildCount() {
 		ch := block.NamedChild(i)
@@ -536,19 +542,27 @@ func cstBlockIsSilentFallbackOnly(block *gts.Node, lang *gts.Language, src []byt
 			continue
 		}
 		stmts = append(stmts, ch)
-		if len(stmts) > 1 {
+		if len(stmts) > 2 {
 			return false
 		}
 	}
-	if len(stmts) != 1 {
+	if len(stmts) == 0 {
 		return false
 	}
-	st := stmts[0]
-	if st.Type(lang) == "continue_statement" {
+	var fallbackStmt *gts.Node
+	if len(stmts) == 1 {
+		fallbackStmt = stmts[0]
+	} else {
+		if !allowLeadingLog || !isCSTPureLogStatement(stmts[0], lang, src) {
+			return false
+		}
+		fallbackStmt = stmts[1]
+	}
+	if fallbackStmt.Type(lang) == "continue_statement" || fallbackStmt.Type(lang) == "pass_statement" {
 		return true
 	}
-	if st.Type(lang) == "return_statement" {
-		txt := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(st.Text(src)), "return"), ";"))
+	if fallbackStmt.Type(lang) == "return_statement" {
+		txt := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(fallbackStmt.Text(src)), "return"), ";"))
 		if fnReturnsBool && (txt == "false" || txt == "False") {
 			return false
 		}
@@ -558,6 +572,52 @@ func cstBlockIsSilentFallbackOnly(block *gts.Node, lang *gts.Language, src []byt
 		}
 	}
 	return false
+}
+
+func isCSTPureLogStatement(stmt *gts.Node, lang *gts.Language, src []byte) bool {
+	if stmt == nil {
+		return false
+	}
+	k := stmt.Type(lang)
+	if k != "expression_statement" && k != "call_expression" && k != "call" {
+		return false
+	}
+	txt := strings.TrimSpace(stmt.Text(src))
+	low := strings.ToLower(txt)
+	for _, pref := range []string{
+		"console.error(", "console.warn(", "console.log(", "console.debug(", "console.info(",
+		"logger.error(", "logger.warn(", "logger.warning(", "logger.info(", "logger.debug(", "logger.exception(",
+		"log.error(", "log.warn(", "log.warning(", "log.info(", "log.debug(", "log.exception(",
+		"logging.error(", "logging.warn(", "logging.warning(", "logging.info(", "logging.debug(", "logging.exception(",
+		"this.logger.", "self.logger.", "print(",
+	} {
+		if strings.HasPrefix(low, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func cstBlockPropagatesError(block *gts.Node, lang *gts.Language, src []byte) bool {
+	if block == nil {
+		return false
+	}
+	found := false
+	gts.Walk(block, func(n *gts.Node, _ int) gts.WalkAction {
+		switch n.Type(lang) {
+		case "throw_statement", "raise_statement":
+			found = true
+			return gts.WalkStop
+		case "call_expression", "call":
+			low := strings.ToLower(strings.TrimSpace(n.Text(src)))
+			if strings.HasPrefix(low, "next(") || strings.HasPrefix(low, "reject(") {
+				found = true
+				return gts.WalkStop
+			}
+		}
+		return gts.WalkContinue
+	})
+	return found
 }
 
 func pyBlockIsSilentFallbackOnly(block *gts.Node, lang *gts.Language, src []byte, fnReturnsBool bool) bool {
