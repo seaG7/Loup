@@ -23,7 +23,7 @@ enabled = true
 storage = "local"
 
 [domains."cmd/loup"]
-summary = "CLI entrypoint (12 canonical commands), command dispatch, repo indexing, and native agent hook runner"
+summary = "CLI entrypoint (12 canonical commands), command dispatch, and native agent hook runner"
 
 [domains."internal/model"]
 summary = "Layer 0 shared domain types, finding models, exit codes, and pure path utilities"
@@ -69,6 +69,9 @@ summary = "Layer 5 Mermaid/ASCII diff views, architecture slices, and graph quer
 
 [domains."internal/worktree"]
 summary = "Layer 5 cross-branch conflict detection via git worktree inspection"
+
+[domains."internal/index"]
+summary = "Layer 5 incremental repository indexing, blob-OID fact caching, and session snapshot reuse"
 
 [domains."internal/analytics"]
 summary = "Layer 6 local telemetry (14d code survival, co-change, runs.jsonl, 3-pillar ROI, objective hotspots, auto-demote)"

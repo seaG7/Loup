@@ -97,13 +97,13 @@ should_match = false
 
 [[rules]]
 id = "dag-layer5-docs-review-digest-isolation"
-description = "Layer 5 docs/review/digest/view/worktree must not import higher Layers 6-8"
+description = "Layer 5 docs/review/digest/view/worktree/index must not import higher Layers 6-7"
 kind = "boundary_deny"
 scope = ["internal/docs/**", "internal/review/**", "internal/digest/**", "internal/view/**", "internal/mapgen/**", "internal/worktree/**", "internal/index/**"]
 deny_targets = ["internal/analytics/**", "internal/setup/**", "internal/hooks/**", "cmd/**"]
 max_hops = 1
 severity = "blocker"
-message = "Layer 5 packages cannot import Layers 6-8"
+message = "Layer 5 packages cannot import Layers 6-7"
 origin = "init:dag"
 
 [[rules.tests]]
