@@ -305,7 +305,7 @@ func indexRepoFull(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parse
 	if opts.OnIndexed == nil && !opts.SkipJITWarm && !opts.SkipSave {
 		opts.OnIndexed = func(cbCtx context.Context, g *graph.Graph, files []*astcore.FileFacts, paths []string, dirty, graphCacheHit bool, fastHeadSHA string) {
 			if dirty && !graphCacheHit {
-				_ = hooks.WriteJITIndex(repo.CacheDir(), g, files, paths)
+				_ = hooks.WriteJITIndexWithHead(repo.CacheDir(), fastHeadSHA, g, files, paths)
 			}
 			if fastHeadSHA != "" {
 				headCfg := hooks.LoadHeadConfigCached(cbCtx, repo, fastHeadSHA)

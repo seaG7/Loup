@@ -164,11 +164,13 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 		}
 	}
 
-	// Only stamp the seen marker when kb-cache.json was actually warm (or explicit hints matched)!
-	// Never permanently suppress JIT for 2 hours when the cache was cold/missing on first edit!
+	// Atomically claim the seen marker via O_CREATE|O_EXCL when cacheLoaded || hasAnyMatch so
+	// two parallel Edit calls on the same file NEVER race and both emit duplicate JIT context!
 	hasAnyMatch := len(matchedKB) > 0 || len(matchedRules) > 0 || len(matchedMem) > 0 || len(codeInvs) > 0 || hubLine != "" || coChangeLine != ""
 	if cacheLoaded || hasAnyMatch {
-		markHookSeenMarker(repo.CacheDir(), markerPath, now)
+		if !tryClaimHookSeenMarker(repo.CacheDir(), markerPath, now, kbCacheMtime) && hasAnyMatch {
+			return ""
+		}
 	}
 
 	// Wave 12/14/16 zero-noise rule: stay completely silent unless at least 1 KB note, rule, memory note, invariant, hub, or co-change matches!
@@ -381,24 +383,82 @@ func sessionJITLimitReached(cacheDir, sessionKey string) bool {
 	return info.Size() >= maxSessionJITInjections
 }
 
+// tryClaimHookSeenMarker atomically creates `markerPath` (recovering expired markers >hookSeenTTL OR
+// markers older than `kbCacheMtime` under an exclusive file lock) so parallel Edit calls targeting
+// the same file never emit duplicate JIT context or delete each other's fresh marker.
+func tryClaimHookSeenMarker(cacheDir, markerPath string, now, kbCacheMtime time.Time) bool {
+	if cacheDir == "" || markerPath == "" {
+		return true
+	}
+	stampMtime := func() {
+		if !kbCacheMtime.IsZero() && kbCacheMtime.After(now) {
+			_ = os.Chtimes(markerPath, kbCacheMtime, kbCacheMtime)
+		}
+	}
+	// Fast lock-free path when marker does not exist yet:
+	if f, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.Write([]byte{'1'})
+		_ = f.Close()
+		stampMtime()
+		return true
+	}
+	// Serialized recovery path (handles missing dir, expired marker, or refreshed kb-cache.json mtime):
+	claimed := false
+	_ = os.MkdirAll(cacheDir, 0o755)
+	_ = model.WithFileLock(markerPath+".lock", 5*time.Second, 25, 10*time.Millisecond, func() error {
+		if info, sErr := os.Stat(markerPath); sErr == nil {
+			if now.Sub(info.ModTime()) < hookSeenTTL && (kbCacheMtime.IsZero() || !info.ModTime().Before(kbCacheMtime)) {
+				return nil
+			}
+		}
+		if wErr := os.WriteFile(markerPath, []byte{'1'}, 0o600); wErr == nil {
+			stampMtime()
+			claimed = true
+		}
+		return nil
+	})
+	return claimed
+}
+
+// tryClaimSessionJITSlot atomically claims 1 of the <=3 per-session JIT injection slots under
+// `model.WithFileLock` so even 12+ concurrent Edit hooks claim EXACTLY maxSessionJITInjections slots (zero drops!).
+func tryClaimSessionJITSlot(cacheDir, sessionKey string) bool {
+	p := sessionJITCountPath(cacheDir, sessionKey)
+	if p == "" {
+		return true
+	}
+	_ = os.MkdirAll(cacheDir, 0o700)
+	claimed := false
+	_ = model.WithFileLock(p+".lock", 5*time.Second, 50, 10*time.Millisecond, func() error {
+		var curSize int64
+		if info, err := os.Stat(p); err == nil {
+			if time.Since(info.ModTime()) > hookSeenTTL {
+				_ = os.Remove(p)
+			} else {
+				curSize = info.Size()
+			}
+		}
+		if curSize >= maxSessionJITInjections {
+			return nil
+		}
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_, wErr := f.Write([]byte{'1'})
+		_ = f.Close()
+		if wErr == nil {
+			claimed = true
+		}
+		return wErr
+	})
+	return claimed
+}
+
 // recordSessionJITInjection appends 1 byte lock-free (`O_APPEND`) to track session JIT injection count,
 // truncating stale >hookSeenTTL files so a new 2-hour window cleanly gets its full 3-injection budget.
 func recordSessionJITInjection(cacheDir, sessionKey string) {
-	p := sessionJITCountPath(cacheDir, sessionKey)
-	if p == "" {
-		return
-	}
-	_ = os.MkdirAll(cacheDir, 0o700)
-	flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
-	if info, err := os.Stat(p); err == nil && time.Since(info.ModTime()) > hookSeenTTL {
-		flags = os.O_CREATE | os.O_TRUNC | os.O_WRONLY
-	}
-	f, err := os.OpenFile(p, flags, 0o600)
-	if err != nil {
-		return
-	}
-	_, _ = f.Write([]byte{'1'})
-	_ = f.Close()
+	_ = tryClaimSessionJITSlot(cacheDir, sessionKey)
 }
 
 func shortSHA256(s string) string {

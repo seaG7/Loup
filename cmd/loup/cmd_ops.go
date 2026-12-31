@@ -624,6 +624,14 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo, cfg con
 		}
 	}
 
+	// Surface clear friction warning if auto_wrap is enabled without auto_wrap_allow (causes Claude prompt on every wrapped cmd).
+	if cfg.Hooks.AutoWrap && !cfg.Hooks.AutoWrapAllow {
+		out = append(out, setup.DoctorItem{
+			Status:  "GAP",
+			Check:   "auto_wrap_allow",
+			Message: "hooks.auto_wrap = true without hooks.auto_wrap_allow = true — Claude Code will prompt before every wrapped test/build command; set `auto_wrap_allow = true` under [hooks] in loup.toml to eliminate prompts",
+		})
+	}
 	// Unified read-only check for any deprecated/outdated Loup hooks, skills, configs, MCP entries, CI templates, or obsolete caches.
 	if upItem := inspectDoctorUpgradeStatus(ctx, repo, cfg); upItem != nil {
 		out = append(out, *upItem)

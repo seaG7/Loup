@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -15,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
@@ -310,21 +308,9 @@ func cmdWrap(ctx context.Context, args []string) int {
 	cmd.Stdout = capBuf
 	cmd.Stderr = capBuf
 
-	// Liveness heartbeat on stderr for commands running >10s so agents/CI don't assume a hang!
+	// Liveness heartbeat + watch-mode stall warning on stderr!
 	doneCh := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-doneCh:
-				return
-			case <-ticker.C:
-				fmt.Fprintf(os.Stderr, "loup wrap: running %s (%s elapsed, %d lines captured)...\n",
-					childArgs[0], time.Since(start).Round(time.Second), capBuf.TotalLines())
-			}
-		}
-	}()
+	startWrapWatchdog(doneCh, start, childArgs[0], capBuf)
 
 	err := gitrepo.RunCmdWithTreeKill(runCtx, cmd)
 	close(doneCh)
@@ -487,14 +473,10 @@ func cmdWrap(ctx context.Context, args []string) int {
 		rendered = fmt.Sprintf("loup wrap: command exited with code %d: %s\n", exitCode, cmdStr)
 	}
 	loopBroken := false
-	primarySig := ""
-	if len(brief.Failures) > 0 {
-		primarySig = strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
-		if brief.Failures[0].Source == "wrap-exit" && brief.Failures[0].Details != "" {
-			if errLine := firstMeaningfulErrorLine(brief.Failures[0].Details); errLine != "" {
-				primarySig += " | " + errLine
-			}
-		}
+	primarySig := digest.BuildPrimaryThrashSignature(brief)
+
+	if cacheDir != "" && len(raw) > 0 && !isSecretCmd {
+		saveLastErrorLog(cacheDir, raw)
 	}
 
 	logID := ""
@@ -502,10 +484,10 @@ func cmdWrap(ctx context.Context, args []string) int {
 		brief.EnrichWithSourceSnippetsDirs(workCWD, repoTop)
 		rendered = brief.FormatTextWithBudget(*budget)
 	}
-	// Peek thrash strike count BEFORE writing `.log.zst` or `wrap-thrash-*.json` so Zero-Inflation
+	// Peek thrash strike count / A<->B oscillation BEFORE writing `.log.zst` or `wrap-thrash-*.json` so Zero-Inflation
 	// is evaluated against the FINAL rendered output (including pivot/hint/nudge + recall footer reserve),
 	// guaranteeing zero dangling recall IDs in `wrap-thrash-*.json` and zero write+delete churn!
-	wouldBreak := cacheDir != "" && primarySig != "" && digest.PeekWrapThrashStrike(cacheDir, wrapBranch, cmdClass, primarySig)+1 >= 3
+	wouldBreak := cacheDir != "" && primarySig != "" && digest.WouldTriggerWrapThrash(cacheDir, wrapBranch, cmdClass, primarySig)
 	pivotSuffix := ""
 	if cacheDir != "" && len(brief.Failures) > 0 {
 		if wouldBreak {
@@ -781,87 +763,6 @@ func cmdWrapDiscover(ctx context.Context, args []string) int {
 
 func recordDigestEvent(ctx context.Context, source, cmdClass, cmdTarget string, brief *digest.Brief, rawBytes int, rendered string, logErrors bool, loopBroken bool) {
 	recordDigestEventFast(ctx, nil, nil, "", "", source, cmdClass, cmdTarget, brief, rawBytes, rendered, logErrors, loopBroken, false)
-}
-
-// headTailBuffer safely captures up to headLimit + tailLimit bytes (mutex-protected),
-// preserving BOTH early build headers and final crash/failure tails on >32 MB logs!
-type headTailBuffer struct {
-	mu        sync.Mutex
-	head      bytes.Buffer
-	headLimit int
-	tail      []byte
-	tailLimit int
-	truncated bool
-	lines     int
-	lastByte  byte
-	hasBytes  bool
-}
-
-func newHeadTailBuffer(headLimit, tailLimit int) *headTailBuffer {
-	return &headTailBuffer{headLimit: headLimit, tailLimit: tailLimit}
-}
-
-func (b *headTailBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	origLen := len(p)
-	if origLen == 0 {
-		return 0, nil
-	}
-	b.lines += bytes.Count(p, []byte{'\n'})
-	b.lastByte = p[origLen-1]
-	b.hasBytes = true
-
-	rem := b.headLimit - b.head.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			b.head.Write(p)
-			return origLen, nil
-		}
-		b.head.Write(p[:rem])
-		p = p[rem:]
-	}
-	if b.tailLimit <= 0 {
-		b.truncated = true
-		return origLen, nil
-	}
-	if len(p) >= b.tailLimit {
-		b.truncated = true
-		b.tail = append(b.tail[:0], p[len(p)-b.tailLimit:]...)
-	} else {
-		b.tail = append(b.tail, p...)
-		if len(b.tail) > b.tailLimit {
-			b.truncated = true
-			overflow := len(b.tail) - b.tailLimit
-			copy(b.tail, b.tail[overflow:])
-			b.tail = b.tail[:b.tailLimit]
-		}
-	}
-	return origLen, nil
-}
-
-func (b *headTailBuffer) TotalLines() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.hasBytes && b.lastByte != '\n' {
-		return b.lines + 1
-	}
-	return b.lines
-}
-
-func (b *headTailBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.tail) == 0 {
-		return bytes.Clone(b.head.Bytes())
-	}
-	var out bytes.Buffer
-	out.Write(b.head.Bytes())
-	if b.truncated {
-		out.WriteString("\n... (middle output omitted by loup wrap 32MB cap) ...\n")
-	}
-	out.Write(b.tail)
-	return out.Bytes()
 }
 
 // summarizeWrapPassDiagnostics scans exit-0 Gate Mode output (ANSI-stripped) for test pass counts

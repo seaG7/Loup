@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/verify"
 )
@@ -172,6 +173,26 @@ func renderAgentReport(rep *verify.Report) error {
 	fmt.Printf("FAIL (%d blockers, %d advisories, %d files)\n", rep.BlockerCount, rep.AdvisoryCount, rep.FilesChecked)
 	shown := 0
 	hasNoBypass := false
+	autofixCount := 0
+	autofixNeedsTests := false
+	for _, f := range rep.Findings {
+		if f.OverriddenBy != "" || f.Severity != model.SevBlocker {
+			continue
+		}
+		if f.Fix != nil && !f.External {
+			autofixCount++
+			if astcore.IsTestFile(f.File) || astcore.IsTestHelperFile(f.File) {
+				autofixNeedsTests = true
+			}
+		}
+	}
+	if autofixCount > 0 {
+		fixCmd := "loup check --fix"
+		if autofixNeedsTests {
+			fixCmd = "loup check --fix --fix-tests"
+		}
+		fmt.Printf("AUTOFIX: %d blocker(s) auto-fixable -> run '%s'\n", autofixCount, fixCmd)
+	}
 	for _, f := range rep.Findings {
 		if f.OverriddenBy != "" || f.Severity != model.SevBlocker {
 			continue
@@ -185,12 +206,44 @@ func renderAgentReport(rep *verify.Report) error {
 		}
 		shown++
 		action := verify.FormatBlockerAction(f.RuleID, f.FixHint, false)
-		fmt.Printf("BLOCKER %s %s:%d | %s | FIX: %s\n", f.RuleID, f.File, f.Line, f.Message, action)
+		fixTag := ""
+		if f.Fix != nil && !f.External {
+			fixTag = " [autofixable]"
+		}
+		fmt.Printf("BLOCKER %s %s:%d | %s | FIX: %s%s\n", f.RuleID, f.File, f.Line, f.Message, action, fixTag)
+		if snip := extractAgentBlockerSnippet(rep.HeadRawByPath[filepath.ToSlash(f.File)], f.Line); snip != "" {
+			fmt.Print(snip)
+		}
 	}
 	if hasNoBypass {
 		fmt.Printf("NOTE: %s\n", verify.DefaultNoBypassNote)
 	}
 	return nil
+}
+
+func extractAgentBlockerSnippet(raw []byte, lineNum int) string {
+	if len(raw) == 0 || lineNum <= 0 {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	if lineNum > len(lines) {
+		return ""
+	}
+	lo := max(0, lineNum-2)
+	hi := min(len(lines), lineNum+1)
+	var b strings.Builder
+	for i := lo; i < hi; i++ {
+		ln := strings.TrimRight(lines[i], " \t")
+		if rs := []rune(ln); len(rs) > 120 {
+			ln = string(rs[:117]) + "..."
+		}
+		mark := " "
+		if i+1 == lineNum {
+			mark = ">"
+		}
+		fmt.Fprintf(&b, "  %s %d: %s\n", mark, i+1, ln)
+	}
+	return b.String()
 }
 
 func formatAdvisoryRollup(advisories []model.Finding) string {

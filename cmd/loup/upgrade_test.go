@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/setup"
 )
 
 func captureUpgradeStdout(t *testing.T, fn func() int) (string, int) {
@@ -166,8 +168,9 @@ func TestInitUpgrade_EndToEndLocalGuardTeamAutoDetectAndDoctor(t *testing.T) {
 		t.Errorf("runs.jsonl must be preserved!")
 	}
 	mRaw, _ := os.ReadFile(filepath.Join(cacheDir, "manifest.json"))
-	if !strings.Contains(string(mRaw), `"loup.toml"`) || !strings.Contains(string(mRaw), `"schema_version": 2`) {
-		t.Errorf("expected manifest.json to preserve existing files list and stamp schema_version=2:\n%s", string(mRaw))
+	wantSchema := fmt.Sprintf(`"schema_version": %d`, setup.CurrentUpgradeSchemaVersion)
+	if !strings.Contains(string(mRaw), `"loup.toml"`) || !strings.Contains(string(mRaw), wantSchema) {
+		t.Errorf("expected manifest.json to preserve existing files list and stamp %s:\n%s", wantSchema, string(mRaw))
 	}
 
 	// 5. Remove the manual ui_slop rule, verify second upgrade is a clean no-op AND `loup doctor` reports upgrade_status PASS!

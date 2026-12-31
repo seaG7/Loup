@@ -587,7 +587,11 @@ func previewUninstallItems(ctx context.Context, repo *gitrepo.Repo, teamMode, pu
 			continue
 		}
 		if fileContains(rel, "loup") {
-			addUnique(rel + " (loup hook entries)")
+			if rel == ".claude/settings.local.json" {
+				addUnique(rel + " (loup hook entries & read-only permissions)")
+			} else {
+				addUnique(rel + " (loup hook entries)")
+			}
 		}
 	}
 	// Skill/rule files

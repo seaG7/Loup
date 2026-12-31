@@ -48,6 +48,8 @@ func cmdTest(ctx context.Context, args []string) int {
 	baseFlag := fs.String("base", "", "Base git ref (default: working tree against HEAD or merge-base)")
 	dryRun := fs.Bool("dry-run", false, "Print selected test files and commands without executing them")
 	listOnly := fs.Bool("list", false, "Print selected paired test file paths (1 per line) without executing them")
+	failedOnly := fs.Bool("failed", false, "Re-run ONLY previously failed tests recorded from the last failing `loup test` run")
+	failFast := fs.Bool("fail-fast", false, "Pass ecosystem fail-fast flag (-failfast / -x / --bail=1) to stop on first failing test")
 	keepGoing := fs.Bool("keep-going", false, "Continue running remaining test suites after a failure instead of stopping on the first failure")
 	allowWrappers := fs.Bool("allow-wrappers", false, "Allow executing modified local repo wrappers (./gradlew, ./mvnw)")
 	timeoutFlag := fs.Duration("timeout", 0, "Optional per-suite test execution timeout (e.g. 2m, 60s)")
@@ -73,103 +75,141 @@ func cmdTest(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 
-	// Fast fail-closed early-exit for single-unit non-CLI stacks (e.g. Unity/Godot/Unreal) BEFORE DiffWorkingTree!
-	// Validates `--base` and unconditionally loads trusted BaseRef `verify.test_cmd` (never gated on disk loup.toml!).
-	topo := config.DiscoverWorkspace(repo.TopLevel)
-	var preloadedTrustedCfg *config.Config
-	if !topo.HasCLITestRunner && len(topo.Units) <= 1 {
-		diffBase, _, baseCode := resolveDiffBaseOnly(ctx, repo, cfg, *baseFlag)
+	var specs []graph.TestCommand
+	var pairedTests []string
+	var diffBase string
+	var trustedCfg config.Config
+	if *failedOnly {
+		failedState, fErr := loadLastFailedTests(repo.CacheDir())
+		curBranch := resolveTelemetryBranch(repo)
+		if fErr != nil || failedState == nil || len(failedState.Suites) == 0 {
+			fmt.Println("loup test --failed: no recent failed tests recorded.")
+			return model.ExitOK
+		}
+		if failedState.Branch != "" && curBranch != "" && failedState.Branch != curBranch {
+			fmt.Printf("loup test --failed: recorded failures belong to branch %q (current: %q) — run `loup test` first.\n", failedState.Branch, curBranch)
+			return model.ExitOK
+		}
+		var baseCode int
+		diffBase, _, baseCode = resolveDiffBaseOnly(ctx, repo, cfg, *baseFlag)
 		if baseCode != -1 {
 			return baseCode
 		}
-		tc := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
-		preloadedTrustedCfg = &tc
-		if strings.TrimSpace(tc.Verify.TestCmd) == "" {
+		trustedCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		specs = buildFailedTestSpecs(failedState)
+		for _, s := range failedState.Suites {
+			pairedTests = append(pairedTests, s.TestFiles...)
+			pairedTests = append(pairedTests, s.Packages...)
+		}
+	} else {
+		// Fast fail-closed early-exit for single-unit non-CLI stacks (e.g. Unity/Godot/Unreal) BEFORE DiffWorkingTree!
+		// Validates `--base` and unconditionally loads trusted BaseRef `verify.test_cmd` (never gated on disk loup.toml!).
+		topo := config.DiscoverWorkspace(repo.TopLevel)
+		var preloadedTrustedCfg *config.Config
+		if !topo.HasCLITestRunner && len(topo.Units) <= 1 {
+			var baseCode int
+			diffBase, _, baseCode = resolveDiffBaseOnly(ctx, repo, cfg, *baseFlag)
+			if baseCode != -1 {
+				return baseCode
+			}
+			tc := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+			preloadedTrustedCfg = &tc
+			if strings.TrimSpace(tc.Verify.TestCmd) == "" {
+				if !*listOnly {
+					fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", topo.Kind, topo.Kind)
+				}
+				return model.ExitOK
+			}
+		}
+
+		var changes []gitrepo.FileChange
+		var code int
+		changes, diffBase, _, _, code = resolveDiffChanges(ctx, repo, cfg, *baseFlag, false)
+		if code != -1 {
+			return code
+		}
+		if len(changes) == 0 {
 			if !*listOnly {
-				fmt.Printf("loup test: %s project detected (no CLI test runner; run tests in the %s editor/runner).\n", topo.Kind, topo.Kind)
+				fmt.Println("loup test: 0 changed files — nothing to test.")
 			}
 			return model.ExitOK
 		}
-	}
 
-	changes, diffBase, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, false)
-	if code != -1 {
-		return code
-	}
-	if len(changes) == 0 {
-		if !*listOnly {
-			fmt.Println("loup test: 0 changed files — nothing to test.")
+		changedPaths := make([]string, 0, len(changes))
+		changedSet := make(map[string]bool, len(changes))
+		for _, ch := range changes {
+			changedPaths = append(changedPaths, ch.Path)
+			changedSet[filepath.ToSlash(ch.Path)] = true
 		}
-		return model.ExitOK
-	}
 
-	changedPaths := make([]string, 0, len(changes))
-	changedSet := make(map[string]bool, len(changes))
-	for _, ch := range changes {
-		changedPaths = append(changedPaths, ch.Path)
-		changedSet[filepath.ToSlash(ch.Path)] = true
-	}
-
-	// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml BEFORE early-exiting multi-unit non-CLI stacks!
-	var trustedCfg config.Config
-	if preloadedTrustedCfg != nil {
-		trustedCfg = *preloadedTrustedCfg
-	} else {
-		trustedCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
-	}
-	customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd)
-	if customCmd == "" {
-		allNonCode := true
-		for _, cp := range changedPaths {
-			if !isNonCodeDocOrConfigPath(cp) {
-				allNonCode = false
+		// Honor optional trusted BaseRef `verify.test_cmd` from loup.toml BEFORE early-exiting multi-unit non-CLI stacks!
+		if preloadedTrustedCfg != nil {
+			trustedCfg = *preloadedTrustedCfg
+		} else {
+			trustedCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
+		}
+		customCmd := strings.TrimSpace(trustedCfg.Verify.TestCmd)
+		if customCmd == "" {
+			allNonCode := true
+			for _, cp := range changedPaths {
+				if !isNonCodeDocOrConfigPath(cp) {
+					allNonCode = false
+					break
+				}
+			}
+			if allNonCode {
+				if !*listOnly {
+					fmt.Printf("loup test: no paired tests matched %d non-code changed file(s).\n", len(changedPaths))
+				}
+				return model.ExitOK
+			}
+			allNoCLI := false
+			noCLIKind := ""
+			for _, cp := range changedPaths {
+				if isNonCodeDocOrConfigPath(cp) {
+					continue
+				}
+				if u, ok := topo.UnitForPath(cp); ok && !u.HasCLITestRunner {
+					allNoCLI = true
+					if noCLIKind == "" {
+						noCLIKind = string(u.Kind)
+					}
+					continue
+				}
+				allNoCLI = false
 				break
 			}
-		}
-		if allNonCode {
-			if !*listOnly {
-				fmt.Printf("loup test: no paired tests matched %d non-code changed file(s).\n", len(changedPaths))
-			}
-			return model.ExitOK
-		}
-		allNoCLI := false
-		noCLIKind := ""
-		for _, cp := range changedPaths {
-			if isNonCodeDocOrConfigPath(cp) {
-				continue
-			}
-			if u, ok := topo.UnitForPath(cp); ok && !u.HasCLITestRunner {
-				allNoCLI = true
-				if noCLIKind == "" {
-					noCLIKind = string(u.Kind)
+			if allNoCLI && noCLIKind != "" {
+				if !*listOnly {
+					fmt.Printf("loup test: %s unit detected for changed file(s) (no CLI test runner; run tests in the %s editor/runner).\n", noCLIKind, noCLIKind)
 				}
-				continue
+				return model.ExitOK
 			}
-			allNoCLI = false
-			break
 		}
-		if allNoCLI && noCLIKind != "" {
-			if !*listOnly {
-				fmt.Printf("loup test: %s unit detected for changed file(s) (no CLI test runner; run tests in the %s editor/runner).\n", noCLIKind, noCLIKind)
+
+		// Skip full-repo indexRepoWithOpts when `verify.test_cmd` is a static command (no `{files}` / `{packages}` placeholders)!
+		customNeedsSelection := strings.Contains(customCmd, "{files}") || strings.Contains(customCmd, "{packages}")
+		if customCmd == "" || customNeedsSelection {
+			pairedTests = selectPairedTestTargets(ctx, repo, changes, changedPaths, changedSet, false)
+		}
+		specs = graph.InferTestCommandSpecsWithDirect(repo.TopLevel, pairedTests, changedSet)
+		if customCmd != "" {
+			if parts := expandCustomTestCmdTemplate(customCmd, pairedTests); len(parts) > 0 {
+				bin := parts[0]
+				isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
+				specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
+			} else if customNeedsSelection && len(pairedTests) == 0 {
+				specs = nil
 			}
+		}
+		if len(specs) == 0 && !*listOnly {
+			fmt.Printf("loup test: no paired tests matched %d changed file(s).\n", len(changedPaths))
 			return model.ExitOK
 		}
 	}
-
-	// Skip full-repo indexRepoWithOpts when `verify.test_cmd` is a static command (no `{files}` / `{packages}` placeholders)!
-	customNeedsSelection := strings.Contains(customCmd, "{files}") || strings.Contains(customCmd, "{packages}")
-	var pairedTests []string
-	if customCmd == "" || customNeedsSelection {
-		pairedTests = selectPairedTestTargets(ctx, repo, changes, changedPaths, changedSet, false)
-	}
-	specs := graph.InferTestCommandSpecsWithDirect(repo.TopLevel, pairedTests, changedSet)
-	if customCmd != "" {
-		if parts := expandCustomTestCmdTemplate(customCmd, pairedTests); len(parts) > 0 {
-			bin := parts[0]
-			isLocalScript := strings.HasPrefix(bin, "./") || strings.ContainsAny(bin, `/\`)
-			specs = []graph.TestCommand{{Bin: bin, Args: parts[1:], UsesLocalWrapper: isLocalScript}}
-		} else if customNeedsSelection && len(pairedTests) == 0 {
-			specs = nil
+	if *failFast {
+		for i := range specs {
+			specs[i] = applyFailFastFlag(specs[i])
 		}
 	}
 	if len(extraTestArgs) > 0 {
@@ -184,7 +224,7 @@ func cmdTest(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 	if len(specs) == 0 {
-		fmt.Printf("loup test: no paired tests matched %d changed file(s).\n", len(changedPaths))
+		fmt.Println("loup test: no test commands selected.")
 		return model.ExitOK
 	}
 	if *dryRun {
@@ -205,6 +245,7 @@ func cmdTest(ctx context.Context, args []string) int {
 	firstFailCode := 0
 	passedSuites := 0
 	failedSuites := 0
+	var failedRecords []FailedSuiteRecord
 	for specIdx, spec := range specs {
 		if spec.UsesLocalWrapper && !*allowWrappers {
 			if !isLocalWrapperCleanAgainstBase(ctx, repo, diffBase, spec.Dir, spec.Bin) {
@@ -265,18 +306,7 @@ func cmdTest(ctx context.Context, args []string) int {
 		cmd.Stderr = buf
 
 		doneCh := make(chan struct{})
-		go func() {
-			t := time.NewTicker(10 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-doneCh:
-					return
-				case <-t.C:
-					fmt.Fprintf(os.Stderr, "[loup test running: %s (%s elapsed, %d lines)...]\n", cmdStr, time.Since(start).Round(time.Second), buf.TotalLines())
-				}
-			}
-		}()
+		startWrapWatchdog(doneCh, start, cmdStr, buf)
 
 		runErr := gitrepo.RunCmdWithTreeKill(runCtx, cmd)
 		close(doneCh)
@@ -349,15 +379,11 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 		shortLog := cleanLines <= wrapShortLogLineThreshold
 		loopBroken := false
-		primarySig := ""
-		if len(brief.Failures) > 0 {
-			primarySig = strings.TrimSpace(brief.Failures[0].Source + ":" + brief.Failures[0].Title)
-			if brief.Failures[0].Source == "wrap-exit" && brief.Failures[0].Details != "" {
-				if errLine := firstMeaningfulErrorLine(brief.Failures[0].Details); errLine != "" {
-					primarySig += " | " + errLine
-				}
-			}
+		primarySig := digest.BuildPrimaryThrashSignature(brief)
+		if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) {
+			saveLastErrorLog(cacheDir, raw)
 		}
+		failedRecords = append(failedRecords, extractFailedSuiteRecord(spec, raw))
 		rendered := cleanRaw
 		if cleanLines == 0 {
 			rendered = fmt.Sprintf("loup test: command exited with code %d: %s\n", exitCode, cmdStr)
@@ -367,7 +393,7 @@ func cmdTest(ctx context.Context, args []string) int {
 			brief.EnrichWithSourceSnippetsDirs(workDir, repo.TopLevel)
 			rendered = brief.FormatTextWithBudget(*budget)
 		}
-		wouldBreak := cacheDir != "" && primarySig != "" && digest.PeekWrapThrashStrike(cacheDir, wrapBranch, cmdClass, primarySig)+1 >= 3
+		wouldBreak := cacheDir != "" && primarySig != "" && digest.WouldTriggerWrapThrash(cacheDir, wrapBranch, cmdClass, primarySig)
 		pivotSuffix := ""
 		if wouldBreak && cacheDir != "" && len(brief.Failures) > 0 {
 			pivotSuffix = buildStrike3PivotBrief(repo.TopLevel, cacheDir, brief)
@@ -429,6 +455,9 @@ func cmdTest(ctx context.Context, args []string) int {
 			firstFailCode = exitCode
 		}
 		if !*keepGoing {
+			if len(failedRecords) > 0 && cacheDir != "" {
+				saveLastFailedTests(cacheDir, LastFailedTestsState{Branch: wrapBranch, Suites: failedRecords})
+			}
 			if rem := len(specs) - specIdx - 1; rem > 0 {
 				fmt.Fprintf(os.Stderr, "loup test: stopped on first failure (%d remaining suite(s) skipped; pass --keep-going to run all suites)\n", rem)
 			}
@@ -436,8 +465,14 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 	}
 	if failedSuites > 0 {
+		if len(failedRecords) > 0 && cacheDir != "" {
+			saveLastFailedTests(cacheDir, LastFailedTestsState{Branch: wrapBranch, Suites: failedRecords})
+		}
 		fmt.Fprintf(os.Stderr, "loup test summary: %d passed, %d failed\n", passedSuites, failedSuites)
 		return firstFailCode
+	}
+	if cacheDir != "" {
+		clearLastFailedTests(cacheDir)
 	}
 	return model.ExitOK
 }
@@ -652,6 +687,10 @@ func selectPairedTestTargets(ctx context.Context, repo *gitrepo.Repo, changes []
 	}
 	if allChangedAreTests && sawTestChange {
 		return directTestPaths
+	}
+	// 0-index fast path: use precomputed `<cacheDir>/jit-index.json` when HEAD matches and changed files are leaf files!
+	if jitPaired, ok := selectPairedTestsFromJITFast(ctx, repo, changes, changedSet, includeSlow); ok {
+		return jitPaired
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 	files, g, workingFiles := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})

@@ -70,6 +70,13 @@ func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, a
 	for _, id := range analytics.LoadDemotedAdvisoryRules(runsDir) {
 		alreadyDemoted[id] = true
 	}
+	alreadyExcluded := make(map[string]bool, len(cfg.Hooks.AutoWrapExclude))
+	for _, ex := range cfg.Hooks.AutoWrapExclude {
+		if k := strings.ToLower(strings.TrimSpace(ex)); k != "" {
+			alreadyExcluded[k] = true
+		}
+	}
+	verifyPhaseP95 := computeVerifyPhaseP95(events)
 
 	hasFsmonitorGap := false
 	if largeRepo && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") {
@@ -147,17 +154,20 @@ func runStatsAdapt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, a
 	}
 
 	rep := analytics.BuildAdaptRecommendations(analytics.AdaptInput{
-		RunsDir:            runsDir,
-		GOOS:               runtime.GOOS,
-		TrackedFiles:       len(trackedFiles),
-		LargeRepo:          largeRepo,
-		HasFsmonitorGap:    hasFsmonitorGap,
-		StopBudgetMs:       stopBudgetMs,
-		RunMetrics:         runM,
-		Gain:               gain,
-		Trace:              trace,
-		AlreadyDemoted:     alreadyDemoted,
-		CoChangeCandidates: coChangeCandidates,
+		RunsDir:                 runsDir,
+		CacheDir:                repo.CacheDir(),
+		GOOS:                    runtime.GOOS,
+		TrackedFiles:            len(trackedFiles),
+		LargeRepo:               largeRepo,
+		HasFsmonitorGap:         hasFsmonitorGap,
+		StopBudgetMs:            stopBudgetMs,
+		RunMetrics:              runM,
+		Gain:                    gain,
+		Trace:                   trace,
+		AlreadyDemoted:          alreadyDemoted,
+		AlreadyAutoWrapExcluded: alreadyExcluded,
+		VerifyPhaseP95Ms:        verifyPhaseP95,
+		CoChangeCandidates:      coChangeCandidates,
 	})
 	if apply {
 		rep.Mode = "applied"
@@ -221,6 +231,15 @@ func applyAdaptRecommendations(
 			}
 		case "enable_fsmonitor":
 			if err := gitrepo.NewCommand(ctx, repo.TopLevel, "config", "core.fsmonitor", "true").Run(); err != nil {
+				rec.SkippedReason = err.Error()
+				rep.SkippedCount++
+			} else {
+				rec.Applied = true
+				rep.AppliedCount++
+			}
+		case "high_recall_class":
+			cls := strings.TrimPrefix(rec.ID, "wrap:recall:")
+			if err := appendLocalAutoWrapExcludeWithShared(repo.CacheDir(), repo.SharedCacheDir(), cls); err != nil {
 				rec.SkippedReason = err.Error()
 				rep.SkippedCount++
 			} else {
@@ -356,4 +375,138 @@ func appendAutoCoChangeRules(repoRoot string, specs []model.RuleSpec) (map[strin
 		return written, nil
 	}
 	return written, model.AtomicWriteFile(dst, []byte(b.String()), 0o644)
+}
+
+func computeVerifyPhaseP95(events []model.CommitRunEvent) map[string]int {
+	samples := make(map[string][]int)
+	keys := []string{"verify_cst", "verify_ast", "verify_callgraph", "verify_rules"}
+	for _, ev := range events {
+		isVerify := ev.Source == "" || ev.Source == "check" || ev.Source == "ci" || ev.Source == "stop"
+		hasVerifyTiming := isVerify && ev.PhaseMs["verify"] > 0
+		for _, k := range keys {
+			if ms := ev.PhaseMs[k]; ms > 0 {
+				samples[k] = append(samples[k], ms)
+			} else if hasVerifyTiming {
+				samples[k] = append(samples[k], 0)
+			}
+		}
+	}
+	out := make(map[string]int, len(samples))
+	for k, vals := range samples {
+		if len(vals) < 5 {
+			continue
+		}
+		sorted := make([]int, len(vals))
+		copy(sorted, vals)
+		for i := 1; i < len(sorted); i++ {
+			for j := i; j > 0 && sorted[j-1] > sorted[j]; j-- {
+				sorted[j-1], sorted[j] = sorted[j], sorted[j-1]
+			}
+		}
+		idx := (len(sorted)*95 + 99) / 100
+		if idx <= 0 {
+			idx = 1
+		}
+		if idx > len(sorted) {
+			idx = len(sorted)
+		}
+		out[k] = sorted[idx-1]
+	}
+	return out
+}
+
+func appendLocalAutoWrapExclude(cacheDir, cmdClass string) error {
+	return appendLocalAutoWrapExcludeWithShared(cacheDir, "", cmdClass)
+}
+
+// appendLocalAutoWrapExcludeWithShared surgically updates `[hooks].auto_wrap_exclude` in `<cacheDir>/local.toml`,
+// seeding from `<sharedCacheDir>/local.toml` in linked worktrees so shared UX settings are never shadowed,
+// and preserving existing comments & formatting line-by-line.
+func appendLocalAutoWrapExcludeWithShared(cacheDir, sharedCacheDir, cmdClass string) error {
+	cls := strings.ToLower(strings.TrimSpace(cmdClass))
+	if cacheDir == "" || cls == "" {
+		return fmt.Errorf("empty cache dir or command class")
+	}
+	p := filepath.Join(cacheDir, "local.toml")
+	raw, err := os.ReadFile(p)
+	if err != nil && os.IsNotExist(err) && sharedCacheDir != "" && sharedCacheDir != cacheDir {
+		if sharedRaw, sErr := os.ReadFile(filepath.Join(sharedCacheDir, "local.toml")); sErr == nil {
+			raw = sharedRaw
+		}
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		lines = nil
+	}
+
+	hooksIdx := -1
+	hooksEnd := len(lines)
+	excludeIdx := -1
+	for i, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "[") && !strings.HasPrefix(tr, "[[") {
+			if strings.EqualFold(tr, "[hooks]") {
+				hooksIdx = i
+				continue
+			}
+			if hooksIdx >= 0 && hooksEnd == len(lines) {
+				hooksEnd = i
+			}
+		}
+		if hooksIdx >= 0 && i < hooksEnd {
+			if strings.HasPrefix(tr, "auto_wrap_exclude") {
+				if eq := strings.IndexByte(tr, '='); eq > 0 && strings.TrimSpace(tr[:eq]) == "auto_wrap_exclude" {
+					excludeIdx = i
+				}
+			}
+		}
+	}
+
+	quotedCls := fmt.Sprintf("%q", cls)
+	if excludeIdx >= 0 {
+		ln := lines[excludeIdx]
+		if strings.Contains(strings.ToLower(ln), strings.ToLower(quotedCls)) {
+			return nil
+		}
+		if closeBr := strings.LastIndexByte(ln, ']'); closeBr >= 0 {
+			openBr := strings.IndexByte(ln, '[')
+			inner := ""
+			if openBr >= 0 && closeBr > openBr {
+				inner = strings.TrimSpace(ln[openBr+1 : closeBr])
+			}
+			if inner == "" {
+				lines[excludeIdx] = ln[:closeBr] + quotedCls + ln[closeBr:]
+			} else {
+				lines[excludeIdx] = ln[:closeBr] + ", " + quotedCls + ln[closeBr:]
+			}
+		} else {
+			lines[excludeIdx] = fmt.Sprintf("auto_wrap_exclude = [%s]", quotedCls)
+		}
+	} else if hooksIdx >= 0 {
+		insertAt := hooksEnd
+		for insertAt > hooksIdx+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
+			insertAt--
+		}
+		newLine := fmt.Sprintf("auto_wrap_exclude = [%s]", quotedCls)
+		out := make([]string, 0, len(lines)+1)
+		out = append(out, lines[:insertAt]...)
+		out = append(out, newLine)
+		out = append(out, lines[insertAt:]...)
+		lines = out
+	} else {
+		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "[hooks]", fmt.Sprintf("auto_wrap_exclude = [%s]", quotedCls))
+	}
+
+	outStr := strings.Join(lines, "\n")
+	if !strings.HasSuffix(outStr, "\n") {
+		outStr += "\n"
+	}
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return err
+	}
+	return model.AtomicWriteFile(p, []byte(outStr), 0o600)
 }

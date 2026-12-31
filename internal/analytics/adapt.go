@@ -49,17 +49,20 @@ type CoChangeAdaptCandidate struct {
 // AdaptInput carries all pre-collected telemetry and environment signals into BuildAdaptRecommendations
 // while keeping Layer-6 `internal/analytics` strictly decoupled from Layer 7 CLI and sibling Layer-6 packages.
 type AdaptInput struct {
-	RunsDir            string
-	GOOS               string
-	TrackedFiles       int
-	LargeRepo          bool
-	HasFsmonitorGap    bool
-	StopBudgetMs       int
-	RunMetrics         *RunMetrics
-	Gain               GainSummary
-	Trace              HookTraceSummary
-	AlreadyDemoted     map[string]bool
-	CoChangeCandidates []CoChangeAdaptCandidate
+	RunsDir                 string
+	CacheDir                string
+	GOOS                    string
+	TrackedFiles            int
+	LargeRepo               bool
+	HasFsmonitorGap         bool
+	StopBudgetMs            int
+	RunMetrics              *RunMetrics
+	Gain                    GainSummary
+	Trace                   HookTraceSummary
+	AlreadyDemoted          map[string]bool
+	AlreadyAutoWrapExcluded map[string]bool
+	VerifyPhaseP95Ms        map[string]int
+	CoChangeCandidates      []CoChangeAdaptCandidate
 }
 
 // BuildAdaptRecommendations synthesizes high-signal, root-cause self-tuning actions without
@@ -166,7 +169,8 @@ func BuildAdaptRecommendations(in AdaptInput) AdaptReport {
 		}
 		var rows []rc
 		for k, v := range in.Gain.RecallByClass {
-			if v >= 400 {
+			normK := strings.ToLower(strings.TrimSpace(k))
+			if v >= 400 && normK != "" && !in.AlreadyAutoWrapExcluded[normK] {
 				rows = append(rows, rc{cls: k, tok: v})
 			}
 		}
@@ -176,15 +180,35 @@ func BuildAdaptRecommendations(in AdaptInput) AdaptReport {
 			}
 			return cmp.Compare(a.cls, b.cls)
 		})
+		targetLocal := filepath.ToSlash(filepath.Join(cmp.Or(in.CacheDir, in.RunsDir), "local.toml")) + " [hooks].auto_wrap_exclude"
 		for _, r := range rows[:min(len(rows), 2)] {
 			rep.Recommendations = append(rep.Recommendations, AdaptRecommendation{
 				ID:            "wrap:recall:" + r.cls,
 				Kind:          "high_recall_class",
-				Target:        "loup wrap / loup.toml [hooks]",
+				Target:        targetLocal,
 				AdvisoryOnly:  true,
-				SafeAutoApply: false,
-				Summary:       fmt.Sprintf("Command class `%s` triggered ~%d recalled tokens — raise --budget or exclude from auto_wrap", r.cls, r.tok),
+				SafeAutoApply: true,
+				Summary:       fmt.Sprintf("Command class `%s` triggered ~%d recalled tokens — exclude from local auto_wrap", r.cls, r.tok),
+				Snippet:       fmt.Sprintf("[hooks]\nauto_wrap_exclude = [%q]", r.cls),
 			})
+		}
+	}
+
+	// 6b. Slow verify sub-phase diagnostic (phase_ms.verify_cst / verify_ast / verify_callgraph / verify_rules)
+	if len(in.VerifyPhaseP95Ms) > 0 {
+		phaseOrder := []string{"verify_cst", "verify_ast", "verify_callgraph", "verify_rules"}
+		for _, ph := range phaseOrder {
+			p95 := in.VerifyPhaseP95Ms[ph]
+			if p95 > 150 {
+				rep.Recommendations = append(rep.Recommendations, AdaptRecommendation{
+					ID:            "verify:slow_phase:" + ph,
+					Kind:          "slow_verify_phase",
+					Target:        "loup check / .loup/rules/",
+					AdvisoryOnly:  true,
+					SafeAutoApply: false,
+					Summary:       fmt.Sprintf("Verify sub-phase `%s` p95=%dms exceeds 150ms budget — narrow custom rule globs or check large generated files in exclude_paths", ph, p95),
+				})
+			}
 		}
 	}
 

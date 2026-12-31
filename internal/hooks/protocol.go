@@ -130,6 +130,14 @@ func FormatAgentOutput(agent, phase string, dec Decision) (exitCode int, stdout 
 				return model.ExitOK, string(raw), ""
 			}
 			return model.ExitOK, "", ""
+		case "session-start":
+			if dec.AdditionalContext != "" {
+				raw, _ := json.Marshal(map[string]any{
+					"additional_context": dec.AdditionalContext,
+				})
+				return model.ExitOK, string(raw), ""
+			}
+			return model.ExitOK, "", ""
 		}
 
 	case "antigravity":
@@ -285,12 +293,33 @@ func (e Event) ExtractFilePaths() []string {
 	if e.FilePath != "" {
 		return []string{e.FilePath}
 	}
-	for _, k := range []string{"file_path", "path", "filePath", "target_file", "Path", "TargetFile", "AbsolutePath", "target_file_path", "file"} {
+	for _, k := range []string{"file_path", "notebook_path", "path", "filePath", "target_file", "Path", "TargetFile", "AbsolutePath", "target_file_path", "file"} {
 		if v, ok := e.ToolInput[k].(string); ok && v != "" {
 			return []string{v}
 		}
 	}
 	return nil
+}
+
+// ExtractWorkDir extracts an optional command working directory from Claude/Codex/Cursor/Antigravity tool payloads.
+func (e Event) ExtractWorkDir() string {
+	for _, k := range []string{"cwd", "Cwd", "workdir", "working_directory", "workspace_dir"} {
+		if v, ok := e.ToolInput[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// IsDaemonTool reports whether a shell/command tool call is flagged as background or daemon execution
+// across Claude (`run_in_background`), Antigravity (`IsDaemon`), and generic agents (`is_daemon`, `background`).
+func (e Event) IsDaemonTool() bool {
+	for _, k := range []string{"run_in_background", "is_daemon", "IsDaemon", "background"} {
+		if b, ok := e.ToolInput[k].(bool); ok && b {
+			return true
+		}
+	}
+	return false
 }
 
 // parseApplyPatchPaths extracts all file paths touched by a Codex `apply_patch` payload

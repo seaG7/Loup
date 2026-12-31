@@ -110,6 +110,12 @@ func ClassifyCommand(args []string) (mode string, cmdClass string) {
 		switch sub1 {
 		case "ps", "logs":
 			return "compact", "docker " + sub1
+		case "build":
+			return "gate", "docker build"
+		case "buildx":
+			if sub2 == "build" {
+				return "gate", "docker build"
+			}
 		}
 	case "kubectl":
 		switch sub1 {

@@ -72,6 +72,9 @@ type Brief struct {
 // Uses bufio.Scanner with 16 MB line buffer (zero 3x string copies), resets cleanly on job boundaries,
 // and preserves full assertion diffs & project stack frames.
 func ParseRawLog(raw []byte) *Brief {
+	if db := ParseDockerBuildLog(raw); db != nil && len(db.Failures) > 0 {
+		return db
+	}
 	brief := &Brief{
 		FailureClasses: make(map[model.FailureClass]int),
 	}

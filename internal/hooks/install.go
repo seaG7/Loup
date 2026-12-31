@@ -108,7 +108,7 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 				}
 			}
 			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeClaudeOrCodexHooks(full, "claude", binCmd, prof, dryRun); err != nil {
+			if err := mergeClaudeOrCodexHooks(full, "claude", binCmd, prof, sc == "local", dryRun); err != nil {
 				return nil, err
 			}
 			if sc == "global" {
@@ -131,7 +131,7 @@ func InstallWithProfile(repoRoot, agent, scope, profile string, dryRun bool) (*I
 				continue
 			}
 			full := filepath.Join(baseDir, filepath.FromSlash(rel))
-			if err := mergeClaudeOrCodexHooks(full, "codex", binCmd, prof, dryRun); err != nil {
+			if err := mergeClaudeOrCodexHooks(full, "codex", binCmd, prof, false, dryRun); err != nil {
 				return nil, err
 			}
 			if sc == "global" {
@@ -558,59 +558,12 @@ func resolveUninstallAgents(agent string) ([]string, error) {
 	}
 }
 
-func mergeClaudeOrCodexHooks(filePath, agentName, binCmd, profile string, dryRun bool) error {
+func mergeClaudeOrCodexHooks(filePath, agentName, binCmd, profile string, includeLocalPerms, dryRun bool) error {
 	doc, err := readJSONObject(filePath)
 	if err != nil {
 		return err
 	}
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-
-	desired := map[string]map[string]any{
-		"PreToolUse": {
-			"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent " + agentName, "timeout": 15}},
-		},
-		"Stop": {
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook stop --agent " + agentName, "timeout": 30}},
-		},
-	}
-	if profile == "full" {
-		desired["PostToolUse"] = map[string]any{
-			"matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook post --agent " + agentName, "timeout": 15}},
-		}
-		desired["SubagentStop"] = map[string]any{
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook subagent-stop --agent " + agentName, "timeout": 30}},
-		}
-	}
-	// Spec 15C.3: Compaction continuity fires ONLY at compaction (0ms on hot path!) — enabled by default for Claude!
-	if agentName != "codex" {
-		desired["PreCompact"] = map[string]any{
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook pre-compact --agent " + agentName, "timeout": 15}},
-		}
-		desired["SessionStart"] = map[string]any{
-			"matcher": "compact",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook session-start --agent " + agentName, "timeout": 15}},
-		}
-	}
-
-	for _, eventName := range []string{"PreToolUse", "PostToolUse", "Stop", "SubagentStop", "PreCompact", "SessionStart"} {
-		existing, _ := hooksObj[eventName].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[eventName]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[eventName] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, eventName)
-		} else {
-			hooksObj[eventName] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
-
+	applyClaudeOrCodexHooksDoc(doc, agentName, binCmd, profile, includeLocalPerms)
 	if dryRun {
 		return nil
 	}
@@ -622,33 +575,7 @@ func mergeCursorHooks(filePath, binCmd, profile string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := doc["version"]; !ok {
-		doc["version"] = 1
-	}
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-	desired := map[string]map[string]any{
-		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": 15},
-		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": 30},
-	}
-	if profile == "full" {
-		desired["afterFileEdit"] = map[string]any{"command": binCmd + " hook post --agent cursor", "timeout": 15}
-	}
-	for _, eventName := range []string{"beforeShellExecution", "preToolUse", "afterFileEdit", "stop", "preCompact", "sessionStart"} {
-		existing, _ := hooksObj[eventName].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[eventName]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[eventName] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, eventName)
-		} else {
-			hooksObj[eventName] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
+	applyCursorHooksDoc(doc, binCmd, profile)
 	if dryRun {
 		return nil
 	}
@@ -687,32 +614,34 @@ func stripLoupHooksJSON(filePath string) (bool, error) {
 		return false, err
 	}
 	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		return false, nil
-	}
 	changed := false
-	for eventName, rawList := range hooksObj {
-		list, ok := rawList.([]any)
-		if !ok {
-			continue
+	if hooksObj != nil {
+		for eventName, rawList := range hooksObj {
+			list, ok := rawList.([]any)
+			if !ok {
+				continue
+			}
+			kept, removed := filterOutLoupHooks(list)
+			if removed {
+				changed = true
+			}
+			if len(kept) == 0 {
+				delete(hooksObj, eventName)
+			} else {
+				hooksObj[eventName] = kept
+			}
 		}
-		kept, removed := filterOutLoupHooks(list)
-		if removed {
-			changed = true
-		}
-		if len(kept) == 0 {
-			delete(hooksObj, eventName)
+		if len(hooksObj) == 0 {
+			delete(doc, "hooks")
 		} else {
-			hooksObj[eventName] = kept
+			doc["hooks"] = hooksObj
 		}
+	}
+	if strings.HasSuffix(filepath.ToSlash(filePath), ".claude/settings.local.json") && stripClaudeLoupPermissions(doc) {
+		changed = true
 	}
 	if !changed {
 		return false, nil
-	}
-	if len(hooksObj) == 0 {
-		delete(doc, "hooks")
-	} else {
-		doc["hooks"] = hooksObj
 	}
 	// Clean local uninstall: delete file when only empty `{}` or Cursor's `{"version": 1}` remains!
 	if len(doc) == 0 || (len(doc) == 1 && doc["version"] != nil) {

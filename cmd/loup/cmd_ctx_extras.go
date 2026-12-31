@@ -15,7 +15,10 @@ import (
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
+	"github.com/seaG7/Loup/internal/digest"
+	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -32,25 +35,45 @@ var (
 	errFrameGenericRe      = model.NewLazyRegexp(`((?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\()\[\]%+-]+\.(?:go|ts|tsx|js|jsx|mts|cts|mjs|cjs|py|rs|cs|java|kt|kts|c|cc|cpp|cxx|h|hpp|rb|php|swift|dart|vue|svelte)):(\d+)(?::\d+)?`)
 )
 
-// runCtxFromError implements `loup ctx --from-error <path|->`: parses repo-local file:line frames
+// runCtxFromError implements `loup ctx --from-error <path|last|<recall-id>|->`: parses repo-local file:line frames
 // from Go/Node/TS/Vitest/Python/C#/generic errors or stacktraces (strictly read-only!), deduplicates
-// by `(RelFile, EnclosingSymName)` with combined `hit lines: ...`, and prints bounded enclosing symbols + imports.
+// by `(RelFile, EnclosingSymName)` with combined `hit lines: ...`, and prints `[Error]`, bounded enclosing symbols,
+// and `[Callers & Invariants]` from precomputed local caches (zero full-repo graph build!).
 func runCtxFromError(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, source string, budgetTokens, maxLines int) int {
 	const maxErrInputBytes = 256 * 1024
 	var raw []byte
 	var err error
-	if source == "-" {
+	trimmedSrc := strings.TrimSpace(source)
+	switch {
+	case trimmedSrc == "-":
 		raw, err = io.ReadAll(io.LimitReader(os.Stdin, maxErrInputBytes))
-	} else {
-		relSrc := gitrepo.ToRepoRel(repo.TopLevel, source)
+	case strings.EqualFold(trimmedSrc, "last"):
+		raw, err = readLastErrorLog(repo.CacheDir())
+		if err != nil {
+			// Fallback to latest saved wrap recall log if last-error.log.zst does not exist yet
+			if latestID, lErr := digest.LatestWrapLogID(repo.CacheDir()); lErr == nil && latestID != "" {
+				if recalled, rErr := digest.RecallWrapLogWithContext(repo.CacheDir(), latestID, 0, 0, "", 0, 200, maxErrInputBytes); rErr == nil && recalled != "" {
+					raw = []byte(recalled)
+					err = nil
+				}
+			}
+		}
+	case isRecallLogID(trimmedSrc) && !fileExistsUnderRepo(repo.TopLevel, trimmedSrc):
+		var recalled string
+		recalled, err = digest.RecallWrapLogWithContext(repo.CacheDir(), trimmedSrc, 0, 0, "", 0, 250, maxErrInputBytes)
+		if err == nil {
+			raw = []byte(recalled)
+		}
+	default:
+		relSrc := gitrepo.ToRepoRel(repo.TopLevel, trimmedSrc)
 		if relSrc == "" {
-			clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(source, `\`, "/"))), "./")
+			clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(trimmedSrc, `\`, "/"))), "./")
 			if clean != "" && !strings.HasPrefix(clean, "/") && filepath.IsLocal(filepath.FromSlash(clean)) {
 				relSrc = clean
 			}
 		}
 		if relSrc == "" || !filepath.IsLocal(filepath.FromSlash(relSrc)) {
-			fmt.Fprintf(os.Stderr, "loup ctx --from-error: path %q must be inside repository root (or pass '-' for stdin)\n", source)
+			fmt.Fprintf(os.Stderr, "loup ctx --from-error: path %q must be inside repository root (or pass 'last', <recall-id>, or '-' for stdin)\n", source)
 			return model.ExitRuntimeError
 		}
 		root, oErr := os.OpenRoot(repo.TopLevel)
@@ -99,7 +122,9 @@ func runCtxFromError(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 		parser = astcore.NewParserWithRepo(repo.TopLevel)
 	}
 	localFiles, preloaded := parseLocalFilesForSurgicalRead(repo.TopLevel, parser, relPaths)
-	outStr, totalRawBytes, totalRawLines, totalOutLines := renderDeduplicatedErrorFrames(repo.TopLevel, localFiles, preloaded, frames, budgetTokens, maxLines)
+	errSummary := buildCompactErrorHeader(raw)
+	callersAndInvs := buildErrorCallersAndInvariants(repo, relPaths)
+	outStr, totalRawBytes, totalRawLines, totalOutLines := renderDeduplicatedErrorFramesWithExtras(repo.TopLevel, localFiles, preloaded, frames, errSummary, callersAndInvs, budgetTokens, maxLines)
 	fmt.Print(outStr)
 	if cfg.Analytics.Enabled && totalRawBytes > 0 {
 		headSHA, _ := repo.HeadSHA(ctx)
@@ -108,13 +133,145 @@ func runCtxFromError(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 	return model.ExitOK
 }
 
-// renderDeduplicatedErrorFrames groups stacktrace frames by `(RelFile, EnclosingSymName)` so a function
-// hit on multiple lines (e.g. 42, 48, 55) is printed ONCE with `[hit lines: 42, 48, 55]` in its header.
+func isRecallLogID(s string) bool {
+	if len(s) < 8 || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func fileExistsUnderRepo(repoRoot, p string) bool {
+	if p == "" || strings.Contains(p, "..") {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(p)))
+	return err == nil
+}
+
+func buildCompactErrorHeader(raw []byte) string {
+	brief := digest.ParseRawLog(raw)
+	if brief == nil || len(brief.Failures) == 0 {
+		return ""
+	}
+	f0 := brief.Failures[0]
+	var b strings.Builder
+	b.WriteString("[Error]\n")
+	fmt.Fprintf(&b, "- %s (%s)\n", strings.TrimSpace(f0.Title), f0.FailureClass)
+	if f0.Details != "" {
+		lines := 0
+		for ln := range strings.SplitSeq(strings.ReplaceAll(f0.Details, "\r\n", "\n"), "\n") {
+			tr := strings.TrimSpace(ln)
+			if tr == "" || tr == strings.TrimSpace(f0.Title) {
+				continue
+			}
+			if rs := []rune(tr); len(rs) > 160 {
+				tr = string(rs[:157]) + "..."
+			}
+			b.WriteString("  " + tr + "\n")
+			lines++
+			if lines >= 3 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+func buildErrorCallersAndInvariants(repo *gitrepo.Repo, relPaths []string) string {
+	if repo == nil || len(relPaths) == 0 {
+		return ""
+	}
+	cacheDir := repo.CacheDir()
+	var lines []string
+	seenDep := make(map[string]bool)
+	for _, rp := range relPaths[:min(len(relPaths), 6)] {
+		if ent, ok := hooks.LookupJITIndex(cacheDir, rp); ok {
+			var deps []string
+			for _, d := range ent.Dependents {
+				if !seenDep[d] {
+					seenDep[d] = true
+					deps = append(deps, d)
+				}
+				if len(deps) >= 4 {
+					break
+				}
+			}
+			if len(deps) > 0 {
+				lines = append(lines, fmt.Sprintf("- Callers of %s: %s", rp, strings.Join(deps, ", ")))
+			}
+			if len(ent.PairedTests) > 0 {
+				lines = append(lines, fmt.Sprintf("- Tests for %s: %s", rp, strings.Join(ent.PairedTests[:min(len(ent.PairedTests), 3)], ", ")))
+			}
+		}
+	}
+	relSet := make(map[string]bool, len(relPaths))
+	for _, rp := range relPaths {
+		relSet[filepath.ToSlash(rp)] = true
+	}
+	for _, rec := range docindex.LoadMemoryRecords(repo.TopLevel) {
+		if rec.Kind == "" || rec.Text == "" || (rec.Status != "" && rec.Status != "active") {
+			continue
+		}
+		matched := false
+		if sc := filepath.ToSlash(strings.TrimSpace(rec.Scope)); sc != "" {
+			for rp := range relSet {
+				if rp == sc || strings.HasPrefix(rp, strings.TrimSuffix(sc, "/")+"/") {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, a := range rec.Anchors {
+				filePart, _, _ := strings.Cut(a, "#")
+				if relSet[filepath.ToSlash(strings.TrimSpace(filePart))] {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			txt := strings.TrimSpace(rec.Text)
+			if rs := []rune(txt); len(rs) > 160 {
+				txt = string(rs[:157]) + "..."
+			}
+			lines = append(lines, fmt.Sprintf("- Memory (%s): %s", rec.Kind, txt))
+			if len(lines) >= 10 {
+				break
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "[Callers & Invariants]\n" + strings.Join(lines, "\n") + "\n"
+}
+
 func renderDeduplicatedErrorFrames(
 	repoRoot string,
 	localFiles []*astcore.FileFacts,
 	preloaded map[string][]byte,
 	frames []fileLineTarget,
+	budgetTokens, maxLines int,
+) (outStr string, totalRawBytes, totalRawLines, totalOutLines int) {
+	return renderDeduplicatedErrorFramesWithExtras(repoRoot, localFiles, preloaded, frames, "", "", budgetTokens, maxLines)
+}
+
+// renderDeduplicatedErrorFramesWithExtras groups stacktrace frames by `(RelFile, EnclosingSymName)` so a function
+// hit on multiple lines (e.g. 42, 48, 55) is printed ONCE with `[hit lines: 42, 48, 55]` in its header,
+// prefixed with `[Error]` summary and suffixed with `[Callers & Invariants]`.
+func renderDeduplicatedErrorFramesWithExtras(
+	repoRoot string,
+	localFiles []*astcore.FileFacts,
+	preloaded map[string][]byte,
+	frames []fileLineTarget,
+	errSummary, callersAndInvs string,
 	budgetTokens, maxLines int,
 ) (outStr string, totalRawBytes, totalRawLines, totalOutLines int) {
 	filesByPath := buildFilesByPathMap(localFiles)
@@ -156,6 +313,9 @@ func renderDeduplicatedErrorFrames(
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== LOUP ERROR CONTEXT (%d unique symbol/frame(s) from %d frame(s)) ===\n", len(groups), len(frames))
+	if errSummary != "" {
+		b.WriteString(errSummary)
+	}
 	counted := make(map[string]bool, len(groups))
 	perFrameLines := min(max(maxLines, 40), 120)
 	emitted := 0
@@ -191,6 +351,10 @@ func renderDeduplicatedErrorFrames(
 			totalRawLines += rl
 		}
 		totalOutLines += ol
+	}
+	if callersAndInvs != "" {
+		b.WriteByte('\n')
+		b.WriteString(callersAndInvs)
 	}
 	outStr = b.String()
 	if budgetTokens > 0 && len(outStr) > budgetTokens*4 {

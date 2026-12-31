@@ -140,6 +140,63 @@ func atomicWriteDurable(dstPath string, payload []byte, perm os.FileMode) error 
 	return nil
 }
 
+// readRecentSessionHandoffWithFallback returns fresh (< maxAge) handoff notes for `branch`
+// from shared stateDir (falling back to localCacheDir), used for automatic <=120-tok SessionStart handoff.
+func readRecentSessionHandoffWithFallback(sharedDir, localCacheDir, branch string, maxAge time.Duration, limit int) []string {
+	if out := readRecentSessionHandoff(sharedDir, branch, maxAge, limit); len(out) > 0 {
+		return out
+	}
+	if localCacheDir != "" && localCacheDir != sharedDir {
+		return readRecentSessionHandoff(localCacheDir, branch, maxAge, limit)
+	}
+	return nil
+}
+
+func readRecentSessionHandoff(stateDir, branch string, maxAge time.Duration, limit int) []string {
+	if stateDir == "" || limit <= 0 {
+		return nil
+	}
+	raw, err := readBoundedFile(filepath.Join(stateDir, sessionStateFileName), maxSessionStateBytes)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	cutoff := time.Now().UTC().Add(-maxAge)
+	var all []string
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		var rec struct {
+			TS     string `json:"ts"`
+			Branch string `json:"branch"`
+			Text   string `json:"text"`
+		}
+		if json.Unmarshal([]byte(t), &rec) != nil {
+			continue
+		}
+		if branch != "" && rec.Branch != "" && rec.Branch != branch {
+			continue
+		}
+		if maxAge > 0 {
+			if rec.TS == "" {
+				continue
+			}
+			ts, pErr := time.Parse(time.RFC3339, rec.TS)
+			if pErr != nil || ts.Before(cutoff) {
+				continue
+			}
+		}
+		if clean := sanitizeSessionHandoffText(rec.Text); clean != "" {
+			all = append(all, clean)
+		}
+	}
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	return all
+}
+
 // readBoundedSessionHandoffWithFallback reads from `sharedDir` first, falling back to legacy
 // per-worktree `localCacheDir` when `sharedDir` has no session-state.jsonl yet.
 func readBoundedSessionHandoffWithFallback(sharedDir, localCacheDir, branch string, limit int) []string {

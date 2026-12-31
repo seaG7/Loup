@@ -107,7 +107,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 			}
 		}
 		// Record `*bash*` sentinel for non-readonly shell commands so Bash-only edits NEVER skip Stop/SubagentStop!
-		runInBg, _ := ev.ToolInput["run_in_background"].(bool)
+		runInBg := ev.IsDaemonTool()
 		if repo != nil && !isPureReadOnlyShellCommand(cmdStr) {
 			if sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID)); sessID != "" {
 				RecordSessionEditedPaths(repo.CacheDir(), sessID, []string{"*bash*"})
@@ -119,10 +119,11 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 		// Safe Auto-Wrap runs strictly AFTER all security/policy/slopsquatting checks with a tight UX deadline!
 		if cfg.Hooks.AutoWrap && !runInBg {
 			uxCtx, uxCancel := context.WithTimeout(ctx, preToolUXBudget())
-			wrapped, ok := AutoWrapCommandWithRepo(uxCtx, repo, cmdStr, ev.Agent, lookPath)
+			sessID := cmp.Or(strings.TrimSpace(ev.SessionID), strings.TrimSpace(ev.ConversationID))
+			wrapped, ok, allowSafe := AutoWrapCommandWithOpts(uxCtx, repo, cfg, sessID, ev.ExtractWorkDir(), cmdStr, ev.Agent, lookPath)
 			uxCancel()
 			if ok {
-				if outJSON := buildPreAutoWrapJSONWithKey(wrapped, cmdKey, ev.ToolInput, ev.Agent, ev.HookEventName, cfg.Hooks.AutoWrapAllow); outJSON != "" {
+				if outJSON := buildPreAutoWrapJSONWithKey(wrapped, cmdKey, ev.ToolInput, ev.Agent, ev.HookEventName, cfg.Hooks.AutoWrapAllow && allowSafe); outJSON != "" {
 					return Decision{
 						Blocked:    false,
 						StdoutJSON: outJSON,
@@ -152,6 +153,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 			if !sessionJITLimitReached(repo.CacheDir(), sessKey) {
 				const maxPreToolJITChars = 960 // <= ~240-250 tokens hard ceiling across ALL JIT sources
 				var jitParts []string
+				var claimedMarkers []string
 				totalLen := 0
 				uxCtx, uxCancel := context.WithTimeout(ctx, preToolUXBudget())
 				for _, rel := range rels {
@@ -160,6 +162,7 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 					}
 					if jit := buildPreEditJITContext(uxCtx, repo, cfg, ev, rel); jit != "" {
 						jitParts = append(jitParts, jit)
+						claimedMarkers = append(claimedMarkers, hookSeenMarkerPath(repo.CacheDir(), sessKey, rel))
 						totalLen += len(jit)
 					}
 				}
@@ -169,7 +172,13 @@ func HandlePreWithLookPath(ctx context.Context, repo *gitrepo.Repo, cfg config.C
 					if len(combined) > maxPreToolJITChars {
 						combined = strings.TrimSpace(truncateHookUTF8(combined, maxPreToolJITChars-3)) + "..."
 					}
-					recordSessionJITInjection(repo.CacheDir(), sessKey)
+					if !tryClaimSessionJITSlot(repo.CacheDir(), sessKey) {
+						// Roll back seen-markers if session slot race failed so files aren't permanently suppressed!
+						for _, mp := range claimedMarkers {
+							_ = os.Remove(mp)
+						}
+						return Decision{}
+					}
 					return Decision{
 						Blocked:           false,
 						StdoutJSON:        buildHookAdditionalContextJSON("PreToolUse", combined),
@@ -610,12 +619,20 @@ func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, _ []gitre
 	var blockerFiles []string
 	var snips []string
 	hasNoBypass := false
+	autofixCount := 0
+	autofixNeedsTests := false
 	for _, f := range rep.Findings {
 		if f.OverriddenBy != "" || f.Severity != model.SevBlocker {
 			continue
 		}
 		if f.HardBlocker || f.NoInlineWaiver {
 			hasNoBypass = true
+		}
+		if f.Fix != nil && !f.External {
+			autofixCount++
+			if astcore.IsTestFile(f.File) || astcore.IsTestHelperFile(f.File) {
+				autofixNeedsTests = true
+			}
 		}
 		ruleIDs = append(ruleIDs, f.RuleID)
 		if rel := filepath.ToSlash(strings.TrimSpace(f.File)); rel != "" {
@@ -637,6 +654,13 @@ func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, _ []gitre
 	if rep.BlockerCount > len(lines) {
 		lines = append(lines, fmt.Sprintf("  ...(+%d more blockers)", rep.BlockerCount-len(lines)))
 	}
+	if autofixCount > 0 {
+		fixCmd := "loup check --fix"
+		if autofixNeedsTests {
+			fixCmd = "loup check --fix --fix-tests"
+		}
+		lines = append(lines, fmt.Sprintf("AUTOFIX: %d blocker(s) auto-fixable -> run '%s'", autofixCount, fixCmd))
+	}
 	if hasNoBypass {
 		lines = append(lines, "Note: "+verify.DefaultNoBypassNote)
 	}
@@ -657,7 +681,7 @@ func formatStopBlockerDecision(repo *gitrepo.Repo, rep *verify.Report, _ []gitre
 }
 
 func hookAutoFixHint(f model.Finding) string {
-	if f.Fix == nil {
+	if f.Fix == nil || f.External {
 		return ""
 	}
 	if astcore.IsTestFile(f.File) || astcore.IsTestHelperFile(f.File) {

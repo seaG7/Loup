@@ -12,6 +12,7 @@ func BuiltInAutoFixRuleIDs() []string {
 	return []string{
 		"CHATBOT_RESIDUE",
 		"ENV_VAR_UNDOCUMENTED",
+		"GHA_PERMISSIONS_WRITE_ALL",
 		"PROD_DEBUG_LEFTOVER",
 		"RULES_FILE_BACKDOOR",
 		"SNAPSHOT_AUTO_UPDATE_FLAG",
@@ -57,6 +58,14 @@ func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byt
 			if ed := buildRemoveTestSkipEdit(f.File, norm, f.Line); ed != nil {
 				f.Fix = ed
 			}
+		case "PROD_DEBUG_LEFTOVER":
+			if ed := buildRemoveDebugBreakpointEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
+		case "GHA_PERMISSIONS_WRITE_ALL":
+			if ed := buildFixGHAPermissionsWriteAllEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			}
 		case "CHATBOT_RESIDUE":
 			if ed := buildRemoveChatbotLineEdit(f.File, norm, f.Line); ed != nil {
 				f.Fix = ed
@@ -71,6 +80,8 @@ func attachBuiltInFixes(findings []model.Finding, headRawByPath map[string][]byt
 			}
 		case "SQL_LOCKING_INDEX":
 			if ed := buildInsertSQLConcurrentlyEdit(f.File, norm, f.Line); ed != nil {
+				f.Fix = ed
+			} else if ed := buildInsertSQLCheckNotValidEdit(f.File, norm, f.Line); ed != nil {
 				f.Fix = ed
 			}
 		case "SQL_LOCKING_FK":
@@ -137,7 +148,33 @@ func buildRemoveTestOnlyEdit(relPath, norm string, lineNum int) *model.TextEdit 
 			}
 		}
 	}
+	if ed := buildRemoveNodeTestOptionFlagEdit(relPath, norm, start, line, "only", "TEST_ONLY_ADDED"); ed != nil {
+		return ed
+	}
 	return nil
+}
+
+var (
+	nodeTestSkipOptRe = model.NewLazyRegexp(`(?:,\s*\{\s*skip\s*:\s*true\s*\}|\{\s*skip\s*:\s*true\s*\}\s*,\s*)`)
+	nodeTestOnlyOptRe = model.NewLazyRegexp(`(?:,\s*\{\s*only\s*:\s*true\s*\}|\{\s*only\s*:\s*true\s*\}\s*,\s*)`)
+)
+
+func buildRemoveNodeTestOptionFlagEdit(relPath, _ string, lineStart int, line, key, ruleID string) *model.TextEdit {
+	re := nodeTestSkipOptRe
+	if key == "only" {
+		re = nodeTestOnlyOptRe
+	}
+	loc := re.FindStringIndex(line)
+	if loc == nil {
+		return nil
+	}
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   lineStart + loc[0],
+		EndByte:     lineStart + loc[1],
+		Replacement: "",
+		RuleID:      ruleID,
+	}
 }
 
 // buildRemoveTestSkipEdit creates a safe deterministic TextEdit removing newly added test skips
@@ -182,11 +219,15 @@ func buildRemoveTestSkipEdit(relPath, norm string, lineNum int) *model.TextEdit 
 			}
 		}
 	}
-	// 2. Standalone single-line skip call or decorator (`t.Skip(...)`, `t.SkipNow()`, `@pytest.mark.skip...`, `@Disabled`, `#[ignore]`)
+	if ed := buildRemoveNodeTestOptionFlagEdit(relPath, norm, start, line, "skip", "TEST_SKIP_ADDED"); ed != nil {
+		return ed
+	}
+	// 3. Standalone single-line skip/xfail call or decorator (`t.Skip(...)`, `t.SkipNow()`, `@pytest.mark.skip...`, `@pytest.mark.xfail...`, `pytest.skip(...)`, `@Disabled`, `#[ignore]`)
 	if strings.Count(trimmed, "(") == strings.Count(trimmed, ")") &&
 		!hasTrailingCodeAfterCall(trimmed) &&
 		(strings.HasPrefix(trimmed, "t.Skip(") || strings.HasPrefix(trimmed, "t.Skipf(") || trimmed == "t.SkipNow()" ||
-			strings.HasPrefix(trimmed, "@pytest.mark.skip") || strings.HasPrefix(trimmed, "@unittest.skip") ||
+			strings.HasPrefix(trimmed, "@pytest.mark.skip") || strings.HasPrefix(trimmed, "@pytest.mark.xfail") ||
+			strings.HasPrefix(trimmed, "pytest.skip(") || strings.HasPrefix(trimmed, "@unittest.skip") ||
 			strings.HasPrefix(trimmed, "@Disabled") || strings.HasPrefix(trimmed, "@Ignore") ||
 			strings.HasPrefix(trimmed, "#[ignore")) {
 		// Python safety: never remove sole indented line under `if/def:` (even with comments/blank lines above)
@@ -199,6 +240,65 @@ func buildRemoveTestSkipEdit(relPath, norm string, lineNum int) *model.TextEdit 
 		return buildRemoveLineEdit(relPath, norm, lineNum, "TEST_SKIP_ADDED")
 	}
 	return nil
+}
+
+// buildRemoveDebugBreakpointEdit removes standalone `debugger;`, `breakpoint()`, `pdb.set_trace()`,
+// and `import pdb; pdb.set_trace()` lines safely (never leaving an empty Python block).
+func buildRemoveDebugBreakpointEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	trimmed := strings.TrimSpace(norm[start:end])
+	if trimmed == "" || strings.Count(trimmed, "(") != strings.Count(trimmed, ")") {
+		return nil
+	}
+	isStandalone := trimmed == "debugger" || trimmed == "debugger;" ||
+		strings.HasPrefix(trimmed, "breakpoint(") ||
+		strings.HasPrefix(trimmed, "pdb.set_trace(") ||
+		strings.HasPrefix(trimmed, "import pdb; pdb.set_trace(")
+	if !isStandalone {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "import pdb;") {
+		if hasTrailingCodeAfterCall(strings.TrimSpace(strings.TrimPrefix(trimmed, "import pdb;"))) {
+			return nil
+		}
+	} else if hasTrailingCodeAfterCall(trimmed) {
+		return nil
+	}
+	if strings.HasSuffix(strings.ToLower(relPath), ".py") {
+		lines := strings.Split(norm, "\n")
+		if isSolePythonBlockBody(lines, lineNum) {
+			return nil
+		}
+	}
+	return buildRemoveLineEdit(relPath, norm, lineNum, "PROD_DEBUG_LEFTOVER")
+}
+
+// buildFixGHAPermissionsWriteAllEdit replaces `permissions: write-all` with least-privilege `permissions:\n  contents: read`.
+func buildFixGHAPermissionsWriteAllEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	if !isGitHubWorkflowPath(relPath) {
+		return nil
+	}
+	start, end, ok := lineByteSpan(norm, lineNum)
+	if !ok {
+		return nil
+	}
+	line := norm[start:end]
+	code := stripLineCommentsPreservingStrings(line, true, false)
+	if !ghaPermWriteAllRe.MatchString(code) {
+		return nil
+	}
+	indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+	indent := line[:indentLen]
+	return &model.TextEdit{
+		File:        relPath,
+		StartByte:   start,
+		EndByte:     end,
+		Replacement: indent + "permissions:\n" + indent + "  contents: read",
+		RuleID:      "GHA_PERMISSIONS_WRITE_ALL",
+	}
 }
 
 // buildRemoveChatbotLineEdit deletes a standalone comment or markdown prose line containing chatbot residue
@@ -313,7 +413,59 @@ func buildInsertSQLLockTimeoutEdit(relPath, norm string, lineNum int) *model.Tex
 	}
 }
 
-var sqlLockingIndexPrefixRe = model.NewLazyRegexp(`(?i)\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+`)
+var (
+	sqlLockingIndexPrefixRe = model.NewLazyRegexp(`(?i)\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+`)
+	sqlAddCheckConstraintRe = model.NewLazyRegexp(`(?i)\bADD\s+(?:CONSTRAINT\s+\S+\s+)?CHECK\s*\(`)
+)
+
+func stripSQLCommentsAndLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSingle, inBlock, inLine := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inLine {
+			if c == '\n' {
+				inLine = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if inBlock {
+			if c == '*' && i+1 < len(s) && s[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(s) && s[i+1] == '-' {
+			inLine = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+			inBlock = true
+			i++
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
 
 func hasExplicitSQLTx(norm string) bool {
 	for _, ln := range strings.Split(norm, "\n") {
@@ -366,6 +518,16 @@ func buildInsertSQLConcurrentlyEdit(relPath, norm string, lineNum int) *model.Te
 // buildInsertSQLNotValidEdit appends ` NOT VALID` before the terminating `;` of an
 // `ALTER TABLE ... ADD [CONSTRAINT ...] FOREIGN KEY ...;` statement in a `.sql` migration.
 func buildInsertSQLNotValidEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	return buildInsertSQLConstraintNotValidEdit(relPath, norm, lineNum, "FOREIGN KEY", "SQL_LOCKING_FK")
+}
+
+// buildInsertSQLCheckNotValidEdit appends ` NOT VALID` before the terminating `;` of a single-action
+// `ALTER TABLE ... ADD [CONSTRAINT ...] CHECK (...);` statement in a `.sql` migration.
+func buildInsertSQLCheckNotValidEdit(relPath, norm string, lineNum int) *model.TextEdit {
+	return buildInsertSQLConstraintNotValidEdit(relPath, norm, lineNum, "CHECK", "SQL_LOCKING_INDEX")
+}
+
+func buildInsertSQLConstraintNotValidEdit(relPath, norm string, lineNum int, keyword, ruleID string) *model.TextEdit {
 	if strings.ToLower(filepath.Ext(relPath)) != ".sql" {
 		return nil
 	}
@@ -442,10 +604,16 @@ func buildInsertSQLNotValidEdit(relPath, norm string, lineNum int) *model.TextEd
 	}
 	stmt := norm[start:semiPos]
 	up := strings.ToUpper(stmt)
-	if !strings.Contains(up, "FOREIGN KEY") || strings.Contains(up, "NOT VALID") {
+	if !strings.Contains(up, "ALTER TABLE") || strings.Contains(up, "NOT VALID") {
 		return nil
 	}
-	// Only attach when this is a single-action ALTER TABLE statement (no top-level `,` separating multiple actions).
+	if keyword == "CHECK" {
+		if !sqlAddCheckConstraintRe.MatchString(stripSQLCommentsAndLiterals(stmt)) {
+			return nil
+		}
+	} else if !strings.Contains(up, keyword) {
+		return nil
+	}
 	ins := semiPos
 	for ins > start && (norm[ins-1] == ' ' || norm[ins-1] == '\t') {
 		ins--
@@ -455,7 +623,7 @@ func buildInsertSQLNotValidEdit(relPath, norm string, lineNum int) *model.TextEd
 		StartByte:   ins,
 		EndByte:     ins,
 		Replacement: " NOT VALID",
-		RuleID:      "SQL_LOCKING_FK",
+		RuleID:      ruleID,
 	}
 }
 

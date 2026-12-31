@@ -69,9 +69,15 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			continue
 		}
 		if len(opts.AllowedFiles) > 0 && !opts.AllowedFiles[rel] {
-			res.SkippedEdits++
-			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: fix targets file outside allowed scope", rel))
-			continue
+			// Built-in ENV_VAR_UNDOCUMENTED autofixes intentionally append undocumented keys to the
+			// repo's sibling `.env.example`/`.env.sample`/`.env.template` even when that template was not
+			// itself in the code diff. All other rules (including external SARIF fixes) remain strictly scoped!
+			allowEnvTemplateOutOfDiff := !f.External && f.RuleID == "ENV_VAR_UNDOCUMENTED" && isEnvTemplateBaseName(filepath.Base(rel))
+			if !allowEnvTemplateOutOfDiff {
+				res.SkippedEdits++
+				res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: fix targets file outside allowed scope", rel))
+				continue
+			}
 		}
 		lowRel := strings.ToLower(rel)
 		allowPureSnapshotFlagStrip := !f.External &&
@@ -81,7 +87,13 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			isSnapshotCIFile(rel) &&
 			!IsPolicyFileWithConfig(rel, opts.Config) &&
 			!isAIInstructionFile(lowRel)
-		if !allowPureSnapshotFlagStrip {
+		allowGHAPermissionsLeastPriv := !f.External &&
+			f.RuleID == "GHA_PERMISSIONS_WRITE_ALL" &&
+			!strings.HasPrefix(lowRel, ".git/") &&
+			isGitHubWorkflowPath(rel) &&
+			!IsPolicyFileWithConfig(rel, opts.Config) &&
+			!isAIInstructionFile(lowRel)
+		if !allowPureSnapshotFlagStrip && !allowGHAPermissionsLeastPriv {
 			if reason := autofixDenyReason(rel, opts.FixTests, opts.Config); reason != "" {
 				res.SkippedEdits++
 				res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: %s", rel, reason))
@@ -181,11 +193,18 @@ func ApplyFixes(findings []model.Finding, opts AutoFixOptions) (*AutoFixResult, 
 			res.SkippedReason = append(res.SkippedReason, fmt.Sprintf("%s: overlapping or out-of-bounds fix spans", rel))
 			continue
 		}
-		// Security validation for SNAPSHOT_AUTO_UPDATE_FLAG: deleted bytes MUST be strictly a snapshot flag token!
+		// Security validation for SNAPSHOT_AUTO_UPDATE_FLAG & GHA_PERMISSIONS_WRITE_ALL:
+		// replaced bytes MUST strictly match the expected unsafe token!
 		unsafeSnapshotEdit := false
 		for _, ed := range edits {
 			if ed.RuleID == "SNAPSHOT_AUTO_UPDATE_FLAG" {
 				if ed.Replacement != "" || !pureSnapshotFlagSliceRe.MatchString(string(normOrig[ed.StartByte:ed.EndByte])) {
+					unsafeSnapshotEdit = true
+					break
+				}
+			}
+			if ed.RuleID == "GHA_PERMISSIONS_WRITE_ALL" {
+				if !ghaPermWriteAllRe.MatchString(string(normOrig[ed.StartByte:ed.EndByte])) || !strings.Contains(ed.Replacement, "contents: read") {
 					unsafeSnapshotEdit = true
 					break
 				}
@@ -296,6 +315,14 @@ func autofixDenyReason(rel string, fixTests bool, cfg config.Config) string {
 		return "test file denied (pass --fix-tests to opt in)"
 	}
 	return ""
+}
+
+func isEnvTemplateBaseName(base string) bool {
+	switch strings.ToLower(strings.TrimSpace(base)) {
+	case ".env.example", ".env.sample", ".env.template", ".env.dist":
+		return true
+	}
+	return false
 }
 
 func isGeneratedRaw(raw []byte) bool {

@@ -304,6 +304,32 @@ type WrapLogMeta struct {
 	RawLines int    `json:"raw_lines,omitzero"`
 }
 
+// ScrubLogBytes scrubs secrets (PEM keys, Bearer tokens, API keys, DSNs) line-by-line from raw log bytes.
+func ScrubLogBytes(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	r := bufio.NewReaderSize(bytes.NewReader(raw), 64*1024)
+	inPEM := false
+	for {
+		line, hasNL, err := readBoundedStreamLine(r)
+		if len(line) > 0 || hasNL {
+			cleaned, nextPEM := scrubLogLine(line, inPEM)
+			inPEM = nextPEM
+			out.WriteString(cleaned)
+			if hasNL {
+				out.WriteByte('\n')
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return out.Bytes()
+}
+
 // SaveWrapLog persists a secret-scrubbed, zstd-compressed raw command log into `<cacheDir>/wrap-logs/<id>.log.zst`
 // (`0o700` dir / `0o600` files) along with its `<id>.meta.json` sidecar, pruning oldest logs beyond `maxStoredWrapLogs`.
 // Returns ("", nil) for secret-bearing commands or empty logs.

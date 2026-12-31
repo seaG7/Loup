@@ -84,12 +84,13 @@ type AnalyticsConfig struct {
 }
 
 type HooksConfig struct {
-	Profile       string `toml:"profile,omitempty"`         // minimal | standard | full (default minimal for loup init)
-	AutoWrap      bool   `toml:"auto_wrap"`                 // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
-	AutoWrapAllow bool   `toml:"auto_wrap_allow,omitempty"` // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
-	JITContext    bool   `toml:"jit_context"`               // Explicit-only PreToolUse additionalContext injection when KB notes/rules/invariants match
-	JITHeuristics bool   `toml:"jit_heuristics,omitempty"`  // Opt-in (default false): emit [hub]/[health]/[co-change] heuristic hints in PreToolUse
-	StopTimeoutMs int    `toml:"stop_timeout_ms,omitempty"` // Fail-open budget for diff-only Stop hook (0 => 250ms, adaptive 450ms for >15 files, max 5000ms)
+	Profile         string   `toml:"profile,omitempty"`           // minimal | standard | full (default minimal for loup init)
+	AutoWrap        bool     `toml:"auto_wrap"`                   // Opt-in PreToolUse wrapping of noisy test/build commands in `loup wrap -- ...`
+	AutoWrapAllow   bool     `toml:"auto_wrap_allow,omitempty"`   // Opt-in trusted-repo zero-prompt allow for wrapped test commands on Claude Code
+	AutoWrapExclude []string `toml:"auto_wrap_exclude,omitempty"` // Command classes/prefixes excluded from PreToolUse auto-wrap (e.g. "pytest", "docker build")
+	JITContext      bool     `toml:"jit_context"`                 // Explicit-only PreToolUse additionalContext injection when KB notes/rules/invariants match
+	JITHeuristics   bool     `toml:"jit_heuristics,omitempty"`    // Opt-in (default false): emit [hub]/[health]/[co-change] heuristic hints in PreToolUse
+	StopTimeoutMs   int      `toml:"stop_timeout_ms,omitempty"`   // Fail-open budget for diff-only Stop hook (0 => 250ms, adaptive 450ms for >15 files, max 5000ms)
 }
 
 // ScopeConfig supports partial monorepo adoption with per-path enforcement.
@@ -360,11 +361,12 @@ type localOverridesSchema struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"analytics"`
 	Hooks struct {
-		Profile       string `toml:"profile"`
-		AutoWrap      *bool  `toml:"auto_wrap"`
-		JITContext    *bool  `toml:"jit_context"`
-		JITHeuristics *bool  `toml:"jit_heuristics"`
-		StopTimeoutMs int    `toml:"stop_timeout_ms"`
+		Profile         string   `toml:"profile"`
+		AutoWrap        *bool    `toml:"auto_wrap"`
+		AutoWrapExclude []string `toml:"auto_wrap_exclude"`
+		JITContext      *bool    `toml:"jit_context"`
+		JITHeuristics   *bool    `toml:"jit_heuristics"`
+		StopTimeoutMs   int      `toml:"stop_timeout_ms"`
 	} `toml:"hooks"`
 	Domains map[string]DomainMeta `toml:"domains"`
 }
@@ -421,6 +423,22 @@ func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if local.Hooks.AutoWrap != nil {
 		cfg.Hooks.AutoWrap = *local.Hooks.AutoWrap
 	}
+	if len(local.Hooks.AutoWrapExclude) > 0 {
+		seen := make(map[string]bool, len(cfg.Hooks.AutoWrapExclude)+len(local.Hooks.AutoWrapExclude))
+		for _, ex := range cfg.Hooks.AutoWrapExclude {
+			k := strings.ToLower(strings.TrimSpace(ex))
+			if k != "" {
+				seen[k] = true
+			}
+		}
+		for _, ex := range local.Hooks.AutoWrapExclude {
+			k := strings.ToLower(strings.TrimSpace(ex))
+			if k != "" && !seen[k] {
+				seen[k] = true
+				cfg.Hooks.AutoWrapExclude = append(cfg.Hooks.AutoWrapExclude, k)
+			}
+		}
+	}
 	if local.Hooks.JITContext != nil && (*local.Hooks.JITContext || !cfg.Hooks.JITContext) {
 		cfg.Hooks.JITContext = *local.Hooks.JITContext
 	}
@@ -476,13 +494,14 @@ type localOverridesValidationSchema struct {
 		OutputMode string `toml:"output_mode"`
 	} `toml:"docs"`
 	Hooks struct {
-		Profile          string `toml:"profile"`
-		AutoWrap         *bool  `toml:"auto_wrap"`
-		AutoWrapGit      *bool  `toml:"auto_wrap_git"`
-		JITContext       *bool  `toml:"jit_context"`
-		JITHeuristics    *bool  `toml:"jit_heuristics"`
-		JITDesignCapsule *bool  `toml:"jit_design_capsule"`
-		StopTimeoutMs    int    `toml:"stop_timeout_ms"`
+		Profile          string   `toml:"profile"`
+		AutoWrap         *bool    `toml:"auto_wrap"`
+		AutoWrapExclude  []string `toml:"auto_wrap_exclude"`
+		AutoWrapGit      *bool    `toml:"auto_wrap_git"`
+		JITContext       *bool    `toml:"jit_context"`
+		JITHeuristics    *bool    `toml:"jit_heuristics"`
+		JITDesignCapsule *bool    `toml:"jit_design_capsule"`
+		StopTimeoutMs    int      `toml:"stop_timeout_ms"`
 	} `toml:"hooks"`
 	Domains map[string]DomainMeta `toml:"domains"`
 }
@@ -542,7 +561,7 @@ var knownConfigKeys = map[string][]string{
 	"verify":    {"mode", "profile", "baseline_path", "zero_waivers_on_release", "phantom_package_check", "disabled_rules", "sql_dialect", "test_cmd", "protect_linter_configs", "protected_configs", "max_behavioral_loc", "max_domains_per_pr", "max_waivers_per_pr", "packs"},
 	"view":      {"max_nodes", "max_edges"},
 	"analytics": {"enabled", "storage"},
-	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "jit_context", "jit_heuristics", "stop_timeout_ms"},
+	"hooks":     {"profile", "auto_wrap", "auto_wrap_allow", "auto_wrap_exclude", "jit_context", "jit_heuristics", "stop_timeout_ms"},
 	"adapters":  {"name", "format", "command", "files_arg", "scope", "supersedes", "domain", "timeout_sec", "optional", "promote_warnings"},
 }
 

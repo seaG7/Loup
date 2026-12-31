@@ -16,7 +16,7 @@ const (
 )
 
 // CurrentUpgradeSchemaVersion increments whenever `loup init --upgrade` adds new migration rules.
-const CurrentUpgradeSchemaVersion = 2
+const CurrentUpgradeSchemaVersion = 3
 
 // LocalManifest records every Loup setup/hook/skill artifact written during `loup init` or `loup init --local`.
 type LocalManifest struct {

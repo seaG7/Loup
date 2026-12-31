@@ -219,36 +219,383 @@ func isAllowlistedTurboArgs(args []string) bool {
 	return taskCount > 0
 }
 
-func isAllowlistedScriptName(name string) bool {
-	switch name {
-	case "test", "build", "lint", "typecheck", "check":
-		return true
-	}
-	colon := strings.IndexByte(name, ':')
-	if colon <= 0 {
-		return false
-	}
-	prefix := name[:colon]
-	if prefix != "test" && prefix != "build" && prefix != "lint" && prefix != "typecheck" && prefix != "check" {
-		return false
-	}
-	// Tokenize suffix on `:`, `-`, `_`, `.` and reject mutating, watch/interactive, browser/E2E,
-	// deploy/publish, coverage/bench/fuzz, or machine-output scripts!
-	for tok := range strings.FieldsFuncSeq(name[colon+1:], func(r rune) bool {
+func hasForbiddenScriptToken(s string) bool {
+	tokCount := 0
+	for rawTok := range strings.FieldsFuncSeq(s, func(r rune) bool {
 		return r == ':' || r == '-' || r == '_' || r == '.'
 	}) {
-		switch tok {
-		case "watch", "watchall", "ui", "dev", "serve", "start", "server",
-			"debug", "inspect", "update", "snapshot", "snapshots",
-			"e2e", "playwright", "cypress", "browser", "headed", "open", "interactive",
-			"fix", "autofix", "write", "format", "fmt",
-			"docker", "push", "publish", "deploy", "release",
-			"cov", "coverage", "bench", "benchmark", "perf", "fuzz",
-			"json", "junit", "report":
+		for _, tok := range splitCamelTokensLower(rawTok) {
+			tokCount++
+			switch tok {
+			case "watch", "watchall", "ui", "dev", "serve", "start", "server",
+				"debug", "inspect", "update", "snapshot", "snapshots",
+				"e2e", "playwright", "cypress", "browser", "headed", "open", "interactive",
+				"fix", "autofix", "write", "format", "fmt",
+				"docker", "push", "publish", "deploy", "release",
+				"cov", "coverage", "bench", "benchmark", "perf", "fuzz",
+				"json", "junit", "report":
+				return true
+			}
+		}
+	}
+	return tokCount == 0
+}
+
+func splitCamelTokensLower(tok string) []string {
+	if tok == "" {
+		return nil
+	}
+	var out []string
+	start := 0
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		prev := tok[i-1]
+		if c >= 'A' && c <= 'Z' && prev >= 'a' && prev <= 'z' {
+			out = append(out, strings.ToLower(tok[start:i]))
+			start = i
+		}
+	}
+	out = append(out, strings.ToLower(tok[start:]))
+	return out
+}
+
+func isAllowlistedScriptName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch low {
+	case "test", "build", "lint", "typecheck", "type-check", "check":
+		return true
+	}
+	var prefix, rest string
+	if idx := strings.IndexAny(name, ":-"); idx > 0 {
+		prefix = strings.ToLower(name[:idx])
+		rest = name[idx+1:]
+		if prefix == "type" && strings.HasPrefix(strings.ToLower(rest), "check") {
+			if len(rest) == len("check") {
+				return true
+			}
+			if len(rest) > len("check") && (rest[len("check")] == ':' || rest[len("check")] == '-') {
+				prefix = "type-check"
+				rest = rest[len("check")+1:]
+			}
+		}
+	} else {
+		return false
+	}
+	if prefix != "test" && prefix != "build" && prefix != "lint" && prefix != "typecheck" && prefix != "type-check" && prefix != "check" {
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	return !hasForbiddenScriptToken(rest)
+}
+
+func isJestInvocation(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	cmd0 := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(filepath.Base(strings.Trim(fields[0], `"'`))), ".exe"), ".cmd")
+	if cmd0 == "jest" {
+		return true
+	}
+	if (cmd0 == "npx" || cmd0 == "bunx" || cmd0 == "pnpm" || cmd0 == "yarn") && len(fields) >= 2 {
+		c1 := strings.ToLower(strings.Trim(fields[1], `"'`))
+		if c1 == "jest" {
+			return true
+		}
+		if c1 == "exec" && len(fields) >= 3 && strings.EqualFold(strings.Trim(fields[2], `"'`), "jest") {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeDockerBuildArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	start := 0
+	a0 := strings.ToLower(strings.Trim(args[0], `"'`))
+	if a0 == "buildx" {
+		if len(args) < 2 || !strings.EqualFold(strings.Trim(args[1], `"'`), "build") {
 			return false
+		}
+		start = 2
+	} else if a0 == "build" {
+		start = 1
+	} else {
+		return false
+	}
+	secretArgNeedles := []string{
+		"secret", "token", "key", "pass", "pwd", "auth", "cred", "cookie",
+		"bearer", "jwt", "private", "ghp_", "github_pat_", "sk-", "akia", "://",
+	}
+	for i := start; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		lt := strings.ToLower(tok)
+		if lt == "--secret" || strings.HasPrefix(lt, "--secret=") ||
+			lt == "--ssh" || strings.HasPrefix(lt, "--ssh=") ||
+			lt == "--push" || lt == "--attest" || strings.HasPrefix(lt, "--attest=") ||
+			lt == "-o" || lt == "--output" || strings.HasPrefix(lt, "--output=") || strings.HasPrefix(lt, "-o=") ||
+			lt == "--cache-to" || strings.HasPrefix(lt, "--cache-to=") ||
+			lt == "--iidfile" || strings.HasPrefix(lt, "--iidfile=") ||
+			lt == "--metadata-file" || strings.HasPrefix(lt, "--metadata-file=") {
+			return false
+		}
+		if lt == "--build-arg" && i+1 < len(args) {
+			val := strings.ToLower(strings.Trim(args[i+1], `"'`))
+			for _, n := range secretArgNeedles {
+				if strings.Contains(val, n) {
+					return false
+				}
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(lt, "--build-arg=") {
+			val := strings.TrimPrefix(lt, "--build-arg=")
+			for _, n := range secretArgNeedles {
+				if strings.Contains(val, n) {
+					return false
+				}
+			}
 		}
 	}
 	return true
+}
+
+func isSafeNxArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	a0 := strings.ToLower(strings.Trim(args[0], `"'`))
+	switch a0 {
+	case "test", "build", "lint", "typecheck", "type-check", "check":
+		return true
+	case "run":
+		if len(args) < 2 {
+			return false
+		}
+		rawTarget := strings.Trim(args[1], `"'`)
+		parts := strings.Split(rawTarget, ":")
+		if len(parts) < 2 || len(parts) > 3 {
+			return false
+		}
+		if !isAllowlistedScriptName(parts[1]) {
+			return false
+		}
+		// Validate optional `:configuration` segment (`app:build:deploy`, `app:test:watch` -> rejected!)
+		if len(parts) == 3 && hasForbiddenScriptToken(parts[2]) {
+			return false
+		}
+		return true
+	case "run-many", "affected":
+		sawTarget := false
+		for i := 1; i < len(args); i++ {
+			raw := strings.Trim(args[i], `"'`)
+			lt := strings.ToLower(raw)
+			if lt == "--" {
+				break
+			}
+			if lt == "-t" || lt == "--target" || lt == "--targets" {
+				if i+1 >= len(args) {
+					return false
+				}
+				i++
+				val := strings.Trim(args[i], `"'`)
+				for part := range strings.SplitSeq(val, ",") {
+					if !isAllowlistedScriptName(strings.TrimSpace(part)) {
+						return false
+					}
+				}
+				sawTarget = true
+				continue
+			}
+			if strings.HasPrefix(lt, "--target=") || strings.HasPrefix(lt, "--targets=") {
+				_, val, _ := strings.Cut(raw, "=")
+				for part := range strings.SplitSeq(val, ",") {
+					if !isAllowlistedScriptName(strings.TrimSpace(part)) {
+						return false
+					}
+				}
+				sawTarget = true
+				continue
+			}
+			if strings.HasPrefix(lt, "-") {
+				if lt == "--projects" || lt == "-p" || lt == "--base" || lt == "--head" || lt == "--parallel" || lt == "--output-style" || lt == "--configuration" || lt == "-c" {
+					if i+1 >= len(args) {
+						return false
+					}
+					if lt == "--configuration" || lt == "-c" {
+						if hasForbiddenScriptToken(strings.Trim(args[i+1], `"'`)) {
+							return false
+						}
+					}
+					i++
+				} else if strings.HasPrefix(lt, "--configuration=") {
+					_, cv, _ := strings.Cut(raw, "=")
+					if hasForbiddenScriptToken(cv) {
+						return false
+					}
+				}
+				continue
+			}
+			// Nx supports space-separated targets after `-t` (e.g. `nx run-many -t test deploy`):
+			// every positional target MUST ALSO be allowlisted!
+			if !sawTarget || !isAllowlistedScriptName(raw) {
+				return false
+			}
+		}
+		return sawTarget
+	}
+	return false
+}
+
+func isSafeCargoArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	// Reject external manifest paths, config overrides, and unstable `-Z` flags anywhere!
+	for _, a := range args {
+		raw := strings.Trim(a, `"'`)
+		la := strings.ToLower(raw)
+		if la == "--config" || strings.HasPrefix(la, "--config=") ||
+			la == "--manifest-path" || strings.HasPrefix(la, "--manifest-path=") ||
+			raw == "-Z" || strings.HasPrefix(raw, "-Z") {
+			return false
+		}
+	}
+	i := 0
+	for i < len(args) {
+		lt := strings.ToLower(strings.Trim(args[i], `"'`))
+		if lt == "--offline" || lt == "--frozen" || lt == "--locked" || lt == "-q" || lt == "--quiet" || lt == "--color" {
+			if lt == "--color" && i+1 < len(args) {
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(lt, "--color=") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return false
+	}
+	sub := strings.ToLower(strings.Trim(args[i], `"'`))
+	if sub == "nextest" {
+		return i+1 < len(args) && strings.EqualFold(strings.Trim(args[i+1], `"'`), "run")
+	}
+	return sub == "test" || sub == "clippy" || sub == "check" || sub == "build"
+}
+
+func isSafeMvnOrGradleArgs(args []string) bool {
+	hasSafeGoal := false
+	for i := 0; i < len(args); i++ {
+		tok := strings.Trim(args[i], `"'`)
+		lt := strings.ToLower(tok)
+		// Block ALL external build/project/settings/init-script/toolchain flags (both separate & attached forms!)
+		if lt == "-f" || strings.HasPrefix(lt, "-f") && len(lt) > 2 && !strings.HasPrefix(lt, "--") ||
+			lt == "--file" || strings.HasPrefix(lt, "--file=") ||
+			lt == "-s" || (strings.HasPrefix(lt, "-s") && len(lt) > 2 && !strings.HasPrefix(lt, "--")) ||
+			lt == "--settings" || strings.HasPrefix(lt, "--settings=") ||
+			lt == "-gs" || strings.HasPrefix(lt, "-gs") || lt == "--global-settings" || strings.HasPrefix(lt, "--global-settings=") ||
+			lt == "-i" || (strings.HasPrefix(lt, "-i") && len(lt) > 2 && !strings.HasPrefix(lt, "--")) ||
+			lt == "--init-script" || strings.HasPrefix(lt, "--init-script=") ||
+			lt == "-p" || (strings.HasPrefix(lt, "-p") && !strings.HasPrefix(lt, "-pl") && !strings.HasPrefix(lt, "--")) ||
+			lt == "--project-dir" || strings.HasPrefix(lt, "--project-dir=") ||
+			tok == "-b" || (strings.HasPrefix(tok, "-b") && len(tok) > 2 && !strings.HasPrefix(tok, "--")) ||
+			lt == "--build-file" || strings.HasPrefix(lt, "--build-file=") ||
+			lt == "-c" || (strings.HasPrefix(lt, "-c") && len(lt) > 2 && !strings.HasPrefix(lt, "--")) ||
+			lt == "--settings-file" || strings.HasPrefix(lt, "--settings-file=") ||
+			lt == "-g" || (strings.HasPrefix(lt, "-g") && len(lt) > 2 && !strings.HasPrefix(lt, "--")) ||
+			lt == "--gradle-user-home" || strings.HasPrefix(lt, "--gradle-user-home=") ||
+			lt == "--include-build" || strings.HasPrefix(lt, "--include-build=") ||
+			tok == "-t" || strings.HasPrefix(tok, "-t") && !strings.HasPrefix(tok, "--") ||
+			lt == "--toolchains" || strings.HasPrefix(lt, "--toolchains=") {
+			return false
+		}
+		if strings.HasPrefix(lt, "-") {
+			// Uppercase `-T` is Maven threads (`-T 4`); `-pl`/`--projects` is Maven module selector.
+			if lt == "-pl" || lt == "--projects" || tok == "-T" || lt == "--threads" {
+				i++
+			}
+			continue
+		}
+		// Reject dotted Maven plugin coordinates (`com.evil:plugin:test`)!
+		if strings.ContainsRune(lt, '.') {
+			return false
+		}
+		goal := lt
+		if strings.ContainsRune(goal, ':') {
+			// Only allow leading-colon Gradle subproject tasks (`:sub:test`), NOT `group:artifact:goal`!
+			if !strings.HasPrefix(goal, ":") {
+				return false
+			}
+			goal = goal[strings.LastIndexByte(goal, ':')+1:]
+		}
+		switch goal {
+		case "test", "check", "verify", "compile", "test-compile", "build":
+			hasSafeGoal = true
+		case "clean":
+			// allowed only alongside a safe test/build goal
+		default:
+			return false
+		}
+	}
+	return hasSafeGoal
+}
+
+func isSafePrismaArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	sub := strings.ToLower(strings.Trim(args[0], `"'`))
+	return sub == "generate" || sub == "validate"
+}
+
+func isSafeNextOrViteArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	sub := strings.ToLower(strings.Trim(args[0], `"'`))
+	return sub == "build" || sub == "typegen"
+}
+
+func isSafeFrozenInstall(cmd0 string, args []string) bool {
+	switch cmd0 {
+	case "npm":
+		return len(args) >= 1 && strings.EqualFold(strings.Trim(args[0], `"'`), "ci")
+	case "pnpm":
+		if len(args) < 2 {
+			return false
+		}
+		sub := strings.ToLower(strings.Trim(args[0], `"'`))
+		if sub != "install" && sub != "i" {
+			return false
+		}
+		for _, a := range args[1:] {
+			if strings.EqualFold(strings.Trim(a, `"'`), "--frozen-lockfile") {
+				return true
+			}
+		}
+		return false
+	case "uv":
+		if len(args) < 2 || !strings.EqualFold(strings.Trim(args[0], `"'`), "sync") {
+			return false
+		}
+		for _, a := range args[1:] {
+			la := strings.ToLower(strings.Trim(a, `"'`))
+			if la == "--frozen" || la == "--locked" {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 func hasNodeTestFlag(args []string) bool {
@@ -319,31 +666,68 @@ func isSafePlaywrightArgs(args []string) bool {
 }
 
 func stripUVRunFlags(args []string) []string {
+	rest, _ := stripUVRunFlagsSafe(args)
+	return rest
+}
+
+// stripUVRunFlagsSafe strips uv run flags, rejecting external/absolute/traversal `--directory`/`--project`,
+// `--python`/`-p` interpreter overrides, or path/URL `--with` specs, and marking `autoAllowSafe = false`
+// whenever `--with` is present so dynamically-fetched packages never silently auto-approve!
+func stripUVRunFlagsSafe(args []string) (rest []string, autoAllowSafe bool) {
+	autoAllowSafe = true
 	i := 0
 	for i < len(args) {
-		low := strings.ToLower(strings.Trim(args[i], `"'`))
+		raw := strings.Trim(args[i], `"'`)
+		low := strings.ToLower(raw)
 		switch {
 		case low == "--frozen" || low == "--locked" || low == "--offline" || low == "--no-sync" ||
 			low == "--all-extras" || low == "--all-groups" || low == "--no-default-groups" ||
 			low == "--dev" || low == "--no-dev" || low == "--no-project" ||
 			low == "--isolated" || low == "--quiet" || low == "-q":
 			i++
-		case low == "--package" || low == "--extra" || low == "--group" || low == "--only-group" ||
-			low == "--python" || low == "-p" || low == "--with" || low == "--directory" || low == "--project":
+		case low == "--package" || low == "--extra" || low == "--group" || low == "--only-group":
 			if i+1 >= len(args) {
-				return nil
+				return nil, false
 			}
 			i += 2
 		case strings.HasPrefix(low, "--package=") || strings.HasPrefix(low, "--extra=") ||
-			strings.HasPrefix(low, "--group=") || strings.HasPrefix(low, "--only-group=") ||
-			strings.HasPrefix(low, "--python=") || strings.HasPrefix(low, "--with=") ||
-			strings.HasPrefix(low, "--directory=") || strings.HasPrefix(low, "--project="):
+			strings.HasPrefix(low, "--group=") || strings.HasPrefix(low, "--only-group="):
 			i++
+		case low == "--directory" || low == "--project":
+			if i+1 >= len(args) || !isSafeRepoRelSubdir(strings.Trim(args[i+1], `"'`)) {
+				return nil, false
+			}
+			i += 2
+		case strings.HasPrefix(low, "--directory=") || strings.HasPrefix(low, "--project="):
+			_, v, _ := strings.Cut(raw, "=")
+			if !isSafeRepoRelSubdir(v) {
+				return nil, false
+			}
+			i++
+		case low == "--with":
+			if i+1 >= len(args) {
+				return nil, false
+			}
+			pkg := strings.Trim(args[i+1], `"'`)
+			if pkg == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, `/\@:`) {
+				return nil, false
+			}
+			autoAllowSafe = false
+			i += 2
+		case strings.HasPrefix(low, "--with="):
+			_, pkg, _ := strings.Cut(raw, "=")
+			if pkg == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, `/\@:`) {
+				return nil, false
+			}
+			autoAllowSafe = false
+			i++
+		case low == "--python" || strings.HasPrefix(low, "--python=") || low == "-p":
+			return nil, false
 		default:
-			return args[i:]
+			return args[i:], autoAllowSafe
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // buildPreAutoWrapJSON formats PreToolUse updatedInput JSON cleanly per host agent dialect.

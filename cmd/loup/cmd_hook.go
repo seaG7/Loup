@@ -326,7 +326,11 @@ func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) 
 		hints := collectPreCompactHints(ctx, repo)
 		dec = hooks.HandlePreCompactWithHints(ctx, repo, ev, hints)
 	case "session-start":
-		dec = hooks.HandleSessionStart(ctx, repo, ev)
+		var recentHandoffs []string
+		if repo != nil {
+			recentHandoffs = readRecentSessionHandoffWithFallback(sharedRunsDir(repo), repo.CacheDir(), readFastBranchName(repo), 24*time.Hour, 3)
+		}
+		dec = hooks.HandleSessionStartWithHandoff(ctx, repo, ev, recentHandoffs)
 		// Opportunistically refresh stale kb-cache.json once per session under a tight 500ms budget
 		// ONLY for agents that actually consume AdditionalContext (eliminates 1.3s noop stalls on Antigravity!).
 		if repo != nil && headSHA != "" && cfg.Hooks.JITContext && hooks.AgentSupportsAdditionalContext(*agent) && hooks.IsHeadJITCacheStale(repo.CacheDir(), headSHA, cfg.Docs.KBDirs) {
@@ -655,6 +659,48 @@ func collectPreCompactHints(ctx context.Context, repo *gitrepo.Repo) hooks.PreCo
 	var hints hooks.PreCompactHints
 	hints.LastWrapFailure = digest.ReadLastWrapThrash(repo.CacheDir(), branch)
 	hints.SessionHandoff = readBoundedSessionHandoffWithFallback(sharedRunsDir(repo), repo.CacheDir(), branch, 3)
+	// Capture compact BEFORE -> AFTER exported signature deltas for top dirty code files (single BatchShowFiles, capped <=15 files, <=250ms!).
+	if dirty, dErr := repo.DiffWorkingTreeFast(ctx); dErr == nil && len(dirty) > 0 {
+		p := astcore.NewParser()
+		var cands []gitrepo.FileChange
+		var specs []string
+		for _, ch := range dirty {
+			if len(cands) >= 15 {
+				break
+			}
+			if ch.Kind == gitrepo.ChangeAdded || ch.Kind == gitrepo.ChangeDeleted || ch.Untracked {
+				continue
+			}
+			if _, ok := p.Supports(ch.Path); !ok {
+				continue
+			}
+			cands = append(cands, ch)
+			specs = append(specs, "HEAD:"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
+		}
+		if len(specs) > 0 {
+			sigCtx, sigCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			blobs, _ := repo.BatchShowFiles(sigCtx, specs)
+			sigCancel()
+			for i, ch := range cands {
+				if len(hints.ExportedSigDeltas) >= 5 {
+					break
+				}
+				bb := blobs[specs[i]]
+				hb, hErr := repo.ReadWorkingFile(ch.Path)
+				if hErr != nil || len(bb) == 0 || len(hb) == 0 || len(bb) > 256*1024 || len(hb) > 256*1024 {
+					continue
+				}
+				bf, _ := astcore.ParseFileLight(p, ch.Path, bb)
+				hf, _ := astcore.ParseFileLight(p, ch.Path, hb)
+				for _, d := range diffExportedSignatures(bf, hf) {
+					hints.ExportedSigDeltas = append(hints.ExportedSigDeltas, ch.Path+": "+d)
+					if len(hints.ExportedSigDeltas) >= 5 {
+						break
+					}
+				}
+			}
+		}
+	}
 	if events, err := loadRepoRunEvents(repo); err == nil {
 		now := time.Now().UTC()
 		for i := len(events) - 1; i >= 0; i-- {

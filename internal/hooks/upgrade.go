@@ -152,7 +152,8 @@ func Upgrade(opts UpgradeOptions) (*UpgradeReport, error) {
 				scope = resolveExistingHookScope(t.rel, raw, tracked[t.rel], localExcludeSet)
 			}
 			binCmd, _ := ResolveHookBinary(scope)
-			changed, updatedDoc, err := computeUpgradedTier1Doc(t.agent, raw, binCmd, prof)
+			includeLocalPerms := t.agent == "claude" && t.rel == ".claude/settings.local.json"
+			changed, updatedDoc, err := computeUpgradedTier1Doc(t.agent, raw, binCmd, prof, includeLocalPerms)
 			if err != nil || !changed {
 				continue
 			}
@@ -236,7 +237,7 @@ func Upgrade(opts UpgradeOptions) (*UpgradeReport, error) {
 			if err != nil || len(raw) == 0 || !fileHasLoupHookConfig(gT1.agent, raw) {
 				continue
 			}
-			changed, updatedDoc, err := computeUpgradedTier1Doc(gT1.agent, raw, binCmd, prof)
+			changed, updatedDoc, err := computeUpgradedTier1Doc(gT1.agent, raw, binCmd, prof, false)
 			if err != nil || !changed {
 				continue
 			}
@@ -368,38 +369,40 @@ func planStripLoupHooksJSON(filePath string) (wouldChange bool, wouldDelete bool
 		return false, false, err
 	}
 	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		return false, false, nil
-	}
 	changed := false
-	for eventName, rawList := range hooksObj {
-		list, ok := rawList.([]any)
-		if !ok {
-			continue
+	if hooksObj != nil {
+		for eventName, rawList := range hooksObj {
+			list, ok := rawList.([]any)
+			if !ok {
+				continue
+			}
+			kept, removed := filterOutLoupHooks(list)
+			if removed {
+				changed = true
+			}
+			if len(kept) == 0 {
+				delete(hooksObj, eventName)
+			} else {
+				hooksObj[eventName] = kept
+			}
 		}
-		kept, removed := filterOutLoupHooks(list)
-		if removed {
-			changed = true
-		}
-		if len(kept) == 0 {
-			delete(hooksObj, eventName)
+		if len(hooksObj) == 0 {
+			delete(doc, "hooks")
 		} else {
-			hooksObj[eventName] = kept
+			doc["hooks"] = hooksObj
 		}
+	}
+	if strings.HasSuffix(filepath.ToSlash(filePath), ".claude/settings.local.json") && stripClaudeLoupPermissions(doc) {
+		changed = true
 	}
 	if !changed {
 		return false, false, nil
-	}
-	if len(hooksObj) == 0 {
-		delete(doc, "hooks")
-	} else {
-		doc["hooks"] = hooksObj
 	}
 	del := len(doc) == 0 || (len(doc) == 1 && doc["version"] != nil)
 	return true, del, nil
 }
 
-func computeUpgradedTier1Doc(agent string, raw []byte, binCmd, profile string) (bool, map[string]any, error) {
+func computeUpgradedTier1Doc(agent string, raw []byte, binCmd, profile string, includeLocalPerms bool) (bool, map[string]any, error) {
 	cleaned := stripJSONCAndTrailingCommas(string(raw))
 	var origDoc map[string]any
 	if err := json.Unmarshal([]byte(cleaned), &origDoc); err != nil {
@@ -412,7 +415,7 @@ func computeUpgradedTier1Doc(agent string, raw []byte, binCmd, profile string) (
 
 	switch agent {
 	case "claude", "codex":
-		applyClaudeOrCodexHooksDoc(nextDoc, agent, binCmd, profile)
+		applyClaudeOrCodexHooksDoc(nextDoc, agent, binCmd, profile, includeLocalPerms)
 	case "cursor":
 		applyCursorHooksDoc(nextDoc, binCmd, profile)
 	case "antigravity":
@@ -430,106 +433,6 @@ func computeUpgradedTier1Doc(agent string, raw []byte, binCmd, profile string) (
 		return false, nil, nil
 	}
 	return true, nextDoc, nil
-}
-
-func applyClaudeOrCodexHooksDoc(doc map[string]any, agentName, binCmd, profile string) {
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-	desired := map[string]map[string]any{
-		"PreToolUse": {
-			"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|shell|shell_command|exec_command|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent " + agentName, "timeout": float64(15)}},
-		},
-		"Stop": {
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook stop --agent " + agentName, "timeout": float64(30)}},
-		},
-	}
-	if profile == "full" {
-		desired["PostToolUse"] = map[string]any{
-			"matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook post --agent " + agentName, "timeout": float64(15)}},
-		}
-		desired["SubagentStop"] = map[string]any{
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook subagent-stop --agent " + agentName, "timeout": float64(30)}},
-		}
-	}
-	if agentName != "codex" {
-		desired["PreCompact"] = map[string]any{
-			"hooks": []any{map[string]any{"type": "command", "command": binCmd + " hook pre-compact --agent " + agentName, "timeout": float64(15)}},
-		}
-		desired["SessionStart"] = map[string]any{
-			"matcher": "compact",
-			"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook session-start --agent " + agentName, "timeout": float64(15)}},
-		}
-	}
-	for _, eventName := range []string{"PreToolUse", "PostToolUse", "Stop", "SubagentStop", "PreCompact", "SessionStart"} {
-		existing, _ := hooksObj[eventName].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[eventName]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[eventName] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, eventName)
-		} else {
-			hooksObj[eventName] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
-}
-
-func applyCursorHooksDoc(doc map[string]any, binCmd, profile string) {
-	if _, ok := doc["version"]; !ok {
-		doc["version"] = float64(1)
-	}
-	hooksObj, _ := doc["hooks"].(map[string]any)
-	if hooksObj == nil {
-		hooksObj = make(map[string]any)
-	}
-	desired := map[string]map[string]any{
-		"preToolUse": {"matcher": "Shell|Bash|Terminal|Write|Edit|MultiEdit|StrReplace|Delete", "command": binCmd + " hook pre --agent cursor", "timeout": float64(15)},
-		"stop":       {"command": binCmd + " hook stop --agent cursor", "timeout": float64(30)},
-	}
-	if profile == "full" {
-		desired["afterFileEdit"] = map[string]any{"command": binCmd + " hook post --agent cursor", "timeout": float64(15)}
-	}
-	for _, eventName := range []string{"beforeShellExecution", "preToolUse", "afterFileEdit", "stop", "preCompact", "sessionStart"} {
-		existing, _ := hooksObj[eventName].([]any)
-		filtered, _ := filterOutLoupHooks(existing)
-		if entry, ok := desired[eventName]; ok {
-			filtered = append(filtered, entry)
-			hooksObj[eventName] = filtered
-		} else if len(filtered) == 0 {
-			delete(hooksObj, eventName)
-		} else {
-			hooksObj[eventName] = filtered
-		}
-	}
-	doc["hooks"] = hooksObj
-}
-
-func applyAntigravityHooksDoc(doc map[string]any, binCmd, profile string) {
-	loupEntry := map[string]any{
-		"PreToolUse": []any{
-			map[string]any{
-				"matcher": "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file",
-				"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook pre --agent antigravity", "timeout": float64(15)}},
-			},
-		},
-		"Stop": []any{
-			map[string]any{"type": "command", "command": binCmd + " hook stop --agent antigravity", "timeout": float64(30)},
-		},
-	}
-	if profile == "full" {
-		loupEntry["PostToolUse"] = []any{
-			map[string]any{
-				"matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file",
-				"hooks":   []any{map[string]any{"type": "command", "command": binCmd + " hook post --agent antigravity", "timeout": float64(15)}},
-			},
-		}
-	}
-	doc["loup"] = loupEntry
 }
 
 func upgradeGitPreCommitHook(commonGitDir string, dryRun bool) (bool, error) {
