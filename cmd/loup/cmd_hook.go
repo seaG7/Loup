@@ -654,7 +654,7 @@ func collectPreCompactHints(ctx context.Context, repo *gitrepo.Repo) hooks.PreCo
 	branch := readFastBranchName(repo)
 	var hints hooks.PreCompactHints
 	hints.LastWrapFailure = digest.ReadLastWrapThrash(repo.CacheDir(), branch)
-	hints.SessionHandoff = readBoundedSessionHandoff(repo.CacheDir(), branch, 3)
+	hints.SessionHandoff = readBoundedSessionHandoffWithFallback(sharedRunsDir(repo), repo.CacheDir(), branch, 3)
 	if events, err := loadRepoRunEvents(repo); err == nil {
 		now := time.Now().UTC()
 		for i := len(events) - 1; i >= 0; i-- {

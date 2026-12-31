@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaG7/Loup/internal/analytics"
@@ -19,10 +20,8 @@ import (
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
-	"github.com/seaG7/Loup/internal/review"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/verify"
-	"github.com/seaG7/Loup/internal/view"
 	"github.com/seaG7/Loup/internal/worktree"
 )
 
@@ -142,14 +141,14 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return code
 	}
 
-	// SECURITY P0: Load BaseRef-trusted policy ONCE and check RULE_TAMPERING_IN_CODE_COMMIT BEFORE working-tree rules!
+	// SECURITY P0: Load BaseRef-trusted policy + rules + baseline ONCE via unified LoadTrustedBaseBundle
+	// (eliminates separate LoadTrustedPolicyConfig git show + dead working-tree rules.LoadDir!).
+	var baseBundle verify.BasePolicyBundle
 	var trustedCheckCfg config.Config
-	trustedLoaded := false
 	if len(changes) > 0 {
-		trustedCheckCfg = verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
-		trustedLoaded = true
-		trustedPre := trustedCheckCfg
-		if tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, diffBase, headRef, *stagedFlag, trustedPre.Verify.BaselinePath); len(tamp) > 0 {
+		baseBundle = verify.LoadTrustedBaseBundle(ctx, repo, diffBase, cfg, parser)
+		trustedCheckCfg = baseBundle.Config
+		if tamp := verify.CheckRuleTamperingInRepo(ctx, repo, changes, diffBase, headRef, *stagedFlag, trustedCheckCfg.Verify.BaselinePath); len(tamp) > 0 {
 			tampRep := &verify.Report{
 				BaseRef:      diffBase,
 				HeadRef:      cmp.Or(headRef, "WORKING_TREE"),
@@ -173,10 +172,15 @@ func cmdCheck(ctx context.Context, args []string) int {
 		}
 	}
 
-	customRules, err := rules.LoadDir(repo.TopLevel)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
-		return model.ExitRuntimeError
+	var customRules []model.RuleSpec
+	if !baseBundle.Loaded {
+		customRules, err = rules.LoadDir(repo.TopLevel)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
+			return model.ExitRuntimeError
+		}
+	} else {
+		customRules = baseBundle.CustomRules
 	}
 	repoWideIngest := len(ingestFlags) > 0 && strings.EqualFold(strings.TrimSpace(*ingestScope), "repo")
 	if len(changes) == 0 && !repoWideIngest {
@@ -206,10 +210,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		return model.ExitOK
 	}
 
-	var baseBundle verify.BasePolicyBundle
-	if trustedLoaded {
-		baseBundle = verify.LoadTrustedBaseBundleWithConfig(ctx, repo, diffBase, trustedCheckCfg, parser)
-	} else {
+	if !baseBundle.Loaded {
 		baseBundle = verify.LoadTrustedBaseBundle(ctx, repo, diffBase, cfg, parser)
 		trustedCheckCfg = baseBundle.Config
 	}
@@ -229,22 +230,40 @@ func cmdCheck(ctx context.Context, args []string) int {
 		kbNotes         []model.KBNote
 		hotspotByFile   map[string]float64
 	)
+	stagedTarget := *stagedFlag && headRef == ""
 	if diffNeedsCodeGraph(changes, parser, trustedCheckCfg, allKB, *checkWT, repoWideIngest) {
-		files, g, workingFiles, factsCache = indexRepoFull(ctx, repo, parser, indexOpts{
-			TrustedConfig: &trustedCheckCfg,
-			StagedOnly:    *stagedFlag,
-			SkipJITWarm:   *ciFlag || *noRecord,
-		})
-		baseFactsLookup = buildBaseFactsLookupFromCache(factsCache)
+		skipJIT := *ciFlag || *noRecord || stagedTarget || strings.EqualFold(strings.TrimSpace(*modeFlag), "fast")
 		kbCfg := cfg
 		kbCfg.Docs.KBDirs = trustedCheckCfg.Docs.KBDirs
-		if *stagedFlag {
-			kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, ":0")
-		} else if headRef == "" {
-			kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
+		if stagedTarget || headRef != "" {
+			// Run indexRepoFull + indexDocsAtRef in parallel (zero shared workingFiles dependency!).
+			var idxWG sync.WaitGroup
+			idxWG.Add(2)
+			go func() {
+				defer idxWG.Done()
+				files, g, workingFiles, factsCache = indexRepoFull(ctx, repo, parser, indexOpts{
+					TrustedConfig: &trustedCheckCfg,
+					StagedOnly:    stagedTarget,
+					SkipJITWarm:   skipJIT,
+				})
+			}()
+			go func() {
+				defer idxWG.Done()
+				ref := headRef
+				if stagedTarget {
+					ref = ":0"
+				}
+				kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, ref)
+			}()
+			idxWG.Wait()
 		} else {
-			kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
+			files, g, workingFiles, factsCache = indexRepoFull(ctx, repo, parser, indexOpts{
+				TrustedConfig: &trustedCheckCfg,
+				SkipJITWarm:   skipJIT,
+			})
+			kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
 		}
+		baseFactsLookup = buildBaseFactsLookupFromCache(factsCache)
 		if *reviewFlag {
 			hotspotByFile = loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
 		}
@@ -280,6 +299,7 @@ func cmdCheck(ctx context.Context, args []string) int {
 		IngestScope:         *ingestScope,
 		BaseFactsLookup:     baseFactsLookup,
 		BaseBundle:          &baseBundle,
+		GraphMatchesTarget:  stagedTarget,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loup check: %v\n", err)
@@ -500,286 +520,6 @@ func printCheckExplain(w *os.File, rep *verify.Report, diffBase, headRef string,
 	}
 	fmt.Fprintf(w, "  findings: blockers=%d advisories=%d overridden=%d baseline_matched=%d superseded_rules=%d\n",
 		rep.BlockerCount, rep.AdvisoryCount, overridden, rep.BaselineMatched, len(superseded))
-}
-
-func cmdReview(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("review", flag.ContinueOnError)
-	baseFlag := fs.String("base", "", "Base git ref")
-	ciFlag := fs.Bool("ci", false, "Compare base..HEAD")
-	budgetFlag := fs.Int("budget", defaultReviewBudgetTokens, "Max output token budget for text/markdown (0 = unlimited)")
-	format := fs.String("format", "text", "Output format: text | json | markdown")
-	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "format": true})
-	if code, ok := parseFlags(fs, args); !ok {
-		return code
-	}
-	if err := validateFormat(*format, "text", "json", "markdown"); err != nil {
-		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
-		return model.ExitRuntimeError
-	}
-
-	repo, cfg, err := openRepoAndConfig(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
-		return model.ExitRuntimeError
-	}
-	var changes []gitrepo.FileChange
-	var diffBase, headRef, headSHA string
-	var code int
-	if fs.NArg() > 0 {
-		changes, diffBase, headRef, headSHA, code = resolveExplicitRange(ctx, repo, fs.Arg(0))
-	} else {
-		changes, diffBase, headRef, headSHA, code = resolveDiffChanges(ctx, repo, cfg, *baseFlag, *ciFlag)
-	}
-	if code != -1 {
-		return code
-	}
-	if len(changes) == 0 {
-		if *format == "json" {
-			if err := writeJSON(&review.Packet{Items: []review.Item{}}); err != nil {
-				fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
-				return model.ExitRuntimeError
-			}
-			return model.ExitOK
-		}
-		fmt.Println("loup review: 0 files changed")
-		return model.ExitOK
-	}
-
-	trustedCfg := verify.LoadTrustedPolicyConfig(ctx, repo, diffBase, cfg)
-	effStage := verify.DetectStage(verify.Options{CI: *ciFlag, Config: trustedCfg})
-	allKB := effStage == verify.StageMergeQueue || effStage == verify.StageRelease
-
-	baseBundle := verify.LoadTrustedBaseBundleWithConfig(ctx, repo, diffBase, trustedCfg, astcore.NewParserWithRepo(repo.TopLevel))
-	parser := baseBundle.Parser
-	if parser == nil {
-		parser = verify.LoadTrustedParser(ctx, repo, diffBase, astcore.NewParserWithRepo(repo.TopLevel))
-	}
-	var (
-		files         []*astcore.FileFacts
-		g             *graph.Graph
-		workingFiles  []string
-		kbNotes       []model.KBNote
-		hotspotByFile map[string]float64
-	)
-	if diffNeedsCodeGraph(changes, parser, trustedCfg, allKB, false, false) {
-		files, g, workingFiles = indexRepoWithOpts(ctx, repo, parser, indexOpts{TrustedConfig: &trustedCfg, SkipJITWarm: true})
-		kbCfg := cfg
-		kbCfg.Docs.KBDirs = trustedCfg.Docs.KBDirs
-		if headRef == "" {
-			kbNotes, _ = indexDocs(ctx, repo, kbCfg, workingFiles)
-		} else {
-			kbNotes, _ = indexDocsAtRef(ctx, repo, kbCfg, headRef)
-		}
-		hotspotByFile = loadHotspotScoresForReview(ctx, repo, headSHA, files, g)
-	}
-	customRules, _ := rules.LoadDir(repo.TopLevel)
-
-	vRep, vErr := verify.Run(ctx, repo, parser, changes, verify.Options{
-		BaseRef:             diffBase,
-		HeadRef:             headRef,
-		CI:                  *ciFlag,
-		AllKB:               allKB,
-		CurrentSHA:          headSHA,
-		Config:              trustedCfg,
-		CustomRules:         customRules,
-		Graph:               g,
-		RepoFiles:           files,
-		WorkingFiles:        workingFiles,
-		KBNotes:             kbNotes,
-		HotspotScoreByFile:  hotspotByFile,
-		TrustedPolicyLoaded: true,
-		TrustedParserLoaded: true,
-		BaseBundle:          &baseBundle,
-	})
-	if vErr != nil {
-		fmt.Fprintf(os.Stderr, "loup review: warning: verify: %v\n", vErr)
-	}
-	baseFacts := make(map[string]*astcore.FileFacts)
-	headFacts := make(map[string]*astcore.FileFacts)
-	if vRep != nil {
-		// Mirror `loup ci` strictly: use rep.ASTPairs so excluded paths never diverge SurfaceDelta / HumanReviewTier.
-		for _, pair := range vRep.ASTPairs {
-			if pair.Base != nil {
-				baseFacts[pair.Path] = pair.Base
-			}
-			if pair.Head != nil {
-				headFacts[pair.Path] = pair.Head
-			}
-		}
-	}
-	// Backfill only when verify.Run failed (vRep == nil) so normal review matches loup ci 1:1.
-	var missingSpecs []string
-	var missingChanges []gitrepo.FileChange
-	if vRep == nil {
-		for _, ch := range changes {
-			if _, ok := parser.Supports(ch.Path); !ok {
-				continue
-			}
-			needBase := ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && baseFacts[ch.Path] == nil
-			needHead := ch.Kind != gitrepo.ChangeDeleted && headFacts[ch.Path] == nil
-			if !needBase && !needHead {
-				continue
-			}
-			missingChanges = append(missingChanges, ch)
-			if needBase {
-				missingSpecs = append(missingSpecs, diffBase+":"+filepath.ToSlash(cmp.Or(ch.OldPath, ch.Path)))
-			}
-			if needHead && headRef != "" {
-				missingSpecs = append(missingSpecs, headRef+":"+filepath.ToSlash(ch.Path))
-			}
-		}
-	}
-	if len(missingChanges) > 0 {
-		indexedByPath := make(map[string]*astcore.FileFacts, len(files))
-		for _, f := range files {
-			if f != nil {
-				indexedByPath[f.Path] = f
-			}
-		}
-		blobs, bErr := repo.BatchShowFiles(ctx, missingSpecs)
-		if bErr != nil {
-			blobs = nil
-		}
-		for _, ch := range missingChanges {
-			if ch.Kind != gitrepo.ChangeAdded && !ch.Untracked && baseFacts[ch.Path] == nil {
-				refPath := cmp.Or(ch.OldPath, ch.Path)
-				spec := diffBase + ":" + filepath.ToSlash(refPath)
-				var b []byte
-				if blobs != nil {
-					b = blobs[spec]
-				} else {
-					b, _ = repo.ShowFile(ctx, diffBase, refPath)
-				}
-				if len(b) > 0 {
-					baseFacts[ch.Path], _ = parser.ParseFile(refPath, b)
-				}
-			}
-			if ch.Kind != gitrepo.ChangeDeleted && headFacts[ch.Path] == nil {
-				if headRef == "" {
-					if cached, ok := indexedByPath[ch.Path]; ok {
-						headFacts[ch.Path] = cached
-					} else if b, rErr := repo.ReadWorkingFile(ch.Path); rErr == nil && len(b) > 0 {
-						headFacts[ch.Path], _ = parser.ParseFile(ch.Path, b)
-					}
-				} else {
-					spec := headRef + ":" + filepath.ToSlash(ch.Path)
-					var b []byte
-					if blobs != nil {
-						b = blobs[spec]
-					} else {
-						b, _ = repo.ShowFile(ctx, headRef, ch.Path)
-					}
-					if len(b) > 0 {
-						headFacts[ch.Path], _ = parser.ParseFile(ch.Path, b)
-					}
-				}
-			}
-		}
-	}
-
-	if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, *budgetFlag, *format); err != nil {
-		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
-		return model.ExitRuntimeError
-	}
-	return model.ExitOK
-}
-
-// buildReviewPacket is the single shared packet constructor for `loup review`, `loup check --review`, and `loup ci`
-// so SurfaceDelta, Risk, UntouchedCallers, and HumanReviewTier maintain 100% parity across local and CI runs.
-func buildReviewPacket(
-	repoRoot string,
-	changes []gitrepo.FileChange,
-	vRep *verify.Report,
-	baseFacts, headFacts map[string]*astcore.FileFacts,
-	diffBase, headRef string,
-	g *graph.Graph,
-	kbNotes []model.KBNote,
-	files []*astcore.FileFacts,
-	workingFiles []string,
-	hotspotByFile map[string]float64,
-	includeMermaid bool,
-) *review.Packet {
-	if baseFacts == nil {
-		baseFacts = make(map[string]*astcore.FileFacts)
-	}
-	if headFacts == nil {
-		headFacts = make(map[string]*astcore.FileFacts)
-	}
-	var findings []model.Finding
-	var risk model.RiskSummary
-	var numStat map[string]int
-	var baseRaw, headRaw map[string][]byte
-	if vRep != nil {
-		findings = vRep.Findings
-		risk = vRep.Risk
-		numStat = vRep.NumStatByFile
-		baseRaw = vRep.BaseRawByPath
-		headRaw = vRep.HeadRawByPath
-		for _, pair := range vRep.ASTPairs {
-			if pair.Base != nil && baseFacts[pair.Path] == nil {
-				baseFacts[pair.Path] = pair.Base
-			}
-			if pair.Head != nil && headFacts[pair.Path] == nil {
-				headFacts[pair.Path] = pair.Head
-			}
-		}
-	}
-	changedPaths := make([]string, 0, len(changes))
-	for _, ch := range changes {
-		changedPaths = append(changedPaths, ch.Path)
-	}
-	var diffMermaid string
-	if includeMermaid && g != nil {
-		diffMermaid = view.RenderDiff(g, view.DiffSummaryInput{
-			BaseRef:      diffBase,
-			HeadRef:      cmp.Or(headRef, "WORKING_TREE"),
-			ChangedFiles: changedPaths,
-			Format:       "mermaid",
-		})
-	}
-	return review.BuildWithOptions(changes, baseFacts, headFacts, findings, g, review.BuildOptions{
-		Codeowners:         gitrepo.LoadCodeowners(repoRoot),
-		KBNotes:            kbNotes,
-		RepoFiles:          files,
-		WorkingFiles:       workingFiles,
-		RepoRoot:           repoRoot,
-		DiffMermaid:        diffMermaid,
-		Risk:               risk,
-		NumStatByFile:      numStat,
-		BaseRawByPath:      baseRaw,
-		HeadRawByPath:      headRaw,
-		HotspotScoreByFile: hotspotByFile,
-		ProjectMemory:      filterMemoryForPaths(repoRoot, changedPaths),
-	})
-}
-
-// buildAndPrintReviewPacket unifies `loup check --review` and `loup review` packet construction and rendering,
-// reusing `vRep.NumStatByFile` (no redundant git diff --numstat!) and pre-computed `hotspotByFile`.
-func buildAndPrintReviewPacket(
-	_ context.Context,
-	repoRoot string,
-	changes []gitrepo.FileChange,
-	vRep *verify.Report,
-	baseFacts, headFacts map[string]*astcore.FileFacts,
-	diffBase, headRef string,
-	g *graph.Graph,
-	kbNotes []model.KBNote,
-	files []*astcore.FileFacts,
-	workingFiles []string,
-	hotspotByFile map[string]float64,
-	budgetTokens int,
-	format string,
-) error {
-	pkt := buildReviewPacket(repoRoot, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, format == "markdown")
-	switch format {
-	case "json":
-		return writeJSON(pkt)
-	case "markdown":
-		fmt.Print(pkt.FormatMarkdownWithBudget(budgetTokens))
-	default:
-		fmt.Print(pkt.FormatTextWithBudget(budgetTokens))
-	}
-	return nil
 }
 
 func diffNeedsCodeGraph(changes []gitrepo.FileChange, parser astcore.Parser, cfg config.Config, allKB, checkWT, repoWideIngest bool) bool {

@@ -369,6 +369,23 @@ type localOverridesSchema struct {
 	Domains map[string]DomainMeta `toml:"domains"`
 }
 
+// ApplyLocalOverridesWithShared applies `<cacheDir>/local.toml`, falling back to `<sharedCacheDir>/local.toml`
+// in linked git worktrees so local UX settings (`auto_wrap`, `profile`, `domains`) carry over seamlessly.
+func ApplyLocalOverridesWithShared(cfg *Config, cacheDir, sharedCacheDir string) {
+	if cfg == nil {
+		return
+	}
+	if cacheDir != "" {
+		if _, err := os.Stat(filepath.Join(cacheDir, "local.toml")); err == nil {
+			ApplyLocalOverrides(cfg, cacheDir)
+			return
+		}
+	}
+	if sharedCacheDir != "" && sharedCacheDir != cacheDir {
+		ApplyLocalOverrides(cfg, sharedCacheDir)
+	}
+}
+
 func ApplyLocalOverrides(cfg *Config, cacheDir string) {
 	if cfg == nil || cacheDir == "" {
 		return

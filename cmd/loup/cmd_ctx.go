@@ -14,6 +14,7 @@ import (
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/docs"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
@@ -193,6 +194,31 @@ func cmdCtx(ctx context.Context, args []string) int {
 		}
 	}
 
+	// Resolve diff ONCE before indexRepoFull: fast-returns on clean tree (0 indexing!) and reuses
+	// pre-resolved changes inside buildDiffContextBundle (zero duplicate git diff/warnings!).
+	var preDiffChanges []gitrepo.FileChange
+	var preDiffBase, preDiffNote string
+	if *diffMode {
+		if *baseFlag != "" {
+			if c, bRef, _, _, code := resolveDiffChanges(ctx, repo, cfg, *baseFlag, false); code == -1 && len(c) > 0 {
+				preDiffChanges, preDiffBase = c, bRef
+				preDiffNote = fmt.Sprintf("diff against %s (%d changed file(s))", bRef, len(c))
+			}
+		} else {
+			if c, bRef, _, _, code := resolveDiffChanges(ctx, repo, cfg, "", false); code == -1 && len(c) > 0 {
+				preDiffChanges, preDiffBase = c, bRef
+				preDiffNote = fmt.Sprintf("diff against %s (%d changed file(s))", bRef, len(c))
+			} else if histC, hErr := repo.DiffRange(ctx, "HEAD~1", "HEAD"); hErr == nil && len(histC) > 0 {
+				preDiffChanges, preDiffBase = histC, "HEAD~1"
+				preDiffNote = "working tree clean — showing context for last commit (HEAD~1..HEAD)"
+			}
+		}
+		if len(preDiffChanges) == 0 && len(posArgs) == 0 {
+			fmt.Println("loup ctx --diff: no changed files in working tree or HEAD~1..HEAD.")
+			return model.ExitOK
+		}
+	}
+
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
 
 	// Fast-path `loup ctx #Sym` and unique bare `loup ctx UniqueSym` using SkipGraph: true (0 graph build!).
@@ -345,7 +371,7 @@ func cmdCtx(ctx context.Context, args []string) int {
 	if *diffMode {
 		var diffTargets []string
 		var hasChanges bool
-		diffTargets, extraSeeds, diffNote, handoff, changedLines, hasChanges = buildDiffContextBundle(ctx, repo, cfg, parser, files, g, factsCache, *baseFlag)
+		diffTargets, extraSeeds, diffNote, handoff, changedLines, hasChanges = buildDiffContextBundlePreResolved(ctx, repo, cfg, parser, files, g, factsCache, *baseFlag, preDiffChanges, preDiffBase, preDiffNote)
 		if !hasChanges {
 			fmt.Println("loup ctx --diff: no changed files in working tree or HEAD~1..HEAD.")
 			return model.ExitOK

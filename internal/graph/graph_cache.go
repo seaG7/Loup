@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
-	"github.com/klauspost/compress/zstd"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
@@ -25,23 +24,24 @@ const (
 	GraphCacheFileName      = "graph.cbor.zst"
 	graphLockFileName       = "graph.lock"
 	graphLockStale          = 5 * time.Second
-	GraphCacheSchemaVersion = 1
+	GraphCacheSchemaVersion = 2
 )
 
 type graphCachePayload struct {
-	SchemaVersion     int                         `cbor:"1,keyasint"`
-	CacheSchemaVer    int                         `cbor:"2,keyasint"`
-	Fingerprint       string                      `cbor:"3,keyasint"`
-	ModulePath        string                      `cbor:"4,keyasint,omitempty"`
-	Nodes             []model.Node                `cbor:"5,keyasint"`
-	Edges             []model.Edge                `cbor:"6,keyasint"`
-	SymCallers        map[string][]SymbolCaller   `cbor:"7,keyasint,omitempty"`
-	SymFileOut        map[uint32]map[uint32]float64 `cbor:"8,keyasint,omitempty"`
-	SymFileIn         map[uint32][]uint32         `cbor:"9,keyasint,omitempty"`
-	SymTestFileIn     map[uint32][]uint32         `cbor:"10,keyasint,omitempty"`
-	IsNamespaceFanout map[uint32]bool             `cbor:"11,keyasint,omitempty"`
-	BarrelFiles       map[uint32]bool             `cbor:"12,keyasint,omitempty"`
-	SCIPStats         SCIPStats                   `cbor:"13,keyasint,omitempty"`
+	SchemaVersion           int                           `cbor:"1,keyasint"`
+	CacheSchemaVer          int                           `cbor:"2,keyasint"`
+	Fingerprint             string                        `cbor:"3,keyasint"`
+	ModulePath              string                        `cbor:"4,keyasint,omitempty"`
+	Nodes                   []model.Node                  `cbor:"5,keyasint"`
+	Edges                   []model.Edge                  `cbor:"6,keyasint"`
+	SymCallers              map[string][]SymbolCaller     `cbor:"7,keyasint,omitempty"`
+	SymFileOut              map[uint32]map[uint32]float64 `cbor:"8,keyasint,omitempty"`
+	SymFileIn               map[uint32][]uint32           `cbor:"9,keyasint,omitempty"`
+	SymTestFileIn           map[uint32][]uint32           `cbor:"10,keyasint,omitempty"`
+	IsNamespaceFanout       map[uint32]bool               `cbor:"11,keyasint,omitempty"`
+	BarrelFiles             map[uint32]bool               `cbor:"12,keyasint,omitempty"`
+	SCIPStats               SCIPStats                     `cbor:"13,keyasint,omitempty"`
+	CleanTreeOIDFingerprint string                        `cbor:"14,keyasint,omitempty"`
 }
 
 // ComputeGraphFingerprint computes a deterministic, fail-closed fingerprint over EVERY input
@@ -409,6 +409,59 @@ func collectGraphManifestPaths(repoRoot string, topo config.WorkspaceTopology) [
 	return found
 }
 
+// ComputeCleanTreeOIDFingerprint builds a zero-AST-parse, zero-FactsCache fingerprint strictly for
+// clean tracked working trees (`len(dirtyMap) == 0 && !hasUntracked`), used exclusively by `cmdView`
+// (`GraphOnly: true`) to load `graph.cbor.zst` in <20ms without decoding `facts.cbor.zst`.
+func ComputeCleanTreeOIDFingerprint(repoRoot, specHash, headSHA string, cfg *config.Config, supportedPaths []string, workingFiles []string, blobOIDs map[string]string) string {
+	if len(blobOIDs) == 0 || len(supportedPaths) == 0 {
+		return ""
+	}
+	// Pass empty non-nil dirtyMap so clean tracked manifests hash blobOIDs[rel] (0 disk reads!)
+	// while gitignored root manifests (go.work/tsconfig*.json) still read from disk.
+	baseFP := ComputeGraphFingerprintWithSnapshot(repoRoot, specHash, headSHA, nil, cfg, workingFiles, blobOIDs, map[string]bool{})
+	h := sha256.New()
+	_, _ = h.Write([]byte("cleanoid-v2|"))
+	_, _ = h.Write([]byte(baseFP))
+	_, _ = h.Write([]byte{0})
+	sorted := slices.Clone(supportedPaths)
+	slices.Sort(sorted)
+	for _, rel := range sorted {
+		oid := blobOIDs[rel]
+		if oid == "" {
+			return ""
+		}
+		_, _ = h.Write([]byte(rel))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(oid))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// LoadGraphCacheByCleanOID loads `<cacheDir>/graph.cbor.zst` strictly for `GraphOnly` read-only view
+// commands when `CleanTreeOIDFingerprint` matches exactly (0 facts.cbor.zst decode, 0 AST parse!).
+func LoadGraphCacheByCleanOID(cacheDir, cleanOIDFP, repoRoot string) (*Graph, bool) {
+	if cacheDir == "" || cleanOIDFP == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, GraphCacheFileName))
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	plain, err := decodeGraphZstd(raw)
+	if err != nil {
+		return nil, false
+	}
+	var payload graphCachePayload
+	if err := cbor.Unmarshal(plain, &payload); err != nil {
+		return nil, false
+	}
+	if payload.SchemaVersion != GraphCacheSchemaVersion || payload.CacheSchemaVer != model.CacheSchemaVersion || payload.CleanTreeOIDFingerprint == "" || payload.CleanTreeOIDFingerprint != cleanOIDFP {
+		return nil, false
+	}
+	return hydrateGraphFromPayload(&payload, repoRoot, nil), true
+}
+
 // LoadGraphCache loads `<cacheDir>/graph.cbor.zst` if its schema version and Fingerprint match exactly.
 // Rebuilds in-memory lookup maps & CSR slices in O(N+E) and binds lazy `domRes`/`resolver` hydration.
 func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.FileFacts) (*Graph, bool) {
@@ -420,12 +473,7 @@ func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.Fil
 	if err != nil || len(raw) == 0 {
 		return nil, false
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
-	if err != nil {
-		return nil, false
-	}
-	plain, err := dec.DecodeAll(raw, nil)
-	dec.Close()
+	plain, err := decodeGraphZstd(raw)
 	if err != nil {
 		return nil, false
 	}
@@ -436,7 +484,10 @@ func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.Fil
 	if payload.SchemaVersion != GraphCacheSchemaVersion || payload.CacheSchemaVer != model.CacheSchemaVersion || payload.Fingerprint != fingerprint {
 		return nil, false
 	}
+	return hydrateGraphFromPayload(&payload, repoRoot, files), true
+}
 
+func hydrateGraphFromPayload(payload *graphCachePayload, repoRoot string, files []*astcore.FileFacts) *Graph {
 	g := &Graph{
 		SchemaVersion:     payload.CacheSchemaVer,
 		ModulePath:        payload.ModulePath,
@@ -444,7 +495,7 @@ func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.Fil
 		Edges:             payload.Edges,
 		SCIPStats:         payload.SCIPStats,
 		byCanonical:       make(map[string]uint32, len(payload.Nodes)),
-		byFile:            make(map[string]uint32, len(files)),
+		byFile:            make(map[string]uint32, max(len(files), 64)),
 		symCallers:        payload.SymCallers,
 		symFileOut:        payload.SymFileOut,
 		symFileIn:         payload.SymFileIn,
@@ -480,11 +531,17 @@ func LoadGraphCache(cacheDir, fingerprint, repoRoot string, files []*astcore.Fil
 		}
 	}
 	g.buildCSR()
-	return g, true
+	return g
 }
 
 // SaveGraphCache atomically persists the pre-AttachDocs Graph IR to `<cacheDir>/graph.cbor.zst`.
 func SaveGraphCache(cacheDir, fingerprint string, g *Graph) error {
+	return SaveGraphCacheWithCleanOID(cacheDir, fingerprint, "", g)
+}
+
+// SaveGraphCacheWithCleanOID persists the Graph IR alongside an optional `CleanTreeOIDFingerprint`
+// so subsequent clean-tree `loup map --ascii/--mermaid` queries hit `LoadGraphCacheByCleanOID` with 0 AST parses!
+func SaveGraphCacheWithCleanOID(cacheDir, fingerprint, cleanOIDFP string, g *Graph) error {
 	if cacheDir == "" || fingerprint == "" || g == nil {
 		return nil
 	}
@@ -523,31 +580,30 @@ func SaveGraphCache(cacheDir, fingerprint string, g *Graph) error {
 		nodes = filteredNodes
 	}
 	payload := graphCachePayload{
-		SchemaVersion:     GraphCacheSchemaVersion,
-		CacheSchemaVer:    model.CacheSchemaVersion,
-		Fingerprint:       fingerprint,
-		ModulePath:        g.ModulePath,
-		Nodes:             nodes,
-		Edges:             edges,
-		SymCallers:        g.symCallers,
-		SymFileOut:        g.symFileOut,
-		SymFileIn:         g.symFileIn,
-		SymTestFileIn:     g.symTestFileIn,
-		IsNamespaceFanout: g.isNamespaceFanout,
-		BarrelFiles:       g.barrelFiles,
-		SCIPStats:         g.SCIPStats,
+		SchemaVersion:           GraphCacheSchemaVersion,
+		CacheSchemaVer:          model.CacheSchemaVersion,
+		Fingerprint:             fingerprint,
+		ModulePath:              g.ModulePath,
+		Nodes:                   nodes,
+		Edges:                   edges,
+		SymCallers:              g.symCallers,
+		SymFileOut:              g.symFileOut,
+		SymFileIn:               g.symFileIn,
+		SymTestFileIn:           g.symTestFileIn,
+		IsNamespaceFanout:       g.isNamespaceFanout,
+		BarrelFiles:             g.barrelFiles,
+		SCIPStats:               g.SCIPStats,
+		CleanTreeOIDFingerprint: cleanOIDFP,
 	}
 	return withGraphLock(cacheDir, func() error {
 		plain, err := cbor.Marshal(&payload)
 		if err != nil {
 			return err
 		}
-		enc, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedFastest))
+		comp, err := encodeGraphZstd(plain)
 		if err != nil {
 			return err
 		}
-		comp := enc.EncodeAll(plain, make([]byte, 0, len(plain)/3))
-		_ = enc.Close()
 		return model.AtomicWriteFile(filepath.Join(cacheDir, GraphCacheFileName), comp, 0o600)
 	})
 }

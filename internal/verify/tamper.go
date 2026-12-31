@@ -207,6 +207,12 @@ func CheckRuleTamperingInRepo(ctx context.Context, repo *gitrepo.Repo, changes [
 // `verify.protected_configs`). Pure feature additions (e.g. adding a new CI job or stricter linter rule)
 // pass with 0% false positives; weakening deltas emit `TOOLCHAIN_CONFIG_TAMPERING` (Tier B NoInlineWaiver).
 func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRaw map[string][]byte, cfg config.Config) []model.Finding {
+	return CheckToolchainConfigTamperingWithAdded(changes, baseRaw, headRaw, nil, cfg)
+}
+
+// CheckToolchainConfigTamperingWithAdded reuses precomputed LCS added-line maps when available,
+// avoiding duplicate diffAddedLines work on modified toolchain configs during verify.Run.
+func CheckToolchainConfigTamperingWithAdded(changes []gitrepo.FileChange, baseRaw, headRaw map[string][]byte, preAdded map[string]map[int]string, cfg config.Config) []model.Finding {
 	if cfg.Verify.ProtectLinterConfigs != nil && !*cfg.Verify.ProtectLinterConfigs {
 		return nil
 	}
@@ -240,7 +246,10 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 			continue
 		}
 
-		added := diffAddedLines(baseStr, headStr)
+		added, hasPre := preAdded[p]
+		if !hasPre {
+			added = diffAddedLines(baseStr, headStr)
+		}
 		addedLineNums := sortedLineKeys(added)
 		if isIgnore {
 			for _, ln := range addedLineNums {

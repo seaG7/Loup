@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // DomainStrategy tells internal/graph how to infer logical module/domain boundaries for a unit.
@@ -49,12 +52,93 @@ const (
 	workspaceMaxEntriesPerDir = 2048
 )
 
+type cachedWorkspaceTopo struct {
+	cachedAt    time.Time
+	rootMtimeNs int64
+	watchedStat map[string]int64 // root manifests + discovered unit roots mtimeNs
+	topo        WorkspaceTopology
+}
+
+var (
+	workspaceTopoCache sync.Map // map[cleanRoot string]cachedWorkspaceTopo
+	workspaceTopoCount atomic.Int32
+)
+
+const (
+	workspaceTopoCacheTTL = 2 * time.Second
+	maxWorkspaceTopoCache = 64
+)
+
+func workspaceMtimeMap(cleanRoot string, topo WorkspaceTopology) map[string]int64 {
+	m := make(map[string]int64, 4+len(topo.Units))
+	for _, mf := range []string{"package.json", "go.work", "pnpm-workspace.yaml", "go.mod"} {
+		if st, err := os.Stat(filepath.Join(cleanRoot, mf)); err == nil {
+			m[mf] = st.ModTime().UnixNano()
+		}
+	}
+	for _, u := range topo.Units {
+		if u.Root == "" || u.Root == "." {
+			continue
+		}
+		if st, err := os.Stat(filepath.Join(cleanRoot, filepath.FromSlash(u.Root))); err == nil {
+			m["u:"+u.Root] = st.ModTime().UnixNano()
+		}
+	}
+	return m
+}
+
+func workspaceMtimeMatches(cleanRoot string, want map[string]int64) bool {
+	for k, wantNs := range want {
+		rel := strings.TrimPrefix(k, "u:")
+		st, err := os.Stat(filepath.Join(cleanRoot, filepath.FromSlash(rel)))
+		if err != nil || st.ModTime().UnixNano() != wantNs {
+			return false
+		}
+	}
+	return true
+}
+
 // DiscoverWorkspace scans repoRoot up to depth 3 (symlink-safe, bounded by maxDirs=512)
 // to discover root or nested Unity/Godot/Unreal/Mobile/Embedded/Web/Backend/Monorepo units.
+// Short-TTL (2s) memoized in memory with root + manifest + unit-root mtime verification.
 func DiscoverWorkspace(repoRoot string) WorkspaceTopology {
 	if strings.TrimSpace(repoRoot) == "" {
 		return WorkspaceTopology{Kind: ArchetypeBackend, HasCLITestRunner: true, NeedsLockfile: true, NeedsCI: true}
 	}
+	cleanRoot := filepath.Clean(repoRoot)
+	var rootMtimeNs int64
+	if st, err := os.Stat(cleanRoot); err == nil {
+		rootMtimeNs = st.ModTime().UnixNano()
+		if v, ok := workspaceTopoCache.Load(cleanRoot); ok {
+			if c := v.(cachedWorkspaceTopo); c.rootMtimeNs == rootMtimeNs &&
+				time.Since(c.cachedAt) <= workspaceTopoCacheTTL &&
+				workspaceMtimeMatches(cleanRoot, c.watchedStat) {
+				return c.topo
+			}
+		}
+	}
+	topo := discoverWorkspaceUncached(cleanRoot)
+	if rootMtimeNs != 0 {
+		if workspaceTopoCount.Load() >= maxWorkspaceTopoCache {
+			workspaceTopoCache.Range(func(k, _ any) bool {
+				workspaceTopoCache.Delete(k)
+				return true
+			})
+			workspaceTopoCount.Store(0)
+		}
+		if _, loaded := workspaceTopoCache.Swap(cleanRoot, cachedWorkspaceTopo{
+			cachedAt:    time.Now(),
+			rootMtimeNs: rootMtimeNs,
+			watchedStat: workspaceMtimeMap(cleanRoot, topo),
+			topo:        topo,
+		}); !loaded {
+			workspaceTopoCount.Add(1)
+		}
+	}
+	return topo
+}
+
+func discoverWorkspaceUncached(repoRoot string) WorkspaceTopology {
 
 	isWorkspaceRoot := hasWorkspaceRootMarker(repoRoot)
 

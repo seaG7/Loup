@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
@@ -18,8 +19,12 @@ import (
 )
 
 var (
-	metaVarRe = model.NewLazyRegexp(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
+	metaVarRe               = model.NewLazyRegexp(`\$\$\$[A-Z0-9_]*|\$[A-Z0-9_]+`)
+	compiledStructPatCache  sync.Map // map[string]*CompiledPattern (keyed by lang+"\x00"+pat)
+	compiledStructPatCount  atomic.Int32
 )
+
+const maxCompiledStructPatCache = 512
 
 // CompiledPattern holds a pre-parsed, error-free gotreesitter CST pattern with meta-variable bindings.
 type CompiledPattern struct {
@@ -30,6 +35,7 @@ type CompiledPattern struct {
 	Tree       *gts.Tree
 	Root       *gts.Node
 	MetaBySent map[string]metaVarSpec // sentinel ident -> meta-var spec
+	cached     bool                   // true => shared in compiledStructPatCache (Close is a no-op!)
 }
 
 type metaVarSpec struct {
@@ -37,9 +43,9 @@ type metaVarSpec struct {
 	Variadic bool
 }
 
-// Close releases the underlying gotreesitter tree.
+// Close releases the underlying gotreesitter tree (no-op for process-cached immutable patterns).
 func (cp *CompiledPattern) Close() {
-	if cp != nil && cp.Tree != nil {
+	if cp != nil && !cp.cached && cp.Tree != nil {
 		cp.Tree.Release()
 		cp.Tree = nil
 	}
@@ -123,6 +129,10 @@ func CompileStructuralPattern(langName, pattern string) (*CompiledPattern, error
 	if tsLang == nil {
 		return nil, fmt.Errorf("unsupported structural rule language %q (supported: go, ts, tsx, js, py)", langName)
 	}
+	cacheKey := string(astLang) + "\x00" + tsLang.Name + "\x00" + pat
+	if v, ok := compiledStructPatCache.Load(cacheKey); ok {
+		return v.(*CompiledPattern), nil
+	}
 
 	metaBySent := make(map[string]metaVarSpec)
 	metaToSent := make(map[string]string)
@@ -167,7 +177,7 @@ func CompileStructuralPattern(langName, pattern string) (*CompiledPattern, error
 			_ = n.Children()
 			return gts.WalkContinue
 		})
-		return &CompiledPattern{
+		cp := &CompiledPattern{
 			Raw:        pat,
 			Lang:       astLang,
 			TSLang:     tsLang,
@@ -175,7 +185,17 @@ func CompileStructuralPattern(langName, pattern string) (*CompiledPattern, error
 			Tree:       tree,
 			Root:       target,
 			MetaBySent: metaBySent,
-		}, nil
+		}
+		if compiledStructPatCount.Load() < maxCompiledStructPatCache {
+			cp.cached = true
+			if actual, loaded := compiledStructPatCache.LoadOrStore(cacheKey, cp); loaded {
+				cp.cached = false
+				cp.Close()
+				return actual.(*CompiledPattern), nil
+			}
+			compiledStructPatCount.Add(1)
+		}
+		return cp, nil
 	}
 	return nil, fmt.Errorf("failed to parse structural pattern %q for %s without CST errors", pat, langName)
 }

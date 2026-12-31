@@ -25,6 +25,7 @@ import (
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 	"github.com/seaG7/Loup/internal/setup"
+	"github.com/seaG7/Loup/internal/worktree"
 )
 
 func cmdStats(ctx context.Context, args []string) int {
@@ -405,7 +406,7 @@ func cmdDoctor(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if os.Getenv("CI") == "" {
-		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+		config.ApplyLocalOverridesWithShared(&cfg, repo.CacheDir(), repo.SharedCacheDir())
 	}
 	// Strictly zero-write Day-0 read-only audit (never creates or mutates .git/loup/).
 	// Run independent I/O & subprocess probes concurrently (source line count, loup.toml drift,
@@ -626,6 +627,14 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo, cfg con
 	// Unified read-only check for any deprecated/outdated Loup hooks, skills, configs, MCP entries, CI templates, or obsolete caches.
 	if upItem := inspectDoctorUpgradeStatus(ctx, repo, cfg); upItem != nil {
 		out = append(out, *upItem)
+	}
+	// Worktree UX hint: when linked git worktrees exist, recommend `--scope global` hooks so every new worktree gets hooks automatically.
+	if repo != nil && worktree.HasMultipleWorktreesFast(repo) {
+		out = append(out, setup.DoctorItem{
+			Status:  "PASS",
+			Check:   "worktrees",
+			Message: "Linked git worktrees active (shared runs/handoffs + read-only cache seeding enabled; tip: `loup hook install --scope global` covers new worktrees automatically)",
+		})
 	}
 
 	headSHA := ""

@@ -69,20 +69,26 @@ func run(ctx context.Context, args []string) int {
 	case "doctor":
 		return cmdDoctor(ctx, args[1:])
 	case "check":
+		debug.SetGCPercent(250)
 		return cmdCheck(ctx, args[1:])
 	case "ci":
+		debug.SetGCPercent(250)
 		return cmdCI(ctx, args[1:])
 	case "ctx":
+		debug.SetGCPercent(250)
 		return cmdCtx(ctx, args[1:])
 	case "test":
 		return cmdTest(ctx, args[1:])
 	case "wrap":
 		return cmdWrap(ctx, args[1:])
 	case "map":
+		debug.SetGCPercent(250)
 		return cmdMap(ctx, args[1:])
 	case "review":
+		debug.SetGCPercent(250)
 		return cmdReview(ctx, args[1:])
 	case "stats":
+		debug.SetGCPercent(250)
 		return cmdStats(ctx, args[1:])
 	case "kb":
 		return cmdKB(ctx, args[1:])
@@ -181,7 +187,7 @@ func openRepoAndConfig(ctx context.Context) (*gitrepo.Repo, config.Config, error
 	// Apply strictly UX-only overrides from `<cacheDir>/local.toml` (created by `loup init --local`)
 	// when running interactively outside CI. Security/policy fields are hard-ignored by ApplyLocalOverrides.
 	if os.Getenv("CI") == "" {
-		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+		config.ApplyLocalOverridesWithShared(&cfg, repo.CacheDir(), repo.SharedCacheDir())
 	}
 	return repo, cfg, nil
 }

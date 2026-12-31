@@ -84,7 +84,8 @@ func cmdView(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	parser := astcore.NewParserWithRepo(repo.TopLevel)
-	_, g, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true})
+	// Strictly GraphOnly fast path for read-only CLI diagrams/queries (<20ms on clean trees, 0 FactsCache decode!).
+	_, g, _ := indexRepoWithOpts(ctx, repo, parser, indexOpts{SkipJITWarm: true, GraphOnly: true})
 
 	emitView := func(content string) int {
 		if strings.TrimSpace(*outFlag) != "" {
@@ -321,38 +322,11 @@ func cmdMap(ctx context.Context, args []string) int {
 				}
 			}
 		}
-		buildOverlayGraph := func(base []*astcore.FileFacts, overlay map[string]*astcore.FileFacts, drop map[string]bool) ([]*astcore.FileFacts, *graph.Graph) {
-			outFiles := make([]*astcore.FileFacts, 0, len(base)+len(overlay))
-			emitted := make(map[string]bool, len(base))
-			for _, f := range base {
-				if f == nil {
-					continue
-				}
-				np := filepath.ToSlash(f.Path)
-				if drop[np] {
-					continue
-				}
-				if of, ok := overlay[np]; ok {
-					outFiles = append(outFiles, of)
-					emitted[np] = true
-				} else {
-					outFiles = append(outFiles, f)
-					emitted[np] = true
-				}
-			}
-			for np, of := range overlay {
-				if !emitted[np] {
-					outFiles = append(outFiles, of)
-				}
-			}
-			return outFiles, graph.Build(repo.TopLevel, outFiles)
-		}
-		if headRef != "" && (len(headFactsOverlay) > 0 || len(deletedInHead) > 0) {
-			headFiles, headGraph = buildOverlayGraph(files, headFactsOverlay, deletedInHead)
-		}
-		if len(baseFactsOverlay) > 0 || len(deletedInBase) > 0 {
-			_, baseGraph = buildOverlayGraph(headFiles, baseFactsOverlay, deletedInBase)
-		}
+		headFiles, headGraph, baseGraph = buildMapDiffOverlayGraphs(
+			repo.TopLevel, parser, files, g, headRef,
+			headFactsOverlay, deletedInHead,
+			baseFactsOverlay, deletedInBase,
+		)
 	}
 	if *diffFlag != "" {
 		var changes []gitrepo.FileChange

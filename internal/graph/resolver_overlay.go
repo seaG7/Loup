@@ -71,7 +71,8 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 		Nodes:             slices.Clone(hb.base.Nodes),
 		byCanonical:       make(map[string]uint32, len(hb.base.byCanonical)+len(overrides)*2),
 		byFile:            make(map[string]uint32, len(hb.base.byFile)+len(overrides)*2),
-		domRes:            hb.base.domRes,
+		domRes:            hb.base.ensureDomRes(),
+		repoRoot:          hb.base.repoRoot,
 		isNamespaceFanout: make(map[uint32]bool, len(hb.base.isNamespaceFanout)),
 		barrelFiles:       make(map[uint32]bool, len(hb.base.barrelFiles)),
 	}
@@ -124,6 +125,11 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 			overrideFrom[id] = true
 			deletedIDs[id] = true
 			delete(g.byFile, dp)
+			if int(id) < len(g.Nodes) {
+				delete(g.byCanonical, g.Nodes[id].CanonicalID)
+				// Tombstone deleted NodeFile (preserving indices for surviving edges) so DomainEdges/mapgen never emit ghost domains!
+				g.Nodes[id] = model.Node{}
+			}
 		}
 	}
 
@@ -134,7 +140,10 @@ func (hb *HistoricalOverlayBuilder) OverlayWithDeletes(overrides []*astcore.File
 	g.Edges = make([]model.Edge, 0, len(hb.base.Edges)+len(overrides)*4)
 	seen := make(map[edgeKey]bool, len(hb.base.Edges))
 	for _, e := range hb.base.Edges {
-		if (e.Kind == model.EdgeImports || e.Kind == model.EdgeTypeImports) && (overrideFrom[e.From] || deletedIDs[e.To]) {
+		if deletedIDs[e.From] || deletedIDs[e.To] {
+			continue
+		}
+		if (e.Kind == model.EdgeImports || e.Kind == model.EdgeTypeImports) && overrideFrom[e.From] {
 			continue
 		}
 		g.Edges = append(g.Edges, e)

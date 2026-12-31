@@ -860,7 +860,7 @@ func tryLoadHeadConfigFromCacheOpts(repo *gitrepo.Repo, headSHA string, allowSta
 	c.Config = config.Default()
 	if json.Unmarshal(raw, &c) == nil && (allowStale24h || c.HeadSHA == headSHA) {
 		config.NormalizeAndApplyEnv(&c.Config)
-		config.ApplyLocalOverrides(&c.Config, repo.CacheDir())
+		config.ApplyLocalOverridesWithShared(&c.Config, repo.CacheDir(), repo.SharedCacheDir())
 		return c.Config, true
 	}
 	return config.Config{}, false
@@ -877,7 +877,7 @@ func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA strin
 	}
 	if headSHA == "" {
 		// Unborn repo (0 commits): zero git forks!
-		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+		config.ApplyLocalOverridesWithShared(&cfg, repo.CacheDir(), repo.SharedCacheDir())
 		return cfg
 	}
 	if cached, ok := TryLoadHeadConfigFromCache(repo, headSHA); ok {
@@ -907,7 +907,7 @@ func LoadHeadConfigCached(ctx context.Context, repo *gitrepo.Repo, headSHA strin
 		}
 	}
 	config.NormalizeAndApplyEnv(&resolved)
-	config.ApplyLocalOverrides(&resolved, repo.CacheDir())
+	config.ApplyLocalOverridesWithShared(&resolved, repo.CacheDir(), repo.SharedCacheDir())
 	return resolved
 }
 

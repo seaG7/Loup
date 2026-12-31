@@ -36,6 +36,7 @@ type RepoSnapshot struct {
 type Options struct {
 	SkipSave        bool
 	SkipGraph       bool
+	GraphOnly       bool // Strictly for read-only `cmdView`: loads graph.cbor.zst by CleanTreeOIDFingerprint with 0 FactsCache decode!
 	SkipJITWarm     bool
 	TrustedConfig   *config.Config
 	StagedOnly      bool
@@ -187,23 +188,42 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 	s.ResetTelemetry()
 
 	gitT0 := time.Now()
-	snap, err := repo.ListWorkingSnapshot(ctx)
-	s.RecordPhaseMs("git", int(time.Since(gitT0).Milliseconds()))
-	if err != nil {
-		s.InvalidateSnapshot()
-		return nil, graph.Build(repo.TopLevel, nil), nil, nil
-	}
-	paths := snap.Files
-	blobOIDs := snap.BlobOIDs
-	dirtyMap := snap.DirtyMap
-	dirtyErr := snap.DirtyErr
+	var (
+		paths     []string
+		blobOIDs  map[string]string
+		dirtyMap  map[string]bool
+		dirtyErr  error
+		snapHead  string
+		snapUntr  bool
+	)
 	if opts.StagedOnly {
 		opts.SkipSave = true
-		if idxPaths, idxErr := repo.ListIndexFiles(ctx); idxErr == nil {
-			paths = idxPaths
+		stagedEntries, sErr := repo.ListStagedEntries(ctx)
+		s.RecordPhaseMs("git", int(time.Since(gitT0).Milliseconds()))
+		if sErr != nil {
+			s.InvalidateSnapshot()
+			return nil, graph.Build(repo.TopLevel, nil), nil, nil
 		}
-	}
-	if !opts.StagedOnly {
+		paths = make([]string, 0, len(stagedEntries))
+		blobOIDs = make(map[string]string, len(stagedEntries))
+		for _, ent := range stagedEntries {
+			paths = append(paths, ent.Path)
+			blobOIDs[ent.Path] = ent.BlobOID
+		}
+		snapHead, _ = repo.HeadSHA(ctx)
+	} else {
+		snap, err := repo.ListWorkingSnapshot(ctx)
+		s.RecordPhaseMs("git", int(time.Since(gitT0).Milliseconds()))
+		if err != nil {
+			s.InvalidateSnapshot()
+			return nil, graph.Build(repo.TopLevel, nil), nil, nil
+		}
+		paths = snap.Files
+		blobOIDs = snap.BlobOIDs
+		dirtyMap = snap.DirtyMap
+		dirtyErr = snap.DirtyErr
+		snapHead = snap.HeadSHA
+		snapUntr = snap.HasUntracked
 		s.snapMu.Lock()
 		s.lastSnap = &RepoSnapshot{
 			RepoRoot:     repo.TopLevel,
@@ -216,17 +236,6 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 			DirtyErr:     dirtyErr,
 		}
 		s.snapMu.Unlock()
-	}
-	factsLoadT0 := time.Now()
-	cache := graph.LoadFactsCacheWithSpec(repo.CacheDir(), astcore.ParserSpecHash(parser))
-	s.RecordPhaseMs("facts_load", int(time.Since(factsLoadT0).Milliseconds()))
-	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
-
-	type parseJob struct {
-		idx       int
-		rel       string
-		oid       string
-		fromIndex bool
 	}
 
 	arch := config.DetectArchetype(repo.TopLevel)
@@ -269,6 +278,37 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 		supported = append(supported, rel)
 	}
 
+	specHash := astcore.ParserSpecHash(parser)
+	isCleanTracked := !opts.StagedOnly && dirtyErr == nil && len(dirtyMap) == 0 && !snapUntr && len(blobOIDs) > 0
+	var cleanOIDFP string
+	if isCleanTracked {
+		fastHead := snapHead
+		if fastHead == "" {
+			fastHead, _ = repo.HeadSHA(ctx)
+		}
+		cleanOIDFP = graph.ComputeCleanTreeOIDFingerprint(repo.TopLevel, specHash, fastHead, effectiveCfg, supported, paths, blobOIDs)
+		if opts.GraphOnly && !opts.SkipGraph && cleanOIDFP != "" {
+			graphT0 := time.Now()
+			if g, hit := graph.LoadGraphCacheByCleanOID(repo.CacheDir(), cleanOIDFP, repo.TopLevel); hit && g != nil {
+				s.RecordPhaseMs("graph", int(time.Since(graphT0).Milliseconds()))
+				s.RecordCacheStats("graph", 1, 0)
+				return nil, g, paths, nil
+			}
+		}
+	}
+
+	factsLoadT0 := time.Now()
+	cache := graph.LoadFactsCacheWithSeed(repo.CacheDir(), repo.SharedCacheDir(), specHash)
+	s.RecordPhaseMs("facts_load", int(time.Since(factsLoadT0).Milliseconds()))
+	canUseBlobOID := dirtyErr == nil && len(blobOIDs) > 0
+
+	type parseJob struct {
+		idx       int
+		rel       string
+		oid       string
+		fromIndex bool
+	}
+
 	results := make([]*astcore.FileFacts, len(supported))
 	activeKeys := make(map[string]bool, len(supported))
 	var jobs []parseJob
@@ -286,12 +326,9 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 					results[i] = cached
 					continue
 				}
-				if dirtyMap[rel] || dirtyErr != nil {
-					stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
-					jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid, fromIndex: true})
-					continue
-				}
-				jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid})
+				// Always read staged cache misses from `:0:<rel>` so disk edits never leak into `--staged`!
+				stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
+				jobs = append(jobs, parseJob{idx: i, rel: rel, oid: oid, fromIndex: true})
 				continue
 			}
 			stagedBatchSpecs = append(stagedBatchSpecs, ":0:"+rel)
@@ -459,8 +496,7 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 		return files, nil, paths, cache
 	}
 	graphT0 := time.Now()
-	specHash := astcore.ParserSpecHash(parser)
-	fastHeadSHA := snap.HeadSHA
+	fastHeadSHA := snapHead
 	if fastHeadSHA == "" {
 		fastHeadSHA, _ = repo.HeadSHA(ctx)
 	}
@@ -475,7 +511,7 @@ func (s *Session) IndexRepo(ctx context.Context, repo *gitrepo.Repo, parser astc
 	if !graphCacheHit || g == nil {
 		g = graph.Build(repo.TopLevel, files)
 		if !opts.SkipSave && ctx.Err() == nil {
-			_ = graph.SaveGraphCache(repo.CacheDir(), graphFP, g)
+			_ = graph.SaveGraphCacheWithCleanOID(repo.CacheDir(), graphFP, cleanOIDFP, g)
 		}
 	}
 	s.RecordPhaseMs("graph", int(time.Since(graphT0).Milliseconds()))

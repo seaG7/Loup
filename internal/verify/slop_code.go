@@ -2,6 +2,8 @@ package verify
 
 import (
 	"fmt"
+	goparser "go/parser"
+	gotoken "go/token"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -587,9 +589,15 @@ func isSafeSingleLineDebugRemoval(relPath string, lines []string, lineNum int, c
 			return false
 		}
 	}
-	// If CST is present, double-check no syntax error around this line
+	// If CST is present, double-check no syntax error around this line; for Go (where GLR CST is gated
+	// off when no Go ast_pattern rule is active), verify syntax via stdlib go/parser on hit!
 	if cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil {
 		if cst.Tree.RootNode().HasError() {
+			return false
+		}
+	} else if strings.HasSuffix(strings.ToLower(relPath), ".go") {
+		fset := gotoken.NewFileSet()
+		if _, pErr := goparser.ParseFile(fset, relPath, strings.Join(lines, "\n"), 0); pErr != nil {
 			return false
 		}
 	}

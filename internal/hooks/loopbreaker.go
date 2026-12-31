@@ -333,12 +333,11 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 		}
 	}
 
-	// Pathspec-scoped tree listing in light mode OR whenever indexedFiles is already supplied
-	// (avoids enumerating 100k+ tracked files via `git ls-tree -r HEAD ""`!).
+	// Pathspec-scoped tree listing in light mode OR whenever indexedFiles is already supplied:
+	// ONE `git ls-tree -r --name-only -z HEAD -- <prefixes...>` instead of 7 sequential forks!
 	var headFiles []string
 	scopedOnly := !wantCompleteInvariants || len(indexedFiles) > 0
 	if scopedOnly {
-		seenHF := make(map[string]bool)
 		prefixes := []string{".loup", ".claude/rules", ".cursor/rules", ".opencode/rules", ".agents/rules"}
 		effectiveKBDirs := kbDirs
 		if len(effectiveKBDirs) == 0 {
@@ -349,18 +348,11 @@ func loadHeadJITCache(ctx context.Context, repo *gitrepo.Repo, headSHA string, k
 				prefixes = append(prefixes, clean)
 			}
 		}
-		for _, pref := range prefixes {
-			if ctx.Err() != nil {
-				return nil, nil, nil, nil
-			}
-			if list, lErr := repo.ListTreeFiles(ctx, "HEAD", pref); lErr == nil {
-				for _, hf := range list {
-					if !seenHF[hf] {
-						seenHF[hf] = true
-						headFiles = append(headFiles, hf)
-					}
-				}
-			}
+		if ctx.Err() != nil {
+			return nil, nil, nil, nil
+		}
+		if list, lErr := repo.ListTreeFilesMulti(ctx, "HEAD", prefixes); lErr == nil {
+			headFiles = list
 		}
 	} else {
 		var err error

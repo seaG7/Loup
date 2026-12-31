@@ -82,11 +82,32 @@ func extractDirectiveCommentTail(line string) string {
 }
 
 // parseChangedCSTs parses each changed source file ONCE in parallel via Layer-2 astcore's pooled
-// gotreesitter parser (bounded min(4, NumCPU) worker pool writing to a pre-allocated slice).
+// gotreesitter parser (bounded worker pool writing to a pre-allocated slice).
 // Callers MUST invoke releaseCSTMap via defer so every tree is cleanly returned.
 func parseChangedCSTs(headRawByPath map[string][]byte) map[string]*astcore.ParsedCST {
+	return parseChangedCSTsForRules(headRawByPath, nil, true)
+}
+
+// parseChangedCSTsForRules gates pure-Go gotreesitter GLR parsing on `.go` files strictly when
+// an active `ast_pattern` rule can target Go (Go silent-error checks already use stdlib `go/parser`,
+// eliminating 7–12s of GLR overhead on Go diffs!), while preserving full CST parsing for
+// TS/JS/Python/Vue/Svelte and any other CST-supported language.
+func parseChangedCSTsForRules(headRawByPath map[string][]byte, effectiveRules []model.RuleSpec, forceGo bool) map[string]*astcore.ParsedCST {
 	if len(headRawByPath) == 0 {
 		return nil
+	}
+	needGoCST := forceGo
+	if !needGoCST {
+		for _, r := range effectiveRules {
+			if r.Kind != model.RuleASTPattern {
+				continue
+			}
+			l := strings.ToLower(strings.TrimSpace(r.Lang))
+			if l == "" || l == "go" || l == "golang" {
+				needGoCST = true
+				break
+			}
+		}
 	}
 	type cstJob struct {
 		rel string
@@ -95,6 +116,10 @@ func parseChangedCSTs(headRawByPath map[string][]byte) map[string]*astcore.Parse
 	jobs := make([]cstJob, 0, len(headRawByPath))
 	for rel, raw := range headRawByPath {
 		if len(raw) == 0 || len(raw) > 2*1024*1024 {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(rel))
+		if ext == ".go" && !needGoCST {
 			continue
 		}
 		// Wave 35.3 P0 CRLF invariant: always parse CSTs from LF-normalized bytes so all

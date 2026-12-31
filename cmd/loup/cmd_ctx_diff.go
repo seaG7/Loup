@@ -9,11 +9,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/graph"
+	"github.com/seaG7/Loup/internal/worktree"
 )
 
 // buildDiffContextBundle resolves diff targets, deleted-file caller seeds, and a compact
@@ -29,23 +31,42 @@ func buildDiffContextBundle(
 	factsCache *graph.FactsCache,
 	explicitBase string,
 ) (diffTargets, extraSeeds []string, diffNote string, handoff []string, changedLines map[string]map[int]bool, hasChanges bool) {
-	var changes []gitrepo.FileChange
-	var baseRef string
-	if explicitBase != "" {
-		if c, bRef, _, _, code := resolveDiffChanges(ctx, repo, cfg, explicitBase, false); code == -1 && len(c) > 0 {
-			changes = c
-			baseRef = bRef
-			diffNote = fmt.Sprintf("diff against %s (%d changed file(s))", baseRef, len(changes))
-		}
-	} else {
-		if c, bRef, _, _, code := resolveDiffChanges(ctx, repo, cfg, "", false); code == -1 && len(c) > 0 {
-			changes = c
-			baseRef = bRef
-			diffNote = fmt.Sprintf("diff against %s (%d changed file(s))", baseRef, len(changes))
-		} else if histChanges, hErr := repo.DiffRange(ctx, "HEAD~1", "HEAD"); hErr == nil && len(histChanges) > 0 {
-			changes = histChanges
-			baseRef = "HEAD~1"
-			diffNote = "working tree clean — showing context for last commit (HEAD~1..HEAD)"
+	return buildDiffContextBundlePreResolved(ctx, repo, cfg, parser, files, g, factsCache, explicitBase, nil, "", "")
+}
+
+func buildDiffContextBundlePreResolved(
+	ctx context.Context,
+	repo *gitrepo.Repo,
+	cfg config.Config,
+	parser astcore.Parser,
+	files []*astcore.FileFacts,
+	g *graph.Graph,
+	factsCache *graph.FactsCache,
+	explicitBase string,
+	preChanges []gitrepo.FileChange,
+	preBaseRef string,
+	preDiffNote string,
+) (diffTargets, extraSeeds []string, diffNote string, handoff []string, changedLines map[string]map[int]bool, hasChanges bool) {
+	changes := preChanges
+	baseRef := preBaseRef
+	diffNote = preDiffNote
+	if len(changes) == 0 {
+		if explicitBase != "" {
+			if c, bRef, _, _, code := resolveDiffChanges(ctx, repo, cfg, explicitBase, false); code == -1 && len(c) > 0 {
+				changes = c
+				baseRef = bRef
+				diffNote = fmt.Sprintf("diff against %s (%d changed file(s))", baseRef, len(changes))
+			}
+		} else {
+			if c, bRef, _, _, code := resolveDiffChanges(ctx, repo, cfg, "", false); code == -1 && len(c) > 0 {
+				changes = c
+				baseRef = bRef
+				diffNote = fmt.Sprintf("diff against %s (%d changed file(s))", baseRef, len(changes))
+			} else if histChanges, hErr := repo.DiffRange(ctx, "HEAD~1", "HEAD"); hErr == nil && len(histChanges) > 0 {
+				changes = histChanges
+				baseRef = "HEAD~1"
+				diffNote = "working tree clean — showing context for last commit (HEAD~1..HEAD)"
+			}
 		}
 	}
 	if len(changes) == 0 {
@@ -205,7 +226,22 @@ func buildDiffContextBundle(
 			}
 		}
 	}
-	for _, sn := range readBoundedSessionHandoff(repo.CacheDir(), branch, 3) {
+	// Auto-surface cross-worktree collisions in `loup ctx --diff` (0ms on 1 worktree, bounded 300ms when >1!).
+	if worktree.HasMultipleWorktreesFast(repo) {
+		wtCtx, wtCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defaultBranch := repo.ResolveDefaultBranch(wtCtx, explicitBase, cfg.Git.DefaultBranch)
+		if conflicts, wErr := worktree.CheckConflictsWithExports(wtCtx, repo, defaultBranch, changes, nil, g, nil); wErr == nil && len(conflicts) > 0 {
+			for i, c := range conflicts {
+				if i >= 3 {
+					handoff = append(handoff, fmt.Sprintf("Worktree collisions: +%d more (run `loup check --worktrees`)", len(conflicts)-i))
+					break
+				}
+				handoff = append(handoff, fmt.Sprintf("Worktree collision [%s]: %s", strings.ToUpper(c.Severity), c.Message))
+			}
+		}
+		wtCancel()
+	}
+	for _, sn := range readBoundedSessionHandoffWithFallback(sharedRunsDir(repo), repo.CacheDir(), branch, 3) {
 		handoff = append(handoff, "Session handoff: "+sn)
 	}
 	return diffTargets, extraSeeds, diffNote, handoff, changedLines, true

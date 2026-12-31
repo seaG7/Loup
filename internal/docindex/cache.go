@@ -1,7 +1,6 @@
 package docindex
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -9,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -19,6 +19,27 @@ import (
 
 // DocsCacheFileName is the local on-disk filename of the CBOR+Zstd parsed Markdown/KB cache.
 const DocsCacheFileName = "docs.cbor.zst"
+
+var (
+	docsZstdDecPool = sync.Pool{
+		New: func() any {
+			d, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20), zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return d
+		},
+	}
+	docsZstdEncPool = sync.Pool{
+		New: func() any {
+			e, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return e
+		},
+	}
+)
 
 // CachedDocFile stores parsed sections and optional KBNote for a single Markdown file.
 type CachedDocFile struct {
@@ -59,6 +80,19 @@ func BlobCacheKey(relPath, blobOID string) string {
 	return "oid:" + blobOID + "\x00" + strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
 }
 
+// LoadDocsCacheWithSeed loads local `<cacheDir>/docs.cbor.zst`, falling back read-only to
+// `sharedSeedDir` on linked worktree cold starts without ever writing back to `sharedSeedDir`.
+func LoadDocsCacheWithSeed(cacheDir, sharedSeedDir string, kbDirs []string) *DocsCache {
+	c := LoadDocsCache(cacheDir, kbDirs)
+	if len(c.ByContentKey) == 0 && sharedSeedDir != "" && sharedSeedDir != cacheDir {
+		seed := LoadDocsCache(sharedSeedDir, kbDirs)
+		if len(seed.ByContentKey) > 0 {
+			return seed
+		}
+	}
+	return c
+}
+
 // LoadDocsCache loads <cacheDir>/docs.cbor.zst, silently rebuilding on schema or KBDirsHash mismatch.
 func LoadDocsCache(cacheDir string, kbDirs []string) *DocsCache {
 	h := KBDirsHash(kbDirs)
@@ -74,13 +108,19 @@ func LoadDocsCache(cacheDir string, kbDirs []string) *DocsCache {
 	if err != nil {
 		return empty
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
-	if err != nil {
-		return empty
+	var plain []byte
+	if dec, ok := docsZstdDecPool.Get().(*zstd.Decoder); ok && dec != nil {
+		plain, err = dec.DecodeAll(raw, nil)
+		docsZstdDecPool.Put(dec)
+	} else {
+		var d *zstd.Decoder
+		d, err = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
+		if err != nil {
+			return empty
+		}
+		plain, err = d.DecodeAll(raw, nil)
+		d.Close()
 	}
-	defer dec.Close()
-
-	plain, err := dec.DecodeAll(raw, nil)
 	if err != nil {
 		return empty
 	}
@@ -119,17 +159,17 @@ func (c *DocsCache) Save(cacheDir string) error {
 			return fmt.Errorf("cbor marshal docs cache: %w", err)
 		}
 
-		var buf bytes.Buffer
-		enc, err := zstd.NewWriter(&buf, zstd.WithLowerEncoderMem(true))
-		if err != nil {
-			return fmt.Errorf("zstd writer: %w", err)
-		}
-		if _, err := enc.Write(plain); err != nil {
+		var comp []byte
+		if enc, ok := docsZstdEncPool.Get().(*zstd.Encoder); ok && enc != nil {
+			comp = enc.EncodeAll(plain, make([]byte, 0, len(plain)/3))
+			docsZstdEncPool.Put(enc)
+		} else {
+			enc, zErr := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedFastest))
+			if zErr != nil {
+				return fmt.Errorf("zstd writer: %w", zErr)
+			}
+			comp = enc.EncodeAll(plain, make([]byte, 0, len(plain)/3))
 			_ = enc.Close()
-			return err
-		}
-		if err := enc.Close(); err != nil {
-			return err
 		}
 
 		target := filepath.Join(cacheDir, DocsCacheFileName)
@@ -138,16 +178,12 @@ func (c *DocsCache) Save(cacheDir string) error {
 			return err
 		}
 		tmp := f.Name()
-		if _, err := f.Write(buf.Bytes()); err != nil {
+		if _, err := f.Write(comp); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
 			return err
 		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-			return err
-		}
+		// Rebuildable cache: skip f.Sync() (atomic temp write + close + rename is crash-safe without SSD fsync stalls).
 		if err := f.Close(); err != nil {
 			_ = os.Remove(tmp)
 			return err

@@ -55,7 +55,7 @@ func indexDocs(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, worki
 		}
 	}
 	kbDirs := cfg.Docs.KBDirs
-	cache := docindex.LoadDocsCache(repo.CacheDir(), kbDirs)
+	cache := docindex.LoadDocsCacheWithSeed(repo.CacheDir(), repo.SharedCacheDir(), kbDirs)
 	var blobOIDs map[string]string
 	var dirtyMap map[string]bool
 	var dirtyErr error
@@ -214,17 +214,25 @@ func cmdKB(ctx context.Context, args []string) int {
 			return model.ExitRuntimeError
 		}
 		branch := resolveTelemetryBranch(repo)
+		stateDir := sharedRunsDir(repo)
+		wtName := filepath.Base(repo.TopLevel)
 		if *clearFlag {
-			n, cErr := clearSessionHandoff(repo.CacheDir(), branch)
+			n, cErr := clearSessionHandoff(stateDir, branch)
 			if cErr != nil {
 				fmt.Fprintf(os.Stderr, "loup kb handoff --clear: %v\n", cErr)
 				return model.ExitRuntimeError
+			}
+			// Also clear legacy per-worktree session-state.jsonl so fallback read never resurrects cleared notes!
+			if repo.CacheDir() != "" && repo.CacheDir() != stateDir {
+				if nLeg, lErr := clearSessionHandoff(repo.CacheDir(), branch); lErr == nil {
+					n += nLeg
+				}
 			}
 			fmt.Printf("loup kb handoff: cleared %d handoff note(s) for branch %q\n", n, branch)
 			return model.ExitOK
 		}
 		if *listFlag {
-			items := readBoundedSessionHandoff(repo.CacheDir(), branch, 50)
+			items := readBoundedSessionHandoffWithFallback(stateDir, repo.CacheDir(), branch, 50)
 			if len(items) == 0 {
 				fmt.Printf("loup kb handoff: 0 saved handoff notes for branch %q\n", branch)
 				return model.ExitOK
@@ -240,7 +248,7 @@ func cmdKB(ctx context.Context, args []string) int {
 			fmt.Fprintln(os.Stderr, "usage: loup kb handoff \"<goal / tried / next step>\" | loup kb handoff --list | loup kb handoff --clear")
 			return model.ExitRuntimeError
 		}
-		if err := appendBoundedSessionHandoff(repo.CacheDir(), branch, note); err != nil {
+		if err := appendBoundedSessionHandoffWithWorktree(stateDir, branch, wtName, note); err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb handoff: %v\n", err)
 			return model.ExitRuntimeError
 		}

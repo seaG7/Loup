@@ -170,9 +170,25 @@ func diffAddedLines(baseStr, headStr string) map[int]string {
 // diffAddedAndRemovedLines computes BOTH added lines (1-based head line -> text) AND removed-line
 // adjacency markers (1-based head lines) in a SINGLE O(N)-space Hirschberg LCS pass!
 func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]bool) {
+	added, removed, _, _, _ := diffAddedAndRemovedLinesWithCounts(baseStr, headStr)
+	return added, removed
+}
+
+func countExactLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	s = strings.TrimSuffix(s, "\n")
+	return strings.Count(s, "\n") + 1
+}
+
+// diffAddedAndRemovedLinesWithCounts returns diff-added non-blank lines, head lines adjacent to
+// deleted base lines, exact raw added/removed line counts (matching `git diff --numstat`), and
+// `exact=true` unless giant-file fallback triggered (in which case callers fall back to git numstat).
+func diffAddedAndRemovedLinesWithCounts(baseStr, headStr string) (map[int]string, map[int]bool, int, int, bool) {
 	added := make(map[int]string)
 	if headStr == "" {
-		return added, nil
+		return added, nil, 0, countExactLines(baseStr), true
 	}
 	headLines := strings.Split(headStr, "\n")
 	if baseStr == "" {
@@ -181,7 +197,7 @@ func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]
 				added[i+1] = ln
 			}
 		}
-		return added, nil
+		return added, nil, countExactLines(headStr), 0, true
 	}
 	baseLines := strings.Split(baseStr, "\n")
 	pre := 0
@@ -195,7 +211,7 @@ func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]
 		hEnd--
 	}
 	if pre == hEnd && pre == bEnd {
-		return added, nil
+		return added, nil, 0, 0, true
 	}
 	bMid := baseLines[pre:bEnd]
 	hMid := headLines[pre:hEnd]
@@ -210,7 +226,7 @@ func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]
 		}
 	}
 
-	// Guard against giant generated files (>2000 changed lines): fall back to line-set diff
+	// Guard against giant generated files (>2000 changed lines): fall back to line-set diff and mark exact=false!
 	if len(bMid)*len(hMid) > 4_000_000 {
 		added = addedLines(baseStr, headStr)
 		if pre < bEnd {
@@ -220,7 +236,7 @@ func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]
 		if len(removed) == 0 {
 			removed = nil
 		}
-		return added, removed
+		return added, removed, 0, 0, false
 	}
 
 	type matchPair struct{ bi, hj int }
@@ -256,7 +272,16 @@ func diffAddedAndRemovedLines(baseStr, headStr string) (map[int]string, map[int]
 	if len(removed) == 0 {
 		removed = nil
 	}
-	return added, removed
+	// Match `git diff --numstat` when trailing empty element after final `\n` differs.
+	rawAdded := len(hMid) - len(matches)
+	rawRemoved := len(bMid) - len(matches)
+	if hEnd == len(headLines) && strings.HasSuffix(headStr, "\n") && !strings.HasSuffix(baseStr, "\n") && rawAdded > 0 {
+		rawAdded--
+	}
+	if bEnd == len(baseLines) && strings.HasSuffix(baseStr, "\n") && !strings.HasSuffix(headStr, "\n") && rawRemoved > 0 {
+		rawRemoved--
+	}
+	return added, removed, rawAdded, rawRemoved, true
 }
 
 // diffRemovedHeadLines returns 1-based head line numbers immediately adjacent to deleted base lines,
@@ -267,9 +292,39 @@ func diffRemovedHeadLines(baseStr, headStr string) map[int]bool {
 	return removed
 }
 
-// hirschbergMatch emits (baseIdx, headIdx) pairs along an optimal LCS alignment in strictly
-// O(min(M,N)) extra memory (single flat []int32 for tiny diffs <= 65k cells, 2-row Hirschberg above).
+// hirschbergMatch interns lines into uint32 IDs once and emits (baseIdx, headIdx) pairs along an
+// optimal LCS alignment in strictly O(min(M,N)) extra memory with integer-register comparisons.
 func hirschbergMatch(a, b []string, aOff, bOff int, emit func(ai, bj int)) {
+	m, n := len(a), len(b)
+	if m == 0 || n == 0 {
+		return
+	}
+	intern := make(map[string]uint32, min(m+n, 4096))
+	aIDs := make([]uint32, m)
+	bIDs := make([]uint32, n)
+	var nextID uint32 = 1
+	for i, s := range a {
+		if id, ok := intern[s]; ok {
+			aIDs[i] = id
+		} else {
+			intern[s] = nextID
+			aIDs[i] = nextID
+			nextID++
+		}
+	}
+	for j, s := range b {
+		if id, ok := intern[s]; ok {
+			bIDs[j] = id
+		} else {
+			intern[s] = nextID
+			bIDs[j] = nextID
+			nextID++
+		}
+	}
+	hirschbergMatchIDs(aIDs, bIDs, aOff, bOff, emit)
+}
+
+func hirschbergMatchIDs(a, b []uint32, aOff, bOff int, emit func(ai, bj int)) {
 	m, n := len(a), len(b)
 	if m == 0 || n == 0 {
 		return
@@ -298,8 +353,9 @@ func hirschbergMatch(a, b []string, aOff, bOff int, emit func(ai, bj int)) {
 		for i := m - 1; i >= 0; i-- {
 			row := i * cols
 			nextRow := (i + 1) * cols
+			ai := a[i]
 			for j := n - 1; j >= 0; j-- {
-				if a[i] == b[j] {
+				if ai == b[j] {
 					dp[row+j] = dp[nextRow+j+1] + 1
 				} else if dp[nextRow+j] >= dp[row+j+1] {
 					dp[row+j] = dp[nextRow+j]
@@ -323,8 +379,8 @@ func hirschbergMatch(a, b []string, aOff, bOff int, emit func(ai, bj int)) {
 		return
 	}
 	mid := m / 2
-	l1 := lcsRowFwd(a[:mid], b)
-	l2 := lcsRowRev(a[mid:], b)
+	l1 := lcsRowFwdIDs(a[:mid], b)
+	l2 := lcsRowRevIDs(a[mid:], b)
 	split := 0
 	best := int32(-1)
 	for j := 0; j <= n; j++ {
@@ -333,11 +389,11 @@ func hirschbergMatch(a, b []string, aOff, bOff int, emit func(ai, bj int)) {
 			split = j
 		}
 	}
-	hirschbergMatch(a[:mid], b[:split], aOff, bOff, emit)
-	hirschbergMatch(a[mid:], b[split:], aOff+mid, bOff+split, emit)
+	hirschbergMatchIDs(a[:mid], b[:split], aOff, bOff, emit)
+	hirschbergMatchIDs(a[mid:], b[split:], aOff+mid, bOff+split, emit)
 }
 
-func lcsRowFwd(a, b []string) []int32 {
+func lcsRowFwdIDs(a, b []uint32) []int32 {
 	n := len(b)
 	prev := make([]int32, n+1)
 	curr := make([]int32, n+1)
@@ -357,7 +413,7 @@ func lcsRowFwd(a, b []string) []int32 {
 	return prev
 }
 
-func lcsRowRev(a, b []string) []int32 {
+func lcsRowRevIDs(a, b []uint32) []int32 {
 	n := len(b)
 	prev := make([]int32, n+1)
 	curr := make([]int32, n+1)

@@ -49,6 +49,7 @@ type Options struct {
 	BaseBundle           *BasePolicyBundle               // Optional pre-fetched BaseRef bundle (skips duplicate ls-tree/show calls!)
 	PreloadedWorkingRaw  map[string][]byte               // Optional pre-read working-tree raw bytes (avoids 2x disk reads on Stop!)
 	SkipVerifiedPaths    map[string]bool                 // Optional per-file clean-SHA skip set for incremental Stop (never skips RuleTampering or GeneratedHandEdit!)
+	GraphMatchesTarget   bool                            // true when opts.Graph was already built from target snapshot (e.g. --staged), skipping duplicate overlay!
 }
 
 // Report is the structured output of `loup check`.
@@ -177,6 +178,16 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	breakingExports := make(map[string]bool)
 	schemaChanged := make(map[string]bool)
 
+	// Resolve BaseRef-trusted declarative custom rules + packs BEFORE Phase 1b so parseChangedCSTsForRules
+	// skips expensive pure-Go gotreesitter GLR parsing on `.go` files unless an active `ast_pattern` targets Go!
+	var trustedRules []model.RuleSpec
+	if opts.BaseBundle != nil && opts.BaseBundle.Loaded && opts.BaseBundle.BaseRef == opts.BaseRef {
+		trustedRules = opts.BaseBundle.CustomRules
+	} else {
+		trustedRules = loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
+	}
+	effectiveRules := rules.ResolveActiveRulesWithPacks(policyCfg.Verify.Packs, trustedRules)
+
 	// Parallel Phase 1b: compute LCS line diffs, changed CSTs, and Base/Head FileFacts misses across GOMAXPROCS!
 	// FactsCache lookup (`opts.BaseFactsLookup`) is strictly read-only during parallel execution; newly parsed
 	// Base entries are collected per-index and merged into `rep.ParsedBaseFacts` AFTER wg.Wait() (zero race!).
@@ -191,6 +202,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	type parFileOut struct {
 		added         map[int]string
 		removed       map[int]bool
+		rawAdded      int
+		rawRemoved    int
+		exactCount    bool
 		supported     bool
 		baseFacts     *astcore.FileFacts
 		headFacts     *astcore.FileFacts
@@ -205,7 +219,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		go func() {
 			defer outerWG.Done()
 			t0 := time.Now()
-			cstByPath = parseChangedCSTs(headRawByPath)
+			cstByPath = parseChangedCSTsForRules(headRawByPath, effectiveRules, false)
 			cstMs = int(time.Since(t0).Milliseconds())
 		}()
 		tAST := time.Now()
@@ -226,7 +240,17 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 						var po parFileOut
 						if len(lc.headBytes) > 0 && lc.headNorm != "" {
 							baseNorm := strings.ReplaceAll(string(lc.baseBytes), "\r\n", "\n")
-							po.added, po.removed = diffAddedAndRemovedLines(baseNorm, lc.headNorm)
+							po.added, po.removed, po.rawAdded, po.rawRemoved, po.exactCount = diffAddedAndRemovedLinesWithCounts(baseNorm, lc.headNorm)
+						} else if len(lc.headBytes) == 0 && len(lc.baseBytes) > 0 {
+							if isBinaryForPath(lc.ch.Path, lc.baseBytes) {
+								po.exactCount = true
+							} else {
+								baseNorm := strings.ReplaceAll(string(lc.baseBytes), "\r\n", "\n")
+								po.rawRemoved = countExactLines(baseNorm)
+								po.exactCount = true
+							}
+						} else if len(lc.headBytes) == 0 && len(lc.baseBytes) == 0 {
+							po.exactCount = true
 						}
 						if _, ok := parser.Supports(lc.ch.Path); ok {
 							po.supported = true
@@ -270,6 +294,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		rep.PhaseMs["verify_cst"] = cstMs
 	}
 
+	inMemNumStat := make(map[string]int, len(loaded))
 	for i, lc := range loaded {
 		po := parOuts[i]
 		if po.added != nil {
@@ -277,6 +302,9 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 		if len(po.removed) > 0 {
 			removedLinesByPath[lc.ch.Path] = po.removed
+		}
+		if po.exactCount {
+			inMemNumStat[filepath.ToSlash(lc.ch.Path)] = po.rawAdded + po.rawRemoved
 		}
 		if po.newBaseOIDKey != "" && po.baseFacts != nil {
 			if rep.ParsedBaseFacts == nil {
@@ -480,7 +508,10 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		targetRef = ":0"
 	}
 	tCG := time.Now()
-	evalGraph := buildHeadRefOverlayGraph(repoRoot, targetRef, opts.Graph, astPairs)
+	evalGraph := opts.Graph
+	if !opts.GraphMatchesTarget {
+		evalGraph = buildHeadRefOverlayGraph(repoRoot, targetRef, opts.Graph, astPairs)
+	}
 	// Assign trusted BaseRef policyCfg and compute ExecutionStage BEFORE full-stack/PR checks so
 	// StageLocal cleanly skips frontend scans (<150ms budget) and StageDraftPR downgrades accurately!
 	opts.Config = policyCfg
@@ -559,14 +590,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 	rep.Findings = append(rep.Findings, CheckCodeSlop(astPairs, headRawByPath, addedLinesByPath, cstByPath, hasStrictCodeSlop)...)
 
 	// Declarative custom rules (.loup/rules/*.toml) + BaseRef opt-in Anti-AI-Slop packs (verify.packs):
-	// loaded strictly from BaseRef; ejected user rules with matching canonical IDs override built-in pack rules!
-	var trustedRules []model.RuleSpec
-	if opts.BaseBundle != nil && opts.BaseBundle.Loaded && opts.BaseBundle.BaseRef == opts.BaseRef {
-		trustedRules = opts.BaseBundle.CustomRules
-	} else {
-		trustedRules = loadTrustedCustomRules(ctx, repo, opts.BaseRef, opts.CustomRules)
-	}
-	effectiveRules := rules.ResolveActiveRulesWithPacks(policyCfg.Verify.Packs, trustedRules)
+	// already resolved from BaseRef before Phase 1b!
 	tRules := time.Now()
 	if len(effectiveRules) > 0 {
 		// Overlay HeadRef/staged FileFacts from astPairs onto opts.RepoFiles so `deny_external`
@@ -610,7 +634,7 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 			}
 		}
 	}
-	rep.Findings = append(rep.Findings, CheckToolchainConfigTampering(changes, baseRawByPath, headRawByPath, policyCfg)...)
+	rep.Findings = append(rep.Findings, CheckToolchainConfigTamperingWithAdded(changes, baseRawByPath, headRawByPath, addedLinesByPath, policyCfg)...)
 
 	// Optional ast-grep structural rules (.loup/sg-rules/*.yml) — loaded from BaseRef and scanned against
 	// HeadRef/working tree, strictly filtered to diff-added/modified lines so legacy files produce 0 noise!
@@ -656,14 +680,27 @@ func Run(ctx context.Context, repo *gitrepo.Repo, parser astcore.Parser, changes
 		}
 	}
 	var numStat map[string]int
-	if repo != nil && stage != StageLocal {
-		var knownUntracked []string
-		for _, ch := range changes {
-			if ch.Untracked {
-				knownUntracked = append(knownUntracked, ch.Path)
+	if stage != StageLocal {
+		// Reuse exact in-memory LCS added+removed line counts computed in Phase 1b (0 `git diff --numstat` fork!).
+		// Fall back to git only if any filtered path wasn't covered in loaded (e.g. skipped/oversized).
+		allCovered := len(filtered) > 0
+		for _, ch := range filtered {
+			if _, ok := inMemNumStat[filepath.ToSlash(ch.Path)]; !ok {
+				allCovered = false
+				break
 			}
 		}
-		numStat = repo.DiffNumStatByFileWithUntracked(ctx, opts.BaseRef, targetRef, knownUntracked)
+		if allCovered {
+			numStat = inMemNumStat
+		} else if repo != nil {
+			var knownUntracked []string
+			for _, ch := range changes {
+				if ch.Untracked {
+					knownUntracked = append(knownUntracked, ch.Path)
+				}
+			}
+			numStat = repo.DiffNumStatByFileWithUntracked(ctx, opts.BaseRef, targetRef, knownUntracked)
+		}
 	}
 	rep.NumStatByFile = numStat
 	risk := graph.AssessDiffRisk(graph.RiskInput{

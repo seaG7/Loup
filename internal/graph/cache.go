@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -28,9 +28,56 @@ const (
 	FactsDeltaFileName = "facts-delta.cbor"
 	factsLockFileName  = "facts.lock"
 	factsLockStale     = 5 * time.Second
-	maxDeltaBytes      = 128 * 1024
-	maxDeltaFrames     = 16
+	maxDeltaBytes      = 512 * 1024
+	maxDeltaFrames     = 48
 )
+
+var (
+	graphZstdDecPool = sync.Pool{
+		New: func() any {
+			d, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20), zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return d
+		},
+	}
+	graphZstdEncPool = sync.Pool{
+		New: func() any {
+			e, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				return nil
+			}
+			return e
+		},
+	}
+)
+
+func decodeGraphZstd(raw []byte) ([]byte, error) {
+	if dec, ok := graphZstdDecPool.Get().(*zstd.Decoder); ok && dec != nil {
+		defer graphZstdDecPool.Put(dec)
+		return dec.DecodeAll(raw, nil)
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeAll(raw, nil)
+}
+
+func encodeGraphZstd(plain []byte) ([]byte, error) {
+	if enc, ok := graphZstdEncPool.Get().(*zstd.Encoder); ok && enc != nil {
+		defer graphZstdEncPool.Put(enc)
+		return enc.EncodeAll(plain, make([]byte, 0, len(plain)/3)), nil
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	return enc.EncodeAll(plain, make([]byte, 0, len(plain)/3)), nil
+}
 
 // ErrDeltaNeedsCompaction indicates the delta sidecar cannot be used (missing base cache or over threshold)
 // and the caller should perform a full atomic FactsCache.Save().
@@ -71,6 +118,20 @@ func LoadFactsCache(cacheDir string) *FactsCache {
 	return LoadFactsCacheWithSpec(cacheDir, "")
 }
 
+// LoadFactsCacheWithSeed loads local `<cacheDir>/facts.cbor.zst` first; if empty/missing and
+// `sharedSeedDir` differs (linked git worktree cold start), seeds read-only from `sharedSeedDir`
+// without ever writing back to `sharedSeedDir`.
+func LoadFactsCacheWithSeed(cacheDir, sharedSeedDir, specHash string) *FactsCache {
+	c := LoadFactsCacheWithSpec(cacheDir, specHash)
+	if len(c.ByContentKey) == 0 && sharedSeedDir != "" && sharedSeedDir != cacheDir {
+		seed := LoadFactsCacheWithSpec(sharedSeedDir, specHash)
+		if len(seed.ByContentKey) > 0 {
+			return seed
+		}
+	}
+	return c
+}
+
 // LoadFactsCacheWithSpec loads <cacheDir>/facts.cbor.zst AND replays any matching self-framing records
 // from `<cacheDir>/facts-delta.cbor`, silently ignoring torn tail frames and rebuilding on schema mismatch.
 func LoadFactsCacheWithSpec(cacheDir, specHash string) *FactsCache {
@@ -88,13 +149,7 @@ func LoadFactsCacheWithSpec(cacheDir, specHash string) *FactsCache {
 	if err != nil {
 		return empty
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(256<<20))
-	if err != nil {
-		return empty
-	}
-	defer dec.Close()
-
-	plain, err := dec.DecodeAll(raw, nil)
+	plain, err := decodeGraphZstd(raw)
 	if err != nil {
 		return empty
 	}
@@ -269,17 +324,9 @@ func (c *FactsCache) Save(cacheDir string) error {
 			return fmt.Errorf("cbor marshal facts cache: %w", err)
 		}
 
-		var buf bytes.Buffer
-		enc, err := zstd.NewWriter(&buf, zstd.WithLowerEncoderMem(true))
+		comp, err := encodeGraphZstd(plain)
 		if err != nil {
-			return fmt.Errorf("zstd writer: %w", err)
-		}
-		if _, err := enc.Write(plain); err != nil {
-			_ = enc.Close()
-			return err
-		}
-		if err := enc.Close(); err != nil {
-			return err
+			return fmt.Errorf("zstd encode facts cache: %w", err)
 		}
 
 		deltaPath := filepath.Join(cacheDir, FactsDeltaFileName)
@@ -291,16 +338,12 @@ func (c *FactsCache) Save(cacheDir string) error {
 			return err
 		}
 		tmp := f.Name()
-		if _, err := f.Write(buf.Bytes()); err != nil {
+		if _, err := f.Write(comp); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
 			return err
 		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-			return err
-		}
+		// Rebuildable cache: skip f.Sync() (atomic temp write + close + rename is crash-safe without SSD fsync stalls).
 		if err := f.Close(); err != nil {
 			_ = os.Remove(tmp)
 			return err
