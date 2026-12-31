@@ -5,30 +5,42 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify slim build tags sync with .goreleaser.yml
+      - name: Verify slim build tags bidirectional sync with .goreleaser.yml
         run: |
-          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
-          for tag in $(echo "$BUILD_TAGS" | tr ',' ' '); do
-            grep -Eq "^[[:space:]]*-[[:space:]]+${tag}[[:space:]]*$" .goreleaser.yml || { echo "Tag '$tag' missing from .goreleaser.yml"; exit 1; }
-          done
+          FILE_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt | tr ',' '\n' | LC_ALL=C sort)
+          GORELEASER_TAGS=$(awk '
+            /^[[:space:]]*tags:[[:space:]]*$/ { in_tags=1; next }
+            in_tags && /^[[:space:]]*-[[:space:]]+/ {
+              sub(/^[[:space:]]*-[[:space:]]+/, "")
+              sub(/[[:space:]]*#.*$/, "")
+              gsub(/[[:space:]]+$/, "")
+              if (length($0) > 0) print $0
+              next
+            }
+            in_tags && !/^[[:space:]]*$/ { in_tags=0 }
+          ' .goreleaser.yml | LC_ALL=C sort)
+          if [ "$FILE_TAGS" != "$GORELEASER_TAGS" ]; then
+            echo "ERROR: scripts/build-tags.txt and .goreleaser.yml tags are out of sync!" >&2
+            printf 'build-tags.txt:\n%s\n.goreleaser.yml:\n%s\n' "$FILE_TAGS" "$GORELEASER_TAGS" >&2
+            exit 1
+          fi
 
       - name: Vet & Test (slim Core-3 release tags + default)
         run: |
@@ -37,44 +49,54 @@ jobs:
           go test -tags "$BUILD_TAGS" -count=1 ./...
           go vet -tags gotreesitter_no_copyleft ./...
 
-      - name: Verify slim release binary <= 25.0 MB
+      - name: Verify slim release binaries <= 25.0 MB (Linux & Windows)
         env:
           CGO_ENABLED: "0"
         run: |
           BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
-          go build -tags "$BUILD_TAGS" -trimpath \
-            -gcflags="github.com/seaG7/Loup/cmd/...=-l" \
-            -gcflags="net/...=-l" \
-            -gcflags="crypto/...=-l" \
-            -gcflags="vendor/...=-l" \
-            -gcflags="encoding/...=-l" \
-            -gcflags="go/...=-l" \
-            -gcflags="github.com/yuin/...=-l" \
-            -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
-            -ldflags="-s -w -buildid= -X main.version=${GITHUB_REF_NAME#v}" -o loup ./cmd/loup
-          SIZE_BYTES=$(stat -c%s loup)
           MAX_BYTES=26214400
-          echo "Release slim binary size: $SIZE_BYTES bytes (limit: $MAX_BYTES bytes / 25.0 MB)"
-          if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
-            echo "ERROR: Release slim binary exceeds 25.0 MB budget!"
-            exit 1
-          fi
+          build_and_gate() {
+            TARGET_OS="$1"
+            OUT_BIN="$2"
+            GOOS="$TARGET_OS" GOARCH=amd64 go build -tags "$BUILD_TAGS" -trimpath \
+              -gcflags="github.com/seaG7/Loup/cmd/...=-l" \
+              -gcflags="net/...=-l" \
+              -gcflags="crypto/...=-l" \
+              -gcflags="vendor/...=-l" \
+              -gcflags="encoding/...=-l" \
+              -gcflags="go/...=-l" \
+              -gcflags="github.com/yuin/...=-l" \
+              -gcflags="github.com/odvcencio/gotreesitter/...=-l" \
+              -ldflags="-s -w -buildid= -X main.version=${GITHUB_REF_NAME#v}" -o "$OUT_BIN" ./cmd/loup
+            SIZE_BYTES=$(stat -c%s "$OUT_BIN")
+            echo "Release slim binary size ($TARGET_OS/amd64): $SIZE_BYTES bytes (limit: $MAX_BYTES bytes / 25.0 MB)"
+            if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
+              echo "ERROR: Release slim binary ($TARGET_OS/amd64) exceeds 25.0 MB budget!" >&2
+              exit 1
+            fi
+          }
+          build_and_gate linux loup
+          build_and_gate windows loup.exe
 
   goreleaser:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           version: "~> v2"
           args: release --clean
@@ -82,7 +104,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Attest SLSA Build Provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/*.tar.gz

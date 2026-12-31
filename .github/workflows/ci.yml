@@ -18,22 +18,34 @@ jobs:
   test-and-dogfood:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify slim build tags sync with .goreleaser.yml
+      - name: Verify slim build tags bidirectional sync with .goreleaser.yml
         run: |
-          BUILD_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt)
-          echo "BUILD_TAGS=$BUILD_TAGS"
-          for tag in $(echo "$BUILD_TAGS" | tr ',' ' '); do
-            grep -Eq "^[[:space:]]*-[[:space:]]+${tag}[[:space:]]*$" .goreleaser.yml || { echo "Tag '$tag' missing from .goreleaser.yml"; exit 1; }
-          done
+          FILE_TAGS=$(tr -d '\r\n' < scripts/build-tags.txt | tr ',' '\n' | LC_ALL=C sort)
+          GORELEASER_TAGS=$(awk '
+            /^[[:space:]]*tags:[[:space:]]*$/ { in_tags=1; next }
+            in_tags && /^[[:space:]]*-[[:space:]]+/ {
+              sub(/^[[:space:]]*-[[:space:]]+/, "")
+              sub(/[[:space:]]*#.*$/, "")
+              gsub(/[[:space:]]+$/, "")
+              if (length($0) > 0) print $0
+              next
+            }
+            in_tags && !/^[[:space:]]*$/ { in_tags=0 }
+          ' .goreleaser.yml | LC_ALL=C sort)
+          if [ "$FILE_TAGS" != "$GORELEASER_TAGS" ]; then
+            echo "ERROR: scripts/build-tags.txt and .goreleaser.yml tags are out of sync!" >&2
+            printf 'build-tags.txt:\n%s\n.goreleaser.yml:\n%s\n' "$FILE_TAGS" "$GORELEASER_TAGS" >&2
+            exit 1
+          fi
 
       - name: Vet (full & slim)
         run: |
@@ -102,10 +114,10 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true

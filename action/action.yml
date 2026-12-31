@@ -83,6 +83,9 @@ outputs:
   sarif_path:
     description: "Path to generated SARIF 2.1.0 artifact (when sarif-out is set)"
     value: ${{ steps.loup-run.outputs.sarif_path }}
+  review_path:
+    description: "Path to generated Markdown review packet (when review-out is set)"
+    value: ${{ steps.loup-run.outputs.review_path }}
   fix_packet_path:
     description: "Path to generated Agent Fix Packet JSON (when fix-packet-out is set)"
     value: ${{ steps.loup-run.outputs.fix_packet_path }}
@@ -126,14 +129,14 @@ runs:
     - name: Cache Loup source binary
       id: loup-src-cache
       if: inputs.version == 'source'
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.tool_cache }}/loup/source/${{ steps.loup-src-key.outputs.hash }}
         key: loup-src-bin-${{ runner.os }}-${{ steps.loup-src-key.outputs.arch }}-${{ steps.loup-src-key.outputs.hash }}
 
     - name: Setup Go for Loup source build
       if: inputs.version == 'source' && steps.loup-src-cache.outputs.cache-hit != 'true'
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
         go-version-file: ${{ github.action_path }}/../go.mod
         cache: false
@@ -206,19 +209,24 @@ runs:
           BASE_URL="https://github.com/seaG7/Loup/releases/download/${LOUP_VERSION}"
           curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 
-          VERIFY_CMD="sha256sum -c -"
+          HASH_CMD="sha256sum"
           if ! command -v sha256sum >/dev/null 2>&1; then
-            VERIFY_CMD="shasum -a 256 -c -"
+            HASH_CMD="shasum -a 256"
           fi
+          ACTUAL_HASH=$($HASH_CMD "${TMP_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')
           if [ -n "$LOUP_SHA256" ]; then
-            (cd "$TMP_DIR" && printf '%s  %s\n' "$LOUP_SHA256" "$ARCHIVE" | $VERIFY_CMD)
+            EXPECTED_HASH=$(printf '%s' "$LOUP_SHA256" | tr '[:upper:]' '[:lower:]')
           else
             curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
-            (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" checksums.txt | $VERIFY_CMD)
+            EXPECTED_HASH=$(awk -v target="$ARCHIVE" '{ sub(/\r$/, ""); if ($2 == target || $2 == "*"target) { print tolower($1); exit } }' "${TMP_DIR}/checksums.txt")
+          fi
+          if [[ ! "$EXPECTED_HASH" =~ ^[0-9a-f]{64}$ ]] || [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+            echo "loup action: SHA-256 verification failed for ${ARCHIVE} (expected '${EXPECTED_HASH}', got '${ACTUAL_HASH}')" >&2
+            exit 3
           fi
 
           if [ "$EXT" = "zip" ]; then
-            unzip -q "${TMP_DIR}/${ARCHIVE}" "$BIN" -d "$BIN_DIR"
+            unzip -oq "${TMP_DIR}/${ARCHIVE}" "$BIN" -d "$BIN_DIR"
           else
             tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BIN_DIR" "$BIN"
           fi
@@ -368,6 +376,9 @@ runs:
           fi
           if [ -n "$LOUP_SARIF_OUT" ] && [ -f "$LOUP_SARIF_OUT" ]; then
             echo "sarif_path=${LOUP_SARIF_OUT}" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$LOUP_REVIEW_OUT" ] && [ -f "$LOUP_REVIEW_OUT" ]; then
+            echo "review_path=${LOUP_REVIEW_OUT}" >> "$GITHUB_OUTPUT"
           fi
           if [ -n "$LOUP_FIX_PACKET_OUT" ] && [ -f "$LOUP_FIX_PACKET_OUT" ]; then
             echo "fix_packet_path=${LOUP_FIX_PACKET_OUT}" >> "$GITHUB_OUTPUT"
