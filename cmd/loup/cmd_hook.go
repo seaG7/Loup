@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/hooks"
 	"github.com/seaG7/Loup/internal/model"
+	"github.com/seaG7/Loup/internal/setup"
 	"github.com/seaG7/Loup/internal/verify"
 )
 
@@ -28,6 +30,10 @@ func cmdHook(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: loup hook <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop>")
 		return model.ExitRuntimeError
 	}
+	if isHelpArg(args[0]) {
+		fmt.Println("usage: loup hook <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]")
+		return model.ExitOK
+	}
 	switch args[0] {
 	case "install":
 		fs := flag.NewFlagSet("hook install", flag.ContinueOnError)
@@ -35,8 +41,8 @@ func cmdHook(ctx context.Context, args []string) int {
 		scope := fs.String("scope", "local", "Config scope: local | repo | global")
 		profile := fs.String("profile", "minimal", "Hook profile: minimal (PreToolUse+Stop) | standard | full")
 		dryRun := fs.Bool("dry-run", false, "Preview files without writing")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
 		}
 		root, err := resolveHookRepoRoot(ctx)
 		if err != nil {
@@ -48,10 +54,23 @@ func cmdHook(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup hook install: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		// Keep `<cacheDir>/local.toml` [hooks].profile in sync so `loup hook install --profile full` takes effect immediately!
-		if !*dryRun {
+		// Keep `<cacheDir>/local.toml` [hooks].profile in sync AND refresh stale Loup-managed skills
+		// (skipping global installs and skipping git-tracked skill files under `--scope local`!).
+		scopeNorm := strings.ToLower(strings.TrimSpace(*scope))
+		if !*dryRun && scopeNorm != "global" {
 			if repo, _, gErr := gitrepo.OpenFast(ctx, root); gErr == nil && repo != nil {
 				syncLocalHookProfile(repo.CacheDir(), *scope, *profile)
+			}
+		}
+		if scopeNorm != "global" {
+			var skipFn func(string) bool
+			if scopeNorm == "local" || scopeNorm == "" {
+				skipFn = func(rel string) bool { return hooks.IsFileGitTracked(root, rel) }
+			}
+			if refreshed, rErr := setup.RefreshManagedSkillsFiltered(root, *dryRun, skipFn); rErr == nil && len(refreshed) > 0 {
+				for _, rf := range refreshed {
+					res.Files = append(res.Files, rf+" (refreshed)")
+				}
 			}
 		}
 		verb := "installed"
@@ -68,8 +87,8 @@ func cmdHook(ctx context.Context, args []string) int {
 		fs := flag.NewFlagSet("hook uninstall", flag.ContinueOnError)
 		agent := fs.String("agent", "all", "Target Tier-1 agent: claude | codex | cursor | antigravity | all")
 		scope := fs.String("scope", "local", "Config scope: local | repo | global")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
 		}
 		root, err := resolveHookRepoRoot(ctx)
 		if err != nil {
@@ -87,8 +106,8 @@ func cmdHook(ctx context.Context, args []string) int {
 	case "git-install":
 		fs := flag.NewFlagSet("hook git-install", flag.ContinueOnError)
 		dryRun := fs.Bool("dry-run", false, "Preview git pre-commit hook without writing")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
 		}
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -126,7 +145,7 @@ func cmdHook(ctx context.Context, args []string) int {
 		return runHookPhaseFailOpen(ctx, args[0], args[1:])
 
 	default:
-		fmt.Fprintf(os.Stderr, "loup hook: unknown subcommand %q (expected install|uninstall|pre|post|stop)\n", args[0])
+		fmt.Fprintf(os.Stderr, "loup hook: unknown subcommand %q (expected install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop)\n", args[0])
 		return model.ExitRuntimeError
 	}
 }
@@ -136,7 +155,12 @@ func cmdHook(ctx context.Context, args []string) int {
 func runHookPhaseFailOpen(ctx context.Context, phase string, flagArgs []string) (exitCode int) {
 	fs := flag.NewFlagSet("hook "+phase, flag.ContinueOnError)
 	agent := fs.String("agent", "", "Host agent dialect: claude | codex | cursor | antigravity")
-	_ = fs.Parse(flagArgs)
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return model.ExitOK
+		}
+		// Fail-open on unknown host flags for live hooks (never break agent turns!).
+	}
 
 	// Read stdin BEFORE starting the hook timer so host-pipe delays never inflate in-process p95,
 	// and never hang when invoked interactively on a terminal TTY (os.ModeCharDevice)!

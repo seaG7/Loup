@@ -7,7 +7,7 @@ Thank you for your interest in contributing to **Loup**!
 Every change to Loup must uphold these non-negotiable architectural invariants (see [`docs/PRODUCT-NORTH-STAR.md`](docs/PRODUCT-NORTH-STAR.md)):
 
 1. **Zero-Daemon, Pure-Go (`CGO_ENABLED=0`), $0 LLM:** Loup runs as a single static binary (`<= 25 MB` slim Core-3 build) with 0 MB idle RAM and zero mandatory LLM API calls.
-2. **8-Layer Acyclic Package DAG:** Self-enforced by [`.loup/rules/loup-dag.toml`](.loup/rules/loup-dag.toml). Layer 5 packages (`verify`, `docs`, `view`, `mapgen`, `review`, `digest`, `worktree`) stay mutually independent and never import Layers 6–7 (`analytics`, `setup`, `hooks`, `cmd`).
+2. **8-Layer Acyclic Package DAG:** Self-enforced by [`.loup/rules/loup-dag.toml`](.loup/rules/loup-dag.toml). Layer 5 packages (`verify`, `docs`, `view`, `mapgen`, `review`, `digest`, `worktree`, `index`) stay mutually independent and never import Layers 6–7 (`analytics`, `setup`, `hooks`, `cmd`).
 3. **File Size Hygiene:** Soft guideline `<= 800 LOC` without artificial fragmentation (`loup doctor` flags files `> 1000 LOC`).
 4. **Offline by Default (`LOUP_OFFLINE=1`):** No unexpected network egress. Opt-in network features (`loup wrap --from-gh`, `phantom_package_check = true`) must fail closed when `LOUP_OFFLINE=1` or `offline = true`.
 5. **BaseRef Trust Model:** Verification policies (`loup.toml`, `.loup/rules/`, `.loup/sg-rules/`, `.loup/languages/`) are always loaded from `BaseRef` / `HEAD`, never untrusted working-tree edits.

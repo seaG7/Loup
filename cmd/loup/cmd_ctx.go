@@ -40,8 +40,8 @@ func cmdCtx(ctx context.Context, args []string) int {
 	offsetFlag := fs.Int("offset", 0, "Start line offset for surgical <file>#<Symbol> body pagination")
 	maxLinesFlag := fs.Int("max-lines", 250, "Max lines per symbol body for <file>#<Symbol> (cap 250)")
 	args = reorderFlags(args, map[string]bool{"budget": true, "base": true, "depth": true, "offset": true, "max-lines": true, "from-error": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	posArgs := fs.Args()
 	depthExplicit := false

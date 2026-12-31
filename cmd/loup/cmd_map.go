@@ -65,8 +65,8 @@ func cmdView(ctx context.Context, args []string) int {
 			posArgs = append(posArgs, a)
 		}
 	}
-	if err := fs.Parse(flagArgs); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, flagArgs); !ok {
+		return code
 	}
 	posArgs = append(posArgs, fs.Args()...)
 	if err := validateFormat(*format, "auto", "ascii", "mermaid"); err != nil {
@@ -204,8 +204,8 @@ func cmdMap(ctx context.Context, args []string) int {
 	ideFlag := fs.String("ide", "vscode", "IDE deep-link scheme: vscode | cursor | zed | idea")
 	refreshMetrics := fs.Bool("refresh-metrics", false, "Run git log to refresh 14d rework, churn hotspots, bus factor, and co-changes")
 	args = reorderFlags(args, map[string]bool{"format": true, "out": true, "diff": true, "scope": true, "max-domains": true, "ide": true, "reaches": true, "deps-of": true, "flow": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*formatFlag, "html", "ascii", "mermaid"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup map: %v\n", err)

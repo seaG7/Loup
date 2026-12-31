@@ -170,6 +170,7 @@ flowchart TD
     L5E["internal/view (Stratified ASCII / Mermaid / Diff / Queries)"]
     L5F["internal/mapgen (Offline Interactive Map Studio)"]
     L5G["internal/worktree (Read-Only Semantic Conflict Check)"]
+    L5H["internal/index (Incremental Repo Indexing & Caching)"]
 
     L4["internal/rules (TOML & ast-grep) + internal/docindex (KB, Memory & BM25)"]
     L3A["internal/graph (Export-Only CSR, PageRank, Flows, SCIP, CBOR+Zstd Cache)"]
@@ -178,9 +179,9 @@ flowchart TD
     L1["internal/gitrepo + internal/config"]
     L0["internal/model (Shared Types & Exit Codes)"]
 
-    L7 --> L6A & L6B & L6C & L5A & L5B & L5C & L5D & L5E & L5F & L5G
+    L7 --> L6A & L6B & L6C & L5A & L5B & L5C & L5D & L5E & L5F & L5G & L5H
     L6A --> L5A
-    L5A & L5B & L5D & L5E & L5F & L5G --> L3A
+    L5A & L5B & L5D & L5E & L5F & L5G & L5H --> L3A
     L5E & L5F --> L3B
     L5A & L5B & L5F & L5G --> L4
     L4 --> L3A --> L2 --> L1 --> L0

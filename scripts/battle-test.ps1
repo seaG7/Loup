@@ -23,7 +23,16 @@ if (-not $Binary) {
     Push-Location $RepoRoot
     try {
         $env:CGO_ENABLED = "0"
-        go build -tags $BuildTags -trimpath -ldflags="-s -w -buildid=" -o $Binary ./cmd/loup
+        go build -tags $BuildTags -trimpath `
+            -gcflags="github.com/seaG7/Loup/cmd/...=-l" `
+            -gcflags="net/...=-l" `
+            -gcflags="crypto/...=-l" `
+            -gcflags="vendor/...=-l" `
+            -gcflags="encoding/...=-l" `
+            -gcflags="go/...=-l" `
+            -gcflags="github.com/yuin/...=-l" `
+            -gcflags="github.com/odvcencio/gotreesitter/...=-l" `
+            -ldflags="-s -w -buildid=" -o $Binary ./cmd/loup
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }

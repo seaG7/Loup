@@ -41,8 +41,8 @@ func cmdDigest(ctx context.Context, args []string) int {
 	record := fs.Bool("record", true, "Append digest telemetry to local <git-dir>/loup/runs.jsonl (default true)")
 	noRecord := fs.Bool("no-record", false, "Skip automatic telemetry recording to <git-dir>/loup/runs.jsonl")
 	format := fs.String("format", "text", "Output format: text | json")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*format, "text", "json"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup wrap --digest: %v\n", err)
@@ -275,8 +275,8 @@ func cmdWrap(ctx context.Context, args []string) int {
 	_ = fs.String("biome", "", "Digest biome JSON report file")
 	_ = fs.String("from-gh", "", "Digest failed GitHub Actions run logs: owner/repo:run_id (opt-in network)")
 	_ = fs.String("format", "text", "Output format for digest modes: text | json")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	explicitRecord := false
 	fs.Visit(func(f *flag.Flag) {
@@ -579,8 +579,8 @@ func cmdWrapRecall(ctx context.Context, args []string) int {
 	tailFlag := fs.Int("tail", 80, "Show last N lines (default 80)")
 	budgetFlag := fs.Int("budget", 2500, "Max recalled output budget in tokens (~4 chars/token, default 2500)")
 	args = reorderFlags(args, map[string]bool{"lines": true, "grep": true, "C": true, "tail": true, "budget": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if !*listFlag && !*lastFlag && fs.NArg() < 1 {
 		fmt.Fprintln(os.Stderr, "usage: loup wrap recall <id | --last | --list> [--lines A:B | --grep <pat> [-i] [-C N] | --tail N] [--budget N]")
@@ -717,8 +717,8 @@ func rewriteCanonicalDigestArgs(args []string, idx int) []string {
 
 func cmdWrapDiscover(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("wrap discover", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	repo, _, err := openRepoAndConfig(ctx)
 	if err != nil {

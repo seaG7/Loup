@@ -29,6 +29,10 @@ import (
 
 func cmdStats(ctx context.Context, args []string) int {
 	if len(args) > 0 && args[0] == "merge" {
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup stats merge <runs1.jsonl> [runs2.jsonl ...]")
+			return model.ExitOK
+		}
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: loup stats merge <runs1.jsonl> [runs2.jsonl ...]")
 			return model.ExitRuntimeError
@@ -59,8 +63,8 @@ func cmdStats(ctx context.Context, args []string) int {
 	record := fs.Bool("record", false, "Append a repository snapshot CommitRunEvent to local runs.jsonl")
 	exportOut := fs.String("export", "", "Export local runs.jsonl artifact to path (or auto when analytics.storage = \"artifact\")")
 	format := fs.String("format", "text", "Output format: text | json | markdown")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	daysExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -360,8 +364,8 @@ func cmdDoctor(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	_ = fs.Bool("context", false, "Run zero-write AI context audit")
 	format := fs.String("format", "text", "Output format: text | json")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*format, "text", "json"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup doctor: %v\n", err)
@@ -552,7 +556,13 @@ func inspectDoctorRuntimeStatus(ctx context.Context, repo *gitrepo.Repo) []setup
 				if runtime.GOOS == "windows" {
 					buildScript = "scripts/install-local.ps1"
 				}
-				msg += " — rebuild slim 5-grammar Core-3 binary via " + buildScript + " for faster hook spawn"
+				if _, sErr := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(buildScript))); sErr == nil {
+					msg += " — rebuild slim 5-grammar Core-3 binary via " + buildScript + " for faster hook spawn"
+				} else if runtime.GOOS == "windows" {
+					msg += " — reinstall the slim Core-3 release binary (<=25 MB) via `irm https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.ps1 | iex` for faster hook spawn"
+				} else {
+					msg += " — reinstall the slim Core-3 release binary (<=25 MB) via `curl -fsSL https://raw.githubusercontent.com/seaG7/Loup/main/scripts/install.sh | sh` for faster hook spawn"
+				}
 			}
 			out = append(out, setup.DoctorItem{Status: st, Check: "binary_size", Message: msg})
 		}

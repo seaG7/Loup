@@ -170,6 +170,7 @@ flowchart TD
     L5E["internal/view (ASCII / Mermaid / Diff / запросы)"]
     L5F["internal/mapgen (офлайн-студия карты архитектуры)"]
     L5G["internal/worktree (read-only поиск конфликтов)"]
+    L5H["internal/index (инкрементальная индексация и кеширование)"]
 
     L4["internal/rules (TOML и ast-grep) + internal/docindex (KB, память и BM25)"]
     L3A["internal/graph (CSR-граф, PageRank, потоки, SCIP, кеш CBOR+Zstd)"]
@@ -178,9 +179,9 @@ flowchart TD
     L1["internal/gitrepo + internal/config"]
     L0["internal/model (общие типы и коды возврата)"]
 
-    L7 --> L6A & L6B & L6C & L5A & L5B & L5C & L5D & L5E & L5F & L5G
+    L7 --> L6A & L6B & L6C & L5A & L5B & L5C & L5D & L5E & L5F & L5G & L5H
     L6A --> L5A
-    L5A & L5B & L5D & L5E & L5F & L5G --> L3A
+    L5A & L5B & L5D & L5E & L5F & L5G & L5H --> L3A
     L5E & L5F --> L3B
     L5A & L5B & L5F & L5G --> L4
     L4 --> L3A --> L2 --> L1 --> L0

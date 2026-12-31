@@ -45,8 +45,8 @@ func cmdCI(ctx context.Context, args []string) int {
 	args = reorderFlags(args, map[string]bool{
 		"base": true, "stage": true, "mode": true, "summary-out": true, "sarif-out": true, "review-out": true, "fix-packet-out": true, "receipt-out": true, "changed-tests-out": true, "map-out": true, "format": true, "event": true, "ingest": true, "ingest-scope": true,
 	})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*format, "text", "agent", "json", "sarif", "gitlab-codequality", "github-review"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup ci: %v\n", err)
@@ -336,6 +336,10 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: loup check baseline <capture [--base <ref>] [--repo] [--repo-kb] [--allow-dirty] | tighten>")
 		return model.ExitRuntimeError
 	}
+	if isHelpArg(args[0]) {
+		fmt.Println("usage: loup check baseline <capture [--base <ref>] [--repo] [--repo-kb] [--allow-dirty] | tighten>")
+		return model.ExitOK
+	}
 	switch args[0] {
 	case "capture":
 		fs := flag.NewFlagSet("baseline capture", flag.ContinueOnError)
@@ -346,8 +350,8 @@ func cmdBaseline(ctx context.Context, args []string) int {
 		var ingestFlags stringSliceFlag
 		fs.Var(&ingestFlags, "ingest", "Also capture findings from external scanner report (<format>:<path>, repeatable)")
 		adaptersFlag := fs.Bool("adapters", false, "Also capture findings from BaseRef-trusted [[adapters]]")
-		if err := fs.Parse(reorderFlags(args[1:], map[string]bool{"base": true, "ingest": true})); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, reorderFlags(args[1:], map[string]bool{"base": true, "ingest": true})); !ok {
+			return code
 		}
 		repo, cfg, err := openRepoAndConfig(ctx)
 		if err != nil {

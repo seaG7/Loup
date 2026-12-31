@@ -192,8 +192,12 @@ func (m *multiStringFlag) Set(v string) error {
 
 func cmdKB(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: loup kb <add | new <slug> | list [--tag <t>] [--for <scope>] | check | handoff \"<note>\" | prune | forget <id> | reverify <id>>")
+		fmt.Fprintln(os.Stderr, "usage: loup kb <add | new <slug> | list [--tag <t>] [--for <scope>] | check | handoff \"<note>\" | prune | forget <id> | reverify [<id>|--stale]>")
 		return model.ExitRuntimeError
+	}
+	if isHelpArg(args[0]) {
+		fmt.Println("usage: loup kb <add | new <slug> | list [--tag <t>] [--for <scope>] | check | handoff \"<note>\" | prune | forget <id> | reverify [<id>|--stale]>")
+		return model.ExitOK
 	}
 
 	switch args[0] {
@@ -201,8 +205,8 @@ func cmdKB(ctx context.Context, args []string) int {
 		fs := flag.NewFlagSet("kb handoff", flag.ContinueOnError)
 		listFlag := fs.Bool("list", false, "List saved session handoff notes for current branch")
 		clearFlag := fs.Bool("clear", false, "Clear saved session handoff notes for current branch")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
 		}
 		repo, _, err := openRepoAndConfig(ctx)
 		if err != nil {
@@ -247,6 +251,10 @@ func cmdKB(ctx context.Context, args []string) int {
 	case "prune":
 		return cmdRemember(ctx, append([]string{"--prune"}, args[1:]...))
 	case "forget":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup kb forget <id>")
+			return model.ExitOK
+		}
 		id, rest := extractFirstPositionalArg(args[1:], map[string]bool{})
 		if id == "" {
 			fmt.Fprintln(os.Stderr, "usage: loup kb forget <id>")
@@ -254,6 +262,10 @@ func cmdKB(ctx context.Context, args []string) int {
 		}
 		return cmdRemember(ctx, append([]string{"--forget", id}, rest...))
 	case "reverify":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup kb reverify <id> [--anchor <path#Sym>] | loup kb reverify --stale [--dry-run]")
+			return model.ExitOK
+		}
 		// Support `loup kb reverify --stale [--dry-run]` as well as single-record `loup kb reverify <id> [--anchor ...]`.
 		hasStaleFlag := false
 		for _, a := range args[1:] {
@@ -297,8 +309,8 @@ func cmdKB(ctx context.Context, args []string) int {
 				posArgs = append(posArgs, a)
 			}
 		}
-		if err := fs.Parse(flagArgs); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, flagArgs); !ok {
+			return code
 		}
 		posArgs = append(posArgs, fs.Args()...)
 		if len(posArgs) == 0 {
@@ -346,8 +358,8 @@ func cmdKB(ctx context.Context, args []string) int {
 		tagFilter := fs.String("tag", "", "Filter notes by tag")
 		forScope := fs.String("for", "", "Filter memory records by scope")
 		format := fs.String("format", "text", "Output format: text | json")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
 		}
 		if err := validateFormat(*format, "text", "json"); err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
@@ -484,8 +496,8 @@ func cmdKB(ctx context.Context, args []string) int {
 	case "check":
 		fs := flag.NewFlagSet("kb check", flag.ContinueOnError)
 		format := fs.String("format", "text", "Output format: text | json")
-		if err := fs.Parse(args[1:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
 		}
 		if err := validateFormat(*format, "text", "json"); err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb check: %v\n", err)

@@ -22,8 +22,8 @@ func cmdChanged(ctx context.Context, args []string) int {
 	shardsFlag := fs.Int("shards", 4, "Number of test shards for --format github-matrix (1..16)")
 	format := fs.String("format", "text", "Output format: text | json | github-outputs | github-matrix")
 	args = reorderFlags(args, map[string]bool{"base": true, "shards": true, "format": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*format, "text", "json", "github-outputs", "github-matrix"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup test changed: %v\n", err)

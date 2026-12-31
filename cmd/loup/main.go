@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -50,11 +51,17 @@ func run(ctx context.Context, args []string) int {
 		fmt.Printf("loup %s\n", resolveVersion())
 		return model.ExitOK
 	case "help", "--help", "-h":
-		if len(args) > 1 && (args[1] == "--all" || args[1] == "-a" || args[1] == "all") {
-			printUsageAll()
-		} else {
-			printUsage()
+		if len(args) > 1 {
+			sub := strings.ToLower(strings.TrimSpace(args[1]))
+			switch sub {
+			case "--all", "-a", "all":
+				printUsageAll()
+				return model.ExitOK
+			case "init", "doctor", "check", "ci", "ctx", "test", "wrap", "map", "review", "stats", "kb", "hook":
+				return run(ctx, []string{sub, "--help"})
+			}
 		}
+		printUsage()
 		return model.ExitOK
 	// 12 Canonical Commands
 	case "init":
@@ -92,20 +99,20 @@ func printUsage() {
 	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
 Core Commands (12):
-  loup init      [--team] [--auto-wrap] [--full-hooks] [--dry-run] [--uninstall]
+  loup init      [--team] [--auto-wrap] [--full-hooks] [--dry-run] [--uninstall [--team|--purge]]
   loup doctor    [--context] [--format text|json]
   loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--fix] [--worktrees] [--format text|agent|json|sarif]
   loup ci        [range] [--stage ...] [--ingest <fmt>:<path>] [--adapters] [--sarif-out <p>] [--review-out <p>]
   loup ctx       [search [--ast "<pat>"] "<query>" | --impact | --diff | --refs | --trace | --impls | --from-error <p>] [target...]
-  loup test      [--base <ref>] [--dry-run] [--list] [--budget N]
-  loup wrap      [recall <id> | --digest [<fmt>:]<path|-> | --stdin | --from-gh] -- <cmd> [args...]
+  loup test      [changed | --base <ref>] [--dry-run] [--list] [--budget N]
+  loup wrap      [discover | recall <id> | --digest [<fmt>:]<path|-> | --stdin | --from-gh] -- <cmd> [args...]
   loup map       [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--refresh-metrics] [--open]
   loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
   loup stats     [--gain | --health | --adapt [--apply] | --reset-window] [--days N | --all-time] [--open]
-  loup kb        <add | new | list | check | prune | forget | reverify [--stale]>
-  loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--profile minimal|standard|full]
+  loup kb        <add | handoff | new | list | check | prune | forget | reverify [--stale]>
+  loup hook      <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--profile minimal|standard|full]
 
-Run 'loup help --all' for full flags and subcommand details.
+Run 'loup help --all' or 'loup help <command>' for full flags and subcommand details.
 `)
 }
 
@@ -113,19 +120,35 @@ func printUsageAll() {
 	fmt.Print(`loup — Deterministic AI Code Integrity Control Plane & On-Demand Graph Harness ($0 LLM)
 
 All Commands (12):
-  loup init      [--team] [--local] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--purge]]
+  loup init      [--team] [--local] [--auto-wrap] [--full-hooks] [--write-agents] [--skill] [--hooks auto|all|none] [--ci auto|github|gitlab|none] [--dry-run] [--uninstall [--team|--purge]]
   loup doctor    [--context [--strict] [--migrate [--apply]]] [--format text|json]
   loup check     [range | baseline <capture|tighten> | rule <test|backtest|pack>] [--staged] [--uncommitted] [--history N] [--review] [--advisories] [--explain] [--base <ref>] [--ci] [--fast] [--stage local|draft_pr|pr|merge_queue|release] [--mode fast|balanced|strict] [--ingest <fmt>:<path>] [--ingest-scope diff|file|repo] [--adapters] [--fix] [--fix-tests] [--fix-external] [--worktrees] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ci        [range] [--base <ref>] [--stage ...] [--mode ...] [--ingest <fmt>:<path>] [--adapters] [--annotations] [--summary-out <path>] [--sarif-out <path>] [--review-out <path>] [--fix-packet-out <path>] [--receipt-out <path>] [--format text|agent|json|sarif|gitlab-codequality|github-review]
   loup ctx       [search [--limit N] [--include-tests] [--ast "<pattern>"] [--lang <lang>] "<query>" | --diff | --refs|--trace|--impact|--impls | --from-error <path|->] [--depth N] [--offset N] [--max-lines N] [--budget N] [--no-inline-kb] [--explain] [target | file#Symbol | file:line ...]
   loup test      [--base <ref>] [--dry-run] [--list] [--keep-going] [--allow-wrappers] [--budget N] [--no-record] | changed [--base <ref>] [--ci] [--tests] [--shards N] [--format text|json|github-outputs|github-matrix]
-  loup wrap      [recall <id> [--tail N|--lines A:B|--grep <pat>|--budget N] | --budget N | --digest [<fmt>:]<path|-> | --from-gh <owner/repo:id> | --stdin|-] -- <cmd> [args...]
+  loup wrap      [discover | recall <id> [--tail N|--lines A:B|--grep <pat>|--budget N] | --budget N | --digest [<fmt>:]<path|-> | --from-gh <owner/repo:id> | --stdin|-] -- <cmd> [args...]
   loup map       [--out <path>] [--format mermaid|ascii] [--diff <working|range>] [--scope <domain>] [--reaches <t>] [--deps-of <s>] [--path <from> <to>] [--flow <q>] [--max-domains N] [--refresh-metrics] [--no-abs-paths] [--ide vscode|cursor|zed|idea] [--open]
   loup review    [commit|range] [--base <ref>] [--ci] [--budget N] [--format text|json|markdown]
   loup stats     [--gain [--format text|json|markdown] | --health [--format text|json] | --adapt [--apply] [--format text|json] | --reset-window | merge <runs.jsonl...> | --days N [--all-time] --open --record --export <path> --format text|json|markdown]
   loup kb        <add "<text>" --for <scope> [--kind invariant|pitfall|term|decision|convention] [--anchor <path#Sym>] | handoff "<note>" | new <slug> [--for <target>] | list [--tag <t>] [--for <scope>] | check | prune | forget <id> | reverify [<id> | --stale [--dry-run]]>
-  loup hook      <install|uninstall|git-install|pre|post|stop|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
+  loup hook      <install|uninstall|git-install|pre|post|stop|pre-compact|session-start|subagent-stop> [--agent claude|codex|cursor|antigravity|all] [--scope local|repo|global] [--profile minimal|standard|full]
 `)
+}
+
+// parseFlags parses a FlagSet and returns (ExitOK, false) on `-h`/`--help` (flag.ErrHelp),
+// (ExitRuntimeError, false) on invalid flags, or (0, true) when parsing succeeds.
+func parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return model.ExitOK, false
+		}
+		return model.ExitRuntimeError, false
+	}
+	return 0, true
+}
+
+func isHelpArg(s string) bool {
+	return s == "-h" || s == "--help" || s == "help"
 }
 
 // resolveVersion returns ldflags-injected version when set, falling back to Go module build info

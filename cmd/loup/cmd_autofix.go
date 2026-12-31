@@ -76,7 +76,7 @@ func runCheckAutoFix(repoRoot, headRef string, trustedCfg config.Config, ciMode,
 }
 
 func renderSARIF210Report(rep *verify.Report) error {
-	return writeJSON(review.BuildSARIF210WithRaw(rep.Findings, version, rep.HeadRawByPath))
+	return writeJSON(review.BuildSARIF210WithRaw(rep.Findings, resolveVersion(), rep.HeadRawByPath))
 }
 
 func renderGitHubReviewReport(rep *verify.Report) error {
@@ -95,12 +95,20 @@ func cmdRule(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: loup check rule <test | backtest [--last N] [--pack <name>] [--rule <id>] | pack <list|show|eject>>")
 		return model.ExitRuntimeError
 	}
+	if isHelpArg(args[0]) {
+		fmt.Println("usage: loup check rule <test | backtest [--last N] [--pack <name>] [--rule <id>] | pack <list|show|eject>>")
+		return model.ExitOK
+	}
 	switch args[0] {
 	case "backtest":
 		return cmdRuleBacktest(ctx, args[1:])
 	case "pack":
 		return cmdRulePack(ctx, args[1:])
 	case "test":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup check rule test")
+			return model.ExitOK
+		}
 	default:
 		fmt.Fprintln(os.Stderr, "usage: loup check rule <test | backtest [--last N] [--pack <name>] [--rule <id>] | pack <list|show|eject>>")
 		return model.ExitRuntimeError
@@ -135,8 +143,16 @@ func cmdRulePack(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: loup check rule pack <list | show <pack> | eject <pack> [--out <path>]>")
 		return model.ExitRuntimeError
 	}
+	if isHelpArg(args[0]) {
+		fmt.Println("usage: loup check rule pack <list | show <pack> | eject <pack> [--out <path>]>")
+		return model.ExitOK
+	}
 	switch args[0] {
 	case "list":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup check rule pack list")
+			return model.ExitOK
+		}
 		active := make(map[string]bool)
 		if _, cfg, err := openRepoAndConfig(ctx); err == nil {
 			for _, p := range cfg.Verify.Packs {
@@ -154,6 +170,10 @@ func cmdRulePack(ctx context.Context, args []string) int {
 		return model.ExitOK
 
 	case "show":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup check rule pack show <pack>")
+			return model.ExitOK
+		}
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: loup check rule pack show <code-slop-strict>")
 			return model.ExitRuntimeError
@@ -174,6 +194,10 @@ func cmdRulePack(ctx context.Context, args []string) int {
 		return model.ExitOK
 
 	case "eject":
+		if len(args) > 1 && isHelpArg(args[1]) {
+			fmt.Println("usage: loup check rule pack eject <pack> [--out .loup/rules/<pack>.toml]")
+			return model.ExitOK
+		}
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: loup check rule pack eject <pack> [--out .loup/rules/<pack>.toml]")
 			return model.ExitRuntimeError
@@ -181,8 +205,8 @@ func cmdRulePack(ctx context.Context, args []string) int {
 		packName := strings.ToLower(strings.TrimSpace(args[1]))
 		fs := flag.NewFlagSet("check rule pack eject", flag.ContinueOnError)
 		outPath := fs.String("out", "", "Output TOML file path (default: .loup/rules/<pack>.toml)")
-		if err := fs.Parse(args[2:]); err != nil {
-			return model.ExitRuntimeError
+		if code, ok := parseFlags(fs, args[2:]); !ok {
+			return code
 		}
 		tomlStr, err := rules.EjectPackTOML(packName)
 		if err != nil {
@@ -222,8 +246,8 @@ func cmdRuleBacktest(ctx context.Context, args []string) int {
 	lastN := fs.Int("last", 50, "Number of first-parent commits to replay")
 	packFlag := fs.String("pack", "", "Backtest a built-in declarative pack")
 	ruleFlag := fs.String("rule", "", "Filter backtest to a specific rule ID")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	repo, _, err := openRepoAndConfig(ctx)
 	if err != nil {

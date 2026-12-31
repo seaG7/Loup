@@ -20,35 +20,68 @@ case "$ARCH_RAW" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  # Resolve latest tag via HTTPS redirect (-L follows 302 without hitting GitHub API 60 req/hr limit!)
+  FINAL_URL=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)
+  case "$FINAL_URL" in
+    *"/releases/tag/"*)
+      VERSION="${FINAL_URL##*/releases/tag/}"
+      VERSION="${VERSION%%\?*}"
+      VERSION="${VERSION%%#*}"
+      VERSION="${VERSION%/}"
+      ;;
+    *) VERSION="" ;;
+  esac
   if [ -z "$VERSION" ]; then
-    echo "loup install: could not resolve latest release tag (set LOUP_VERSION=vX.Y.Z or build with go install)" >&2
+    echo "loup install: could not resolve latest release tag (set LOUP_VERSION=vX.Y.Z or build slim binary via scripts/build-local.sh)" >&2
     exit 1
   fi
+fi
+
+# Validate release version tag strictly before constructing download URLs
+if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+  echo "loup install: invalid LOUP_VERSION '$VERSION' (expected vX.Y.Z)" >&2
+  exit 1
 fi
 
 ARCHIVE="loup_${VERSION}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGED_BIN=""
+trap 'rm -rf "$TMP_DIR"; [ -n "${STAGED_BIN:-}" ] && rm -f "$STAGED_BIN"' EXIT
 
 echo "Downloading ${ARCHIVE}..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
 
+# Fail-closed exact-match SHA-256 verification (strips CRLF and supports both `hash  file` and `hash *file`)
+EXPECTED_HASH=$(awk -v target="$ARCHIVE" '{ sub(/\r$/, ""); if ($2 == target || $2 == "*"target) { print tolower($1); exit } }' "${TMP_DIR}/checksums.txt")
+if ! printf '%s\n' "$EXPECTED_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "loup install: valid SHA-256 checksum entry for '${ARCHIVE}' not found in checksums.txt" >&2
+  exit 1
+fi
+
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -)
+  ACTUAL_HASH=$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')
 elif command -v shasum >/dev/null 2>&1; then
-  (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" checksums.txt | shasum -a 256 -c -)
+  ACTUAL_HASH=$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')
 else
   echo "loup install: sha256sum or shasum is required to verify download integrity" >&2
   exit 1
 fi
 
+if ! printf '%s\n' "$ACTUAL_HASH" | grep -Eq '^[0-9a-f]{64}$' || [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+  echo "loup install: SHA-256 mismatch for ${ARCHIVE} (expected ${EXPECTED_HASH}, got ${ACTUAL_HASH})" >&2
+  exit 1
+fi
+
 mkdir -p "$INSTALL_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" loup
-mv "${TMP_DIR}/loup" "${INSTALL_DIR}/loup"
-chmod +x "${INSTALL_DIR}/loup"
+# Stage inside INSTALL_DIR so rename into place is atomic on the same filesystem
+STAGED_BIN=$(mktemp "${INSTALL_DIR}/.loup.XXXXXX")
+cp "${TMP_DIR}/loup" "$STAGED_BIN"
+chmod 0755 "$STAGED_BIN"
+mv -f "$STAGED_BIN" "${INSTALL_DIR}/loup"
+STAGED_BIN=""
 
 echo "Installed loup (${VERSION}) to ${INSTALL_DIR}/loup"
 case ":${PATH}:" in

@@ -35,8 +35,8 @@ func cmdRemember(ctx context.Context, args []string) int {
 	fs.Var(&anchorFlags, "anchor", "AST symbol anchor (<path#Symbol>, repeatable) for automatic staleness detection")
 	fs.Var(&tagFlags, "tag", "Optional tag for categorizing and filtering memory records (repeatable)")
 	args = reorderFlags(args, map[string]bool{"for": true, "kind": true, "supersede": true, "forget": true, "reverify": true, "anchor": true, "tag": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 
 	repo, _, err := openRepoAndConfig(ctx)

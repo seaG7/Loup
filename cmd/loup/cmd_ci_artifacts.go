@@ -48,7 +48,7 @@ func emitCISinks(rep *verify.Report, pkt *review.Packet, sinks ciArtifactSinks, 
 		_ = writeFileAtomicCI(sinks.reviewOut, []byte(mdSummary+"\n"))
 	}
 	if sinks.sarifOut != "" && rep != nil {
-		if raw, err := json.MarshalIndent(review.BuildSARIF210WithRaw(rep.Findings, version, rep.HeadRawByPath), "", "  "); err == nil {
+		if raw, err := json.MarshalIndent(review.BuildSARIF210WithRaw(rep.Findings, resolveVersion(), rep.HeadRawByPath), "", "  "); err == nil {
 			_ = writeFileAtomicCI(sinks.sarifOut, append(raw, '\n'))
 		}
 	}
@@ -60,7 +60,7 @@ func emitCISinks(rep *verify.Report, pkt *review.Packet, sinks ciArtifactSinks, 
 		}
 	}
 	if sinks.receiptOut != "" && rep != nil {
-		rec := verify.BuildVerificationReceipt(rep, version, baseSHA, headSHA, policySHA, adaptersRun)
+		rec := verify.BuildVerificationReceipt(rep, resolveVersion(), baseSHA, headSHA, policySHA, adaptersRun)
 		if raw, err := json.MarshalIndent(rec, "", "  "); err == nil {
 			_ = writeFileAtomicCI(sinks.receiptOut, append(raw, '\n'))
 		}

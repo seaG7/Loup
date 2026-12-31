@@ -145,8 +145,8 @@ func cmdSearch(ctx context.Context, args []string) int {
 	astPattern := fs.String("ast", "", "Run structural CST pattern search (e.g. 'fmt.Errorf($MSG)') across repo files")
 	langFlag := fs.String("lang", "", "Optional language filter for --ast (e.g. go, ts, py)")
 	args = reorderFlags(args, map[string]bool{"limit": true, "ast": true, "lang": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" && strings.TrimSpace(*astPattern) == "" {

@@ -30,8 +30,8 @@ func cmdDocsAudit(ctx context.Context, args []string) int {
 	apply := fs.Bool("apply", false, "Write migrated docs/kb/<domain>.md files (requires --migrate)")
 	dropRedundant := fs.Bool("drop-redundant", false, "Also delete linter-duplicate prose sections during --migrate --apply")
 	force := fs.Bool("force", false, "Allow overwriting existing docs/kb/<domain>.md files during --migrate --apply")
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*format, "text", "json"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup doctor --context: %v\n", err)

@@ -64,8 +64,8 @@ func cmdCheck(ctx context.Context, args []string) int {
 	args = reorderFlags(args, map[string]bool{
 		"base": true, "stage": true, "mode": true, "history": true, "format": true, "event": true, "ingest": true, "ingest-scope": true,
 	})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if *fastFlag {
 		*modeFlag = "fast"
@@ -503,8 +503,8 @@ func cmdReview(ctx context.Context, args []string) int {
 	budgetFlag := fs.Int("budget", defaultReviewBudgetTokens, "Max output token budget for text/markdown (0 = unlimited)")
 	format := fs.String("format", "text", "Output format: text | json | markdown")
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "format": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 	if err := validateFormat(*format, "text", "json", "markdown"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)

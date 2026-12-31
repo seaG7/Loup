@@ -63,8 +63,8 @@ func cmdTest(ctx context.Context, args []string) int {
 		}
 	}
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "timeout": true})
-	if err := fs.Parse(args); err != nil {
-		return model.ExitRuntimeError
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
 	}
 
 	repo, cfg, err := openRepoAndConfig(ctx)

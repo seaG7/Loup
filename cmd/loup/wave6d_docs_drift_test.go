@@ -8,7 +8,7 @@ import (
 )
 
 // TestWave6D_ReadmeNoMarketingDriftAndMatches12CanonicalCommands enforces honest documentation
-// aligned with the 12 canonical CLI commands, 15-grammar slim binary, 4 Tier-1 harnesses, and 3-tool frozen MCP.
+// aligned with the 12 canonical CLI commands, 5-grammar Core-3 slim binary, 4 Tier-1 harnesses, and CLI-first zero-MCP design.
 func TestWave6D_ReadmeNoMarketingDriftAndMatches12CanonicalCommands(t *testing.T) {
 	canonical := []string{
 		"loup init", "loup doctor", "loup check", "loup ci",

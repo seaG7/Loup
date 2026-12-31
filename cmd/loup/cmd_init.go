@@ -37,7 +37,11 @@ func cmdInit(ctx context.Context, args []string) int {
 	writeAgents := fs.Bool("write-agents", false, "Opt-in: create AGENTS.md pointer file if absent (default: only patch existing AGENTS.md/CLAUDE.md)")
 	uninstall := fs.Bool("uninstall", false, "Remove Loup CI/setup artifacts")
 	purge := fs.Bool("purge", false, "With --uninstall, also remove loup.toml, .loup/, docs/loup/, and local runs")
-	if err := fs.Parse(args); err != nil {
+	if code, ok := parseFlags(fs, args); !ok {
+		return code
+	}
+	if *purge && !*uninstall {
+		fmt.Fprintln(os.Stderr, "loup init: --purge requires --uninstall")
 		return model.ExitRuntimeError
 	}
 	skillExplicit := false
@@ -75,6 +79,20 @@ func cmdInit(ctx context.Context, args []string) int {
 		return model.ExitRuntimeError
 	}
 	if *uninstall {
+		if *dryRun {
+			wouldRemove := previewUninstallItems(ctx, repo, *teamMode, *purge)
+			scopeLbl := "local-only"
+			if *purge {
+				scopeLbl = "purge"
+			} else if *teamMode {
+				scopeLbl = "team"
+			}
+			fmt.Printf("loup uninstall (dry-run, %s): would clean %d item(s) (0 files modified)\n", scopeLbl, len(wouldRemove))
+			for _, r := range wouldRemove {
+				fmt.Printf("  - %s\n", r)
+			}
+			return model.ExitOK
+		}
 		var removed []string
 		if *teamMode || *purge {
 			// Explicit `--uninstall --team` or `--uninstall --purge`: full repo uninstall including tracked files.
@@ -151,6 +169,10 @@ func cmdInit(ctx context.Context, args []string) int {
 	if loaded, cErr := config.Load(repo.TopLevel); cErr == nil {
 		cfg = loaded
 	}
+	// Preserve existing local hook profile overrides when re-running `loup init --local` without `--full-hooks`!
+	if *localOnly {
+		config.ApplyLocalOverrides(&cfg, repo.CacheDir())
+	}
 	// Bounded 3s Day-1 index warmup guarantees `loup init` finishes < 5s even on 50k-file repos!
 	warmCtx, warmCancel := context.WithTimeout(ctx, 3*time.Second)
 	files, g, workingFiles := indexRepoWithOpts(warmCtx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipSave: *dryRun})
@@ -173,6 +195,9 @@ func cmdInit(ctx context.Context, args []string) int {
 		}
 		if *autoWrapFlag && !*dryRun {
 			enableLocalAutoWrap(repo.CacheDir())
+		}
+		if *fullHooks && !*dryRun {
+			syncLocalHookProfile(repo.CacheDir(), "local", hookProf)
 		}
 		var installed []string
 		var skipped []hooks.SkippedHook
@@ -215,6 +240,16 @@ func cmdInit(ctx context.Context, args []string) int {
 				installed = append(installed, written...)
 				if !*dryRun {
 					_ = hooks.AddLocalRepoExcludes(repo.TopLevel, written)
+				}
+			}
+		}
+		// Refresh ONLY untracked stale Loup-managed skill files in --local mode (zero tracked files touched!)
+		if refreshed, rErr := setup.RefreshManagedSkillsFiltered(repo.TopLevel, *dryRun, func(rel string) bool {
+			return hooks.IsFileGitTracked(repo.TopLevel, rel)
+		}); rErr == nil {
+			for _, rf := range refreshed {
+				if !slices.Contains(installed, rf) {
+					installed = append(installed, rf+" (refreshed)")
 				}
 			}
 		}
@@ -280,6 +315,9 @@ func cmdInit(ctx context.Context, args []string) int {
 			enableLocalAutoWrap(repo.CacheDir())
 		}
 	}
+	if *fullHooks && *teamMode && !*dryRun {
+		syncHookProfileInTOML(filepath.Join(repo.TopLevel, config.DefaultFileName), hookProf)
+	}
 	if !*dryRun {
 		invalidateRepoSnapshot()
 	}
@@ -321,6 +359,11 @@ func cmdInit(ctx context.Context, args []string) int {
 				for _, f := range sFiles {
 					fmt.Printf("  - %s (skill)\n", f)
 				}
+			}
+		}
+		if refreshed, rErr := setup.RefreshManagedSkills(repo.TopLevel, true); rErr == nil {
+			for _, rf := range refreshed {
+				fmt.Printf("  - %s (skill:refreshed)\n", rf)
 			}
 		}
 		return model.ExitOK
@@ -366,6 +409,9 @@ func cmdInit(ctx context.Context, args []string) int {
 		} else if len(sFiles) > 0 {
 			fmt.Printf("loup init: installed agent skill (%s)\n", strings.Join(sFiles, ", "))
 		}
+	}
+	if refreshed, rErr := setup.RefreshManagedSkills(repo.TopLevel, false); rErr == nil && len(refreshed) > 0 {
+		fmt.Printf("loup init: refreshed stale Loup skill(s) (%s)\n", strings.Join(refreshed, ", "))
 	}
 
 	// Concise 4-line Day-0 readiness summary
@@ -420,12 +466,23 @@ func enableLocalAutoWrap(cacheDir string) {
 }
 
 func enableAutoWrapInTOML(tomlPath string) {
+	upsertHooksKeyInTOML(tomlPath, "auto_wrap", "true")
+}
+
+func syncHookProfileInTOML(tomlPath, profile string) {
+	if profile != "minimal" && profile != "standard" && profile != "full" {
+		return
+	}
+	upsertHooksKeyInTOML(tomlPath, "profile", `"`+profile+`"`)
+}
+
+func upsertHooksKeyInTOML(tomlPath, key, valueExpr string) {
 	if tomlPath == "" {
 		return
 	}
 	raw, err := os.ReadFile(tomlPath)
 	if err != nil {
-		_ = os.WriteFile(tomlPath, []byte("[hooks]\nauto_wrap = true\n"), 0o644)
+		_ = os.WriteFile(tomlPath, []byte("[hooks]\n"+key+" = "+valueExpr+"\n"), 0o644)
 		return
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
@@ -441,9 +498,9 @@ func enableAutoWrapInTOML(tomlPath string) {
 			}
 			continue
 		}
-		if inHooks && strings.HasPrefix(t, "auto_wrap") {
-			if eq := strings.IndexByte(t, '='); eq > 0 && strings.TrimSpace(t[:eq]) == "auto_wrap" {
-				lines[i] = "auto_wrap = true"
+		if inHooks && strings.HasPrefix(t, key) {
+			if eq := strings.IndexByte(t, '='); eq > 0 && strings.TrimSpace(t[:eq]) == key {
+				lines[i] = key + " = " + valueExpr
 				replaced = true
 				break
 			}
@@ -451,12 +508,106 @@ func enableAutoWrapInTOML(tomlPath string) {
 	}
 	if !replaced {
 		if hooksIdx >= 0 {
-			lines = append(lines[:hooksIdx+1], append([]string{"auto_wrap = true"}, lines[hooksIdx+1:]...)...)
+			lines = append(lines[:hooksIdx+1], append([]string{key + " = " + valueExpr}, lines[hooksIdx+1:]...)...)
 		} else {
-			lines = append(lines, "", "[hooks]", "auto_wrap = true")
+			lines = append(lines, "", "[hooks]", key+" = "+valueExpr)
 		}
 	}
 	_ = os.WriteFile(tomlPath, []byte(strings.TrimRight(strings.Join(lines, "\n"), "\n")+"\n"), 0o644)
+}
+
+// previewUninstallItems mirrors setup.Uninstall / setup.UninstallLocal / hooks.Uninstall strictly read-only
+// (0 disk writes) for `loup init --uninstall --dry-run`.
+func previewUninstallItems(ctx context.Context, repo *gitrepo.Repo, teamMode, purge bool) []string {
+	var out []string
+	addUnique := func(s string) {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	fileContains := func(rel, needle string) bool {
+		raw, err := os.ReadFile(filepath.Join(repo.TopLevel, filepath.FromSlash(rel)))
+		return err == nil && strings.Contains(string(raw), needle)
+	}
+	trackedSet := make(map[string]bool)
+	if !teamMode && !purge {
+		if idxFiles, iErr := repo.ListIndexFiles(ctx); iErr == nil {
+			for _, f := range idxFiles {
+				trackedSet[strings.ToLower(filepath.ToSlash(f))] = true
+			}
+		}
+	}
+	// Native hook config files that actually contain Loup entries
+	hookFiles := []string{".claude/settings.local.json", ".codex/hooks.json", ".cursor/hooks.json", ".agents/hooks.json"}
+	if teamMode || purge {
+		hookFiles = append([]string{".claude/settings.json"}, hookFiles...)
+	}
+	for _, rel := range hookFiles {
+		if !teamMode && !purge && trackedSet[strings.ToLower(rel)] {
+			continue
+		}
+		if fileContains(rel, "loup") {
+			addUnique(rel + " (loup hook entries)")
+		}
+	}
+	// Skill/rule files
+	skillFiles := []string{".agents/skills/loup/SKILL.md", ".claude/skills/loup/SKILL.md", ".cursor/rules/loup.mdc"}
+	if teamMode || purge {
+		skillFiles = append(skillFiles, ".clinerules/loup.md", ".windsurf/rules/loup.md")
+	}
+	for _, rel := range skillFiles {
+		if !teamMode && !purge && trackedSet[strings.ToLower(rel)] {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(repo.TopLevel, filepath.FromSlash(rel))); err == nil {
+			addUnique(rel)
+		}
+	}
+	// Local pre-commit hook Loup block
+	if repo.CommonDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(repo.CommonDir, "hooks", "pre-commit")); err == nil &&
+			strings.Contains(string(raw), "# --- LOUP-PRE-COMMIT-START ---") {
+			addUnique(".git/hooks/pre-commit (loup block)")
+		}
+	}
+	if teamMode || purge {
+		// Marked blocks in AGENTS.md / CLAUDE.md / .gitattributes and legacy MCP entries
+		for _, md := range []string{"AGENTS.md", "CLAUDE.md"} {
+			if fileContains(md, "LOUP-START") {
+				addUnique(md + " (loup block)")
+			}
+		}
+		if fileContains(".gitattributes", "docs/loup/** linguist-generated=true") {
+			addUnique(".gitattributes (loup rules)")
+		}
+		for _, mcp := range []string{".mcp.json", ".cursor/mcp.json", "opencode.json", ".gemini/settings.json", ".codex/config.toml"} {
+			if fileContains(mcp, "loup") {
+				addUnique(mcp + " (loup server)")
+			}
+		}
+		for _, wf := range []string{".github/workflows/loup-check.yml", ".gitlab-ci.loup.yml"} {
+			if _, err := os.Stat(filepath.Join(repo.TopLevel, filepath.FromSlash(wf))); err == nil {
+				addUnique(wf)
+			}
+		}
+		if purge {
+			for _, rel := range []string{"loup.toml", ".loup", "docs/loup"} {
+				if _, err := os.Stat(filepath.Join(repo.TopLevel, filepath.FromSlash(rel))); err == nil {
+					addUnique(rel)
+				}
+			}
+		}
+	}
+	if repo.CacheDir() != "" {
+		if _, err := os.Stat(repo.CacheDir()); err == nil {
+			if purge {
+				addUnique(filepath.ToSlash(repo.CacheDir()) + " (full cache dir including runs.jsonl)")
+			} else {
+				addUnique(filepath.ToSlash(repo.CacheDir()) + " (local cache files; preserves runs.jsonl)")
+			}
+		}
+	}
+	return out
 }
 
 // printDay1Diagnostic prints an immediate, factual structural + frontend Design System snapshot on Day 1
