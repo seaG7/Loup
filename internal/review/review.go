@@ -1,13 +1,8 @@
 package review
 
 import (
-	"bytes"
 	"cmp"
 	"fmt"
-	"go/ast"
-	"go/format"
-	"go/parser"
-	"go/token"
 
 	"slices"
 	"strings"
@@ -72,6 +67,8 @@ type BuildOptions struct {
 	HeadRawByPath      map[string][]byte
 	HotspotScoreByFile map[string]float64 // Optional CodeScene HotspotScore per file (passed by Layer 8)
 	ProjectMemory      []string
+	Rework14dFiles     []string // Changed files with high 14-day rework churn (passed by Layer 7)
+	WorktreeCollisions []string // Active sibling worktree collisions (passed by Layer 7)
 }
 
 // Packet is the self-contained deterministic Commit Review Packet ($0 LLM, works on ANY commit/range!).
@@ -84,6 +81,12 @@ type Packet struct {
 	BehavioralLOC       int                   `json:"behavioral_loc,omitzero"`
 	MechanicalLOC       int                   `json:"mechanical_loc,omitzero"`
 	BatchWarning        string                `json:"batch_warning,omitzero"`
+	SuppressionPressure int                   `json:"suppression_pressure,omitzero"`
+	SnapshotUpdates     int                   `json:"snapshot_updates,omitzero"`
+	UntestedProdFiles   []string              `json:"untested_prod_files,omitzero"`
+	Rework14dFiles      []string              `json:"rework_14d_files,omitzero"`
+	WorktreeCollisions  []string              `json:"worktree_collisions,omitzero"`
+	ScopeScatter        []string              `json:"scope_scatter,omitzero"`
 	Blockers            []model.Finding       `json:"blockers,omitzero"`
 	Advisories          []model.Finding       `json:"advisories,omitzero"`
 	Waivers             []model.Finding       `json:"waivers,omitzero"`
@@ -118,16 +121,38 @@ func BuildWithCodeowners(changes []gitrepo.FileChange, baseFacts, headFacts map[
 func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[string]*astcore.FileFacts, findings []model.Finding, g *graph.Graph, opts BuildOptions) *Packet {
 	co := opts.Codeowners
 	pkt := &Packet{
-		Risk:          opts.Risk,
-		DiffMermaid:   opts.DiffMermaid,
-		ProjectMemory: opts.ProjectMemory,
+		Risk:               opts.Risk,
+		DiffMermaid:        opts.DiffMermaid,
+		ProjectMemory:      opts.ProjectMemory,
+		Rework14dFiles:     slices.Clone(opts.Rework14dFiles),
+		WorktreeCollisions: slices.Clone(opts.WorktreeCollisions),
 	}
+
+	// Compute deterministic review signals: ScopeScatter, SnapshotUpdates, SuppressionPressure, and UntestedProdFiles!
+	domSeen := make(map[string]bool)
+	for _, ch := range changes {
+		low := "/" + strings.TrimPrefix(strings.ToLower(strings.ReplaceAll(ch.Path, `\`, "/")), "/")
+		if strings.HasSuffix(low, ".snap") || strings.HasSuffix(low, ".golden") || strings.Contains(low, "/__snapshots__/") {
+			pkt.SnapshotUpdates++
+		}
+		if d := graph.InferDomain(ch.Path); d != "" && !domSeen[d] {
+			domSeen[d] = true
+			pkt.ScopeScatter = append(pkt.ScopeScatter, d)
+		}
+	}
+	slices.Sort(pkt.ScopeScatter)
 
 	findingFiles := make(map[string]bool)
 	for _, f := range findings {
 		if f.OverriddenBy != "" {
+			if f.OverriddenBy != "baseline" {
+				pkt.SuppressionPressure++
+			}
 			pkt.Waivers = append(pkt.Waivers, f)
 			continue
+		}
+		if f.RuleID == "SUPPRESSION_SPIKE" || f.RuleID == "FILE_WIDE_LINT_DISABLE" {
+			pkt.SuppressionPressure++
 		}
 		if f.Severity == model.SevBlocker {
 			findingFiles[f.File] = true
@@ -136,6 +161,20 @@ func BuildWithOptions(changes []gitrepo.FileChange, baseFacts, headFacts map[str
 			pkt.AdvisoryCount++
 			pkt.Advisories = append(pkt.Advisories, f)
 		}
+	}
+	if g != nil && len(opts.RepoFiles) > 0 {
+		for _, ch := range changes {
+			if ch.Kind == gitrepo.ChangeDeleted || astcore.IsTestFile(ch.Path) || astcore.IsTestHelperFile(ch.Path) {
+				continue
+			}
+			if headFacts[ch.Path] == nil {
+				continue
+			}
+			if paired := graph.FindPairedTests(g, opts.RepoFiles, opts.WorkingFiles, []string{ch.Path}); len(paired) == 0 {
+				pkt.UntestedProdFiles = append(pkt.UntestedProdFiles, ch.Path)
+			}
+		}
+		slices.Sort(pkt.UntestedProdFiles)
 	}
 	sortFindings := func(fs []model.Finding) {
 		slices.SortFunc(fs, func(a, b model.Finding) int {
@@ -461,105 +500,5 @@ func splitTopLevelSemicolon(s string) []string {
 }
 
 func isAdditiveGoStructChange(beforeSig, afterSig string) bool {
-	lbB := strings.IndexByte(beforeSig, '{')
-	lbA := strings.IndexByte(afterSig, '{')
-	if lbB < 0 || lbA < 0 {
-		return false
-	}
-	// Require identical pre-`{` header (name + generic type parameters & constraints!).
-	if strings.TrimSpace(beforeSig[:lbB]) != strings.TrimSpace(afterSig[:lbA]) {
-		return false
-	}
-	// Truncated signatures (`+more` or `+more[h:...]`) cannot safely prove additive-only if tail digest changed!
-	bHasMore := strings.Contains(beforeSig, "+more")
-	aHasMore := strings.Contains(afterSig, "+more")
-	if bHasMore {
-		// Extract tail markers (`+more[h:xxxx]`) and fail closed whenever tail digest differs or disappears.
-		bIdx := strings.Index(beforeSig, "+more")
-		aIdx := strings.Index(afterSig, "+more")
-		if !aHasMore || strings.TrimSpace(beforeSig[bIdx:]) != strings.TrimSpace(afterSig[aIdx:]) {
-			return false
-		}
-	}
-	cleanStructBody := func(sig string, lb int) (string, bool) {
-		rb := strings.LastIndexByte(sig, '}')
-		if rb <= lb {
-			return "", false
-		}
-		body := strings.TrimSpace(sig[lb+1 : rb])
-		// Strip trailing `; +more...` or `+more...` synthetic summary marker before go/parser.ParseExpr.
-		if idx := strings.Index(body, "+more"); idx >= 0 {
-			body = strings.TrimSpace(body[:idx])
-		}
-		body = strings.TrimSpace(strings.TrimSuffix(body, ";"))
-		return "struct { " + body + " }", true
-	}
-	bExprSrc, okB := cleanStructBody(beforeSig, lbB)
-	aExprSrc, okA := cleanStructBody(afterSig, lbA)
-	if !okB || !okA {
-		return false
-	}
-	extractExportedFields := func(exprSrc string) (map[string]string, bool) {
-		fset := token.NewFileSet()
-		expr, err := parser.ParseExprFrom(fset, "", exprSrc, 0)
-		if err != nil {
-			return nil, false
-		}
-		st, ok := expr.(*ast.StructType)
-		if !ok || st.Fields == nil {
-			return nil, false
-		}
-		typeStr := func(e ast.Expr) string {
-			var buf bytes.Buffer
-			if format.Node(&buf, fset, e) == nil {
-				return buf.String()
-			}
-			return ""
-		}
-		embeddedBaseIdent := func(e ast.Expr) string {
-			for {
-				switch t := e.(type) {
-				case *ast.StarExpr:
-					e = t.X
-				case *ast.IndexExpr:
-					e = t.X
-				case *ast.IndexListExpr:
-					e = t.X
-				case *ast.SelectorExpr:
-					return t.Sel.Name
-				case *ast.Ident:
-					return t.Name
-				default:
-					return ""
-				}
-			}
-		}
-		out := make(map[string]string)
-		for _, fld := range st.Fields.List {
-			ts := typeStr(fld.Type)
-			if len(fld.Names) == 0 {
-				if base := embeddedBaseIdent(fld.Type); ast.IsExported(base) {
-					out["embedded:"+base] = ts
-				}
-				continue
-			}
-			for _, id := range fld.Names {
-				if ast.IsExported(id.Name) {
-					out[id.Name] = ts
-				}
-			}
-		}
-		return out, true
-	}
-	beforeF, okB := extractExportedFields(bExprSrc)
-	afterF, okA := extractExportedFields(aExprSrc)
-	if !okB || !okA {
-		return false
-	}
-	for k, v := range beforeF {
-		if av, ok := afterF[k]; !ok || av != v {
-			return false
-		}
-	}
-	return true
+	return astcore.IsAdditiveGoStructChange(beforeSig, afterSig)
 }

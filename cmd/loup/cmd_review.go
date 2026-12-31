@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,12 +28,12 @@ func cmdReview(ctx context.Context, args []string) int {
 	baseFlag := fs.String("base", "", "Base git ref")
 	ciFlag := fs.Bool("ci", false, "Compare base..HEAD")
 	budgetFlag := fs.Int("budget", defaultReviewBudgetTokens, "Max output token budget for text/markdown (0 = unlimited)")
-	format := fs.String("format", "text", "Output format: text | json | markdown")
+	format := fs.String("format", "text", "Output format: text | agent | json | markdown")
 	args = reorderFlags(args, map[string]bool{"base": true, "budget": true, "format": true})
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
 	}
-	if err := validateFormat(*format, "text", "json", "markdown"); err != nil {
+	if err := validateFormat(*format, "text", "agent", "json", "markdown"); err != nil {
 		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
 		return model.ExitRuntimeError
 	}
@@ -132,6 +133,7 @@ func cmdReview(ctx context.Context, args []string) int {
 	if vErr != nil {
 		fmt.Fprintf(os.Stderr, "loup review: warning: verify: %v\n", vErr)
 	}
+	var wtCollisions []string
 	// Auto-surface parallel worktree collisions in `loup review` (0ms on 1 worktree, bounded 300ms when >1!).
 	if !*ciFlag && headRef == "" && vRep != nil && worktree.HasMultipleWorktreesFast(repo) {
 		wtCtx, wtCancel := context.WithTimeout(ctx, 300*time.Millisecond)
@@ -149,6 +151,7 @@ func cmdReview(ctx context.Context, args []string) int {
 		}
 		if conflicts, wErr := worktree.CheckConflictsWithExports(wtCtx, repo, defaultBranch, changes, wtChangedExports, g, customRules); wErr == nil && len(conflicts) > 0 {
 			for _, c := range conflicts {
+				wtCollisions = append(wtCollisions, c.Message)
 				fPath := ""
 				if len(c.CurrentFiles) > 0 {
 					fPath = c.CurrentFiles[0]
@@ -167,6 +170,7 @@ func cmdReview(ctx context.Context, args []string) int {
 		}
 		wtCancel()
 	}
+	rework14d := computeChangedFiles14dRework(ctx, repo, changes)
 
 	baseFacts := make(map[string]*astcore.FileFacts)
 	headFacts := make(map[string]*astcore.FileFacts)
@@ -251,16 +255,17 @@ func cmdReview(ctx context.Context, args []string) int {
 		}
 	}
 
-	if err := buildAndPrintReviewPacket(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, *budgetFlag, *format); err != nil {
+	if err := buildAndPrintReviewPacketWithExtras(ctx, repo.TopLevel, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, rework14d, wtCollisions, *budgetFlag, *format); err != nil {
 		fmt.Fprintf(os.Stderr, "loup review: %v\n", err)
 		return model.ExitRuntimeError
 	}
+	recordCmdUsageEvent(repo, cfg, "review")
 	return model.ExitOK
 }
 
 // buildReviewPacket is the single shared packet constructor for `loup review`, `loup check --review`, and `loup ci`
 // so SurfaceDelta, Risk, UntouchedCallers, and HumanReviewTier maintain 100% parity across local and CI runs.
-func buildReviewPacket(
+func buildReviewPacketWithExtras(
 	repoRoot string,
 	changes []gitrepo.FileChange,
 	vRep *verify.Report,
@@ -271,6 +276,7 @@ func buildReviewPacket(
 	files []*astcore.FileFacts,
 	workingFiles []string,
 	hotspotByFile map[string]float64,
+	rework14d, wtCollisions []string,
 	includeMermaid bool,
 ) *review.Packet {
 	if baseFacts == nil {
@@ -324,13 +330,31 @@ func buildReviewPacket(
 		HeadRawByPath:      headRaw,
 		HotspotScoreByFile: hotspotByFile,
 		ProjectMemory:      filterMemoryForPaths(repoRoot, changedPaths),
+		Rework14dFiles:     rework14d,
+		WorktreeCollisions: wtCollisions,
 	})
+}
+
+func buildReviewPacket(
+	repoRoot string,
+	changes []gitrepo.FileChange,
+	vRep *verify.Report,
+	baseFacts, headFacts map[string]*astcore.FileFacts,
+	diffBase, headRef string,
+	g *graph.Graph,
+	kbNotes []model.KBNote,
+	files []*astcore.FileFacts,
+	workingFiles []string,
+	hotspotByFile map[string]float64,
+	includeMermaid bool,
+) *review.Packet {
+	return buildReviewPacketWithExtras(repoRoot, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, nil, nil, includeMermaid)
 }
 
 // buildAndPrintReviewPacket unifies `loup check --review` and `loup review` packet construction and rendering,
 // reusing `vRep.NumStatByFile` (no redundant git diff --numstat!) and pre-computed `hotspotByFile`.
 func buildAndPrintReviewPacket(
-	_ context.Context,
+	ctx context.Context,
 	repoRoot string,
 	changes []gitrepo.FileChange,
 	vRep *verify.Report,
@@ -344,14 +368,79 @@ func buildAndPrintReviewPacket(
 	budgetTokens int,
 	format string,
 ) error {
-	pkt := buildReviewPacket(repoRoot, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, format == "markdown")
+	var rework14d []string
+	if r, rErr := gitrepo.Open(ctx, repoRoot); rErr == nil {
+		rework14d = computeChangedFiles14dRework(ctx, r, changes)
+	}
+	var wtCollisions []string
+	if vRep != nil {
+		for _, f := range vRep.Findings {
+			if strings.HasPrefix(f.RuleID, "WORKTREE:") {
+				wtCollisions = append(wtCollisions, f.Message)
+			}
+		}
+	}
+	return buildAndPrintReviewPacketWithExtras(ctx, repoRoot, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, rework14d, wtCollisions, budgetTokens, format)
+}
+
+func buildAndPrintReviewPacketWithExtras(
+	_ context.Context,
+	repoRoot string,
+	changes []gitrepo.FileChange,
+	vRep *verify.Report,
+	baseFacts, headFacts map[string]*astcore.FileFacts,
+	diffBase, headRef string,
+	g *graph.Graph,
+	kbNotes []model.KBNote,
+	files []*astcore.FileFacts,
+	workingFiles []string,
+	hotspotByFile map[string]float64,
+	rework14d, wtCollisions []string,
+	budgetTokens int,
+	format string,
+) error {
+	pkt := buildReviewPacketWithExtras(repoRoot, changes, vRep, baseFacts, headFacts, diffBase, headRef, g, kbNotes, files, workingFiles, hotspotByFile, rework14d, wtCollisions, format == "markdown")
 	switch format {
 	case "json":
 		return writeJSON(pkt)
+	case "agent":
+		fmt.Print(pkt.FormatAgentWithBudget(budgetTokens))
 	case "markdown":
 		fmt.Print(pkt.FormatMarkdownWithBudget(budgetTokens))
 	default:
 		fmt.Print(pkt.FormatTextWithBudget(budgetTokens))
 	}
 	return nil
+}
+
+// computeChangedFiles14dRework identifies changed files touched >=3 times in the last 14 days (bounded <=300ms!).
+func computeChangedFiles14dRework(ctx context.Context, repo *gitrepo.Repo, changes []gitrepo.FileChange) []string {
+	if repo == nil || len(changes) == 0 {
+		return nil
+	}
+	changedSet := make(map[string]bool, len(changes))
+	for _, ch := range changes {
+		changedSet[filepath.ToSlash(ch.Path)] = true
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	out, err := gitrepo.NewCommand(rCtx, repo.TopLevel, "--no-optional-locks", "log", "--since=14.days.ago", "--name-only", "--pretty=format:", "--max-count=120").Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	counts := make(map[string]int)
+	for ln := range strings.SplitSeq(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		p := filepath.ToSlash(strings.TrimSpace(ln))
+		if p != "" && changedSet[p] {
+			counts[p]++
+		}
+	}
+	var hot []string
+	for p, c := range counts {
+		if c >= 3 {
+			hot = append(hot, p)
+		}
+	}
+	slices.Sort(hot)
+	return hot
 }

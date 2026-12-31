@@ -423,6 +423,10 @@ func isRelativeJSTSSpec(spec string) bool {
 // import of `symName` (bound locally as `localCallee`) whose specifier resolves to `targetFile`.
 // Eliminates both Prettier multi-line import false negatives and >400-char/alias false positives!
 func tsCallerASTImportsCalleeFromTarget(caller *astcore.FileFacts, targetFile, symName, localCallee string, headGraph *graph.Graph) bool {
+	return tsCallerASTImportsCalleeFromTargetWithFiles(caller, targetFile, symName, localCallee, nil, headGraph)
+}
+
+func tsCallerASTImportsCalleeFromTargetWithFiles(caller *astcore.FileFacts, targetFile, symName, localCallee string, filesByPath map[string]*astcore.FileFacts, headGraph *graph.Graph) bool {
 	if caller == nil || targetFile == "" || symName == "" || localCallee == "" {
 		return false
 	}
@@ -464,6 +468,9 @@ func tsCallerASTImportsCalleeFromTarget(caller *astcore.FileFacts, targetFile, s
 		if headGraph != nil {
 			for _, resolved := range headGraph.ResolveImportFiles(callerNorm, caller.Lang, spec) {
 				if filepath.ToSlash(resolved) == targetNorm {
+					return true
+				}
+				if len(filesByPath) > 0 && barrelReExportsSymbolFromTarget(resolved, targetNorm, symName, filesByPath, headGraph) {
 					return true
 				}
 			}

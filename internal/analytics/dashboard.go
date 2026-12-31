@@ -282,6 +282,7 @@ type GainSummary struct {
 	CacheHitByKind      map[string]float64 `json:"cache_hit_by_kind,omitzero"`
 	AvgDurationBySource map[string]int     `json:"avg_dur_ms,omitzero"`
 	CtxTruncatedCount   int                `json:"ctx_truncated,omitzero"`
+	UnusedCommands60d   []string           `json:"unused_commands_60d,omitzero"`
 	Trend7d             *WindowTrendDelta  `json:"trend_7d,omitzero"`
 }
 
@@ -457,6 +458,7 @@ func BuildGainSummaryWithAgg(events []model.CommitRunEvent, trace HookTraceSumma
 		}
 	}
 	sum.PreCICatches = CountPreCICatches(events)
+	sum.UnusedCommands60d = computeUnusedCommands60d(events, time.Now().UTC())
 	sum.Trend7d = computeWindowTrend7d(events, time.Now().UTC())
 	sum.NetCompressionTokens = sum.TokensSaved - sum.TokensRecalled - sum.WrapInflationTokens
 	sum.JITMultiTurnCostEst = sum.JITTokensInjected * defaultJITMultiTurnFactor
@@ -634,6 +636,9 @@ func FormatGainSummaryCLI(s GainSummary) string {
 				rh.RuleID, rh.FiredCount, rh.FixedInNextCommit, ruleFixPct(rh), rh.OverriddenCount, ruleOvrPct(rh), st)
 		}
 	}
+	if len(s.UnusedCommands60d) > 0 {
+		fmt.Fprintf(&b, "  60d Kill-Switch:   unused commands (0 runs / 60d): %s\n", strings.Join(s.UnusedCommands60d, ", "))
+	}
 	return b.String()
 }
 
@@ -665,6 +670,9 @@ func FormatGainSummaryMarkdown(s GainSummary) string {
 		fmt.Fprintf(&b, "| Hook Latency (p50 / p95 / wall) | %dms / %dms / %s (n=%d) |\n", s.HookP50Ms, s.HookP95Ms, formatWallMs(s.HookTotalWallMs), s.HookSamples)
 	} else {
 		b.WriteString("| Hook Latency (p50 / p95 / wall) | n/a |\n")
+	}
+	if len(s.UnusedCommands60d) > 0 {
+		fmt.Fprintf(&b, "| 60d Kill-Switch (0 runs / 60d) | `%s` |\n", strings.Join(s.UnusedCommands60d, "`, `"))
 	}
 	return b.String()
 }
@@ -788,6 +796,58 @@ func populateGainHookStats(sum *GainSummary, trace HookTraceSummary, hookLatUs [
 		})
 	}
 	slices.SortFunc(sum.HookByPhase, func(a, b HookPhaseStats) int { return cmp.Compare(a.Phase, b.Phase) })
+}
+
+// ComputeUnusedCommands60d implements the North Star §7 60-day Kill Switch across `source: "cmd"`
+// and canonical command telemetry: only fires once event history spans >= 60 days, returning any
+// tracked secondary command with 0 invocations in the last 60 days (excluding zero-write `doctor`).
+func ComputeUnusedCommands60d(events []model.CommitRunEvent, now time.Time) []string {
+	return computeUnusedCommands60d(events, now)
+}
+
+func computeUnusedCommands60d(events []model.CommitRunEvent, now time.Time) []string {
+	if len(events) == 0 {
+		return nil
+	}
+	var oldest time.Time
+	cutoff60 := now.Add(-60 * 24 * time.Hour)
+	used := make(map[string]bool)
+	for _, ev := range events {
+		if ev.Timestamp.IsZero() {
+			continue
+		}
+		if oldest.IsZero() || ev.Timestamp.Before(oldest) {
+			oldest = ev.Timestamp
+		}
+		if ev.Timestamp.Before(cutoff60) {
+			continue
+		}
+		switch ev.Source {
+		case "cmd":
+			if c := strings.ToLower(strings.TrimSpace(ev.CmdClass)); c != "" {
+				used[c] = true
+			}
+		case "check", "check_noop", "ci":
+			used["check"] = true
+		case "ctx":
+			used["ctx"] = true
+		case "wrap", "digest":
+			used["wrap"] = true
+		case "test":
+			used["test"] = true
+		}
+	}
+	if oldest.IsZero() || now.Sub(oldest) < 60*24*time.Hour {
+		return nil
+	}
+	tracked := []string{"check", "ctx", "test", "wrap", "map", "review", "kb"}
+	var unused []string
+	for _, cmd := range tracked {
+		if !used[cmd] {
+			unused = append(unused, cmd)
+		}
+	}
+	return unused
 }
 
 func formatWallMs(ms int) string {

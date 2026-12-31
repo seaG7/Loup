@@ -519,6 +519,7 @@ func extractSFCTemplateComponentRefs(src []byte, isVue bool, facts *FileFacts) {
 							Kind:            "call",
 							EnclosingSymIdx: -1,
 							Line:            ln,
+							HasSpread:       true, // Vue/Svelte component tags are not positional call args!
 						})
 					}
 				}
@@ -535,6 +536,7 @@ func extractSFCTemplateComponentRefs(src []byte, isVue bool, facts *FileFacts) {
 						Kind:            "call",
 						EnclosingSymIdx: -1,
 						Line:            ln,
+						HasSpread:       true, // Vue/Svelte component tags are not positional call args!
 					})
 				}
 			}

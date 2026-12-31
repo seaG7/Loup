@@ -40,6 +40,10 @@ var (
 // by `(RelFile, EnclosingSymName)` with combined `hit lines: ...`, and prints `[Error]`, bounded enclosing symbols,
 // and `[Callers & Invariants]` from precomputed local caches (zero full-repo graph build!).
 func runCtxFromError(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, source string, budgetTokens, maxLines int) int {
+	return runCtxFromErrorWithPrompt(ctx, repo, cfg, source, budgetTokens, maxLines, false)
+}
+
+func runCtxFromErrorWithPrompt(ctx context.Context, repo *gitrepo.Repo, cfg config.Config, source string, budgetTokens, maxLines int, promptMode bool) int {
 	const maxErrInputBytes = 256 * 1024
 	var raw []byte
 	var err error
@@ -125,6 +129,9 @@ func runCtxFromError(ctx context.Context, repo *gitrepo.Repo, cfg config.Config,
 	errSummary := buildCompactErrorHeader(raw)
 	callersAndInvs := buildErrorCallersAndInvariants(repo, relPaths)
 	outStr, totalRawBytes, totalRawLines, totalOutLines := renderDeduplicatedErrorFramesWithExtras(repo.TopLevel, localFiles, preloaded, frames, errSummary, callersAndInvs, budgetTokens, maxLines)
+	if promptMode {
+		outStr = wrapPromptContext("from-error", outStr)
+	}
 	fmt.Print(outStr)
 	if cfg.Analytics.Enabled && totalRawBytes > 0 {
 		headSHA, _ := repo.HeadSHA(ctx)

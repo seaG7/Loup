@@ -323,55 +323,55 @@ func stripTOMLInlineComment(s string) string {
 func claudeSkillMD(hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
-		testTrigger = "- **Noisy tests/builds:** `loup test` or `loup wrap -- <cmd>`\n"
+		testTrigger = "- **Tests/errors:** `loup test --failed`, `loup wrap -- <cmd>`, `loup ctx --from-error last`\n"
 	}
 	return `---
 name: loup
 description: On-demand blast radius, diff context, scoped invariants, and commit checks.
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
-- **Before API refactors:** ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- **Scoped invariants / PR check:** ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
+- **Impact/orient:** ` + "`loup ctx --impact <file#Sym>`" + ` | ` + "`--skeleton <dir>`" + ` | ` + "`--diff`" + `
+` + testTrigger + `- **Invariants/check:** ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `
 }
 
 func cursorRuleMDC(hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
-		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
+		testTrigger = "- Tests/errors: `loup test --failed`, `loup wrap -- <cmd>`, `loup ctx --from-error last`\n"
 	}
 	return `---
 description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.
 alwaysApply: false
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
-- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
+- Impact/orient: ` + "`loup ctx --impact <file#Sym>`" + ` | ` + "`--skeleton <dir>`" + ` | ` + "`--diff`" + `
+` + testTrigger + `- Invariants/check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `
 }
 
 func windsurfRuleMD(hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
-		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
+		testTrigger = "- Tests/errors: `loup test --failed`, `loup wrap -- <cmd>`, `loup ctx --from-error last`\n"
 	}
 	return `---
 trigger: model_decision
 description: On-demand Loup impact, test compression, scoped invariants, and integrity checks.
 ---
 Use native file read/grep for routine lookups. Use Loup only when needed:
-- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
+- Impact/orient: ` + "`loup ctx --impact <file#Sym>`" + ` | ` + "`--skeleton <dir>`" + ` | ` + "`--diff`" + `
+` + testTrigger + `- Invariants/check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `
 }
 
 func clineRuleMD(hasCLITests bool) string {
 	testTrigger := ""
 	if hasCLITests {
-		testTrigger = "- Noisy tests/builds: `loup test` or `loup wrap -- <cmd>`\n"
+		testTrigger = "- Tests/errors: `loup test --failed`, `loup wrap -- <cmd>`, `loup ctx --from-error last`\n"
 	}
 	return `Use native file read/grep for routine lookups. Use Loup only when needed:
-- Before API refactors: ` + "`loup ctx --impact <file#Sym>`" + ` (branch resume: ` + "`loup ctx --diff`" + `)
-` + testTrigger + `- Scoped invariants / PR check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
+- Impact/orient: ` + "`loup ctx --impact <file#Sym>`" + ` | ` + "`--skeleton <dir>`" + ` | ` + "`--diff`" + `
+` + testTrigger + `- Invariants/check: ` + "`loup kb add \"<rule>\" --for <path> --anchor <file#Sym>`" + ` | ` + "`loup check --format agent`" + `
 `
 }

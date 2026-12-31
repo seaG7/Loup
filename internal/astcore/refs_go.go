@@ -347,6 +347,12 @@ func collectGoBodyRefs(
 			ln := fset.Position(x.Pos()).Line
 			hasSpread := x.Ellipsis.IsValid()
 			argCount := len(x.Args)
+			// Go multi-return forwarding `foo(bar())` passes multiple values from 1 CallExpr arg!
+			if !hasSpread && argCount == 1 {
+				if _, isCall := x.Args[0].(*ast.CallExpr); isCall {
+					hasSpread = true
+				}
+			}
 			switch fn := x.Fun.(type) {
 			case *ast.SelectorExpr:
 				q := resolveGoSelectorReceiver(fn.X, impLocals, structFields, varTypes)
@@ -396,6 +402,14 @@ func collectGoBodyRefs(
 				q, name := goExprQualName(x.Type)
 				if name != "" {
 					emit(SymbolRef{Name: name, Qualifier: q, Kind: "type", EnclosingSymIdx: symIdx, Line: fset.Position(x.Pos()).Line})
+					// Emit exact `Type.Field` references for keyed Go struct literals (`Config{Timeout: 5}`)!
+					for _, elt := range x.Elts {
+						if kv, ok := elt.(*ast.KeyValueExpr); ok {
+							if keyID, ok := kv.Key.(*ast.Ident); ok && keyID.Name != "" && ast.IsExported(keyID.Name) {
+								emit(SymbolRef{Name: name + "." + keyID.Name, Qualifier: q, Kind: "field", EnclosingSymIdx: symIdx, Line: fset.Position(keyID.Pos()).Line})
+							}
+						}
+					}
 				}
 				collectGoGenericTypeArgs(fset, x.Type, symIdx, emit)
 			}

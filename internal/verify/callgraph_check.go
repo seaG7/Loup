@@ -37,10 +37,11 @@ func CheckAlgorithmicReviewV2AtRef(ctx context.Context, repo *gitrepo.Repo, repo
 	// 1. CIRCULAR_DEP_INTRODUCED (package-dir Tarjan SCC Base vs Head with subset containment check!)
 	findings = append(findings, checkCircularDepIntroduced(repoRoot, headRef, pairs, baseFiles, headFiles, headGraph)...)
 
-	// 2. PARTIAL_REFACTOR_BROKEN_CALLER (qualified + relative + workspace alias + same-pkg Go tests + deleted exported types & methods)
+	// 2. PARTIAL_REFACTOR_BROKEN_CALLER (qualified + relative + workspace alias + barrel re-exports + same-pkg Go tests + deleted exported types, methods & struct fields)
 	findings = append(findings, checkPartialRefactorCallers(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
 	findings = append(findings, checkDeletedExportedTypes(ctx, repo, repoRoot, headRef, pairs, headFiles, headGraph)...)
 	findings = append(findings, checkDeletedTypeMethods(pairs, headFiles, headGraph)...)
+	findings = append(findings, checkDeletedGoStructFields(repoRoot, pairs, headFiles, headGraph)...)
 
 	// 3. DEPRECATED_SYMBOL_USED (strictly AdvisoryOnly; noisy orphan/complexity heuristics moved out of default `loup check` in Wave 3)
 	findings = append(findings, checkDeprecatedSymbolUsage(pairs, headFiles, headGraph)...)
@@ -474,6 +475,12 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 	var findings []model.Finding
 	seen := make(map[string]bool)
 	goPkgCache := make(map[string]string)
+	headFilesByPath := make(map[string]*astcore.FileFacts, len(headFiles))
+	for _, hf := range headFiles {
+		if hf != nil {
+			headFilesByPath[filepath.ToSlash(hf.Path)] = hf
+		}
+	}
 
 	for _, caller := range headFiles {
 		if caller == nil {
@@ -510,23 +517,9 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 			localSymNames[s.Name] = true
 		}
 
-		// Collect all in-function CallSites PLUS module-level top-level calls (`EnclosingSymIdx == -1`)
-		// so deleting functions invoked at module initialization (`registerRoutes(app)`, `init_db()`) is caught!
-		allCallSites := make([]astcore.CallSite, 0, len(caller.Symbols)*2+4)
-		for _, sym := range caller.Symbols {
-			allCallSites = append(allCallSites, sym.CallSites...)
-		}
-		for _, ref := range caller.Refs {
-			if ref.Kind == "call" && ref.EnclosingSymIdx == -1 && ref.Name != "" {
-				allCallSites = append(allCallSites, astcore.CallSite{
-					Callee:    ref.Name,
-					Qualifier: ref.Qualifier,
-					Line:      ref.Line,
-					ArgCount:  ref.ArgCount,
-					HasSpread: ref.HasSpread,
-				})
-			}
-		}
+		// Collect all in-function CallSites PLUS AST `caller.Refs` (`Kind == "call"`, including top-level
+		// module calls and multi-line calls with exact ArgCount)!
+		allCallSites := collectCallerCallSitesWithASTRefs(caller)
 
 		for _, cs := range allCallSites {
 			if cs.Qualifier == "" {
@@ -538,7 +531,7 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 					// For TS/JS, match AST import bindings directly (supports multi-line imports, workspace aliases,
 					// and `import { oldFn as localFn }` without brittle 400-char text regexes!).
 					if isJSTSLang(df.lang) {
-						if !localSymNames[cs.Callee] && tsCallerASTImportsCalleeFromTarget(caller, df.srcFile, df.name, cs.Callee, headGraph) {
+						if !localSymNames[cs.Callee] && tsCallerASTImportsCalleeFromTargetWithFiles(caller, df.srcFile, df.name, cs.Callee, headFilesByPath, headGraph) {
 							k := fmt.Sprintf("del:%s:%d:%s", caller.Path, cs.Line, df.name)
 							if !seen[k] {
 								seen[k] = true
@@ -583,6 +576,20 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 							if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, df.lang, it, dfNoExt, df.name) {
 								namedImported = true
 								break
+							}
+							// Python `__init__.py` barrel re-export resolution (verifying barrel actually re-exports df.name!)
+							if df.lang == astcore.LangPython && headGraph != nil {
+								if modPart, afterImp, ok := strings.Cut(it, " import "); ok && pythonImportListBindsSymbol(afterImp, df.name) {
+									for _, rf := range headGraph.ResolveImportFiles(caller.Path, caller.Lang, modPart) {
+										if barrelReExportsSymbolFromTarget(rf, df.srcFile, df.name, headFilesByPath, headGraph) {
+											namedImported = true
+											break
+										}
+									}
+									if namedImported {
+										break
+									}
+								}
 							}
 						}
 					}
@@ -631,7 +638,7 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 						namedImported := false
 						if !sameGoPkg {
 							if isJSTSLang(af.lang) {
-								if tsCallerASTImportsCalleeFromTarget(caller, af.srcFile, af.sym.Name, cs.Callee, headGraph) {
+								if tsCallerASTImportsCalleeFromTargetWithFiles(caller, af.srcFile, af.sym.Name, cs.Callee, headFilesByPath, headGraph) {
 									namedImported = true
 								}
 							} else {
@@ -640,6 +647,19 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 									if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, af.lang, it, afNoExt, af.sym.Name) {
 										namedImported = true
 										break
+									}
+									if af.lang == astcore.LangPython && headGraph != nil {
+										if modPart, afterImp, ok := strings.Cut(it, " import "); ok && pythonImportListBindsSymbol(afterImp, af.sym.Name) {
+											for _, rf := range headGraph.ResolveImportFiles(caller.Path, caller.Lang, modPart) {
+												if barrelReExportsSymbolFromTarget(rf, af.srcFile, af.sym.Name, headFilesByPath, headGraph) {
+													namedImported = true
+													break
+												}
+											}
+											if namedImported {
+												break
+											}
+										}
 									}
 								}
 							}

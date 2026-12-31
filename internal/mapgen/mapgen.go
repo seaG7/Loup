@@ -134,6 +134,9 @@ type MapIR struct {
 	ChangedFiles       []string            `json:"changed_files,omitempty"`
 	ImpactedTests      []string            `json:"impacted_tests,omitempty"`
 	Cycles             [][]string          `json:"cycles,omitempty"`
+	CheapestCutEdges   []CutEdgeInsight    `json:"cheapest_cut_edges,omitempty"`
+	UntestedHotspots   []string            `json:"untested_hotspots,omitempty"`
+	OrphanFiles        []string            `json:"orphan_files,omitempty"`
 	CoChanges          []CoChangeArc       `json:"co_changes,omitempty"`
 	Flows              []FlowTrace         `json:"flows,omitempty"`
 	HasDiff            bool                `json:"has_diff,omitempty"`
@@ -719,6 +722,7 @@ func BuildIR(in Input) MapIR {
 	subsystems := buildSubsystems(in.Graph, res)
 	diffAdded, diffRemoved := computeDiffEdges(in.BaseGraph, in.Graph, visibleDoms)
 	edgeEvidence := buildEdgeEvidence(in.Graph, res.AllEdges)
+	cutEdges, untestedHotspots, orphanFiles := buildMapInsights(in.Graph, in.Files, res, in.ChurnByFile)
 	repoRoot := ""
 	if !in.NoAbsPaths && strings.TrimSpace(in.RepoRoot) != "" {
 		repoRoot = filepath.ToSlash(strings.TrimSpace(in.RepoRoot))
@@ -744,6 +748,9 @@ func BuildIR(in Input) MapIR {
 		ChangedFiles:      slices.Clone(in.ChangedFiles),
 		ImpactedTests:     in.ImpactedTests,
 		Cycles:            res.Cycles,
+		CheapestCutEdges:  cutEdges,
+		UntestedHotspots:  untestedHotspots,
+		OrphanFiles:       orphanFiles,
 		CoChanges:         in.HiddenCoChange,
 		Flows:             flows,
 		HasDiff:           len(in.ChangedFiles) > 0,

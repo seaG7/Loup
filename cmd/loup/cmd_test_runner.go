@@ -381,7 +381,7 @@ func cmdTest(ctx context.Context, args []string) int {
 		loopBroken := false
 		primarySig := digest.BuildPrimaryThrashSignature(brief)
 		if cacheDir != "" && len(raw) > 0 && !digest.IsSecretBearingCommand(fullArgs) {
-			saveLastErrorLog(cacheDir, raw)
+			saveLastErrorLogWithBranch(cacheDir, wrapBranch, raw)
 		}
 		failedRecords = append(failedRecords, extractFailedSuiteRecord(spec, raw))
 		rendered := cleanRaw
@@ -473,6 +473,7 @@ func cmdTest(ctx context.Context, args []string) int {
 	}
 	if cacheDir != "" {
 		clearLastFailedTests(cacheDir)
+		clearLastErrorLog(cacheDir)
 	}
 	return model.ExitOK
 }

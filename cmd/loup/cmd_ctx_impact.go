@@ -237,7 +237,7 @@ func renderImpactReport(
 				fmt.Fprintf(&b, "Target Signature (%s#%s L%d-%d): %s\n", st[0], st[1], matchedSym.StartLine, matchedSym.EndLine, sig)
 			}
 		}
-		callers := slices.Clone(g.CallersOfSymbol(st[0], st[1]))
+		callers := dedupSymbolCallers(g.CallersOfSymbol(st[0], st[1]))
 		slices.SortStableFunc(callers, func(a, b graph.SymbolCaller) int {
 			aTest := astcore.IsTestFile(a.CallerFile)
 			bTest := astcore.IsTestFile(b.CallerFile)
@@ -255,18 +255,20 @@ func renderImpactReport(
 				symCallerFiles = append(symCallerFiles, c.CallerFile)
 			}
 		}
-		fmt.Fprintf(&b, "Symbol Callers (%s#%s, %d):", st[0], st[1], len(callers))
+		fmt.Fprintf(&b, "Symbol Callers (%s#%s, %d):\n", st[0], st[1], len(callers))
 		shownN := min(8, len(callers))
-		for i, c := range callers[:shownN] {
-			if i > 0 {
-				b.WriteString(",")
+		lineCache := make(map[string][]string, shownN)
+		for _, c := range callers[:shownN] {
+			preview := readCallSiteLinePreviewCached(repoRoot, c.CallerFile, c.Line, lineCache)
+			if preview != "" {
+				fmt.Fprintf(&b, "  - %s:%d: %s\n", c.CallerFile, c.Line, preview)
+			} else {
+				fmt.Fprintf(&b, "  - %s:%d\n", c.CallerFile, c.Line)
 			}
-			fmt.Fprintf(&b, " %s:%d", c.CallerFile, c.Line)
 		}
 		if len(callers) > shownN {
-			fmt.Fprintf(&b, " (+%d more)", len(callers)-shownN)
+			fmt.Fprintf(&b, "  ...(+%d more)\n", len(callers)-shownN)
 		}
-		b.WriteByte('\n')
 		if impls := g.ImplementorsOf(st[0], st[1]); len(impls) > 0 {
 			shownI := min(8, len(impls))
 			fmt.Fprintf(&b, "Implementors (%s#%s, %d):", st[0], st[1], len(impls))
@@ -369,6 +371,9 @@ func renderImpactReport(
 		if f != nil && relSet[f.Path] {
 			for _, inv := range f.Invariants {
 				fmt.Fprintf(&b, "Invariant (%s:%d): %s\n", f.Path, inv.Line, inv.Text)
+			}
+			if surf := formatFileSurfaceSummary(f); surf != "" {
+				fmt.Fprintf(&b, "Surface (%s): %s\n", f.Path, surf)
 			}
 		}
 	}

@@ -178,9 +178,9 @@ func buildPreEditJITContext(ctx context.Context, repo *gitrepo.Repo, cfg config.
 		return ""
 	}
 
-	// Build deterministic summary capped at <= 1000 chars (~250 tokens) with compact 1-line untrusted-data framing!
+	// Build deterministic summary capped at <= 960 chars (~240 tokens) with compact untrusted-data framing!
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Advisory repo context for `%s` — non-authoritative]\n", relPath)
+	fmt.Fprintf(&b, "[loup:%s] (advisory)\n", relPath)
 	if hubLine != "" {
 		fmt.Fprintf(&b, "- [hub]: %s\n", hubLine)
 	}

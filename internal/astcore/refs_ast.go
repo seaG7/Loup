@@ -143,6 +143,7 @@ func extractTSASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 						Kind:            "call",
 						EnclosingSymIdx: symIdx.find(ln),
 						Line:            ln,
+						HasSpread:       true, // JSX props are not positional call args!
 					})
 				}
 			}

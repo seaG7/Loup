@@ -389,18 +389,18 @@ func cmdWrap(ctx context.Context, args []string) int {
 				rendered = cleanRaw
 			} else {
 				bannerCmd := cmdStr
-				if runes := []rune(bannerCmd); len(runes) > 60 {
-					bannerCmd = string(runes[:57]) + "..."
+				if runes := []rune(bannerCmd); len(runes) > 56 {
+					bannerCmd = string(runes[:53]) + "..."
 				}
-				baseLine := fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s)\n", bannerCmd, rawLines, elapsed, diagHint)
-				if cacheDir != "" && rawLines > 3 && len(baseLine)+40 < len(cleanRaw) {
+				baseLine := fmt.Sprintf("PASS: %s (%s%s)\n", bannerCmd, elapsed, diagHint)
+				if cacheDir != "" && rawLines > 3 && len(baseLine)+36 < len(cleanRaw) {
 					logID, _ = digest.SaveWrapLogWithMeta(cacheDir, childArgs, raw, 0)
 				}
 				recallHint := ""
 				if logID != "" {
-					recallHint = " | recall: loup wrap recall " + logID
+					recallHint = " | recall " + logID
 				}
-				rendered = fmt.Sprintf("loup wrap: PASS (%s | %d lines suppressed | %s%s%s)\n", bannerCmd, rawLines, elapsed, diagHint, recallHint)
+				rendered = fmt.Sprintf("PASS: %s (%s%s%s)\n", bannerCmd, elapsed, diagHint, recallHint)
 				var fallback bool
 				rendered, fallback = applyZeroInflationPass(cleanRaw, cleanLines, rendered, false)
 				if fallback && logID != "" && cacheDir != "" {
@@ -410,6 +410,9 @@ func cmdWrap(ctx context.Context, args []string) int {
 		}
 		if cacheDir != "" {
 			digest.RecordWrapOutcome(cacheDir, wrapBranch, cmdClass, "", true)
+			if mode == "gate" {
+				clearLastErrorLog(cacheDir)
+			}
 		}
 		if *record && !*noRecord {
 			durMs := max(1, int(elapsed.Milliseconds()))
@@ -476,7 +479,7 @@ func cmdWrap(ctx context.Context, args []string) int {
 	primarySig := digest.BuildPrimaryThrashSignature(brief)
 
 	if cacheDir != "" && len(raw) > 0 && !isSecretCmd {
-		saveLastErrorLog(cacheDir, raw)
+		saveLastErrorLogWithBranch(cacheDir, wrapBranch, raw)
 	}
 
 	logID := ""

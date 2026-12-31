@@ -16,10 +16,14 @@ import (
 const maxFrontendRouteScanFiles = 400
 
 var (
-	clientAPICallRe = model.NewLazyRegexp(`\b(?:fetch|\$fetch|(?:axios|api|apiClient|http|httpClient|ky)(?:\.(get|post|put|patch|delete|request))?|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*)?["'\x60]([^"'\x60]{2,200})["'\x60](\s*\+\s*[A-Za-z_][A-Za-z0-9_.]*)?`)
-	trpcCallRe      = model.NewLazyRegexp(`\btrpc\.([A-Za-z_][A-Za-z0-9_.]*)\.(?:useQuery|useMutation|query|mutate)\s*\(`)
-	routeParamSegRe  = model.NewLazyRegexp(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\]|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
-	leadingBaseVarRe = model.NewLazyRegexp(`^\$\{[^}]+\}(/.*)$`)
+	clientAPICallRe    = model.NewLazyRegexp(`\b(?:fetch|\$fetch|(?:axios|api|apiClient|http|httpClient|ky)(?:\.(get|post|put|patch|delete|request))?|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*)?["'\x60]([^"'\x60]{2,200})["'\x60](\s*\+\s*[A-Za-z_][A-Za-z0-9_.]*)?`)
+	clientAPIMultiRe   = model.NewLazyRegexp(`\b(?:fetch|\$fetch|(?:axios|api|apiClient|http|httpClient|ky)(?:\.(?:get|post|put|patch|delete|request))?|useSWR|useQuery)\s*(?:<[^>]{1,60}>)?\s*\(\s*$`)
+	fetchMethodOptRe   = model.NewLazyRegexp(`(?i)\bmethod\s*:\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']`)
+	fastAPIMountRe     = model.NewLazyRegexp(`\.include_router\s*\([^)]*prefix\s*=\s*["'](/[^"']+)["']`)
+	expressMountRe     = model.NewLazyRegexp(`\.use\s*\(\s*["'](/[^"']+)["']\s*,`)
+	trpcCallRe         = model.NewLazyRegexp(`\btrpc\.([A-Za-z_][A-Za-z0-9_.]*)\.(?:useQuery|useMutation|query|mutate)\s*\(`)
+	routeParamSegRe    = model.NewLazyRegexp(`^(?::[A-Za-z0-9_]+|\{[^}]+\}|\[[^\]]+\]|<[^>]+>|\$\{[^}]+\}|\*.*)$`)
+	leadingBaseVarRe   = model.NewLazyRegexp(`^\$\{[^}]+\}(/.*)$`)
 )
 
 // CheckFullStackRouteDrift detects frontend client API calls (`fetch`, `axios`, `api.*`, `useSWR`)
@@ -152,6 +156,47 @@ func CheckFullStackRouteDriftWithStaged(
 			addTarget(rawRt)
 		}
 	}
+	// Expand sub-router mounts (`app.include_router(r, prefix="/api/v1")` / `app.use("/api/v1", r)`)
+	// applying prefixes symmetrically to BOTH surviving routes AND deleted routes (so a live `/api/users/list`
+	// mounted under `/api/users` NEVER false-positives when `/list` is deleted from an unrelated router!).
+	if mountPrefixes := collectRouterMountPrefixes(ctx, repo, headRef, stagedOnly, astPairs, workingFiles, headRawByPath); len(mountPrefixes) > 0 {
+		// Mirror prefixes onto surviving routes first so live mounted routes are protected from Cartesian FPs!
+		origSurviving := make([]string, 0, len(surviving))
+		for c := range surviving {
+			origSurviving = append(origSurviving, c)
+		}
+		for _, pref := range mountPrefixes {
+			for _, c := range origSurviving {
+				if strings.HasPrefix(c, "/") && c != "/" && !strings.HasPrefix(c, pref+"/") && c != pref {
+					surviving[pref+c] = true
+				}
+			}
+		}
+		origSurvMP := make([]string, 0, len(survivingMethodPath))
+		for mp := range survivingMethodPath {
+			origSurvMP = append(origSurvMP, mp)
+		}
+		for _, pref := range mountPrefixes {
+			for _, mp := range origSurvMP {
+				if meth, c, ok := strings.Cut(mp, " "); ok && strings.HasPrefix(c, "/") && c != "/" && !strings.HasPrefix(c, pref+"/") && c != pref {
+					survivingMethodPath[meth+" "+pref+c] = true
+				}
+			}
+		}
+		for rawRt := range deletedRoutes {
+			norm := normalizeFullStackRoutePath(rawRt)
+			if !strings.HasPrefix(norm, "/") || norm == "/" {
+				continue
+			}
+			for _, pref := range mountPrefixes {
+				if strings.HasPrefix(norm, pref+"/") || norm == pref {
+					continue
+				}
+				fullRt := pref + norm
+				addTarget(fullRt)
+			}
+		}
+	}
 	if len(targets) == 0 {
 		return nil
 	}
@@ -241,11 +286,27 @@ func CheckFullStackRouteDriftWithStaged(
 			if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
 				continue
 			}
-			for _, m := range clientAPICallRe.FindAllStringSubmatch(line, -1) {
+			scanText := line
+			isMultilineCall := false
+			if clientAPIMultiRe.MatchString(trimmed) && i+1 < len(lines) {
+				// Bound strictly to the single balanced `(...)` call starting on line i (never bleeding into sibling calls!)
+				scanText = extractBoundedBalancedCall(lines, i, 4)
+				isMultilineCall = true
+			}
+			for _, m := range clientAPICallRe.FindAllStringSubmatch(scanText, -1) {
 				if len(m) < 3 {
 					continue
 				}
 				callMethod := strings.ToUpper(strings.TrimSpace(m[1]))
+				if callMethod == "" {
+					callSpan := scanText
+					if !isMultilineCall {
+						callSpan = extractBoundedBalancedCall(lines, i, 4)
+					}
+					if mm := fetchMethodOptRe.FindStringSubmatch(callSpan); len(mm) == 2 {
+						callMethod = strings.ToUpper(mm[1])
+					}
+				}
 				urlLit := strings.TrimSpace(m[2])
 				hasConcatTail := len(m) >= 4 && strings.TrimSpace(m[3]) != ""
 				// Ignore external non-local URLs (`https://...`, `http://...`)!
@@ -433,6 +494,109 @@ func routeSegmentsMatch(routeSegs, callSegs []string) bool {
 		}
 	}
 	return true
+}
+
+// extractBoundedBalancedCall joins up to `maxLines` starting at `startIdx`, stopping cleanly at the
+// matching closing `)` of the first call expression so neighboring `fetch()` calls never bleed methods!
+func extractBoundedBalancedCall(lines []string, startIdx, maxLines int) string {
+	endIdx := min(len(lines), startIdx+maxLines)
+	joined := strings.Join(lines[startIdx:endIdx], " ")
+	openPos := strings.IndexByte(joined, '(')
+	if openPos < 0 {
+		return lines[startIdx]
+	}
+	depth := 0
+	inStr := byte(0)
+	for i := openPos; i < len(joined); i++ {
+		c := joined[i]
+		if inStr != 0 {
+			if c == '\\' && i+1 < len(joined) {
+				i++
+				continue
+			}
+			if c == inStr {
+				inStr = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inStr = c
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return joined[:i+1]
+			}
+		}
+	}
+	return joined
+}
+
+func collectRouterMountPrefixes(ctx context.Context, repo *gitrepo.Repo, headRef string, stagedOnly bool, astPairs []FilePair, workingFiles []string, headRawByPath map[string][]byte) []string {
+	seen := make(map[string]bool)
+	var out []string
+	scanRaw := func(raw []byte) {
+		if len(raw) == 0 || len(raw) > 512*1024 {
+			return
+		}
+		text := string(raw)
+		for _, re := range []*model.LazyRegexp{fastAPIMountRe, expressMountRe} {
+			for _, m := range re.FindAllStringSubmatch(text, -1) {
+				if len(m) == 2 {
+					p := strings.TrimRight(normalizeFullStackRoutePath(m[1]), "/")
+					if p != "" && p != "/" && !seen[p] {
+						seen[p] = true
+						out = append(out, p)
+						if len(out) >= 12 {
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, p := range astPairs {
+		if raw := headRawByPath[filepath.ToSlash(p.Path)]; len(raw) > 0 {
+			scanRaw(raw)
+		}
+	}
+	// Scan up to 16 likely backend entrypoint/router files (supports working tree, --staged `:0:`, and --ci `headRef`!)
+	var batchSpecs []string
+	checked := 0
+	for _, rel := range workingFiles {
+		if checked >= 16 || len(out) >= 12 {
+			break
+		}
+		base := strings.ToLower(filepath.Base(rel))
+		switch base {
+		case "main.py", "app.py", "server.py", "router.py", "routes.py", "app.ts", "server.ts", "index.ts", "app.js", "server.js", "routes.ts":
+			checked++
+			norm := filepath.ToSlash(rel)
+			if raw := headRawByPath[norm]; len(raw) > 0 {
+				scanRaw(raw)
+			} else if repo != nil {
+				if stagedOnly {
+					batchSpecs = append(batchSpecs, ":0:"+norm)
+				} else if headRef != "" {
+					batchSpecs = append(batchSpecs, headRef+":"+norm)
+				} else if raw, err := repo.ReadWorkingFile(rel); err == nil {
+					scanRaw(raw)
+				}
+			}
+		}
+	}
+	if len(batchSpecs) > 0 && repo != nil {
+		if blobs, err := repo.BatchShowFiles(ctx, batchSpecs); err == nil {
+			for _, spec := range batchSpecs {
+				scanRaw(blobs[spec])
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func isFrontendClientFile(rel string) bool {

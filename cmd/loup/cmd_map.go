@@ -503,6 +503,7 @@ func cmdMap(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup map: %v\n", err)
 		return model.ExitRuntimeError
 	}
+	recordCmdUsageEvent(repo, cfg, "map")
 
 	totalNodes := len(ir.Nodes) + len(ir.CompositionRoots) + len(ir.SharedFoundations)
 	fmt.Printf("loup map: wrote interactive offline map -> %s (%d domains, %d primary edges, %d cycles)\n",
@@ -670,6 +671,17 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 		cloneCountByDom = fullRep.Entropy.ClonedByDomain
 	}
 	events, _ := loadRepoRunEvents(repo)
+	// Diff parity with `loup map --open`: attach current working-tree changed files & impacted tests!
+	var changedFiles, impactedTests []string
+	if dirty, dErr := repo.DiffWorkingTreeFast(ctx); dErr == nil && len(dirty) > 0 {
+		for _, ch := range dirty {
+			changedFiles = append(changedFiles, ch.Path)
+		}
+		if g != nil {
+			impactedTests = graph.FindPairedTestsTiered(g, files, workingFiles, changedFiles, g.BlastRadius(changedFiles, 2))
+		}
+	}
+	recordCmdUsageEvent(repo, cfg, "map")
 	ir := mapgen.BuildIR(mapgen.Input{
 		RepoName:        filepath.Base(repo.TopLevel),
 		RepoRoot:        repo.TopLevel,
@@ -681,6 +693,8 @@ func writeStudioMapFromAnalytics(ctx context.Context, repo *gitrepo.Repo, cfg co
 		Rules:           activeRules,
 		Config:          cfg,
 		Codeowners:      co,
+		ChangedFiles:    changedFiles,
+		ImpactedTests:   impactedTests,
 		ReworkByDomain:  reworkByDom,
 		BusFactorByDom:  busByDom,
 		ChurnByFile:     churnByFile,

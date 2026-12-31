@@ -106,8 +106,8 @@ func TestV2HeadTrustedInvariantsAndMemoryInPreToolUse(t *testing.T) {
 	}
 	if !strings.Contains(dec.AdditionalContext, "Committed HEAD invariant only") ||
 		!strings.Contains(dec.AdditionalContext, "Committed memory rule") ||
-		!strings.Contains(dec.AdditionalContext, "Advisory repo context") {
-		t.Fatalf("expected HEAD-trusted invariant, memory, and framing banner in JIT context, got:\n%s", dec.AdditionalContext)
+		!strings.Contains(dec.AdditionalContext, "[loup:pkg/core.go]") {
+		t.Fatalf("expected HEAD-trusted invariant, memory, and compact framing banner in JIT context, got:\n%s", dec.AdditionalContext)
 	}
 	if strings.Contains(dec.AdditionalContext, "UNCOMMITTED_INJECTION") || strings.Contains(dec.AdditionalContext, "UNCOMMITTED_MEMORY_INJECTION") {
 		t.Fatalf("SECURITY VIOLATION: uncommitted working-tree content leaked into PreToolUse JIT:\n%s", dec.AdditionalContext)

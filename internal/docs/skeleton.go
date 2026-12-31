@@ -282,6 +282,63 @@ func writeFileSkeletonBlockLazy(b *strings.Builder, repoRoot string, f *astcore.
 	}
 }
 
+// FormatDenseFileSkeleton renders a compact, symbol-boundary-safe file skeleton for `loup ctx --skeleton`.
+func FormatDenseFileSkeleton(f *astcore.FileFacts, charCap int) string {
+	if f == nil {
+		return ""
+	}
+	if charCap <= 0 {
+		charCap = 4000
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[File] %s (%d LOC, %s)\n", f.Path, f.LineCount, f.Lang)
+	emitted := 0
+	for i, s := range f.Symbols {
+		if b.Len() >= charCap || emitted >= 60 {
+			fmt.Fprintf(&b, "  ...(+%d more)\n", len(f.Symbols)-i)
+			break
+		}
+		sig := s.Signature
+		if sig == "" {
+			sig = s.Kind + " " + s.Name
+		}
+		vis := "-"
+		if s.Exported {
+			vis = "+"
+		}
+		dep := ""
+		if s.Deprecated {
+			dep = " [DEPRECATED]"
+		}
+		indent := "  "
+		if s.ParentSym != "" {
+			indent = "    "
+		}
+		if s.StartLine > 0 && s.EndLine >= s.StartLine {
+			fmt.Fprintf(&b, "%s%s%s L%d-%d%s: %s\n", indent, vis, shortSymKind(s.Kind), s.StartLine, s.EndLine, dep, sig)
+		} else {
+			fmt.Fprintf(&b, "%s%s%s%s: %s\n", indent, vis, shortSymKind(s.Kind), dep, sig)
+		}
+		emitted++
+	}
+	for _, r := range f.Routes {
+		if b.Len() >= charCap {
+			break
+		}
+		fmt.Fprintf(&b, "  route %s %s (L%d)\n", r.Method, r.Path, r.Line)
+	}
+	for _, tbl := range f.Tables {
+		if b.Len() >= charCap {
+			break
+		}
+		fmt.Fprintf(&b, "  table %s (L%d)\n", tbl.Name, tbl.Line)
+	}
+	if len(f.EnvKeys) > 0 && b.Len() < charCap {
+		fmt.Fprintf(&b, "  env: %s\n", strings.Join(f.EnvKeys[:min(10, len(f.EnvKeys))], ", "))
+	}
+	return b.String()
+}
+
 func writeSkeletonSymLine(b *strings.Builder, indent, label string, s astcore.SymbolDecl) {
 	sig := s.Signature
 	if sig == "" {
@@ -294,7 +351,7 @@ func writeSkeletonSymLine(b *strings.Builder, indent, label string, s astcore.Sy
 	}
 	docTag := ""
 	if s.DocSummary != "" && len(sig) < 120 {
-		docTag = " // " + truncateUTF8Doc(s.DocSummary, 80)
+		docTag = " // " + truncateUTF8Doc(s.DocSummary, 72)
 	}
 	if s.StartLine > 0 && s.EndLine >= s.StartLine {
 		fmt.Fprintf(b, "%s%s [%s L%d-%d]%s: %s%s\n", indent, label, kind, s.StartLine, s.EndLine, depTag, sig, docTag)

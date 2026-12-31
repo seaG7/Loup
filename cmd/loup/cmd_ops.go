@@ -173,13 +173,14 @@ func cmdStats(ctx context.Context, args []string) int {
 	}
 
 	if *gainOnly {
-		events, lErr := loadRepoRunEvents(repo)
+		allEvents, lErr := loadRepoRunEvents(repo)
 		if lErr != nil {
 			fmt.Fprintf(os.Stderr, "loup stats --gain: %v\n", lErr)
 			return model.ExitRuntimeError
 		}
+		events := allEvents
 		if !traceCutoff.IsZero() {
-			events = analytics.FilterEventsSince(events, traceCutoff)
+			events = analytics.FilterEventsSince(allEvents, traceCutoff)
 		}
 		trace := analytics.LoadHookTrace(runsDir, traceCutoff)
 		var verdictTrace *analytics.HookTraceSummary
@@ -190,6 +191,8 @@ func cmdStats(ctx context.Context, args []string) int {
 		largeRepo := isLargeGitIndex(repo)
 		stopBudgetMs := analytics.DefaultStopP95BudgetMs(runtime.GOOS, largeRepo)
 		sum := analytics.BuildGainSummaryWithVerdictTrace(events, trace, verdictTrace, winDays, stopBudgetMs)
+		// Always evaluate 60d Kill Switch against full unfiltered history so `--days 30` never masks it!
+		sum.UnusedCommands60d = analytics.ComputeUnusedCommands60d(allEvents, time.Now().UTC())
 		sum.WindowLabel = windowLabel
 		if windowResetActive {
 			if n := len(events) + trace.TotalCalls; n < 20 {

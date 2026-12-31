@@ -16,6 +16,7 @@ import (
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/docindex"
 	"github.com/seaG7/Loup/internal/gitrepo"
+	"github.com/seaG7/Loup/internal/graph"
 	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/verify"
 )
@@ -271,7 +272,7 @@ func cmdKB(ctx context.Context, args []string) int {
 		return cmdRemember(ctx, append([]string{"--forget", id}, rest...))
 	case "reverify":
 		if len(args) > 1 && isHelpArg(args[1]) {
-			fmt.Println("usage: loup kb reverify <id> [--anchor <path#Sym>] | loup kb reverify --stale [--dry-run]")
+			fmt.Println("usage: loup kb reverify <id> [--anchor <path#Sym>] | loup kb reverify --stale [--rebind] [--dry-run]")
 			return model.ExitOK
 		}
 		// Support `loup kb reverify --stale [--dry-run]` as well as single-record `loup kb reverify <id> [--anchor ...]`.
@@ -373,9 +374,6 @@ func cmdKB(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
 			return model.ExitRuntimeError
 		}
-		if *forScope != "" && *format != "json" && *tagFilter == "" {
-			return cmdRemember(ctx, []string{"--list", "--for", *forScope})
-		}
 		repo, cfg, err := openRepoAndConfig(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
@@ -419,6 +417,7 @@ func cmdKB(ctx context.Context, args []string) int {
 			memRecs = filteredMems
 		}
 		slices.SortFunc(notes, func(a, b model.KBNote) int { return cmp.Compare(a.File, b.File) })
+		codeInvs := collectCodeInvariants(ctx, repo, *forScope)
 		if *format == "json" {
 			if notes == nil {
 				notes = []model.KBNote{}
@@ -426,12 +425,17 @@ func cmdKB(ctx context.Context, args []string) int {
 			if memRecs == nil {
 				memRecs = []model.MemoryRecord{}
 			}
+			if codeInvs == nil {
+				codeInvs = []codeInvariantEntry{}
+			}
 			unified := struct {
-				Notes    []model.KBNote       `json:"notes"`
-				Memories []model.MemoryRecord `json:"memories"`
+				Notes      []model.KBNote       `json:"notes"`
+				Memories   []model.MemoryRecord `json:"memories"`
+				Invariants []codeInvariantEntry `json:"invariants"`
 			}{
-				Notes:    notes,
-				Memories: memRecs,
+				Notes:      notes,
+				Memories:   memRecs,
+				Invariants: codeInvs,
 			}
 			if err := writeJSON(unified); err != nil {
 				fmt.Fprintf(os.Stderr, "loup kb list: %v\n", err)
@@ -439,8 +443,8 @@ func cmdKB(ctx context.Context, args []string) int {
 			}
 			return model.ExitOK
 		}
-		if len(notes) == 0 && len(memRecs) == 0 {
-			fmt.Println("loup kb list: 0 knowledge notes or memory records found (create one with `loup kb new <slug>` or `loup kb add \"<rule>\" --for <scope>`).")
+		if len(notes) == 0 && len(memRecs) == 0 && len(codeInvs) == 0 {
+			fmt.Println("loup kb list: 0 knowledge notes, memory records, or code invariants found (create one with `loup kb new <slug>` or `loup kb add \"<rule>\" --for <scope>`).")
 			return model.ExitOK
 		}
 		if len(notes) > 0 {
@@ -497,6 +501,12 @@ func cmdKB(ctx context.Context, args []string) int {
 					extra += " [STALE: " + cmp.Or(row.reason, "anchored symbol changed") + "]"
 				}
 				fmt.Printf("  - [%s] (%s %s)%s %s\n", r.Scope, r.ID, r.Kind, extra, r.Text)
+			}
+		}
+		if len(codeInvs) > 0 {
+			fmt.Printf("=== CODE INVARIANTS (%d `// loup:invariant:`) ===\n", len(codeInvs))
+			for _, inv := range codeInvs {
+				fmt.Printf("  - %s:%d — %s\n", inv.File, inv.Line, inv.Text)
 			}
 		}
 		return model.ExitOK
@@ -574,6 +584,45 @@ func cmdKB(ctx context.Context, args []string) int {
 				}
 			}
 		}
+		// Verify inline `// loup:invariant:` code comments (flag exact duplicates within a file).
+		invTotal := 0
+		for _, ff := range files {
+			if ff == nil || len(ff.Invariants) == 0 {
+				continue
+			}
+			seenInv := make(map[string]int, len(ff.Invariants))
+			for _, inv := range ff.Invariants {
+				invTotal++
+				normTxt := strings.ToLower(strings.TrimSpace(inv.Text))
+				if normTxt == "" {
+					rawFindings = append(rawFindings, model.Finding{
+						RuleID:       "CODE_INVARIANT_EMPTY",
+						Category:     "kb",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         ff.Path,
+						Line:         max(1, inv.Line),
+						Message:      "Empty `// loup:invariant:` annotation has no rule text",
+						FixHint:      "Add a concise invariant rule after `loup:invariant:` or remove the empty comment.",
+					})
+					continue
+				}
+				if prevLn, dup := seenInv[normTxt]; dup {
+					rawFindings = append(rawFindings, model.Finding{
+						RuleID:       "CODE_INVARIANT_DUPLICATE",
+						Category:     "kb",
+						Severity:     model.SevAdvisory,
+						AdvisoryOnly: true,
+						File:         ff.Path,
+						Line:         max(1, inv.Line),
+						Message:      fmt.Sprintf("Duplicate `// loup:invariant:` text already declared at line %d", prevLn),
+						FixHint:      "Keep one canonical invariant comment per file.",
+					})
+				} else {
+					seenInv[normTxt] = inv.Line
+				}
+			}
+		}
 		headSHA, _ := repo.HeadSHA(ctx)
 		findings := verify.FinalizeFindings(rawFindings, nil, verify.Options{
 			BaseRef:    "HEAD",
@@ -587,12 +636,15 @@ func cmdKB(ctx context.Context, args []string) int {
 				return model.ExitRuntimeError
 			}
 		} else if len(findings) == 0 {
-			fmt.Printf("loup kb check: PASS (%d note(s), %d memory record(s) verified, 0 broken links)\n", len(notes), len(memRecs))
+			fmt.Printf("loup kb check: PASS (%d note(s), %d memory record(s), %d code invariant(s) verified, 0 broken links)\n", len(notes), len(memRecs), invTotal)
 		} else {
-			fmt.Printf("loup kb check: %d issue(s) across %d note(s) and %d memory record(s):\n", len(findings), len(notes), len(memRecs))
+			fmt.Printf("loup kb check: %d issue(s) across %d note(s), %d memory record(s), and %d code invariant(s):\n", len(findings), len(notes), len(memRecs), invTotal)
 			for _, f := range findings {
 				fmt.Printf("  [%s] %s %s:%d — %s\n", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, f.Message)
 			}
+		}
+		if len(findings) == 0 {
+			recordCmdUsageEvent(repo, cfg, "kb")
 		}
 		for _, f := range findings {
 			if f.Severity == model.SevBlocker {
@@ -605,6 +657,77 @@ func cmdKB(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "loup kb: unknown subcommand %q (expected add | new | list | check | prune | forget | reverify)\n", args[0])
 		return model.ExitRuntimeError
 	}
+}
+
+type codeInvariantEntry struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+func collectCodeInvariants(ctx context.Context, repo *gitrepo.Repo, forScope string) []codeInvariantEntry {
+	if repo == nil {
+		return nil
+	}
+	// Fast read-only cache path (<5ms on warm repos) so `loup kb list` (allowlisted in Claude permissions)
+	// never triggers a full-repo AST re-scan!
+	var files []*astcore.FileFacts
+	parser := astcore.NewParserWithRepo(repo.TopLevel)
+	if fc := graph.LoadFactsCacheWithSeed(repo.CacheDir(), repo.SharedCacheDir(), astcore.ParserSpecHash(parser)); fc != nil && len(fc.ByContentKey) > 0 {
+		dirtyMap, _ := repo.DirtyPaths(ctx)
+		seenPath := make(map[string]bool)
+		// Parse live dirty files first so newly added/edited `// loup:invariant:` comments show immediately!
+		for rel := range dirtyMap {
+			relNorm := filepath.ToSlash(rel)
+			if seenPath[relNorm] {
+				continue
+			}
+			if raw, rErr := repo.ReadWorkingFile(relNorm); rErr == nil && len(raw) > 0 && len(raw) <= 2*1024*1024 {
+				seenPath[relNorm] = true
+				if ff, pErr := parser.ParseFile(relNorm, raw); pErr == nil && ff != nil && len(ff.Invariants) > 0 {
+					files = append(files, ff)
+				}
+			}
+		}
+		for _, ff := range fc.ByContentKey {
+			if ff == nil || len(ff.Invariants) == 0 {
+				continue
+			}
+			pNorm := filepath.ToSlash(ff.Path)
+			if seenPath[pNorm] {
+				continue
+			}
+			if _, sErr := os.Stat(filepath.Join(repo.TopLevel, filepath.FromSlash(pNorm))); sErr == nil {
+				seenPath[pNorm] = true
+				files = append(files, ff)
+			}
+		}
+	} else {
+		files, _, _, _ = indexRepoFull(ctx, repo, parser, indexOpts{SkipGraph: true, SkipJITWarm: true, SkipSave: true})
+	}
+	scopeFilter := ""
+	if strings.TrimSpace(forScope) != "" {
+		scopeFilter = docindex.NormalizeMemoryScope(forScope)
+	}
+	var out []codeInvariantEntry
+	for _, f := range files {
+		if f == nil || len(f.Invariants) == 0 {
+			continue
+		}
+		if scopeFilter != "" && !docindex.MemoryScopeMatchesPath(f.Path, scopeFilter) {
+			continue
+		}
+		for _, inv := range f.Invariants {
+			out = append(out, codeInvariantEntry{File: f.Path, Line: inv.Line, Text: inv.Text})
+		}
+	}
+	slices.SortFunc(out, func(a, b codeInvariantEntry) int {
+		if c := cmp.Compare(a.File, b.File); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Line, b.Line)
+	})
+	return out
 }
 
 func extractFirstPositionalArg(args []string, valueFlags map[string]bool) (string, []string) {

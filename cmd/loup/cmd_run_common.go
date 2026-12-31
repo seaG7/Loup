@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/seaG7/Loup/internal/analytics"
+	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/digest"
+	"github.com/seaG7/Loup/internal/gitrepo"
 	"github.com/seaG7/Loup/internal/model"
 )
 
@@ -177,6 +180,10 @@ func startWrapWatchdog(doneCh <-chan struct{}, start time.Time, label string, bu
 // saveLastErrorLog scrubs secrets and persists the latest non-secret failing wrap/test output to
 // `<cacheDir>/last-error.log.zst` so `loup ctx --from-error last` never replays raw credentials.
 func saveLastErrorLog(cacheDir string, raw []byte) {
+	saveLastErrorLogWithBranch(cacheDir, "", raw)
+}
+
+func saveLastErrorLogWithBranch(cacheDir, branch string, raw []byte) {
 	if cacheDir == "" || len(raw) == 0 {
 		return
 	}
@@ -185,6 +192,10 @@ func saveLastErrorLog(cacheDir string, raw []byte) {
 		payload = payload[len(payload)-maxLastErrorRawBytes:]
 	}
 	payload = digest.ScrubLogBytes(payload)
+	if br := strings.TrimSpace(branch); br != "" {
+		hdr := []byte("#loup-branch:" + strings.NewReplacer("\r", "", "\n", "").Replace(br) + "\n")
+		payload = append(hdr, payload...)
+	}
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		return
@@ -195,21 +206,59 @@ func saveLastErrorLog(cacheDir string, raw []byte) {
 	_ = model.AtomicWriteFile(filepath.Join(cacheDir, lastErrorLogFileName), compressed, 0o600)
 }
 
-func readLastErrorLog(cacheDir string) ([]byte, error) {
+func clearLastErrorLog(cacheDir string) {
 	if cacheDir == "" {
-		return nil, fmt.Errorf("cache dir unavailable")
+		return
+	}
+	_ = os.Remove(filepath.Join(cacheDir, lastErrorLogFileName))
+}
+
+func readLastErrorLog(cacheDir string) ([]byte, error) {
+	raw, _, err := readLastErrorLogWithBranch(cacheDir)
+	return raw, err
+}
+
+func readLastErrorLogWithBranch(cacheDir string) ([]byte, string, error) {
+	if cacheDir == "" {
+		return nil, "", fmt.Errorf("cache dir unavailable")
 	}
 	p := filepath.Join(cacheDir, lastErrorLogFileName)
 	comp, err := os.ReadFile(p)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	dec, err := zstd.NewReader(bytes.NewReader(comp), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(16<<20))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer dec.Close()
-	return io.ReadAll(io.LimitReader(dec, maxLastErrorRawBytes))
+	raw, err := io.ReadAll(io.LimitReader(dec, maxLastErrorRawBytes+256))
+	if err != nil {
+		return nil, "", err
+	}
+	if bytes.HasPrefix(raw, []byte("#loup-branch:")) {
+		if nl := bytes.IndexByte(raw, '\n'); nl > 0 {
+			br := strings.TrimSpace(string(raw[len("#loup-branch:"):nl]))
+			return raw[nl+1:], br, nil
+		}
+	}
+	return raw, "", nil
+}
+
+// recordCmdUsageEvent records lightweight `source: "cmd"` usage telemetry (zero token savings/cost)
+// so the 60-day Kill Switch (`ComputeUnusedCommands60d`) tracks real secondary command adoption!
+func recordCmdUsageEvent(repo *gitrepo.Repo, cfg config.Config, cmdName string) {
+	if repo == nil || !cfg.Analytics.Enabled || os.Getenv("CI") != "" || cmdName == "" {
+		return
+	}
+	_ = analytics.AppendRunEvent(sharedRunsDir(repo), model.CommitRunEvent{
+		SchemaVersion: 1,
+		Timestamp:     time.Now().UTC(),
+		Branch:        resolveTelemetryBranch(repo),
+		Source:        "cmd",
+		CmdClass:      strings.ToLower(strings.TrimSpace(cmdName)),
+		Passed:        true,
+	})
 }
 
 // FailedSuiteRecord records one failed test suite/target for `loup test --failed`.

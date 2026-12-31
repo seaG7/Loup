@@ -651,11 +651,7 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 	}
 	basePaths, _ := baseDoc["paths"].(map[string]any)
 	headPaths, _ := headDoc["paths"].(map[string]any)
-	if len(basePaths) == 0 {
-		return nil
-	}
-
-	// Build yaml.Node line index on headSrc (and baseSrc) for exact 1-based line reporting!
+	// Build yaml.Node line index on headSrc (and baseSrc) for exact 1-based path & schema line reporting!
 	headLines := indexOpenAPIPathLines(headSrc)
 	baseLines := indexOpenAPIPathLines(baseSrc)
 	lineFor := func(pathKey, meth string) int {
@@ -669,6 +665,15 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 			return ln
 		}
 		if ln := baseLines[pathKey]; ln > 0 {
+			return ln
+		}
+		return 1
+	}
+	schemaLineFor := func(schemaName string) int {
+		if ln := headLines["schema:"+schemaName]; ln > 0 {
+			return ln
+		}
+		if ln := baseLines["schema:"+schemaName]; ln > 0 {
 			return ln
 		}
 		return 1
@@ -748,6 +753,7 @@ func CheckOpenAPIBreakingChanges(relPath string, baseSrc, headSrc []byte) []mode
 			}
 		}
 	}
+	findings = append(findings, checkOpenAPIRequestBodyAndSchemas(relPath, baseDoc, headDoc, lineFor, schemaLineFor)...)
 	return findings
 }
 
@@ -790,7 +796,22 @@ func indexOpenAPIPathLines(raw []byte) map[string]int {
 		return lines
 	}
 	for i := 0; i+1 < len(docNode.Content); i += 2 {
-		if docNode.Content[i].Value != "paths" {
+		key := docNode.Content[i].Value
+		if key == "components" {
+			compNode := docNode.Content[i+1]
+			if compNode.Kind == yaml.MappingNode {
+				for j := 0; j+1 < len(compNode.Content); j += 2 {
+					if compNode.Content[j].Value == "schemas" && compNode.Content[j+1].Kind == yaml.MappingNode {
+						sn := compNode.Content[j+1]
+						for k := 0; k+1 < len(sn.Content); k += 2 {
+							lines["schema:"+sn.Content[k].Value] = sn.Content[k].Line
+						}
+					}
+				}
+			}
+			continue
+		}
+		if key != "paths" {
 			continue
 		}
 		pathsNode := docNode.Content[i+1]

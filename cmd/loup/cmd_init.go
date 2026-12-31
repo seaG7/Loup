@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/seaG7/Loup/internal/analytics"
 	"github.com/seaG7/Loup/internal/astcore"
 	"github.com/seaG7/Loup/internal/config"
 	"github.com/seaG7/Loup/internal/docs"
@@ -474,6 +476,20 @@ func cmdInit(ctx context.Context, args []string) int {
 	fmt.Printf("\nReady: profile=%s | archetype=%s | %d files, %d exports | hooks=%s\n",
 		profile, arch.Kind, len(files), totalExports, hooksLabel)
 	printDay1Diagnostic(ctx, repo, cfg, files, g, workingFiles, *dryRun)
+	if !*dryRun && runtime.GOOS == "windows" {
+		if sp := analytics.LoadSpawnProbe(sharedRunsDir(repo)); sp != nil && sp.SpawnMs > 100 {
+			binPath := sp.Binary
+			if !filepath.IsAbs(binPath) {
+				if exe, eErr := os.Executable(); eErr == nil && filepath.IsAbs(exe) {
+					binPath = exe
+				}
+			}
+			if filepath.IsAbs(binPath) {
+				psDir := strings.NewReplacer("'", "''", "\r", "", "\n", "").Replace(filepath.Dir(binPath))
+				fmt.Printf("Tip:   Windows spawn took %dms (>100ms, likely Defender) — run elevated PowerShell:\n       Add-MpPreference -ExclusionPath '%s'\n", sp.SpawnMs, psDir)
+			}
+		}
+	}
 	fmt.Println("Try:   loup ctx --diff            (diff blast radius, rules & contracts)")
 	if arch.HasCLITestRunner {
 		fmt.Println("       loup test                  (graph-targeted compressed test run)")

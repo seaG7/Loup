@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/seaG7/Loup/internal/astcore"
@@ -29,6 +30,7 @@ func cmdRemember(ctx context.Context, args []string) int {
 	reverifyID := fs.String("reverify", "", "Recompute AST anchor hashes for an existing memory record ID against live code")
 	reverifyStale := fs.Bool("reverify-stale", false, "Batch-reverify all stale memory records whose anchored symbols exist in live code")
 	staleAlias := fs.Bool("stale", false, "Alias for --reverify-stale")
+	rebindFlag := fs.Bool("rebind", false, "Re-anchor moved symbols uniquely matched across the live repository index during --stale reverify")
 	dryRunFlag := fs.Bool("dry-run", false, "Preview batch reverify updates without writing .loup/memory.jsonl")
 	var anchorFlags stringSliceFlag
 	var tagFlags stringSliceFlag
@@ -195,7 +197,12 @@ func cmdRemember(ctx context.Context, args []string) int {
 			}
 		}
 		rawLookup := diskRawLookup(repo.TopLevel)
+		var repoFilesForRebind []*astcore.FileFacts
+		if *rebindFlag {
+			repoFilesForRebind, _, _, _ = indexRepoFull(ctx, repo, astcore.NewParserWithRepo(repo.TopLevel), indexOpts{SkipGraph: true, SkipJITWarm: true, SkipSave: true})
+		}
 		updatedCnt := 0
+		reboundCnt := 0
 		skippedCnt := 0
 		for i := range recs {
 			r := &recs[i]
@@ -206,20 +213,56 @@ func cmdRemember(ctx context.Context, args []string) int {
 			if !stale {
 				continue
 			}
-			hashes, missing := docindex.ComputeAnchorHashes(r.Anchors, parsedAnchors)
+			effAnchors := slices.Clone(r.Anchors)
+			effParsed := parsedAnchors
+			reboundNotes := []string(nil)
+			hashes, missing := docindex.ComputeAnchorHashes(effAnchors, effParsed)
+			if len(missing) > 0 && *rebindFlag && len(repoFilesForRebind) > 0 {
+				rebound := false
+				for ai, a := range effAnchors {
+					if !slices.Contains(missing, a) {
+						continue
+					}
+					origFile, symName, hasSym := strings.Cut(a, "#")
+					if !hasSym || strings.TrimSpace(symName) == "" {
+						continue
+					}
+					if newTarget, ok := findUniqueRebindSymbolTarget(repoFilesForRebind, origFile, strings.TrimSpace(symName)); ok {
+						newAnchor := newTarget.RelFile + "#" + newTarget.SymName
+						effAnchors[ai] = newAnchor
+						reboundNotes = append(reboundNotes, a+" -> "+newAnchor)
+						rebound = true
+					}
+				}
+				if rebound {
+					effParsed = repoFilesForRebind
+					hashes, missing = docindex.ComputeAnchorHashes(effAnchors, effParsed)
+				}
+			}
 			if len(missing) > 0 {
 				skippedCnt++
 				fmt.Printf("  [SKIP] %s (%s): %s\n", r.ID, r.Scope, reason)
 				continue
 			}
-			bodyHashes := docindex.ComputeAnchorBodyHashes(r.Anchors, parsedAnchors, rawLookup)
+			bodyHashes := docindex.ComputeAnchorBodyHashes(effAnchors, effParsed, rawLookup)
+			sigPreview := describeAnchorLiveSigs(effAnchors, effParsed)
 			updatedCnt++
+			if len(reboundNotes) > 0 {
+				reboundCnt++
+			}
 			if *dryRunFlag {
-				fmt.Printf("  [DRY-RUN] would reverify %s (%s): %s\n", r.ID, r.Scope, reason)
+				fmt.Printf("  [DRY-RUN] would reverify %s (%s): %s%s\n", r.ID, r.Scope, reason, sigPreview)
+				for _, rn := range reboundNotes {
+					fmt.Printf("    rebind: %s\n", rn)
+				}
 			} else {
+				r.Anchors = effAnchors
 				r.AnchorHashes = hashes
 				r.AnchorBodyHashes = bodyHashes
-				fmt.Printf("  [REVERIFIED] %s (%s): %s\n", r.ID, r.Scope, reason)
+				fmt.Printf("  [REVERIFIED] %s (%s): %s%s\n", r.ID, r.Scope, reason, sigPreview)
+				for _, rn := range reboundNotes {
+					fmt.Printf("    rebound: %s\n", rn)
+				}
 			}
 		}
 		if updatedCnt == 0 && skippedCnt == 0 {
@@ -233,9 +276,9 @@ func cmdRemember(ctx context.Context, args []string) int {
 			}
 		}
 		if *dryRunFlag {
-			fmt.Printf("loup kb reverify --stale --dry-run: %d would be reverified, %d skipped (missing symbols)\n", updatedCnt, skippedCnt)
+			fmt.Printf("loup kb reverify --stale --dry-run: %d would be reverified (%d rebound), %d skipped (missing symbols)\n", updatedCnt, reboundCnt, skippedCnt)
 		} else {
-			fmt.Printf("loup kb reverify --stale: reverified %d record(s), skipped %d (missing symbols)\n", updatedCnt, skippedCnt)
+			fmt.Printf("loup kb reverify --stale: reverified %d record(s) (%d rebound), skipped %d (missing symbols)\n", updatedCnt, reboundCnt, skippedCnt)
 		}
 		return model.ExitOK
 	}
@@ -504,6 +547,103 @@ func parseAnchorFiles(repoRoot string, anchors []string) []*astcore.FileFacts {
 		}
 	}
 	return out
+}
+
+// findUniqueRebindSymbolTarget finds a unique moved symbol matching `symName` in the same language
+// family as `origFile`, refusing to rebind production invariants onto test/helper files or cross-type leaves.
+func findUniqueRebindSymbolTarget(files []*astcore.FileFacts, origFile, symName string) (symbolTarget, bool) {
+	if symName == "" {
+		return symbolTarget{}, false
+	}
+	origIsTest := astcore.IsTestFile(origFile) || astcore.IsTestHelperFile(origFile)
+	origExt := strings.ToLower(filepath.Ext(origFile))
+	sameLangExt := func(p string) bool {
+		if origExt == "" {
+			return true
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext == origExt {
+			return true
+		}
+		isJS := func(e string) bool {
+			switch e {
+			case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+				return true
+			}
+			return false
+		}
+		return isJS(origExt) && isJS(ext)
+	}
+	var hits []symbolTarget
+	for _, f := range files {
+		if f == nil || !sameLangExt(f.Path) {
+			continue
+		}
+		if !origIsTest && (astcore.IsTestFile(f.Path) || astcore.IsTestHelperFile(f.Path)) {
+			continue
+		}
+		for _, s := range f.Symbols {
+			qual := s.Name
+			if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+				qual = s.ParentSym + "." + s.Name
+			}
+			if s.Name == symName || qual == symName {
+				hits = append(hits, symbolTarget{RelFile: f.Path, SymName: qual})
+				break
+			}
+		}
+		if len(hits) > 1 {
+			return symbolTarget{}, false
+		}
+	}
+	if len(hits) != 1 {
+		return symbolTarget{}, false
+	}
+	return hits[0], true
+}
+
+func describeAnchorLiveSigs(anchors []string, files []*astcore.FileFacts) string {
+	if len(anchors) == 0 || len(files) == 0 {
+		return ""
+	}
+	byPath := make(map[string]*astcore.FileFacts, len(files))
+	for _, f := range files {
+		if f != nil {
+			byPath[filepath.ToSlash(f.Path)] = f
+		}
+	}
+	var parts []string
+	for _, a := range anchors {
+		fp, sym, ok := strings.Cut(a, "#")
+		if !ok {
+			continue
+		}
+		ff := byPath[filepath.ToSlash(strings.TrimSpace(fp))]
+		if ff == nil {
+			continue
+		}
+		want := strings.TrimSpace(sym)
+		for _, s := range ff.Symbols {
+			qual := s.Name
+			if s.ParentSym != "" && !strings.Contains(s.Name, ".") {
+				qual = s.ParentSym + "." + s.Name
+			}
+			if s.Name == want || qual == want {
+				sig := strings.TrimSpace(s.Signature)
+				if sig != "" {
+					if rs := []rune(sig); len(rs) > 96 {
+						sig = string(rs[:93]) + "..."
+					}
+					parts = append(parts, sig)
+				}
+				break
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " [live: " + strings.Join(parts, " ; ") + "]"
 }
 
 func memoryScopeMatchesAnyRepoFile(scope string, workingFiles []string) bool {

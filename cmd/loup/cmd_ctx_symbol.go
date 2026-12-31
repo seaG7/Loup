@@ -517,6 +517,16 @@ func renderSymbolRefsDepth(g *graph.Graph, files []*astcore.FileFacts, filesByPa
 	if total == 0 {
 		b.WriteString("(0 resolved callers)\n")
 	}
+	seenSurf := make(map[string]bool)
+	for _, mt := range targets[:min(5, len(targets))] {
+		if seenSurf[mt.file] {
+			continue
+		}
+		seenSurf[mt.file] = true
+		if surf := formatFileSurfaceSummary(filesByPath[mt.file]); surf != "" {
+			fmt.Fprintf(&b, "Surface (%s): %s\n", mt.file, surf)
+		}
+	}
 	return b.String()
 }
 
@@ -604,7 +614,117 @@ func renderSymbolTrace(g *graph.Graph, files []*astcore.FileFacts, relFile, symN
 	for _, e := range edges {
 		fmt.Fprintf(&b, "  [d=%d] %s#%s -> %s#%s (%s)\n", e.Depth, e.FromFile, e.FromSym, e.ToFile, e.ToSym, e.Confidence.Label())
 	}
+	for _, f := range files {
+		if f != nil && f.Path == startFile {
+			if surf := formatFileSurfaceSummary(f); surf != "" {
+				fmt.Fprintf(&b, "Surface (%s): %s\n", startFile, surf)
+			}
+			break
+		}
+	}
 	return b.String()
+}
+
+func dedupSymbolCallers(in []graph.SymbolCaller) []graph.SymbolCaller {
+	if len(in) <= 1 {
+		return slices.Clone(in)
+	}
+	type key struct {
+		file string
+		line int
+	}
+	seen := make(map[key]bool, len(in))
+	out := make([]graph.SymbolCaller, 0, len(in))
+	for _, c := range in {
+		k := key{file: c.CallerFile, line: c.Line}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, c)
+	}
+	return out
+}
+
+func readCallSiteLinePreview(repoRoot, relFile string, lineNum int) string {
+	return readCallSiteLinePreviewCached(repoRoot, relFile, lineNum, nil)
+}
+
+func readCallSiteLinePreviewCached(repoRoot, relFile string, lineNum int, cache map[string][]string) string {
+	if repoRoot == "" || relFile == "" || lineNum <= 0 {
+		return ""
+	}
+	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relFile), "./"))
+	if !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return ""
+	}
+	var lines []string
+	var ok bool
+	if cache != nil {
+		lines, ok = cache[rel]
+	}
+	if !ok {
+		root, err := os.OpenRoot(repoRoot)
+		if err != nil {
+			return ""
+		}
+		raw, rErr := root.ReadFile(filepath.FromSlash(rel))
+		_ = root.Close()
+		if rErr != nil || len(raw) == 0 || len(raw) > 1024*1024 {
+			if cache != nil {
+				cache[rel] = nil
+			}
+			return ""
+		}
+		lines = strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		if cache != nil {
+			cache[rel] = lines
+		}
+	}
+	if lineNum > len(lines) {
+		return ""
+	}
+	tr := strings.TrimSpace(lines[lineNum-1])
+	if rs := []rune(tr); len(rs) > 96 {
+		tr = string(rs[:93]) + "..."
+	}
+	return tr
+}
+
+func formatFileSurfaceSummary(f *astcore.FileFacts) string {
+	if f == nil {
+		return ""
+	}
+	var parts []string
+	if len(f.Routes) > 0 {
+		rs := make([]string, 0, min(4, len(f.Routes)))
+		for _, r := range f.Routes[:min(4, len(f.Routes))] {
+			rs = append(rs, strings.TrimSpace(r.Method+" "+r.Path))
+		}
+		if len(f.Routes) > 4 {
+			rs = append(rs, fmt.Sprintf("+%d", len(f.Routes)-4))
+		}
+		parts = append(parts, "routes=["+strings.Join(rs, ", ")+"]")
+	}
+	if len(f.Tables) > 0 {
+		ts := make([]string, 0, min(4, len(f.Tables)))
+		for _, t := range f.Tables[:min(4, len(f.Tables))] {
+			ts = append(ts, t.Name)
+		}
+		if len(f.Tables) > 4 {
+			ts = append(ts, fmt.Sprintf("+%d", len(f.Tables)-4))
+		}
+		parts = append(parts, "tables=["+strings.Join(ts, ", ")+"]")
+	}
+	if len(f.EnvKeys) > 0 {
+		es := f.EnvKeys[:min(5, len(f.EnvKeys))]
+		extra := ""
+		if len(f.EnvKeys) > 5 {
+			extra = fmt.Sprintf(", +%d", len(f.EnvKeys)-5)
+		}
+		parts = append(parts, "env=["+strings.Join(es, ", ")+extra+"]")
+	}
+	return strings.Join(parts, " | ")
 }
 
 func recordSymbolReadSavings(runsDir, branch, headSHA, source, cmdClass string, rawBytes, rawLines int, rendered string, outLines, offsetLine int, metaOpt ...cmdTelemetryMeta) {

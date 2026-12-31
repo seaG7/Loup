@@ -6,10 +6,104 @@ import (
 	"unicode/utf8"
 )
 
+// FormatAgentWithBudget renders an ultra-compact agent-ready review summary (verdict, blockers,
+// top risky files, contract deltas, untouched callers, and scope scatter) capped to `budgetTokens`.
+func (p *Packet) FormatAgentWithBudget(budgetTokens int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "REVIEW %s | files=%d blockers=%d advisories=%d risk=%s(%d)\n",
+		p.verdictLabel(), len(p.Items), len(p.Blockers), p.AdvisoryCount, strings.ToUpper(p.Risk.Tier), p.Risk.Score)
+	if len(p.Blockers) > 0 {
+		for _, f := range p.Blockers[:min(len(p.Blockers), 10)] {
+			fmt.Fprintf(&b, "BLOCKER %s %s:%d | %s\n", f.RuleID, f.File, f.Line, f.Message)
+		}
+		if len(p.Blockers) > 10 {
+			fmt.Fprintf(&b, "... +%d more blockers\n", len(p.Blockers)-10)
+		}
+	}
+	if len(p.SurfaceDelta) > 0 {
+		var sd []string
+		for _, d := range p.SurfaceDelta[:min(len(p.SurfaceDelta), 6)] {
+			sd = append(sd, fmt.Sprintf("%s%s(%s)", actionMark(d.Action), d.Name, d.File))
+		}
+		fmt.Fprintf(&b, "SURFACE: %s\n", strings.Join(sd, ", "))
+	}
+	if len(p.UntouchedCallers) > 0 {
+		shown := p.UntouchedCallers[:min(len(p.UntouchedCallers), 6)]
+		fmt.Fprintf(&b, "UNTOUCHED_CALLERS: %s\n", strings.Join(shown, ", "))
+	}
+	if len(p.ScopeScatter) >= 2 {
+		fmt.Fprintf(&b, "SCATTER: %d domains (%s)\n", len(p.ScopeScatter), strings.Join(p.ScopeScatter[:min(len(p.ScopeScatter), 6)], ", "))
+	}
+	if len(p.UntestedProdFiles) > 0 {
+		fmt.Fprintf(&b, "UNTESTED: %s\n", strings.Join(p.UntestedProdFiles[:min(len(p.UntestedProdFiles), 5)], ", "))
+	}
+	if p.SuppressionPressure > 0 || p.SnapshotUpdates > 0 || len(p.Rework14dFiles) > 0 || len(p.WorktreeCollisions) > 0 {
+		var sigs []string
+		if p.SuppressionPressure > 0 {
+			sigs = append(sigs, fmt.Sprintf("suppressions=%d", p.SuppressionPressure))
+		}
+		if p.SnapshotUpdates > 0 {
+			sigs = append(sigs, fmt.Sprintf("snapshots=%d", p.SnapshotUpdates))
+		}
+		if len(p.Rework14dFiles) > 0 {
+			sigs = append(sigs, fmt.Sprintf("rework14d=%d", len(p.Rework14dFiles)))
+		}
+		if len(p.WorktreeCollisions) > 0 {
+			sigs = append(sigs, fmt.Sprintf("worktree_collisions=%d", len(p.WorktreeCollisions)))
+		}
+		fmt.Fprintf(&b, "SIGNALS: %s\n", strings.Join(sigs, " | "))
+	}
+	if len(p.Items) > 0 {
+		fmt.Fprintf(&b, "ORDER:")
+		for _, it := range p.Items[:min(len(p.Items), 8)] {
+			fmt.Fprintf(&b, " [%s]%s", it.Bucket, it.Path)
+		}
+		if len(p.Items) > 8 {
+			fmt.Fprintf(&b, " (+%d)", len(p.Items)-8)
+		}
+		b.WriteByte('\n')
+	}
+	out := b.String()
+	if budgetTokens > 0 && len(out) > budgetTokens*4 {
+		cut := budgetTokens * 4
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		if nl := strings.LastIndexByte(out[:cut], '\n'); nl > cut/2 {
+			cut = nl
+		}
+		out = out[:cut] + "\n... (truncated)\n"
+	}
+	return out
+}
+
 // FormatText renders a self-contained, anti-noise review brief with blockers, delivery risk,
 // signature diffs, behavioral deltas, PR split suggestions, owners, walkthrough, and blast radius.
 func (p *Packet) FormatText() string {
 	return p.FormatTextWithBudget(0)
+}
+
+func (p *Packet) formatReviewSignalsLine() string {
+	var parts []string
+	if len(p.ScopeScatter) >= 2 {
+		parts = append(parts, fmt.Sprintf("Scope Scatter: %d domains (%s)", len(p.ScopeScatter), strings.Join(p.ScopeScatter[:min(len(p.ScopeScatter), 5)], ", ")))
+	}
+	if p.SuppressionPressure > 0 {
+		parts = append(parts, fmt.Sprintf("SuppressionPressure=%d", p.SuppressionPressure))
+	}
+	if p.SnapshotUpdates > 0 {
+		parts = append(parts, fmt.Sprintf("Snapshots=%d", p.SnapshotUpdates))
+	}
+	if len(p.UntestedProdFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("Untested prod=%d (%s)", len(p.UntestedProdFiles), strings.Join(p.UntestedProdFiles[:min(len(p.UntestedProdFiles), 3)], ", ")))
+	}
+	if len(p.Rework14dFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("14d rework=%d (%s)", len(p.Rework14dFiles), strings.Join(p.Rework14dFiles[:min(len(p.Rework14dFiles), 3)], ", ")))
+	}
+	if len(p.WorktreeCollisions) > 0 {
+		parts = append(parts, fmt.Sprintf("Worktree collisions=%d", len(p.WorktreeCollisions)))
+	}
+	return strings.Join(parts, " | ")
 }
 
 // FormatTextWithBudget renders the review packet capped at `budgetTokens` (~4 chars/token; 0 = unlimited).
@@ -22,6 +116,9 @@ func (p *Packet) FormatTextWithBudget(budgetTokens int) string {
 	}
 	if p.BatchWarning != "" {
 		fmt.Fprintf(&b, "  [BATCH] %s\n", p.BatchWarning)
+	}
+	if sigLine := p.formatReviewSignalsLine(); sigLine != "" {
+		fmt.Fprintf(&b, "  [SIGNALS] %s\n", sigLine)
 	}
 	if len(p.SplitSuggestions) > 0 {
 		b.WriteString("\n[Suggested PR Splits]\n")
@@ -189,6 +286,9 @@ func (p *Packet) FormatMarkdownWithBudget(budgetTokens int) string {
 	}
 	if p.BatchWarning != "" {
 		fmt.Fprintf(&b, "> **Batch Size Advisory:** %s\n\n", mdEscapeInline(p.BatchWarning))
+	}
+	if sigLine := p.formatReviewSignalsLine(); sigLine != "" {
+		fmt.Fprintf(&b, "> **Review Signals:** %s\n\n", mdEscapeInline(sigLine))
 	}
 
 	// 2. Blockers + 1-step FixHint (always visible at top)
