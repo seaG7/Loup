@@ -52,12 +52,17 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 		}
 	}
 
+	skipLine := 0
+	if uncondSkip {
+		skipLine = startLine
+	}
 	tc := TestCaseAST{
 		Name:          name,
 		StartLine:     startLine,
 		EndLine:       endLine,
 		HasOnly:       hasOnly,
 		HasUncondSkip: uncondSkip,
+		SkipLine:      skipLine,
 		Literals:      collectASTStringLiterals(callNode, lang, src),
 	}
 	tc.BodySig, _ = ComputeMinHash(callNode.Text(src))
@@ -178,14 +183,23 @@ func analyzeTSJSTestAST(facts *FileFacts, callNode *gts.Node, callee string, sta
 			}
 			if strings.HasSuffix(c, ".skip") && (strings.HasPrefix(c, "ctx.") || strings.HasPrefix(c, "context.") || strings.HasPrefix(c, "t.")) {
 				tc.HasUncondSkip = true
+				if tc.SkipLine == 0 {
+					tc.SkipLine = int(n.StartPoint().Row) + 1
+				}
 			}
 			// Playwright `test.fixme()` / `test.fixme(true, "...")` / `test.skip()` inside test body
 			if n != callNode && (c == "test.fixme" || c == "it.fixme" || c == "test.skip" || c == "it.skip") {
 				a := n.ChildByFieldName("arguments", lang)
 				if a == nil || a.NamedChildCount() == 0 {
 					tc.HasUncondSkip = true
+					if tc.SkipLine == 0 {
+						tc.SkipLine = int(n.StartPoint().Row) + 1
+					}
 				} else if a0 := a.NamedChild(0); a0 != nil && (a0.Type(lang) == "string" || isTSConstantTrueExpr(a0.Text(src))) {
 					tc.HasUncondSkip = true
+					if tc.SkipLine == 0 {
+						tc.SkipLine = int(n.StartPoint().Row) + 1
+					}
 				}
 			}
 			if st, isA, isUnk := classifyTSCallAST(c); isA {

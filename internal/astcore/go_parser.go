@@ -341,6 +341,14 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 
 	// Track which IfStmt bodies are genuine conditional skips (not `if true { t.Skip() }`!),
 	// and flag env-gated conditional skips/early-returns (`os.Getenv`/`os.LookupEnv`) as AdvisoryOnly!
+	// Track skip-line priority (1=condEnv < 3=uncond) so unconditional t.Skip always wins over condEnv!
+	skipLinePrio := 0
+	recordSkipLine := func(prio, ln int) {
+		if ln > 0 && prio > skipLinePrio {
+			tc.SkipLine = ln
+			skipLinePrio = prio
+		}
+	}
 	allowedSkipCalls := make(map[*ast.CallExpr]bool)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if ifs, ok := n.(*ast.IfStmt); ok && !isConstantTrueExpr(ifs.Cond) {
@@ -349,15 +357,32 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			if blockHasGoSkip(ifs.Body) {
 				if isEnvCond {
 					tc.HasCondEnvSkip = true
-				}
-				ast.Inspect(ifs.Body, func(inner ast.Node) bool {
-					if call, ok := inner.(*ast.CallExpr); ok && isGoSkipCall(goCalleeName(call.Fun)) {
-						allowedSkipCalls[call] = true
+					firstCallLine := 0
+					ast.Inspect(ifs.Body, func(inner ast.Node) bool {
+						if call, ok := inner.(*ast.CallExpr); ok && isGoSkipCall(goCalleeName(call.Fun)) {
+							allowedSkipCalls[call] = true
+							if firstCallLine == 0 {
+								firstCallLine = fset.Position(call.Pos()).Line
+							}
+						}
+						return true
+					})
+					if firstCallLine > 0 {
+						recordSkipLine(1, firstCallLine)
+					} else {
+						recordSkipLine(1, fset.Position(ifs.Pos()).Line)
 					}
-					return true
-				})
+				} else {
+					ast.Inspect(ifs.Body, func(inner ast.Node) bool {
+						if call, ok := inner.(*ast.CallExpr); ok && isGoSkipCall(goCalleeName(call.Fun)) {
+							allowedSkipCalls[call] = true
+						}
+						return true
+					})
+				}
 			} else if isEnvCond && blockReturnsWithoutFailOrSkip(ifs.Body, tName) {
 				tc.HasCondEnvSkip = true
+				recordSkipLine(1, fset.Position(ifs.Pos()).Line)
 			}
 		}
 		return true
@@ -522,6 +547,7 @@ func analyzeGoTestFunc(fset *token.FileSet, fn *ast.FuncDecl, bodyStr string, fa
 			}
 			if isGoSkipCall(callee) && !allowedSkipCalls[x] {
 				tc.HasUncondSkip = true
+				recordSkipLine(3, fset.Position(x.Pos()).Line)
 			}
 		case *ast.AssignStmt:
 			// Detect global/package function variable overwrite mocking SUT: sutFunc = ... or pkg.Sut = ...

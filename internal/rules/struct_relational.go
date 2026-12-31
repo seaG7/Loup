@@ -410,12 +410,18 @@ func evalOneStructuralRule(r model.RuleSpec, ctx EvalContext) []model.Finding {
 		}
 
 		// Reuse pre-parsed pooled CST from verify.Run (always LF-normalized!) or parse LF-normalized bytes.
+		// For `.vue`/`.svelte`, ALWAYS route through `astcore.ParseCST` (script-block extraction with 1:1 byte offsets)
+		// and never fall back to parsing raw HTML `<template>` with a JS/TS parser!
+		ext := strings.ToLower(filepath.Ext(f))
+		isSFC := ext == ".vue" || ext == ".svelte"
 		var root *gts.Node
+		var candLang *gts.Language
 		var ownedCST *astcore.ParsedCST
 		var ownedTree *gts.Tree
 		var matchSrc []byte
-		if cst := ctx.CSTByPath[f]; cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil && cst.Lang == tsLang {
+		if cst := ctx.CSTByPath[f]; cst != nil && cst.Tree != nil && cst.Tree.RootNode() != nil && (isSFC || cst.Lang == tsLang) {
 			root = cst.Tree.RootNode()
+			candLang = cst.Lang
 			matchSrc = cst.Src
 		} else {
 			normSrc := src
@@ -423,28 +429,32 @@ func evalOneStructuralRule(r model.RuleSpec, ctx EvalContext) []model.Finding {
 				normSrc = bytes.ReplaceAll(normSrc, []byte("\r\n"), []byte("\n"))
 			}
 			matchSrc = normSrc
-			if pooled := astcore.ParseCST(f, normSrc); pooled != nil && pooled.Tree != nil && pooled.Tree.RootNode() != nil && pooled.Lang == tsLang {
+			if pooled := astcore.ParseCST(f, normSrc); pooled != nil && pooled.Tree != nil && pooled.Tree.RootNode() != nil && (isSFC || pooled.Lang == tsLang) {
 				ownedCST = pooled
 				root = pooled.Tree.RootNode()
+				candLang = pooled.Lang
 				matchSrc = pooled.Src
 			} else {
 				if pooled != nil {
 					pooled.Release()
 				}
-				p := gts.NewParser(tsLang)
-				tree, pErr := p.Parse(normSrc)
-				if pErr == nil && tree != nil && tree.RootNode() != nil {
-					ownedTree = tree
-					root = tree.RootNode()
-				} else if tree != nil {
-					tree.Release()
+				if !isSFC {
+					p := gts.NewParser(tsLang)
+					tree, pErr := p.Parse(normSrc)
+					if pErr == nil && tree != nil && tree.RootNode() != nil {
+						ownedTree = tree
+						root = tree.RootNode()
+						candLang = tsLang
+					} else if tree != nil {
+						tree.Release()
+					}
 				}
 			}
 		}
 
 		var matches []StructMatch
-		if root != nil {
-			matches = rs.matchTree(root, tsLang, matchSrc)
+		if root != nil && candLang != nil {
+			matches = rs.matchTree(root, candLang, matchSrc)
 		}
 		if ownedCST != nil {
 			ownedCST.Release()

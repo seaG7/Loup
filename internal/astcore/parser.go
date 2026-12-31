@@ -198,19 +198,23 @@ func (p *DefaultParser) parseFileMode(path string, src []byte, light bool) (*Fil
 		return ff, err
 	}
 	if ext == ".vue" || ext == ".svelte" {
+		lineCount := strings.Count(string(src), "\n") + 1
 		scriptSrc, scriptLang := extractSFCScriptBlock(src)
 		if len(scriptSrc) == 0 {
-			return &FileFacts{
+			ff = &FileFacts{
 				SchemaVersion: model.CacheSchemaVersion,
 				Path:          filepath.ToSlash(path),
 				Lang:          scriptLang,
-				LineCount:     strings.Count(string(src), "\n") + 1,
+				LineCount:     lineCount,
 				DeclaredConst: make(map[string]bool),
-			}, nil
+			}
+			ensureSFCDefaultComponentSymbol(path, ff)
+			return ff, nil
 		}
 		ff, err = parseTreeSitterFile(path, scriptLang, scriptSrc)
 		if ff != nil {
-			ff.LineCount = strings.Count(string(src), "\n") + 1
+			ff.LineCount = lineCount
+			ensureSFCDefaultComponentSymbol(path, ff)
 			if !light {
 				extractSFCTemplateComponentRefs(src, ext == ".vue", ff)
 				enrichSymbolMetrics(ff, scriptSrc)
@@ -274,16 +278,59 @@ func findHTMLTagClose(s string, start int) int {
 	return -1
 }
 
+// ensureSFCDefaultComponentSymbol synthesizes a default-exported component symbol for `.vue` / `.svelte`
+// SFCs that do not explicitly write `export default ...` (e.g. Vue `<script setup>` and Svelte components),
+// so `import Card from './Card.vue'` resolves to a real graph node and tracks callers cleanly.
+func ensureSFCDefaultComponentSymbol(filePath string, ff *FileFacts) {
+	if ff == nil {
+		return
+	}
+	stem := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+	if stem == "" {
+		return
+	}
+	existingExportedIdx := -1
+	for i := range ff.Symbols {
+		if ff.Symbols[i].IsDefaultExport {
+			return
+		}
+		if ff.Symbols[i].Exported && ff.Symbols[i].Name == stem && existingExportedIdx < 0 {
+			existingExportedIdx = i
+		}
+	}
+	if existingExportedIdx >= 0 {
+		ff.Symbols[existingExportedIdx].IsDefaultExport = true
+		return
+	}
+	ff.Symbols = append(ff.Symbols, SymbolDecl{
+		Name:            stem,
+		Kind:            "component",
+		Exported:        true,
+		IsDefaultExport: true,
+		StartLine:       1,
+		EndLine:         max(1, ff.LineCount),
+	})
+}
+
 // extractSFCScriptBlock extracts `<script ...>...</script>` blocks from `.vue` / `.svelte` single-file
-// components with exact 1-based line-offset padding so existing TS/JS AST parsing works with 0 extra grammar weight!
+// components with exact 1:1 byte-offset & line/column preservation (non-script bytes replaced with spaces,
+// keeping `\n` and `\r` verbatim) so AST parsing AND structural `--fix` byte spans match the original file!
 func extractSFCScriptBlock(src []byte) ([]byte, Language) {
 	s := string(src)
 	low := asciiLowerString(s)
 	lang := LangJavaScript
-	var out strings.Builder
-	curLine := 1
+	out := make([]byte, len(src))
+	for i, b := range src {
+		if b == '\n' || b == '\r' {
+			out[i] = b
+		} else {
+			out[i] = ' '
+		}
+	}
 	pos := 0
 	found := false
+	prevEndLine := -1
+	prevBodyEnd := -1
 	for pos < len(s) {
 		lt := strings.IndexByte(low[pos:], '<')
 		if lt < 0 {
@@ -341,25 +388,20 @@ func extractSFCScriptBlock(src []byte) ([]byte, Language) {
 			break
 		}
 		targetLine := strings.Count(s[:bodyStart], "\n") + 1
-		if found && curLine == targetLine {
-			// Two `<script>` blocks on the exact same line: separate statements without shifting line numbers!
-			out.WriteString("; ")
-		} else {
-			for curLine < targetLine {
-				out.WriteByte('\n')
-				curLine++
-			}
+		if found && prevEndLine == targetLine && prevBodyEnd >= 0 && prevBodyEnd < bodyStart {
+			// Two `<script>` blocks on the exact same line: insert `;` in the closing tag gap without shifting bytes!
+			out[prevBodyEnd] = ';'
 		}
-		body := s[bodyStart:bodyEnd]
-		out.WriteString(body)
-		curLine += strings.Count(body, "\n")
+		copy(out[bodyStart:bodyEnd], src[bodyStart:bodyEnd])
+		prevEndLine = targetLine + strings.Count(s[bodyStart:bodyEnd], "\n")
+		prevBodyEnd = bodyEnd
 		found = true
 		pos = closeGT + 1
 	}
 	if !found {
 		return nil, lang
 	}
-	return []byte(out.String()), lang
+	return out, lang
 }
 
 // extractSFCTemplateComponentRefs scans `<template>` in `.vue` (or markup outside `<script>`/`<style>` in `.svelte`)

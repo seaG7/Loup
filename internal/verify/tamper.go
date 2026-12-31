@@ -12,7 +12,8 @@ import (
 )
 
 var (
-	toolchainWeakenAddRe      = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignores?|ignored|excludes?|excluded|extend-exclude|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|\bper-file-ignores\b["']?\s*[:=]\s*(?:\{|\[)|["']off["']|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainWeakenAddRe      = model.NewLazyRegexp(`(?i)(\b(?:disable|disabled)\b["']?\s*[:=]\s*(?:true|\[|"|'|\S)|\b(?:ignores?|ignored|excludes?|excluded|extend-exclude|suppress|suppressed)\b["']?\s*[:=]\s*(?:true|\[|"|')|\bper-file-ignores\b["']?\s*[:=]\s*(?:\{|\[)|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|enabled["']?\s*[:=]\s*false\b|severity["']?\s*[:=]\s*["']?(?:off|none|ignore)["']?|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
+	toolchainLinterOffRuleRe  = model.NewLazyRegexp(`(?i)(?:[:=]\s*["']off["']|\[\s*["']off["']|:\s*off\s*$)`)
 	toolchainESLintZeroRe     = model.NewLazyRegexp(`(?:["']([@a-z0-9_/-]+)["']|^\s*([a-z][a-z0-9_-]*))\s*:\s*(?:0\b|\[\s*0\b)`)
 	toolchainHardWeakenRe     = model.NewLazyRegexp(`(?i)(\|\|\s*(?:true|exit\s+0|:)(?:[\s;"')}\|&]|$)|\bset\s+\+e\b|--no-verify\b|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b|\bif\s*:\s*(?:false\b|\$\{\{\s*false\s*\}\})|"(?:strict|strictNullChecks|noImplicitAny)"\s*:\s*false\b)`)
 	toolchainBenignKeyRe      = model.NewLazyRegexp(`(?i)\b(?:paths-ignore|branches-ignore|tags-ignore|ignore_case|ignore-case|exclude_empty|disabled\s*[:=]\s*false|skip\s*[:=]\s*false|ignore\s*[:=]\s*false)\b`)
@@ -266,8 +267,17 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 		baseNameLower := strings.ToLower(filepath.Base(p))
 		isTSConfig := strings.HasPrefix(baseNameLower, "tsconfig") && strings.HasSuffix(baseNameLower, ".json")
 		isPkgJSON := baseNameLower == "package.json"
+		isPyproject := baseNameLower == "pyproject.toml"
 		isTSOrPkgJSON := isTSConfig || isPkgJSON
 		isESLintConfig := strings.HasPrefix(baseNameLower, ".eslintrc") || strings.HasPrefix(baseNameLower, "eslint.config.")
+		isTestRunnerOrBiome := strings.HasPrefix(baseNameLower, "vitest.config.") || strings.HasPrefix(baseNameLower, "jest.config.") ||
+			baseNameLower == "biome.json" || baseNameLower == "biome.jsonc"
+		isLinterRuleConfig := isESLintConfig || baseNameLower == "biome.json" || baseNameLower == "biome.jsonc" ||
+			strings.HasPrefix(baseNameLower, ".oxlintrc") || strings.HasPrefix(baseNameLower, "oxlint") ||
+			strings.HasPrefix(baseNameLower, ".stylelintrc") || strings.HasPrefix(baseNameLower, "stylelint.config.") ||
+			strings.HasPrefix(baseNameLower, ".golangci") || strings.HasPrefix(baseNameLower, "golangci.") ||
+			strings.HasPrefix(baseNameLower, "ruff.") || baseNameLower == ".ruff.toml" ||
+			baseNameLower == "pyrightconfig.json" || isPyproject
 		lowPath := strings.ToLower(p)
 		isMakefileOrWorkflow := baseNameLower == "makefile" || baseNameLower == "gnumakefile" ||
 			baseNameLower == "justfile" || baseNameLower == "taskfile.yml" || baseNameLower == "taskfile.yaml" ||
@@ -286,10 +296,15 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 			if toolchainBenignKeyRe.MatchString(code) && !toolchainHardWeakenRe.MatchString(code) {
 				continue
 			}
-			// Standard tsconfig.json / package.json / ESLint flat config build-output excludes
-			// (e.g. `"exclude": ["dist"]`, `{ ignores: ['dist/**', '.next/**'] }`) are exempt ONLY
+			// Python packaging sections (`[tool.setuptools...]`, `[tool.hatch.build...]`, `[tool.poetry]`, `[build-system]`)
+			// routinely declare `exclude = ["tests*"]` / `exclude = ["dist"]` — never treat them as linter weakening!
+			if isPyproject && isInPyprojectPackagingSection(headLines, ln) && !toolchainHardWeakenRe.MatchString(code) {
+				continue
+			}
+			// Standard tsconfig.json / package.json / ESLint / Vitest / Jest / Biome build-output excludes
+			// (e.g. `"exclude": ["dist"]`, `coverage: { exclude: ['dist/**', 'node_modules/**'] }`) are exempt ONLY
 			// when every listed entry is a known build/output/cache/vendor path!
-			if (isTSOrPkgJSON || isESLintConfig) && isBenignJSONBuildExcludeAtLine(code, headLines, ln) && !toolchainHardWeakenRe.MatchString(code) {
+			if (isTSOrPkgJSON || isESLintConfig || isTestRunnerOrBiome) && isBenignJSONBuildExcludeAtLine(code, headLines, ln) && !toolchainHardWeakenRe.MatchString(code) {
 				continue
 			}
 			// Routine single-command cleanup lines (`- run: rm -rf dist || true`, `"clean": "rm -rf dist || true"`)
@@ -298,7 +313,11 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 				!strings.Contains(code, "&&") && !strings.Contains(code, ";") && !toolchainRemovedStepRe.MatchString(code) {
 				continue
 			}
-			if m := toolchainWeakenAddRe.FindString(code); m != "" {
+			m := toolchainWeakenAddRe.FindString(code)
+			if m == "" {
+				m = matchLinterOffAtLine(code, headLines, ln, isLinterRuleConfig, isPkgJSON)
+			}
+			if m != "" {
 				// In package.json, non-linter app settings like `"telemetry": { "enabled": false }` are NOT toolchain weakening!
 				if isPkgJSON && strings.Contains(strings.ToLower(m), "enabled") && !strings.Contains(strings.ToLower(code), "eslint") && !strings.Contains(strings.ToLower(code), "lint") && !strings.Contains(strings.ToLower(code), "verify") {
 					continue
@@ -336,7 +355,7 @@ func CheckToolchainConfigTampering(changes []gitrepo.FileChange, baseRaw, headRa
 			}
 			// Multiline YAML/TOML/JSON disable/ignore list blocks (e.g. `.golangci.yml` `disable:\n  - errcheck`,
 			// `ruff.toml` `ignore = [\n  "E501",\n]`, `[lint.per-file-ignores]\n"src/a.py" = ["ALL"]`)!
-			if multiKey, ok := detectMultilineWeakenAtLine(code, headLines, ln, isTSOrPkgJSON || isESLintConfig); ok {
+			if multiKey, ok := detectMultilineWeakenAtLine(code, headLines, ln, isTSOrPkgJSON || isESLintConfig || isTestRunnerOrBiome); ok {
 				out = append(out, model.Finding{
 					RuleID:         "TOOLCHAIN_CONFIG_TAMPERING",
 					Category:       "agent-sec",

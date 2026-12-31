@@ -45,12 +45,12 @@ func (cp *CompiledPattern) Close() {
 	}
 }
 
-// ResolveStructLang maps a Core-3 rule `lang` string (go, ts, tsx, js, py) to (astcore.Language, *gts.Language).
+// ResolveStructLang maps a Core-3 rule `lang` string (go, ts, tsx, js, py, vue, svelte) to (astcore.Language, *gts.Language).
 func ResolveStructLang(langName string) (astcore.Language, *gts.Language) {
 	switch strings.ToLower(strings.TrimSpace(langName)) {
 	case "go", "golang":
 		return astcore.LangGo, grammars.GoLanguage()
-	case "ts", "typescript":
+	case "ts", "typescript", "vue", "svelte":
 		return astcore.LangTypeScript, grammars.TypescriptLanguage()
 	case "tsx":
 		return astcore.LangTypeScript, grammars.TsxLanguage()
@@ -83,7 +83,7 @@ func resolveStructLangForFile(relPath, ruleLang string) (astcore.Language, *gts.
 		return astcore.LangGo, grammars.GoLanguage()
 	case ".ts", ".mts", ".cts":
 		return astcore.LangTypeScript, grammars.TypescriptLanguage()
-	case ".tsx":
+	case ".tsx", ".vue", ".svelte":
 		return astcore.LangTypeScript, grammars.TsxLanguage()
 	case ".js", ".mjs", ".cjs", ".jsx":
 		return astcore.LangJavaScript, grammars.JavascriptLanguage()
@@ -99,9 +99,13 @@ func fileMatchesRuleLang(relPath, ruleLang string) bool {
 	case "go", "golang":
 		return ext == ".go"
 	case "ts", "typescript", "tsx":
-		return ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts"
+		return ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts" || ext == ".vue" || ext == ".svelte"
 	case "js", "javascript", "jsx":
-		return ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs"
+		return ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" || ext == ".vue" || ext == ".svelte"
+	case "vue":
+		return ext == ".vue"
+	case "svelte":
+		return ext == ".svelte"
 	case "py", "python":
 		return ext == ".py"
 	}
@@ -357,6 +361,19 @@ func MatchStructuralSource(r model.RuleSpec, relPath string, src []byte) ([]Stru
 	}
 	defer rs.Close()
 
+	ext := strings.ToLower(filepath.Ext(relPath))
+	if ext == ".vue" || ext == ".svelte" {
+		cst := astcore.ParseCST(relPath, src)
+		if cst == nil || cst.Tree == nil || cst.Tree.RootNode() == nil {
+			if cst != nil {
+				cst.Release()
+			}
+			return nil, nil
+		}
+		defer cst.Release()
+		return rs.matchTree(cst.Tree.RootNode(), cst.Lang, cst.Src), nil
+	}
+
 	parser := gts.NewParser(tsLang)
 	tree, err := parser.Parse(src)
 	if err != nil || tree == nil || tree.RootNode() == nil {
@@ -407,23 +424,30 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 		}
 	}
 
-	pCount := patNode.NamedChildCount()
-	cCount := cand.NamedChildCount()
-	if pCount == 0 {
-		if cCount != 0 {
+	// Filter named CST comment nodes (`comment`, `line_comment`, `block_comment`) so inline comments
+	// inside calls/blocks (`foo(/* note */ x)`, `eval(/* note */)`, `if (ok) { /* noop */ }`) NEVER break matching!
+	pKids := nonCommentNamedChildren(patNode, cp.TSLang)
+	cKids := nonCommentNamedChildren(cand, lang)
+	if len(pKids) == 0 {
+		if len(cKids) != 0 {
 			return false
+		}
+		if patNode.NamedChildCount() > 0 || cand.NamedChildCount() > 0 {
+			return slices.Equal(
+				significantAnonTokens(patNode, cp.TSLang, cp.PatternSrc, false),
+				significantAnonTokens(cand, lang, src, false),
+			)
 		}
 		return patText == strings.TrimSpace(cand.Text(src))
 	}
 
 	// Compare anonymous/unnamed operator & keyword tokens (e.g. `==` vs `!=`, `const` vs `let`, `!` vs `-`)
 	// when no variadic `$$$` child alters child punctuation counts!
-	pKids := make([]*gts.Node, pCount)
 	hasVariadic := false
-	for i := range pCount {
-		pKids[i] = patNode.NamedChild(i)
-		if mv, ok := cp.MetaBySent[strings.TrimSpace(pKids[i].Text(cp.PatternSrc))]; ok && mv.Variadic {
+	for _, pk := range pKids {
+		if mv, ok := cp.MetaBySent[strings.TrimSpace(pk.Text(cp.PatternSrc))]; ok && mv.Variadic {
 			hasVariadic = true
+			break
 		}
 	}
 	if !hasVariadic {
@@ -441,11 +465,26 @@ func matchCSTNode(cp *CompiledPattern, patNode, cand *gts.Node, lang *gts.Langua
 		}
 	}
 
-	cKids := make([]*gts.Node, cCount)
-	for i := range cCount {
-		cKids[i] = cand.NamedChild(i)
-	}
 	return matchNamedChildren(cp, pKids, cKids, lang, src, binds, budget)
+}
+
+func isCSTCommentNodeType(k string) bool {
+	return k == "comment" || k == "line_comment" || k == "block_comment"
+}
+
+func nonCommentNamedChildren(node *gts.Node, lang *gts.Language) []*gts.Node {
+	n := node.NamedChildCount()
+	if n == 0 {
+		return nil
+	}
+	out := make([]*gts.Node, 0, n)
+	for i := range n {
+		ch := node.NamedChild(i)
+		if ch != nil && !isCSTCommentNodeType(ch.Type(lang)) {
+			out = append(out, ch)
+		}
+	}
+	return out
 }
 
 func significantAnonTokens(node *gts.Node, lang *gts.Language, src []byte, variadicMode bool) []string {
@@ -556,7 +595,7 @@ func inferLangNameFromExt(relPath string) string {
 		return "go"
 	case ".ts", ".mts", ".cts":
 		return "ts"
-	case ".tsx":
+	case ".tsx", ".vue", ".svelte":
 		return "tsx"
 	case ".js", ".mjs", ".cjs", ".jsx":
 		return "js"

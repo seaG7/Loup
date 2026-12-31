@@ -527,13 +527,18 @@ func BuildIR(in Input) MapIR {
 
 	buildCard := func(ln layout.LayoutNode) DomainCard {
 		d := ln.ID
-		// Aggregate real metrics for synthetic `other (+N)` collapsed-tail cards so they NEVER render `0 files | 0 LOC`!
-		if len(res.CollapsedDomains) > 0 && strings.HasPrefix(ln.Label, "other (+") && len(filesByDom[d]) == 0 {
+		// Aggregate real metrics for synthetic `other (+N)` / `<prefix>/other (+N)` collapsed-tail cards
+		// so they NEVER render `0 files | 0 LOC`!
+		collapsed := res.CollapsedByNode[d]
+		if len(collapsed) == 0 && (ln.IsRollup || strings.HasPrefix(ln.Label, "other (+")) {
+			collapsed = res.CollapsedDomains
+		}
+		if len(collapsed) > 0 && len(filesByDom[d]) == 0 {
 			var aggFiles []FileCard
 			aggTests, aggLOC, aggMaxC, aggMaxN, aggChurn, aggClones := 0, 0, 0, 0, 0, 0
 			aggHotspot, aggRework := 0.0, 0.0
 			reworkCnt := 0
-			for _, cd := range res.CollapsedDomains {
+			for _, cd := range collapsed {
 				aggFiles = append(aggFiles, filesByDom[cd]...)
 				aggTests += testCountByDom[cd]
 				aggLOC += locByDom[cd]
@@ -578,8 +583,8 @@ func BuildIR(in Input) MapIR {
 				CloneCount:       aggClones,
 				TruncatedFiles:   trunc,
 				ReworkRate:       avgRework,
-				Summary:          fmt.Sprintf("%d tail domains collapsed — select one below to scope the map", len(res.CollapsedDomains)),
-				CollapsedDomains: slices.Clone(res.CollapsedDomains),
+				Summary:          fmt.Sprintf("%d tail domains collapsed — select one below to scope the map", len(collapsed)),
+				CollapsedDomains: slices.Clone(collapsed),
 				Files:            aggFiles,
 			}
 		}

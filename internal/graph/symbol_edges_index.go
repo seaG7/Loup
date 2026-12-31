@@ -164,7 +164,7 @@ func buildSymbolEdgeIndex(
 					continue
 				}
 				enc := f.Symbols[ref.EnclosingSymIdx]
-				if enc.Kind != "struct" && enc.Kind != "type" {
+				if enc.Kind != "struct" && enc.Kind != "type" && enc.Kind != "interface" {
 					continue
 				}
 				srcPrefix := ref.Name + "."

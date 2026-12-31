@@ -149,7 +149,19 @@ func buildRemoveTestSkipEdit(relPath, norm string, lineNum int) *model.TextEdit 
 	}
 	line := norm[start:end]
 	trimmed := strings.TrimSpace(line)
-	// 1. JS/TS inline `.skip(` or `xit(` / `xdescribe(` / `xtest(`
+	// 1. Standalone inside-body JS/TS skip call (`test.skip()`, `it.skip()`, `ctx.skip()`, `t.skip()`, `test.fixme()`)
+	// MUST remove the whole statement line rather than stripping `.skip` (which would corrupt `test.skip()` -> `test()`!).
+	isStandaloneJSSkipStmt := strings.Count(trimmed, "(") == strings.Count(trimmed, ")") &&
+		!hasTrailingCodeAfterCall(trimmed) &&
+		!strings.Contains(trimmed, "=>") && !strings.Contains(trimmed, "function") && !strings.Contains(trimmed, "{") &&
+		(strings.HasPrefix(trimmed, "test.skip(") || strings.HasPrefix(trimmed, "it.skip(") ||
+			strings.HasPrefix(trimmed, "ctx.skip(") || strings.HasPrefix(trimmed, "context.skip(") ||
+			strings.HasPrefix(trimmed, "t.skip(") || strings.HasPrefix(trimmed, "test.fixme(") ||
+			strings.HasPrefix(trimmed, "it.fixme("))
+	if isStandaloneJSSkipStmt {
+		return buildRemoveLineEdit(relPath, norm, lineNum, "TEST_SKIP_ADDED")
+	}
+	// 2. JS/TS inline declaration `.skip(` (`test.skip("name", () => {`) or `xit(` / `xdescribe(` / `xtest(`
 	if idx := strings.Index(line, ".skip("); idx >= 0 {
 		return &model.TextEdit{
 			File:        relPath,

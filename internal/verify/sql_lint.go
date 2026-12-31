@@ -20,7 +20,8 @@ var (
 	sqlRenameTableRe   = model.NewLazyRegexp(`(?i)^\s*rename\s+table\s+([a-zA-Z0-9_."` + "`" + `]+)\s+to\s+([a-zA-Z0-9_."` + "`" + `]+)`)
 	sqlMySQLChangeRe   = model.NewLazyRegexp(`(?i)^change\s+(?:column\s+)?([a-zA-Z0-9_."` + "`" + `]+)\s+([a-zA-Z0-9_."` + "`" + `]+)\b`)
 	sqlMySQLModifyRe   = model.NewLazyRegexp(`(?i)^modify\s+(?:column\s+)?([a-zA-Z0-9_."` + "`" + `]+)\b`)
-	codeMigDropSQLRe   = model.NewLazyRegexp(`(?i)\b(?:drop\s+(?:table|schema|database)\b|truncate\s+table\b|alter\s+table\b[\s\S]*\bdrop\s+column\b)`)
+	codeMigDropSQLRe    = model.NewLazyRegexp(`(?i)\b(?:drop\s+(?:table|schema|database)\b|truncate\s+table\b|alter\s+table\b[\s\S]*\bdrop\s+column\b)`)
+	codeMigAlterTableRe = model.NewLazyRegexp(`(?i)\balter\s+table\b`)
 	codeMigDropAPIRe   = model.NewLazyRegexp(`(?:\.\s*(?:dropTable|dropTableIfExists|dropColumn|dropColumns|drop_table|drop_column|DropTable|DropColumn)\s*\(|op\.drop_(?:table|column)\s*\()`)
 	codeMigUpStartRe   = model.NewLazyRegexp(`(?i)^\s*(?:(?:public|protected|override|async|export|static)\s+(?:(?:public|protected|override|async|export|static|void|Task|function|const|let|var)\s+)*(?:up|upgrade)\s*(?:\(|=)|(?:def|function)\s+(?:up|upgrade)\b|exports\.up\s*=|module\.exports\.up\s*=)`)
 	codeMigDownStartRe = model.NewLazyRegexp(`(?i)^\s*(?:(?:public|protected|override|async|export|static)\s+(?:(?:public|protected|override|async|export|static|void|Task|function|const|let|var)\s+)*(?:down|downgrade)\s*(?:\(|=)|(?:def|function)\s+(?:down|downgrade)\b|exports\.down\s*=|module\.exports\.down\s*=)`)
@@ -269,7 +270,7 @@ func checkSQLMigrationSafetyWithAdded(relPath, headNorm string, added map[int]st
 						}
 					}
 					if !sqlAddConstraintRe.MatchString(act) && sqlAddColNotNullRe.MatchString(act) &&
-						!sqlDefaultRe.MatchString(act) && !sqlGeneratedColRe.MatchString(act) {
+						!sqlDefaultRe.MatchString(act) && !sqlGeneratedColRe.MatchString(act) && !isAddSerialColumnAction(act) {
 						findings = append(findings, model.Finding{
 							RuleID:   "SQL_UNSAFE_NOT_NULL",
 							Category: "prod-integrity",
@@ -660,6 +661,29 @@ func isNonMigrationSQLScript(l string) bool {
 	return false
 }
 
+// isAddSerialColumnAction returns true strictly when an `ADD [COLUMN] [IF NOT EXISTS] <col> <type>`
+// clause declares the column TYPE itself as SERIAL / SMALLSERIAL / BIGSERIAL (never matching a column
+// NAMED `serial` such as `ADD COLUMN serial TEXT NOT NULL`).
+func isAddSerialColumnAction(act string) bool {
+	toks := strings.Fields(act)
+	if len(toks) < 3 || !strings.EqualFold(toks[0], "add") {
+		return false
+	}
+	i := 1
+	if i < len(toks) && strings.EqualFold(toks[i], "column") {
+		i++
+	}
+	if i+2 < len(toks) && strings.EqualFold(toks[i], "if") && strings.EqualFold(toks[i+1], "not") && strings.EqualFold(toks[i+2], "exists") {
+		i += 3
+	}
+	// toks[i] is the column name; toks[i+1] is the column type!
+	if i+1 >= len(toks) {
+		return false
+	}
+	colType := strings.ToLower(strings.Trim(toks[i+1], ",;"))
+	return colType == "serial" || colType == "smallserial" || colType == "bigserial"
+}
+
 func cleanSQLIdent(s string) string {
 	s = strings.Trim(strings.TrimSpace(s), "\"`'")
 	if idx := strings.LastIndexByte(s, '.'); idx >= 0 {
@@ -768,7 +792,33 @@ func checkCodeMigrationSafetyWithAdded(relPath, lowPath, headNorm string, added 
 		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
 			continue
 		}
-		if codeMigDropSQLRe.MatchString(raw) || codeMigDropAPIRe.MatchString(raw) {
+		isDropHit := codeMigDropSQLRe.MatchString(raw) || codeMigDropAPIRe.MatchString(raw)
+		if !isDropHit && codeMigAlterTableRe.MatchString(raw) {
+			// Bounded 8-line forward window for multi-line template-literal / triple-quoted SQL:
+			// `ALTER TABLE users\n  DROP COLUMN legacy_col;`
+			endIdx := min(len(lines), i+8)
+			var win strings.Builder
+			for j := i; j < endIdx; j++ {
+				tj := strings.TrimSpace(lines[j])
+				if j > i && (codeMigDownStartRe.MatchString(lines[j]) || (isPy && pyTopDefRe.MatchString(lines[j]))) {
+					break
+				}
+				if tj == "" || strings.HasPrefix(tj, "//") || strings.HasPrefix(tj, "#") || strings.HasPrefix(tj, "--") {
+					continue
+				}
+				if win.Len() > 0 {
+					win.WriteByte(' ')
+				}
+				win.WriteString(tj)
+				if strings.Contains(tj, ";") {
+					break
+				}
+			}
+			if codeMigDropSQLRe.MatchString(win.String()) {
+				isDropHit = true
+			}
+		}
+		if isDropHit {
 			findings = append(findings, model.Finding{
 				RuleID:   "SQL_DESTRUCTIVE_DROP",
 				Category: "prod-integrity",

@@ -19,6 +19,15 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 		tc.BodySig, _ = ComputeMinHash(fnNode.Text(src))
 	}
 
+	// Track skip-line priority (1=condEnv < 2=reasoned < 3=uncond) so higher-severity skips always win!
+	skipLinePrio := 0
+	recordSkipLine := func(prio, ln int) {
+		if ln > 0 && prio > skipLinePrio {
+			tc.SkipLine = ln
+			skipLinePrio = prio
+		}
+	}
+
 	inspectPyDecorators := func(defNode *gts.Node) {
 		if defNode == nil {
 			return
@@ -39,10 +48,13 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 				strings.HasSuffix(compact, "unittest.skip") ||
 				isPyConstantTruthySkipIf(ch, lang, src, compact) {
 				tc.HasUncondSkip = true
+				recordSkipLine(3, int(ch.StartPoint().Row)+1)
 			} else if strings.Contains(compact, "mark.skipif") && (strings.Contains(dText, "os.getenv") || strings.Contains(dText, "os.environ")) {
 				tc.HasCondEnvSkip = true
+				recordSkipLine(1, int(ch.StartPoint().Row)+1)
 			} else if strings.Contains(compact, "mark.xfail") {
 				tc.HasReasonedSkip = true
+				recordSkipLine(2, int(ch.StartPoint().Row)+1)
 			}
 			if strings.Contains(compact, "mark.parametrize") {
 				nCases := countPyParametrizeCases(ch, lang)
@@ -143,11 +155,14 @@ func analyzePythonTestAST(facts *FileFacts, fnNode *gts.Node, name string, start
 			if c == "pytest.skip" || c == "skip" || c == "self.skipTest" {
 				if !pyInsideConditionalGuard(n, fnNode, lang, src) {
 					tc.HasUncondSkip = true
+					recordSkipLine(3, int(n.StartPoint().Row)+1)
 				} else if pyInsideEnvConditionalGuard(n, fnNode, lang, src) {
 					tc.HasCondEnvSkip = true
+					recordSkipLine(1, int(n.StartPoint().Row)+1)
 				}
 			} else if c == "pytest.xfail" {
 				tc.HasReasonedSkip = true
+				recordSkipLine(2, int(n.StartPoint().Row)+1)
 			}
 			if c == "pytest.raises" || strings.HasPrefix(c, "self.assert") {
 				st := StrengthL4

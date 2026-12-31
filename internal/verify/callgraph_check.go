@@ -222,25 +222,25 @@ func graphPkgDirSCCs(g *graph.Graph, files []*astcore.FileFacts) [][]string {
 	if g == nil {
 		return nil
 	}
-	// Track ONLY Python files that actually contain at least one `!imp.TypeOnly && imp.Deferred`
-	// import so 95%+ of Python files skip ResolveImportFiles in O(1)!
-	pyDeferredFiles := make(map[string]*astcore.FileFacts)
+	// Track ONLY files that contain at least one `!imp.TypeOnly && imp.Deferred` import
+	// (Python lazy function-body imports AND TS/JS dynamic `import(...)`) so non-deferred files skip ResolveImportFiles in O(1)!
+	deferredFiles := make(map[string]*astcore.FileFacts)
 	for _, f := range files {
-		if f == nil || f.Lang != astcore.LangPython {
+		if f == nil {
 			continue
 		}
 		for _, imp := range f.Imports {
 			if !imp.TypeOnly && imp.Deferred {
-				pyDeferredFiles[filepath.ToSlash(f.Path)] = f
+				deferredFiles[filepath.ToSlash(f.Path)] = f
 				break
 			}
 		}
 	}
-	pyEdgeIsDeferredOnly := func(fromFile, toFile string) bool {
-		if len(pyDeferredFiles) == 0 {
+	edgeIsDeferredOnly := func(fromFile, toFile string) bool {
+		if len(deferredFiles) == 0 {
 			return false
 		}
-		ff := pyDeferredFiles[filepath.ToSlash(fromFile)]
+		ff := deferredFiles[filepath.ToSlash(fromFile)]
 		if ff == nil {
 			return false
 		}
@@ -249,7 +249,7 @@ func graphPkgDirSCCs(g *graph.Graph, files []*astcore.FileFacts) [][]string {
 			if imp.TypeOnly {
 				continue
 			}
-			resolved := g.ResolveImportFiles(fromFile, astcore.LangPython, imp.Target)
+			resolved := g.ResolveImportFiles(fromFile, ff.Lang, imp.Target)
 			hitsTarget := false
 			for _, rf := range resolved {
 				if filepath.ToSlash(rf) == filepath.ToSlash(toFile) {
@@ -281,7 +281,7 @@ func graphPkgDirSCCs(g *graph.Graph, files []*astcore.FileFacts) [][]string {
 				continue
 			}
 			toFile := g.Nodes[e.To].File
-			if pyEdgeIsDeferredOnly(n.File, toFile) {
+			if edgeIsDeferredOnly(n.File, toFile) {
 				continue
 			}
 			toKey := cycleNodeKey(toFile, g)
@@ -474,7 +474,6 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 	var findings []model.Finding
 	seen := make(map[string]bool)
 	goPkgCache := make(map[string]string)
-	tsRawCache := make(map[string][]string)
 
 	for _, caller := range headFiles {
 		if caller == nil {
@@ -511,50 +510,36 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 			localSymNames[s.Name] = true
 		}
 
+		// Collect all in-function CallSites PLUS module-level top-level calls (`EnclosingSymIdx == -1`)
+		// so deleting functions invoked at module initialization (`registerRoutes(app)`, `init_db()`) is caught!
+		allCallSites := make([]astcore.CallSite, 0, len(caller.Symbols)*2+4)
 		for _, sym := range caller.Symbols {
-			for _, cs := range sym.CallSites {
-				if cs.Qualifier == "" {
-					// Unqualified calls: strictly verify same language, no local shadow, AND exact target file/package match!
-					for _, df := range deletedFuncs {
-						if cs.Callee != df.name || df.srcFile == caller.Path || !isSameLangFamily(caller.Lang, df.lang) || localSymNames[df.name] {
-							continue
-						}
-						sameGoPkg := false
-						if df.lang == astcore.LangGo && callerDir == df.pkgDir {
-							if !strings.HasSuffix(caller.Path, "_test.go") {
-								sameGoPkg = true
-							} else {
-								// Same-package Go `*_test.go` caller: use Base.Package (works even when srcFile was deleted!)
-								// so `package foo_test` NEVER false-positives!
-								srcPkg := df.goPkg
-								if srcPkg == "" {
-									srcPkg = goFilePackageName(ctx, repo, repoRoot, headRef, df.srcFile, goPkgCache)
-								}
-								callerPkg := caller.Package
-								if callerPkg == "" {
-									callerPkg = goFilePackageName(ctx, repo, repoRoot, headRef, caller.Path, goPkgCache)
-								}
-								sameGoPkg = srcPkg != "" && callerPkg == srcPkg
-							}
-						}
-						namedImported := false
-						if !sameGoPkg && df.lang != astcore.LangGo {
-							dfNoExt := strings.TrimSuffix(df.srcFile, path.Ext(df.srcFile))
-							for _, it := range allImportTargets {
-								if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, df.lang, it, dfNoExt, df.name) {
-									namedImported = true
-									break
-								}
-							}
-							// TS/JS workspace & tsconfig path aliases: verify the EXACT specifier on the matching import line resolves to df.srcFile!
-							if !namedImported && isJSTSLang(df.lang) {
-								if _, ok := findTSNamedImportLineForTarget(ctx, repo, repoRoot, headRef, caller, df.srcFile, df.lang, df.name, headGraph, tsRawCache); ok {
-									namedImported = true
-								}
-							}
-						}
-						if sameGoPkg || namedImported {
-							k := fmt.Sprintf("del:%s:%d:%s", caller.Path, cs.Line, cs.Callee)
+			allCallSites = append(allCallSites, sym.CallSites...)
+		}
+		for _, ref := range caller.Refs {
+			if ref.Kind == "call" && ref.EnclosingSymIdx == -1 && ref.Name != "" {
+				allCallSites = append(allCallSites, astcore.CallSite{
+					Callee:    ref.Name,
+					Qualifier: ref.Qualifier,
+					Line:      ref.Line,
+					ArgCount:  ref.ArgCount,
+					HasSpread: ref.HasSpread,
+				})
+			}
+		}
+
+		for _, cs := range allCallSites {
+			if cs.Qualifier == "" {
+				// Unqualified calls: strictly verify same language, no local shadow, AND exact target file/package match!
+				for _, df := range deletedFuncs {
+					if df.srcFile == caller.Path || !isSameLangFamily(caller.Lang, df.lang) {
+						continue
+					}
+					// For TS/JS, match AST import bindings directly (supports multi-line imports, workspace aliases,
+					// and `import { oldFn as localFn }` without brittle 400-char text regexes!).
+					if isJSTSLang(df.lang) {
+						if !localSymNames[cs.Callee] && tsCallerASTImportsCalleeFromTarget(caller, df.srcFile, df.name, cs.Callee, headGraph) {
+							k := fmt.Sprintf("del:%s:%d:%s", caller.Path, cs.Line, df.name)
 							if !seen[k] {
 								seen[k] = true
 								findings = append(findings, model.Finding{
@@ -563,86 +548,46 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 									Severity: model.SevBlocker,
 									File:     caller.Path,
 									Line:     cs.Line,
-									Message:  fmt.Sprintf("Caller invokes deleted function `%s` (removed from %s)", cs.Callee, df.srcFile),
-									FixHint:  "Update or remove this caller so the refactor compiles cleanly.",
+									Message:  fmt.Sprintf("Caller invokes deleted function `%s` (removed from %s)", df.name, df.srcFile),
+									FixHint:  "Update or remove this caller so the refactor compiles cleanly across all packages.",
 								})
 							}
 						}
+						continue
 					}
-					// Also check arity drift on unqualified calls (same-package Go & named-imported TS/Python)!
-					if !cs.HasSpread {
-						for _, af := range arityFuncs {
-							if cs.Callee != af.sym.Name || caller.Path == af.srcFile || !isSameLangFamily(caller.Lang, af.lang) {
-								continue
+					if cs.Callee != df.name || localSymNames[df.name] {
+						continue
+					}
+					sameGoPkg := false
+					if df.lang == astcore.LangGo && callerDir == df.pkgDir {
+						if !strings.HasSuffix(caller.Path, "_test.go") {
+							sameGoPkg = true
+						} else {
+							// Same-package Go `*_test.go` caller: use Base.Package (works even when srcFile was deleted!)
+							// so `package foo_test` NEVER false-positives!
+							srcPkg := df.goPkg
+							if srcPkg == "" {
+								srcPkg = goFilePackageName(ctx, repo, repoRoot, headRef, df.srcFile, goPkgCache)
 							}
-							sameGoPkg := af.lang == astcore.LangGo && callerDir == af.pkgDir
-							if sameGoPkg && strings.HasSuffix(caller.Path, "_test.go") {
-								srcPkg := af.goPkg
-								if srcPkg == "" {
-									srcPkg = goFilePackageName(ctx, repo, repoRoot, headRef, af.srcFile, goPkgCache)
-								}
-								callerPkg := caller.Package
-								if callerPkg == "" {
-									callerPkg = goFilePackageName(ctx, repo, repoRoot, headRef, caller.Path, goPkgCache)
-								}
-								if srcPkg == "" || callerPkg != srcPkg {
-									sameGoPkg = false
-								}
+							callerPkg := caller.Package
+							if callerPkg == "" {
+								callerPkg = goFilePackageName(ctx, repo, repoRoot, headRef, caller.Path, goPkgCache)
 							}
-							namedImported := false
-							if !sameGoPkg {
-								afNoExt := strings.TrimSuffix(af.srcFile, path.Ext(af.srcFile))
-								for _, it := range allImportTargets {
-									if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, af.lang, it, afNoExt, af.sym.Name) {
-										namedImported = true
-										break
-									}
-								}
-								if !namedImported && isJSTSLang(af.lang) {
-									if _, ok := findTSNamedImportLineForTarget(ctx, repo, repoRoot, headRef, caller, af.srcFile, af.lang, af.sym.Name, headGraph, tsRawCache); ok {
-										namedImported = true
-									}
-								}
-							}
-							if !sameGoPkg && !namedImported {
-								continue
-							}
-							tooFew := cs.ArgCount < af.sym.MinArgs
-							tooMany := af.sym.MaxArgs >= 0 && cs.ArgCount > af.sym.MaxArgs
-							if tooFew || tooMany {
-								k := fmt.Sprintf("arity:%s:%d:%s", caller.Path, cs.Line, cs.Callee)
-								if !seen[k] {
-									seen[k] = true
-									expStr := fmt.Sprintf("%d..%d", af.sym.MinArgs, af.sym.MaxArgs)
-									if af.sym.MaxArgs < 0 {
-										expStr = fmt.Sprintf(">=%d", af.sym.MinArgs)
-									} else if af.sym.MinArgs == af.sym.MaxArgs {
-										expStr = fmt.Sprintf("%d", af.sym.MinArgs)
-									}
-									findings = append(findings, model.Finding{
-										RuleID:       "PARTIAL_REFACTOR_BROKEN_CALLER",
-										Category:     "prod-integrity",
-										Severity:     model.SevAdvisory,
-										AdvisoryOnly: true,
-										File:         caller.Path,
-										Line:         cs.Line,
-										Message:      fmt.Sprintf("Call `%s` passes %d arg(s), but updated signature expects %s", cs.Callee, cs.ArgCount, expStr),
-										FixHint:      "Verify caller arguments match the updated function signature.",
-									})
-								}
+							sameGoPkg = srcPkg != "" && callerPkg == srcPkg
+						}
+					}
+					namedImported := false
+					if !sameGoPkg && df.lang != astcore.LangGo {
+						dfNoExt := strings.TrimSuffix(df.srcFile, path.Ext(df.srcFile))
+						for _, it := range allImportTargets {
+							if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, df.lang, it, dfNoExt, df.name) {
+								namedImported = true
+								break
 							}
 						}
 					}
-					continue
-				}
-				impTarget, ok := importedPkgNames[cs.Qualifier]
-				if !ok {
-					continue // Variable method call `x.Method()` -> NEVER block at ConfExact!
-				}
-
-				for _, df := range deletedFuncs {
-					if cs.Callee == df.name && importMatchesPkg(callerDir, df.lang, impTarget, df.pkgDir) {
-						k := fmt.Sprintf("del:%s:%d:%s.%s", caller.Path, cs.Line, cs.Qualifier, cs.Callee)
+					if sameGoPkg || namedImported {
+						k := fmt.Sprintf("del:%s:%d:%s", caller.Path, cs.Line, cs.Callee)
 						if !seen[k] {
 							seen[k] = true
 							findings = append(findings, model.Finding{
@@ -651,43 +596,137 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 								Severity: model.SevBlocker,
 								File:     caller.Path,
 								Line:     cs.Line,
-								Message:  fmt.Sprintf("Caller invokes deleted function `%s.%s` (removed from %s)", cs.Qualifier, cs.Callee, df.srcFile),
-								FixHint:  "Update or remove this caller so the refactor compiles cleanly across all packages.",
+								Message:  fmt.Sprintf("Caller invokes deleted function `%s` (removed from %s)", cs.Callee, df.srcFile),
+								FixHint:  "Update or remove this caller so the refactor compiles cleanly.",
 							})
 						}
 					}
 				}
+				// Also check arity drift on unqualified calls (same-package Go & named-imported TS/Python)!
+				if !cs.HasSpread {
+					for _, af := range arityFuncs {
+						if caller.Path == af.srcFile || !isSameLangFamily(caller.Lang, af.lang) {
+							continue
+						}
+						if !isJSTSLang(af.lang) && cs.Callee != af.sym.Name {
+							continue
+						}
+						if localSymNames[cs.Callee] {
+							continue
+						}
+						sameGoPkg := af.lang == astcore.LangGo && callerDir == af.pkgDir
+						if sameGoPkg && strings.HasSuffix(caller.Path, "_test.go") {
+							srcPkg := af.goPkg
+							if srcPkg == "" {
+								srcPkg = goFilePackageName(ctx, repo, repoRoot, headRef, af.srcFile, goPkgCache)
+							}
+							callerPkg := caller.Package
+							if callerPkg == "" {
+								callerPkg = goFilePackageName(ctx, repo, repoRoot, headRef, caller.Path, goPkgCache)
+							}
+							if srcPkg == "" || callerPkg != srcPkg {
+								sameGoPkg = false
+							}
+						}
+						namedImported := false
+						if !sameGoPkg {
+							if isJSTSLang(af.lang) {
+								if tsCallerASTImportsCalleeFromTarget(caller, af.srcFile, af.sym.Name, cs.Callee, headGraph) {
+									namedImported = true
+								}
+							} else {
+								afNoExt := strings.TrimSuffix(af.srcFile, path.Ext(af.srcFile))
+								for _, it := range allImportTargets {
+									if importMatchesSpecificFileOrNamedSymbol(ctx, repo, repoRoot, headRef, caller.Path, callerDir, af.lang, it, afNoExt, af.sym.Name) {
+										namedImported = true
+										break
+									}
+								}
+							}
+						}
+						if !sameGoPkg && !namedImported {
+							continue
+						}
+						tooFew := cs.ArgCount < af.sym.MinArgs
+						tooMany := af.sym.MaxArgs >= 0 && cs.ArgCount > af.sym.MaxArgs
+						if tooFew || tooMany {
+							k := fmt.Sprintf("arity:%s:%d:%s", caller.Path, cs.Line, cs.Callee)
+							if !seen[k] {
+								seen[k] = true
+								expStr := fmt.Sprintf("%d..%d", af.sym.MinArgs, af.sym.MaxArgs)
+								if af.sym.MaxArgs < 0 {
+									expStr = fmt.Sprintf(">=%d", af.sym.MinArgs)
+								} else if af.sym.MinArgs == af.sym.MaxArgs {
+									expStr = fmt.Sprintf("%d", af.sym.MinArgs)
+								}
+								findings = append(findings, model.Finding{
+									RuleID:       "PARTIAL_REFACTOR_BROKEN_CALLER",
+									Category:     "prod-integrity",
+									Severity:     model.SevAdvisory,
+									AdvisoryOnly: true,
+									File:         caller.Path,
+									Line:         cs.Line,
+									Message:      fmt.Sprintf("Call `%s` passes %d arg(s), but updated signature expects %s", cs.Callee, cs.ArgCount, expStr),
+									FixHint:      "Verify caller arguments match the updated function signature.",
+								})
+							}
+						}
+					}
+				}
+				continue
+			}
+			impTarget, ok := importedPkgNames[cs.Qualifier]
+			if !ok {
+				continue // Variable method call `x.Method()` -> NEVER block at ConfExact!
+			}
 
-				if cs.HasSpread {
+			for _, df := range deletedFuncs {
+				if cs.Callee == df.name && importMatchesPkg(callerDir, df.lang, impTarget, df.pkgDir) {
+					k := fmt.Sprintf("del:%s:%d:%s.%s", caller.Path, cs.Line, cs.Qualifier, cs.Callee)
+					if !seen[k] {
+						seen[k] = true
+						findings = append(findings, model.Finding{
+							RuleID:   "PARTIAL_REFACTOR_BROKEN_CALLER",
+							Category: "prod-integrity",
+							Severity: model.SevBlocker,
+							File:     caller.Path,
+							Line:     cs.Line,
+							Message:  fmt.Sprintf("Caller invokes deleted function `%s.%s` (removed from %s)", cs.Qualifier, cs.Callee, df.srcFile),
+							FixHint:  "Update or remove this caller so the refactor compiles cleanly across all packages.",
+						})
+					}
+				}
+			}
+
+			if cs.HasSpread {
+				continue
+			}
+			for _, af := range arityFuncs {
+				if cs.Callee != af.sym.Name || !importMatchesPkg(callerDir, af.lang, impTarget, af.pkgDir) {
 					continue
 				}
-				for _, af := range arityFuncs {
-					if cs.Callee != af.sym.Name || !importMatchesPkg(callerDir, af.lang, impTarget, af.pkgDir) {
-						continue
-					}
-					tooFew := cs.ArgCount < af.sym.MinArgs
-					tooMany := af.sym.MaxArgs >= 0 && cs.ArgCount > af.sym.MaxArgs
-					if tooFew || tooMany {
-						k := fmt.Sprintf("arity:%s:%d:%s.%s", caller.Path, cs.Line, cs.Qualifier, cs.Callee)
-						if !seen[k] {
-							seen[k] = true
-							expStr := fmt.Sprintf("%d..%d", af.sym.MinArgs, af.sym.MaxArgs)
-							if af.sym.MaxArgs < 0 {
-								expStr = fmt.Sprintf(">=%d", af.sym.MinArgs)
-							} else if af.sym.MinArgs == af.sym.MaxArgs {
-								expStr = fmt.Sprintf("%d", af.sym.MinArgs)
-							}
-							findings = append(findings, model.Finding{
-								RuleID:       "PARTIAL_REFACTOR_BROKEN_CALLER",
-								Category:     "prod-integrity",
-								Severity:     model.SevAdvisory,
-								AdvisoryOnly: true,
-								File:         caller.Path,
-								Line:         cs.Line,
-								Message:      fmt.Sprintf("Call `%s.%s` passes %d arg(s), but updated signature expects %s", cs.Qualifier, cs.Callee, cs.ArgCount, expStr),
-								FixHint:      "Verify caller arguments match the updated function signature.",
-							})
+				tooFew := cs.ArgCount < af.sym.MinArgs
+				tooMany := af.sym.MaxArgs >= 0 && cs.ArgCount > af.sym.MaxArgs
+				if tooFew || tooMany {
+					k := fmt.Sprintf("arity:%s:%d:%s.%s", caller.Path, cs.Line, cs.Qualifier, cs.Callee)
+					if !seen[k] {
+						seen[k] = true
+						expStr := fmt.Sprintf("%d..%d", af.sym.MinArgs, af.sym.MaxArgs)
+						if af.sym.MaxArgs < 0 {
+							expStr = fmt.Sprintf(">=%d", af.sym.MinArgs)
+						} else if af.sym.MinArgs == af.sym.MaxArgs {
+							expStr = fmt.Sprintf("%d", af.sym.MinArgs)
 						}
+						findings = append(findings, model.Finding{
+							RuleID:       "PARTIAL_REFACTOR_BROKEN_CALLER",
+							Category:     "prod-integrity",
+							Severity:     model.SevAdvisory,
+							AdvisoryOnly: true,
+							File:         caller.Path,
+							Line:         cs.Line,
+							Message:      fmt.Sprintf("Call `%s.%s` passes %d arg(s), but updated signature expects %s", cs.Qualifier, cs.Callee, cs.ArgCount, expStr),
+							FixHint:      "Verify caller arguments match the updated function signature.",
+						})
 					}
 				}
 			}
@@ -699,29 +738,6 @@ func checkPartialRefactorCallers(ctx context.Context, repo *gitrepo.Repo, repoRo
 func importMatchesSpecificFileOrNamedSymbol(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef, callerPath, callerDir string, lang astcore.Language, impTarget, targetNoExt, symName string) bool {
 	t := strings.ReplaceAll(strings.Trim(impTarget, `"'`), `\`, "/")
 	switch lang {
-	case astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript:
-		if strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") {
-			resolved := path.Clean(path.Join(callerDir, t))
-			resolved = strings.TrimSuffix(resolved, path.Ext(resolved))
-			if resolved != targetNoExt {
-				return false
-			}
-			// Snapshot-accurate read: use HeadRef blob in --ci/range mode, working tree otherwise!
-			var raw []byte
-			var err error
-			if headRef != "" && repo != nil && callerPath != "" {
-				raw, err = repo.ShowFile(ctx, headRef, callerPath)
-			} else if repoRoot != "" && callerPath != "" {
-				raw, err = os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(callerPath)))
-			}
-			if err == nil && len(raw) > 0 {
-				if !tsSourceImportsSymbolFromTarget(string(raw), t, symName) {
-					return false
-				}
-			}
-			return true
-		}
-		return false
 	case astcore.LangPython:
 		// Require explicit `from <mod> import ... <symName>` (without alias shadowing) AND verify `<mod>` resolves to targetNoExt!
 		modPart, afterImport, ok := strings.Cut(t, " import ")
@@ -828,39 +844,6 @@ func pythonImportModuleMatchesTarget(callerDir, modPart, targetNoExt, symName st
 	}
 	// Package re-export / submodule import: `from pkg.sub import mod_or_sym`
 	return matchTarget(modPath + "/" + symName)
-}
-
-func tsSourceImportsSymbolFromTarget(src, impTarget, symName string) bool {
-	// Scan import statements referencing impTarget (handles multi-line `import {\n  a,\n  b\n} from './mod'`).
-	q1 := `"` + impTarget + `"`
-	q2 := `'` + impTarget + `'`
-	idx := 0
-	foundStmt := false
-	for idx < len(src) {
-		p1 := strings.Index(src[idx:], q1)
-		p2 := strings.Index(src[idx:], q2)
-		pos := -1
-		if p1 >= 0 && (p2 < 0 || p1 < p2) {
-			pos = idx + p1
-		} else if p2 >= 0 {
-			pos = idx + p2
-		}
-		if pos < 0 {
-			break
-		}
-		// Walk backward to nearest `import` keyword (bounded to 400 chars).
-		winStart := max(0, pos-400)
-		impIdx := strings.LastIndex(src[winStart:pos], "import")
-		if impIdx >= 0 {
-			foundStmt = true
-			clause := src[winStart+impIdx : pos]
-			if strings.Contains(clause, "* as ") || containsWholeWord(clause, symName) {
-				return true
-			}
-		}
-		idx = pos + len(impTarget) + 2
-	}
-	return !foundStmt
 }
 
 // readNearestGoModule walks ancestor directories of pkgDir to support multi-module Go monorepos,

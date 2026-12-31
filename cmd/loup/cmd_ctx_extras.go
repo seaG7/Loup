@@ -27,8 +27,9 @@ var (
 	errFrameNodeBareRe  = model.NewLazyRegexp(`(?:at\s+|❯\s+)((?:file://(?:localhost)?/(?:[A-Za-z]:[/\\])?|(?:[A-Za-z]:[/\\]|/)?)[^\r\n:]+?\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|vue|svelte)):(\d+)(?::\d+)?`)
 	errFramePythonRe    = model.NewLazyRegexp(`File\s+"([^"]+\.py)",\s+line\s+(\d+)`)
 	errFramePyShortRe   = model.NewLazyRegexp(`(?m)^\s*((?:[A-Za-z]:[/\\])?[^\s:]+\.py):(\d+):\s+(?:in\s+\S+|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failure)\b|E\s+)`)
-	errFrameCSharpRe    = model.NewLazyRegexp(`\bin\s+((?:[A-Za-z]:[/\\])?[^\r\n:]+\.cs):line\s+(\d+)`)
-	errFrameGenericRe   = model.NewLazyRegexp(`((?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\()\[\]%+-]+\.(?:go|ts|tsx|js|jsx|mts|cts|mjs|cjs|py|rs|cs|java|kt|kts|c|cc|cpp|cxx|h|hpp|rb|php|swift|dart|vue|svelte)):(\d+)(?::\d+)?`)
+	errFrameCSharpRe       = model.NewLazyRegexp(`\bin\s+((?:[A-Za-z]:[/\\])?[^\r\n:]+\.cs):line\s+(\d+)`)
+	errFrameParenLineColRe = model.NewLazyRegexp(`(?m)^\s*((?:[A-Za-z]:[/\\])?[^\r\n]+?\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|vue|svelte|cs|go|py))\((\d+),\d+\):\s*(?:error|warning)\b`)
+	errFrameGenericRe      = model.NewLazyRegexp(`((?:[A-Za-z]:[/\\])?[A-Za-z0-9_./\\()\[\]%+-]+\.(?:go|ts|tsx|js|jsx|mts|cts|mjs|cjs|py|rs|cs|java|kt|kts|c|cc|cpp|cxx|h|hpp|rb|php|swift|dart|vue|svelte)):(\d+)(?::\d+)?`)
 )
 
 // runCtxFromError implements `loup ctx --from-error <path|->`: parses repo-local file:line frames
@@ -366,8 +367,11 @@ func extractRepoLocalErrorFrames(repoRoot, text string, maxFrames int) []fileLin
 		}
 	}
 
-	// 4. C# stack traces
+	// 4. C# stack traces & non-TTY `tsc`/MSBuild `file(line,col): error` frames
 	for _, m := range errFrameCSharpRe.FindAllStringSubmatch(text, -1) {
+		tryAdd(m[1], m[2])
+	}
+	for _, m := range errFrameParenLineColRe.FindAllStringSubmatch(text, -1) {
 		tryAdd(m[1], m[2])
 	}
 

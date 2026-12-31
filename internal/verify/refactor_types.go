@@ -403,22 +403,131 @@ func checkDeletedExportedTypes(ctx context.Context, repo *gitrepo.Repo, repoRoot
 	return findings
 }
 
-// findTSNamedImportLineForTarget checks comment-stripped lines of a TS/JS caller for `import [type] { ..., sym, ... } from "<spec>"`
-// AND verifies that `<spec>` itself resolves to targetFile (preventing FPs from unrelated imports like `date-fns`!).
+// stripJSTSExt strips ONLY known JS/TS/SFC extensions so dotted filenames like
+// `auth.service.ts` normalize to `auth.service` rather than colliding with `auth.ts`!
+func stripJSTSExt(p string) string {
+	low := strings.ToLower(p)
+	for _, ext := range []string{".tsx", ".mts", ".cts", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".ts", ".js"} {
+		if strings.HasSuffix(low, ext) {
+			return p[:len(p)-len(ext)]
+		}
+	}
+	return p
+}
+
+func isRelativeJSTSSpec(spec string) bool {
+	return spec == "." || spec == ".." || strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../")
+}
+
+// tsCallerASTImportsCalleeFromTarget checks parsed AST `caller.Imports` bindings for an exact named
+// import of `symName` (bound locally as `localCallee`) whose specifier resolves to `targetFile`.
+// Eliminates both Prettier multi-line import false negatives and >400-char/alias false positives!
+func tsCallerASTImportsCalleeFromTarget(caller *astcore.FileFacts, targetFile, symName, localCallee string, headGraph *graph.Graph) bool {
+	if caller == nil || targetFile == "" || symName == "" || localCallee == "" {
+		return false
+	}
+	callerNorm := filepath.ToSlash(caller.Path)
+	callerDir := path.Dir(callerNorm)
+	targetNorm := filepath.ToSlash(targetFile)
+	targetNoExt := stripJSTSExt(targetNorm)
+	for _, imp := range caller.Imports {
+		if imp.TypeOnly {
+			continue
+		}
+		matchedBinding := false
+		for _, b := range imp.Bindings {
+			if b.IsReExport || b.IsNamespace || b.IsDefault {
+				continue
+			}
+			local := b.LocalName
+			if local == "" {
+				local = b.ImportedName
+			}
+			if b.ImportedName == symName && local == localCallee {
+				matchedBinding = true
+				break
+			}
+		}
+		if !matchedBinding {
+			continue
+		}
+		spec := strings.ReplaceAll(strings.Trim(strings.TrimSpace(imp.Target), `"'`), `\`, "/")
+		if spec == "" {
+			continue
+		}
+		if isRelativeJSTSSpec(spec) {
+			res := stripJSTSExt(path.Clean(path.Join(callerDir, spec)))
+			if res == targetNoExt || res+"/index" == targetNoExt {
+				return true
+			}
+		}
+		if headGraph != nil {
+			for _, resolved := range headGraph.ResolveImportFiles(callerNorm, caller.Lang, spec) {
+				if filepath.ToSlash(resolved) == targetNorm {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// findTSNamedImportLineForTarget checks parsed AST `caller.Imports` bindings (supporting Prettier multi-line
+// imports, workspace aliases, and ignoring `Other as DeletedSym` aliases!) and verifies that `imp.Target`
+// resolves to targetFile (preventing FPs from unrelated imports like `date-fns`).
 func findTSNamedImportLineForTarget(ctx context.Context, repo *gitrepo.Repo, repoRoot, headRef string, caller *astcore.FileFacts, targetFile string, targetLang astcore.Language, symName string, headGraph *graph.Graph, cache map[string][]string) (int, bool) {
 	if caller == nil || !callerImportsTargetFile(caller, targetFile, headGraph) {
 		return 0, false
 	}
 	callerNorm := filepath.ToSlash(caller.Path)
+	callerDir := path.Dir(callerNorm)
+	targetNorm := filepath.ToSlash(targetFile)
+	targetNoExt := stripJSTSExt(targetNorm)
+
+	// 1. Primary AST path: exact ImportSpec.Bindings (handles multi-line imports + aliases with 0 regex FPs!)
+	hasASTBindings := false
+	for _, imp := range caller.Imports {
+		if len(imp.Bindings) > 0 {
+			hasASTBindings = true
+		}
+		matched := false
+		for _, b := range imp.Bindings {
+			if !b.IsReExport && !b.IsNamespace && !b.IsDefault && b.ImportedName == symName {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		spec := strings.ReplaceAll(strings.Trim(strings.TrimSpace(imp.Target), `"'`), `\`, "/")
+		if spec == "" {
+			continue
+		}
+		if isRelativeJSTSSpec(spec) {
+			res := stripJSTSExt(path.Clean(path.Join(callerDir, spec)))
+			if res == targetNoExt || res+"/index" == targetNoExt {
+				return max(1, imp.Line), true
+			}
+		}
+		if headGraph != nil {
+			for _, resolved := range headGraph.ResolveImportFiles(callerNorm, caller.Lang, spec) {
+				if filepath.ToSlash(resolved) == targetNorm {
+					return max(1, imp.Line), true
+				}
+			}
+		}
+	}
+	if hasASTBindings {
+		return 0, false
+	}
+
+	// 2. Fallback strictly when caller.Imports has no parsed bindings (e.g. synthetic test FileFacts).
 	lines, ok := cache[callerNorm]
 	if !ok {
 		lines = loadCommentStrippedLines(ctx, repo, repoRoot, headRef, callerNorm)
 		cache[callerNorm] = lines
 	}
-	callerDir := path.Dir(callerNorm)
-	targetNorm := filepath.ToSlash(targetFile)
-	targetNoExt := strings.TrimSuffix(targetNorm, path.Ext(targetNorm))
-
 	for i, line := range lines {
 		m := tsNamedImpRe.FindStringSubmatch(line)
 		if len(m) < 3 || !containsWholeWord(m[1], symName) {
@@ -428,9 +537,8 @@ func findTSNamedImportLineForTarget(ctx context.Context, repo *gitrepo.Repo, rep
 		if spec == "" {
 			continue
 		}
-		if strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../") {
-			res := path.Clean(path.Join(callerDir, spec))
-			res = strings.TrimSuffix(res, path.Ext(res))
+		if isRelativeJSTSSpec(spec) {
+			res := stripJSTSExt(path.Clean(path.Join(callerDir, spec)))
 			if res == targetNoExt || res+"/index" == targetNoExt {
 				return i + 1, true
 			}

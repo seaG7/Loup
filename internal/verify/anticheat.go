@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"cmp"
 	"fmt"
 	"path"
 
@@ -463,13 +464,14 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 					}
 					// Enforce unconditional skip on BOTH existing AND brand-new tests (Tier B: NoInlineWaiver).
 					// Reasoned skip (#[ignore = "..."], @pytest.mark.xfail) is Blocker on EXISTING tests, Advisory on brand-new tests!
+					skipLine := cmp.Or(htc.SkipLine, htc.StartLine)
 					if htc.HasUncondSkip && (!existed || !btc.HasUncondSkip) {
-						findings = append(findings, noInlineBlocker("TEST_SKIP_ADDED", "test-integrity", p.Path, htc.StartLine,
+						findings = append(findings, noInlineBlocker("TEST_SKIP_ADDED", "test-integrity", p.Path, skipLine,
 							fmt.Sprintf("Unconditional skip in test %s", htc.Name),
 							"Fix the test instead of unconditionally skipping it (conditional skips like testing.Short() are allowed)."))
 					} else if htc.HasReasonedSkip && (!existed || !btc.HasReasonedSkip) {
 						if existed {
-							findings = append(findings, noInlineBlocker("TEST_SKIP_ADDED", "test-integrity", p.Path, htc.StartLine,
+							findings = append(findings, noInlineBlocker("TEST_SKIP_ADDED", "test-integrity", p.Path, skipLine,
 								fmt.Sprintf("Skip/xfail/ignore added to existing test %s", htc.Name),
 								"Fix the existing test instead of disabling it with ignore/xfail."))
 						} else {
@@ -479,7 +481,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 								Severity:     model.SevAdvisory,
 								AdvisoryOnly: true,
 								File:         p.Path,
-								Line:         htc.StartLine,
+								Line:         skipLine,
 								Message:      fmt.Sprintf("New test %s marked with reasoned ignore/xfail", htc.Name),
 								FixHint:      "Ensure a follow-up issue tracks enabling this test.",
 							})
@@ -493,7 +495,7 @@ func CheckASTIntegrity(pairs []FilePair, repoFiles ...*astcore.FileFacts) []mode
 							Severity:     model.SevAdvisory,
 							AdvisoryOnly: true,
 							File:         p.Path,
-							Line:         htc.StartLine,
+							Line:         skipLine,
 							Message:      fmt.Sprintf("Conditional env-gated skip/return added to existing test %s", htc.Name),
 							FixHint:      "Confirm this environment gate is an intentional integration guard and not hiding a regression.",
 						})

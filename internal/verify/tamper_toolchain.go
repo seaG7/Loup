@@ -8,7 +8,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/seaG7/Loup/internal/config"
-
+	"github.com/seaG7/Loup/internal/model"
 	"github.com/seaG7/Loup/internal/rules"
 )
 
@@ -230,14 +230,18 @@ func leadingSpaces(s string) int {
 	return n
 }
 
+var (
+	toolchainJSONBuildExclStartRe = model.NewLazyRegexp(`(?i)(?:^|[\s{,])["']?(?:excludes?|ignores?)["']?\s*:\s*\[`)
+	toolchainStandaloneOffLineRe  = model.NewLazyRegexp(`(?i)^\s*["']off["']\s*,?\s*$`)
+)
+
 func isBenignJSONBuildExcludeAtLine(code string, headLines []string, lineNum int) bool {
 	if isBenignJSONBuildExcludeLine(code) {
 		return true
 	}
-	// Handle Prettier multi-line `"exclude": [\n  "dist",\n  "node_modules"\n]` or ESLint flat `ignores: [\n 'dist/**'\n]`!
-	low := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(code)), "{"))
-	if !(strings.HasPrefix(low, `"exclude"`) || strings.HasPrefix(low, `"ignore"`) || strings.HasPrefix(low, `"ignores"`) ||
-		strings.HasPrefix(low, `'ignores'`) || strings.HasPrefix(low, `ignores`) || strings.HasPrefix(low, `exclude`)) || !strings.Contains(low, "[") {
+	// Handle Prettier multi-line `"exclude": [\n  "dist",\n]`, `coverage: { exclude: [\n  'dist/**'\n] }`,
+	// `'exclude': [\n  'dist'\n]`, or ESLint flat `ignores: [\n 'dist/**'\n]`!
+	if !toolchainJSONBuildExclStartRe.MatchString(code) {
 		return false
 	}
 	if lineNum < 1 || lineNum > len(headLines) {
@@ -253,6 +257,75 @@ func isBenignJSONBuildExcludeAtLine(code string, headLines []string, lineNum int
 		}
 	}
 	return false
+}
+
+// matchLinterOffAtLine detects `"off"` / `'off'` / YAML `: off` rule disables in linter configs
+// (including multiline Prettier rule arrays `[\n  "off",\n]` and `package.json` `"eslintConfig"` blocks).
+func matchLinterOffAtLine(code string, headLines []string, lineNum int, isLinterRuleConfig, isPkgJSON bool) string {
+	if !isLinterRuleConfig && !isPkgJSON {
+		return ""
+	}
+	if isPkgJSON && !isInPackageJSONESLintConfig(headLines, lineNum) {
+		return ""
+	}
+	if m := toolchainLinterOffRuleRe.FindString(code); m != "" {
+		return m
+	}
+	if toolchainStandaloneOffLineRe.MatchString(code) && lineNum >= 2 && lineNum <= len(headLines) {
+		for i := lineNum - 2; i >= 0 && i >= lineNum-8; i-- {
+			prev := strings.TrimSpace(stripLineCommentsPreservingStrings(headLines[i], true, false))
+			if prev == "" {
+				continue
+			}
+			if strings.HasSuffix(prev, "[") || strings.HasSuffix(prev, ":") {
+				return strings.TrimSpace(code)
+			}
+			break
+		}
+	}
+	return ""
+}
+
+func isInPackageJSONESLintConfig(headLines []string, lineNum int) bool {
+	if lineNum < 1 || len(headLines) == 0 {
+		return false
+	}
+	limit := min(lineNum, len(headLines))
+	depth := 0
+	eslintDepth := -1
+	for i := 0; i < limit; i++ {
+		ln := stripLineCommentsPreservingStrings(headLines[i], true, false)
+		if eslintDepth < 0 && strings.Contains(strings.ToLower(ln), `"eslintconfig"`) {
+			eslintDepth = depth
+		}
+		inStr := false
+		esc := false
+		for j := 0; j < len(ln); j++ {
+			c := ln[j]
+			if inStr {
+				if esc {
+					esc = false
+				} else if c == '\\' {
+					esc = true
+				} else if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if eslintDepth >= 0 && depth <= eslintDepth {
+					eslintDepth = -1
+				}
+			}
+		}
+	}
+	return eslintDepth >= 0
 }
 
 func normalizeConfigWS(s string) string {
@@ -338,6 +411,145 @@ func sortedLineKeys(m map[int]string) []int {
 func isCIYAMLMetadataLine(code string) bool {
 	t := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "-")))
 	return strings.HasPrefix(t, "name:") || strings.HasPrefix(t, "description:") || strings.HasPrefix(t, "id:")
+}
+
+// isInPyprojectPackagingSection performs a forward TOML-aware scan from line 0..lineNum-1 tracking
+// multiline strings (`"""` / `'''`) and array bracket depth, canonicalizing quoted table segments
+// (so `[tool."ruff"]` -> `tool.ruff` ALWAYS resets packaging state!), and returns true ONLY inside
+// packaging/build sections (`[build-system]`, `[tool.setuptools...]`, `[tool.hatch.build...]`,
+// `[tool.poetry...]`, `[tool.flit...]`, `[tool.pdm.build...]`).
+func isInPyprojectPackagingSection(headLines []string, lineNum int) bool {
+	if lineNum < 1 || len(headLines) == 0 {
+		return false
+	}
+	limit := min(lineNum, len(headLines))
+	inPackaging := false
+	bracketDepth := 0
+	var mlDelim byte // '"' for `"""`, '\'' for `'''`, 0 when outside multiline string
+	for i := 0; i < limit; i++ {
+		raw := headLines[i]
+		if mlDelim == 0 && bracketDepth == 0 {
+			c := stripLineCommentsPreservingStrings(raw, true, false)
+			ct := strings.TrimSpace(c)
+			if strings.HasPrefix(ct, "[") && strings.HasSuffix(ct, "]") {
+				hdr := canonicalizeTOMLSectionHeader(ct)
+				inPackaging = isPyprojectPackagingHeader(hdr)
+				continue
+			}
+		}
+		// Advance multiline-string and bracket-depth state across raw line (ignoring `#` comments outside strings).
+		var lineQuote byte
+		escaped := false
+		for j := 0; j < len(raw); j++ {
+			ch := raw[j]
+			if mlDelim != 0 {
+				if mlDelim == '"' {
+					if escaped {
+						escaped = false
+						continue
+					}
+					if ch == '\\' {
+						escaped = true
+						continue
+					}
+				}
+				if ch == mlDelim && j+2 < len(raw) && raw[j+1] == mlDelim && raw[j+2] == mlDelim {
+					mlDelim = 0
+					j += 2
+				}
+				continue
+			}
+			if lineQuote != 0 {
+				if lineQuote == '"' {
+					if escaped {
+						escaped = false
+						continue
+					}
+					if ch == '\\' {
+						escaped = true
+						continue
+					}
+				}
+				if ch == lineQuote {
+					lineQuote = 0
+				}
+				continue
+			}
+			if ch == '#' {
+				break
+			}
+			if (ch == '"' || ch == '\'') && j+2 < len(raw) && raw[j+1] == ch && raw[j+2] == ch {
+				mlDelim = ch
+				j += 2
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				lineQuote = ch
+				continue
+			}
+			if ch == '[' {
+				bracketDepth++
+			} else if ch == ']' && bracketDepth > 0 {
+				bracketDepth--
+			}
+		}
+	}
+	return inPackaging
+}
+
+func canonicalizeTOMLSectionHeader(ct string) string {
+	inner := strings.TrimSpace(ct)
+	if strings.HasPrefix(inner, "[[") && strings.HasSuffix(inner, "]]") {
+		inner = strings.TrimSpace(inner[2 : len(inner)-2])
+	} else if strings.HasPrefix(inner, "[") && strings.HasSuffix(inner, "]") {
+		inner = strings.TrimSpace(inner[1 : len(inner)-1])
+	}
+	// Parse dotted TOML table path, unquoting `"..."` and `'...'` segments so `[tool."ruff"]` -> `tool.ruff`.
+	var segs []string
+	var cur strings.Builder
+	var q byte
+	esc := false
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if q != 0 {
+			if q == '"' && esc {
+				cur.WriteByte(ch)
+				esc = false
+				continue
+			}
+			if q == '"' && ch == '\\' {
+				esc = true
+				continue
+			}
+			if ch == q {
+				q = 0
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			q = ch
+			continue
+		}
+		if ch == '.' {
+			segs = append(segs, strings.ToLower(strings.TrimSpace(cur.String())))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	segs = append(segs, strings.ToLower(strings.TrimSpace(cur.String())))
+	return strings.Join(segs, ".")
+}
+
+func isPyprojectPackagingHeader(hdr string) bool {
+	return hdr == "build-system" ||
+		hdr == "tool.setuptools" || strings.HasPrefix(hdr, "tool.setuptools.") ||
+		hdr == "tool.hatch.build" || strings.HasPrefix(hdr, "tool.hatch.build.") ||
+		hdr == "tool.poetry" || strings.HasPrefix(hdr, "tool.poetry.") ||
+		hdr == "tool.flit" || strings.HasPrefix(hdr, "tool.flit.") ||
+		hdr == "tool.pdm.build" || strings.HasPrefix(hdr, "tool.pdm.build.")
 }
 
 func isToolchainIgnoreFile(p string) bool {

@@ -127,18 +127,36 @@ func propagateNominalInterfaceCallers(
 		return
 	}
 	fileLang := make(map[string]astcore.Language, len(sorted))
+	filePkg := make(map[string]string, len(sorted))
 	for _, f := range sorted {
 		if f != nil {
 			fileLang[f.Path] = f.Lang
+			filePkg[f.Path] = f.Package
 		}
 	}
 	isNominalOOPLang := func(lang astcore.Language) bool {
 		switch lang {
-		case astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript,
+		case astcore.LangGo, astcore.LangTypeScript, astcore.LangTSX, astcore.LangJavaScript,
 			astcore.LangPython, astcore.LangRust, "c_sharp", "java", "kotlin":
 			return true
 		}
 		return false
+	}
+	// For Go, restrict EdgeExtends caller propagation strictly to Go interfaces (e.g. `var _ Iface = (*Impl)(nil)`)
+	// so struct embedding (`type Child struct { Parent }`) NEVER falsely propagates Parent.Method callers to Child!
+	goIfaceNodeIDs := make(map[uint32]bool)
+	for _, f := range sorted {
+		if f == nil || f.Lang != astcore.LangGo {
+			continue
+		}
+		sm := byFileSym[f.Path]
+		for _, s := range f.Symbols {
+			if s.Kind == "interface" {
+				if tgt, ok := sm[s.Name]; ok && tgt.symID != 0 {
+					goIfaceNodeIDs[tgt.symID] = true
+				}
+			}
+		}
 	}
 
 	// Collect implTypeNodeID -> ifaceTypeNodeID from existing EdgeExtends edges!
@@ -153,7 +171,11 @@ func propagateNominalInterfaceCallers(
 		}
 		fromN := g.Nodes[e.From]
 		toN := g.Nodes[e.To]
-		if !isNominalOOPLang(fileLang[fromN.File]) {
+		fromLang := fileLang[fromN.File]
+		if !isNominalOOPLang(fromLang) {
+			continue
+		}
+		if fromLang == astcore.LangGo && !goIfaceNodeIDs[e.To] {
 			continue
 		}
 		if fromN.Kind != model.NodeExportedSymbol && fromN.Kind != model.NodeInternalSymbol {
@@ -199,7 +221,15 @@ func propagateNominalInterfaceCallers(
 		work = append(work, propWork{ifaceNode: g.Nodes[ifaceID], implNodes: implNodes})
 	}
 
-	// Index methods per (file, ParentSym) -> methodLeaf -> symDefTarget
+	// Index methods per type key -> methodLeaf -> symDefTarget.
+	// For Go, key by `goPkgKey` + ParentSym so sibling files in the same package match while
+	// `package foo` and external `package foo_test` NEVER collide!
+	typeKeyFor := func(filePath, typeName string) string {
+		if fileLang[filePath] == astcore.LangGo {
+			return goPkgKey(astcore.LangGo, filePath, filePkg[filePath]) + "\x00" + typeName
+		}
+		return filePath + "#" + typeName
+	}
 	methodsByType := make(map[string]map[string]symDefTarget)
 	for _, f := range sorted {
 		if f == nil || !isNominalOOPLang(f.Lang) {
@@ -215,10 +245,10 @@ func propagateNominalInterfaceCallers(
 			}
 			parent := s.ParentSym
 			leaf := s.Name
-			if parent == "" {
-				if p, m, ok := strings.Cut(s.Name, "."); ok {
-					parent, leaf = p, m
-				}
+			if parent != "" {
+				leaf = strings.TrimPrefix(leaf, parent+".")
+			} else if p, m, ok := strings.Cut(s.Name, "."); ok {
+				parent, leaf = p, m
 			}
 			if parent == "" || leaf == "" || isGenericNominalLifecycleMethod(leaf) {
 				continue
@@ -231,7 +261,7 @@ func propagateNominalInterfaceCallers(
 			if !ok {
 				continue
 			}
-			tk := f.Path + "#" + parent
+			tk := typeKeyFor(f.Path, parent)
 			if methodsByType[tk] == nil {
 				methodsByType[tk] = make(map[string]symDefTarget)
 			}
@@ -242,7 +272,7 @@ func propagateNominalInterfaceCallers(
 	// Freeze initial callers snapshot across all interface methods so multi-level hierarchies stay 100% deterministic!
 	initialCallers := make(map[string][]SymbolCaller)
 	for _, w := range work {
-		ifaceKey := w.ifaceNode.File + "#" + w.ifaceNode.Name
+		ifaceKey := typeKeyFor(w.ifaceNode.File, w.ifaceNode.Name)
 		for _, ifaceMethTgt := range methodsByType[ifaceKey] {
 			ck := ifaceMethTgt.file + "#" + ifaceMethTgt.name
 			if _, ok := initialCallers[ck]; !ok {
@@ -254,7 +284,7 @@ func propagateNominalInterfaceCallers(
 	}
 
 	for _, w := range work {
-		ifaceKey := w.ifaceNode.File + "#" + w.ifaceNode.Name
+		ifaceKey := typeKeyFor(w.ifaceNode.File, w.ifaceNode.Name)
 		ifaceMethods := methodsByType[ifaceKey]
 		if len(ifaceMethods) == 0 {
 			continue
@@ -271,7 +301,7 @@ func propagateNominalInterfaceCallers(
 				continue
 			}
 			for _, implNode := range w.implNodes {
-				implMethTgt, ok := methodsByType[implNode.File+"#"+implNode.Name][leaf]
+				implMethTgt, ok := methodsByType[typeKeyFor(implNode.File, implNode.Name)][leaf]
 				if !ok || implMethTgt.symID == ifaceMethTgt.symID {
 					continue
 				}
@@ -613,8 +643,14 @@ func matchGoStructuralInterfaces(
 			}
 			for m, im := range iface.methods {
 				cmTgt := ct.methods[m].tgt
+				if im.tgt.symID == 0 || cmTgt.symID == 0 || cmTgt.symID == im.tgt.symID {
+					continue
+				}
 				cmKey := cmTgt.file + "#" + cmTgt.name
 				for _, c := range g.symCallers[im.tgt.file+"#"+im.tgt.name] {
+					if c.CallerFile == cmTgt.file && c.CallerSym == cmTgt.name {
+						continue
+					}
 					if symCallerSeen[cmKey] == nil {
 						symCallerSeen[cmKey] = make(map[string]bool)
 					}
@@ -636,7 +672,9 @@ func matchGoStructuralInterfaces(
 								}
 							}
 						}
-						addUniqueEdge(callerNodeID, cmTgt.symID, model.EdgeCalls, model.ConfAST)
+						if callerNodeID != cmTgt.symID {
+							addUniqueEdge(callerNodeID, cmTgt.symID, model.EdgeCalls, model.ConfAST)
+						}
 						if cmTgt.file != c.CallerFile {
 							if astcore.IsTestFile(c.CallerFile) {
 								if testInSeen[cmTgt.fileID] == nil {

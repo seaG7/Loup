@@ -62,6 +62,7 @@ type LayoutNode struct {
 	InDegree    int      `json:"in_degree"`
 	OutDegree   int      `json:"out_degree"`
 	InCycle     bool     `json:"in_cycle,omitzero"`
+	IsRollup    bool     `json:"is_rollup,omitzero"`
 }
 
 // LayoutEdge holds routing metadata and classification flags for a directed edge.
@@ -85,8 +86,9 @@ type Result struct {
 	Cycles            [][]string   `json:"cycles,omitempty"`
 	Width             float64      `json:"width"`
 	Height            float64      `json:"height"`
-	CollapsedCount    int          `json:"collapsed_count,omitzero"`
-	CollapsedDomains  []string     `json:"collapsed_domains,omitempty"`
+	CollapsedCount    int                 `json:"collapsed_count,omitzero"`
+	CollapsedDomains  []string            `json:"collapsed_domains,omitempty"`
+	CollapsedByNode   map[string][]string `json:"collapsed_by_node,omitempty"`
 }
 
 // Compute executes the strict 5-stage deterministic layout pipeline:
@@ -150,9 +152,12 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		edgeMap[[2]string{e.From, e.To}] += w
 	}
 
-	// Stage 1: Scale Cap (protect Composition Roots & manifest entrypoints BEFORE collapsing tail into `other (+N)`!).
+	// Stage 1: Scale Cap (protect Composition Roots & manifest entrypoints BEFORE collapsing tail into
+	// per-prefix `<prefix>/other (+N)` rollups so monorepo apps never merge into one fake mega-node!).
 	collapsedCount := 0
 	var collapsedDomains []string
+	var collapsedByNode map[string][]string
+	rollupSet := make(map[string]bool)
 	if len(nodeMap) > maxDomains {
 		deg := make(map[string]int, len(nodeMap))
 		rawIn := make(map[string]int, len(nodeMap))
@@ -174,7 +179,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		for _, n := range nodeMap {
 			ranked = append(ranked, n)
 		}
-		// Cap protected roots at maxDomains/3 so 40+ apps/* never crowd out core packages/* into `other (+N)`!
+		// Cap protected roots at maxDomains/3 so 40+ apps/* never crowd out core packages/* into rollups!
 		maxProtected := max(1, maxDomains/3)
 		var rootCands []InputNode
 		for _, n := range ranked {
@@ -211,37 +216,125 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 			}
 			return cmp.Compare(a.ID, b.ID)
 		})
-		keep := make(map[string]bool, maxDomains)
-		for _, n := range ranked[:maxDomains-1] {
+
+		// Discover up to 4 per-prefix rollup groups from the tail (`apps/api/other (+N)`), folding
+		// singletons into a shared `other (+M)` bucket while guaranteeing len(newNodes) <= maxDomains!
+		maxRollups := min(4, max(1, maxDomains/3))
+		baseTail := ranked[maxDomains-1:]
+		preCounts := make(map[string]int)
+		for _, n := range baseTail {
+			if p := rollupPrefixOf(n.ID); p != "" {
+				preCounts[p]++
+			}
+		}
+		var candPrefixes []string
+		for p, cnt := range preCounts {
+			if cnt >= 2 {
+				candPrefixes = append(candPrefixes, p)
+			}
+		}
+		slices.SortFunc(candPrefixes, func(a, b string) int {
+			if c := cmp.Compare(preCounts[b], preCounts[a]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		if len(candPrefixes) > maxRollups {
+			candPrefixes = candPrefixes[:maxRollups]
+		}
+		chosenPrefixSet := make(map[string]bool, len(candPrefixes))
+		for _, p := range candPrefixes {
+			chosenPrefixSet[p] = true
+		}
+		hasRemainder := false
+		for _, n := range baseTail {
+			if !chosenPrefixSet[rollupPrefixOf(n.ID)] {
+				hasRemainder = true
+				break
+			}
+		}
+		if hasRemainder && len(candPrefixes) >= maxRollups {
+			// Reserve 1 slot for global `other (+M)` when remainders exist.
+			drop := candPrefixes[len(candPrefixes)-1]
+			candPrefixes = candPrefixes[:len(candPrefixes)-1]
+			delete(chosenPrefixSet, drop)
+		}
+		rollupSlots := len(candPrefixes)
+		if hasRemainder || rollupSlots == 0 {
+			rollupSlots++
+		}
+		keepCount := max(1, maxDomains-rollupSlots)
+		keep := make(map[string]bool, keepCount)
+		for _, n := range ranked[:keepCount] {
 			keep[n.ID] = true
 		}
-		for _, n := range ranked[maxDomains-1:] {
-			collapsedDomains = append(collapsedDomains, n.ID)
+		tailNodes := ranked[keepCount:]
+
+		byPrefix := make(map[string][]string, len(candPrefixes))
+		var remainder []string
+		for _, n := range tailNodes {
+			p := rollupPrefixOf(n.ID)
+			if chosenPrefixSet[p] {
+				byPrefix[p] = append(byPrefix[p], n.ID)
+			} else {
+				remainder = append(remainder, n.ID)
+			}
 		}
-		slices.Sort(collapsedDomains)
-		collapsedCount = len(collapsedDomains)
-		otherLabel := fmt.Sprintf("other (+%d)", collapsedCount)
-		otherID := otherLabel
-		for keep[otherID] {
-			otherID = "__loup_" + otherID
+		// If demoting extra tail nodes introduced a remainder when none existed before, merge the
+		// smallest prefix into `remainder` so total nodes stay strictly <= maxDomains!
+		if len(remainder) > 0 && !hasRemainder && len(candPrefixes) > 0 && keepCount+len(candPrefixes)+1 > maxDomains {
+			drop := candPrefixes[len(candPrefixes)-1]
+			candPrefixes = candPrefixes[:len(candPrefixes)-1]
+			remainder = append(remainder, byPrefix[drop]...)
+			delete(byPrefix, drop)
 		}
 
 		newNodes := make(map[string]InputNode, maxDomains)
 		for id := range keep {
 			newNodes[id] = nodeMap[id]
 		}
-		newNodes[otherID] = InputNode{ID: otherID, Label: otherLabel}
+		collapsedByNode = make(map[string][]string, len(candPrefixes)+1)
+		memberToRollup := make(map[string]string, len(tailNodes))
+		registerRollup := func(prefix string, members []string) {
+			if len(members) == 0 {
+				return
+			}
+			slices.Sort(members)
+			label := fmt.Sprintf("other (+%d)", len(members))
+			if prefix != "" {
+				label = fmt.Sprintf("%s/other (+%d)", prefix, len(members))
+			}
+			rid := label
+			for keep[rid] || rollupSet[rid] {
+				rid = "__loup_" + rid
+			}
+			rollupSet[rid] = true
+			newNodes[rid] = InputNode{ID: rid, Label: label}
+			collapsedByNode[rid] = members
+			for _, m := range members {
+				memberToRollup[m] = rid
+				collapsedDomains = append(collapsedDomains, m)
+			}
+		}
+		for _, p := range candPrefixes {
+			registerRollup(p, byPrefix[p])
+		}
+		if len(remainder) > 0 {
+			registerRollup("", remainder)
+		}
+		slices.Sort(collapsedDomains)
+		collapsedCount = len(collapsedDomains)
 
 		newEdges := make(map[[2]string]int)
 		for pair, w := range edgeMap {
 			u, v := pair[0], pair[1]
 			if !keep[u] {
-				u = otherID
+				u = memberToRollup[u]
 			}
 			if !keep[v] {
-				v = otherID
+				v = memberToRollup[v]
 			}
-			if u != v {
+			if u != "" && v != "" && u != v {
 				newEdges[[2]string{u, v}] += w
 			}
 		}
@@ -262,20 +355,30 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		inDeg[pair[1]]++
 	}
 
-	// Stage 1b: Run Tarjan SCC on the FULL domain graph BEFORE hub separation so cycles involving
-	// SharedFoundations or CompositionRoots are ALWAYS recorded and surfaced!
-	allInputEdges := make([]InputEdge, 0, len(edgeMap))
-	for pair, w := range edgeMap {
-		allInputEdges = append(allInputEdges, InputEdge{From: pair[0], To: pair[1], Weight: w})
+	// Stage 1b: Run Tarjan SCC strictly on REAL (non-rollup) domains BEFORE hub separation so cycles
+	// involving SharedFoundations or CompositionRoots are ALWAYS recorded while synthetic `other (+N)`
+	// rollups NEVER fabricate false cross-app cycles!
+	realIDs := make([]string, 0, len(allIDs))
+	for _, id := range allIDs {
+		if !rollupSet[id] {
+			realIDs = append(realIDs, id)
+		}
 	}
-	slices.SortFunc(allInputEdges, func(a, b InputEdge) int {
+	realInputEdges := make([]InputEdge, 0, len(edgeMap))
+	for pair, w := range edgeMap {
+		if rollupSet[pair[0]] || rollupSet[pair[1]] {
+			continue
+		}
+		realInputEdges = append(realInputEdges, InputEdge{From: pair[0], To: pair[1], Weight: w})
+	}
+	slices.SortFunc(realInputEdges, func(a, b InputEdge) int {
 		if c := cmp.Compare(a.From, b.From); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.To, b.To)
 	})
-	fullSCCs := TarjanSCC(allIDs, allInputEdges)
-	fullSCCIdx := make(map[string]int, len(allIDs))
+	fullSCCs := TarjanSCC(realIDs, realInputEdges)
+	fullSCCIdx := make(map[string]int, len(realIDs))
 	inCycleNode := make(map[string]bool)
 	for idx, comp := range fullSCCs {
 		for _, id := range comp {
@@ -285,6 +388,9 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 	}
 	fullCycleEdgeSet := make(map[[2]string]bool)
 	for pair := range edgeMap {
+		if rollupSet[pair[0]] || rollupSet[pair[1]] {
+			continue
+		}
 		if fullSCCIdx[pair[0]] > 0 && fullSCCIdx[pair[0]] == fullSCCIdx[pair[1]] {
 			fullCycleEdgeSet[pair] = true
 		}
@@ -303,10 +409,10 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		sharedThresh := max(4, int(math.Ceil(float64(compN-1)*0.45)))
 		compRootThresh := max(4, int(math.Ceil(float64(compN-1)*0.45)))
 		switch {
-		case compN >= 5 && inDeg[id] >= sharedThresh:
+		case !rollupSet[id] && compN >= 5 && inDeg[id] >= sharedThresh:
 			roles[id] = RoleSharedFoundation
 			sharedIDs = append(sharedIDs, id)
-		case compN >= 6 && inDeg[id] == 0 && outDeg[id] >= compRootThresh:
+		case !rollupSet[id] && compN >= 6 && inDeg[id] == 0 && outDeg[id] >= compRootThresh:
 			roles[id] = RoleCompositionRoot
 			compRootIDs = append(compRootIDs, id)
 		default:
@@ -340,16 +446,17 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		return cmp.Compare(a.To, b.To)
 	})
 
-	// Stage 3: Tarjan SCC + Provably Acyclic Feedback-Arc Reversal on core subgraph for Sugiyama layering
+	// Stage 3: Tarjan SCC + Provably Acyclic Feedback-Arc Reversal on core subgraph for Sugiyama layering.
+	// Note: rollup-induced back-edges are reversed internally for acyclic layering ONLY; they NEVER
+	// set `inCycleNode` or `IsCycle` (which strictly reflect real non-rollup cycles from Stage 1b!).
 	sccs := TarjanSCC(coreIDs, coreEdges)
 	sccIndex := make(map[string]int, len(coreIDs))
 	for idx, comp := range sccs {
 		for _, id := range comp {
 			sccIndex[id] = idx + 1
-			inCycleNode[id] = true
 		}
 	}
-	dagEdges, reversedSet, cycleEdgeSet := breakCyclesDeterministic(coreIDs, coreEdges, sccIndex)
+	dagEdges, reversedSet, _ := breakCyclesDeterministic(coreIDs, coreEdges, sccIndex)
 
 	// Stage 4: Transitive Reduction on the acyclic core DAG!
 	transitiveSet := computeTransitiveEdges(coreIDs, dagEdges)
@@ -505,6 +612,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 				InDegree:    inDeg[id],
 				OutDegree:   outDeg[id],
 				InCycle:     inCycleNode[id],
+				IsRollup:    rollupSet[id],
 			}
 			compRoots = append(compRoots, ln)
 			posMap[id] = ln
@@ -547,6 +655,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 				InDegree:    inDeg[id],
 				OutDegree:   outDeg[id],
 				InCycle:     inCycleNode[id],
+				IsRollup:    rollupSet[id],
 			}
 			coreLayoutNodes = append(coreLayoutNodes, ln)
 			posMap[id] = ln
@@ -575,6 +684,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 				InDegree:    inDeg[id],
 				OutDegree:   outDeg[id],
 				InCycle:     inCycleNode[id],
+				IsRollup:    rollupSet[id],
 			}
 			sharedFoundations = append(sharedFoundations, ln)
 			posMap[id] = ln
@@ -587,7 +697,7 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		w := edgeMap[pair]
 		isCore := coreSet[u] && coreSet[v]
 		isRev := reversedSet[pair]
-		isCyc := cycleEdgeSet[pair] || fullCycleEdgeSet[pair]
+		isCyc := fullCycleEdgeSet[pair]
 		dagPair := pair
 		if isRev {
 			dagPair = [2]string{v, u}
@@ -673,7 +783,19 @@ func Compute(inNodes []InputNode, inEdges []InputEdge, opts Options) Result {
 		Height:            canvasH,
 		CollapsedCount:    collapsedCount,
 		CollapsedDomains:  collapsedDomains,
+		CollapsedByNode:   collapsedByNode,
 	}
+}
+
+func rollupPrefixOf(id string) string {
+	parts := strings.Split(strings.Trim(id, "/"), "/")
+	if len(parts) >= 3 {
+		return parts[0] + "/" + parts[1]
+	}
+	if len(parts) == 2 {
+		return parts[0]
+	}
+	return ""
 }
 
 func wrapWideLayers(layers [][]string, maxPerRow int) [][]string {

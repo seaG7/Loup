@@ -480,8 +480,12 @@ func analyzeTSJSCondSkipAST(facts *FileFacts, outerCall, innerCall *gts.Node, in
 		if (strings.HasSuffix(innerCallee, ".skipIf") && isTSConstantTrueExpr(cond)) ||
 			(strings.HasSuffix(innerCallee, ".runIf") && isTSConstantFalseExpr(cond)) {
 			tc.HasUncondSkip = true
+			tc.SkipLine = startLine
 		} else if strings.Contains(cond, "process.env") {
 			tc.HasCondEnvSkip = true
+			if tc.SkipLine == 0 {
+				tc.SkipLine = startLine
+			}
 		}
 	}
 	return tc

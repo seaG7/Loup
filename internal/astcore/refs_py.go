@@ -80,12 +80,15 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 				}
 			}
 			if name != "" {
+				argCount, hasSpread := pyArgsInfo(node.ChildByFieldName("arguments", lang), lang)
 				rawRefs = append(rawRefs, SymbolRef{
 					Name:            name,
 					Qualifier:       q,
 					Kind:            "call",
 					EnclosingSymIdx: encIdx,
 					Line:            ln,
+					ArgCount:        argCount,
+					HasSpread:       hasSpread,
 				})
 			}
 			// Callback / FastAPI Depends(get_current_user) value-refs (strictly for known imported/local names!)
@@ -137,6 +140,7 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 							Kind:            "call",
 							EnclosingSymIdx: enclosing,
 							Line:            ln,
+							ArgCount:        1, // Bare Python `@decorator` implicitly passes the decorated function/class
 						})
 					}
 				}
@@ -164,6 +168,27 @@ func extractPyASTRefs(root *gts.Node, lang *gts.Language, src []byte, facts *Fil
 	})
 	rawRefs = append(rawRefs, typeRefs...)
 	facts.Refs = compactSymbolRefs(append(facts.Refs, rawRefs...))
+}
+
+func pyArgsInfo(argsNode *gts.Node, lang *gts.Language) (count int, hasSpread bool) {
+	if argsNode == nil {
+		return 0, false
+	}
+	for i := range argsNode.NamedChildCount() {
+		ch := argsNode.NamedChild(i)
+		if ch == nil {
+			continue
+		}
+		k := ch.Type(lang)
+		if k == "comment" {
+			continue
+		}
+		if k == "list_splat" || k == "dictionary_splat" {
+			hasSpread = true
+		}
+		count++
+	}
+	return count, hasSpread
 }
 
 func emitPySuperclassRefs(ch *gts.Node, lang *gts.Language, src []byte, enclosing int16, ln int, rawRefs, typeRefs *[]SymbolRef) {
